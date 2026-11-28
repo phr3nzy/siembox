@@ -20,5 +20,6 @@ data/
 
 # Agent scratch and audit state
 .superpowers/
+.worktrees/
 decisions.tsv
 .env
