@@ -1,0 +1,24 @@
+# Binaries and build outputs
+bin/
+dist/
+web/dist/
+web/node_modules/
+site/dist/
+site/node_modules/
+*.exe
+*.out
+coverage.txt
+
+# Runtime data
+data/
+*.wal
+*.parquet
+*.sbidx
+*.db
+*.db-wal
+*.db-shm
+
+# Agent scratch and audit state
+.superpowers/
+decisions.tsv
+.env
