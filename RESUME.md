@@ -1,12 +1,25 @@
-# SIEMBOX — QUOTA-SAFE CHECKPOINT & RESUME STATE
+# SIEMBOX — PROJECT CHECKPOINT STATE
 
-- **Repo Root:** `/home/phr3nzy/go/src/github.com/phr3nzy/siembox`
-- **Module:** `github.com/phr3nzy/siembox` (`CGO_ENABLED=0`, Go 1.26)
-- **Communication Mode:** `/caveman ultra` + `rtk` CLI compression + file-passed subagent briefs
-- **Current Phase:** Checkpoint 1 — Design Spec finalized & builder-checked (`docs/superpowers/specs/2026-11-28-siembox-design.md`). Awaiting user spec approval (`<HARD-GATE>`), then invoking `superpowers:writing-plans` -> `superpowers:subagent-driven-development`.
+- **Repo Root:** `/home/phr3nzy/go/src/github.com/phr3nzy/siembox` (`main` branch, merged & verified)
+- **Binaries:** `bin/siemboxd` (25.21 MiB, `CGO_ENABLED=0`) · `bin/siembox` (16.96 MiB, `CGO_ENABLED=0`)
+- **Design Spec:** `docs/superpowers/specs/2026-11-28-siembox-design.md`
+- **Implementation Plan:** `docs/superpowers/plans/2026-11-28-siembox-v1.md`
 - **Audit Trail:** `decisions.tsv`
+- **Status:** v1.0 implementation, adversarial security review + fix wave, scoped re-review, and full-suite post-merge verification complete on `main`.
 
-## How to Resume in a Fresh Session (After 5h / Weekly Reset)
+## Quick Start (Local Host + Demo Workspace)
 
-Paste this prompt into a new session:
-> Resume `siembox` at `/home/phr3nzy/go/src/github.com/phr3nzy/siembox`. Read `RESUME.md`, `decisions.tsv`, `docs/superpowers/specs/2026-11-28-siembox-design.md`, and `.superpowers/sdd/` ledgers if present. Keep `/caveman ultra` active and use `oh-my-pi` superpowers skills.
+```bash
+./bin/siemboxd --listen-http :8080 --listen-grpc :4317 --data-dir ./data --demo-workspace
+```
+
+## Optional Live Cloudflare Free-Tier Cutover ($0/mo)
+
+1. Review & apply tunnel ingress + DNS CNAMEs (`app.siembox.com`, `ingest.siembox.com` -> `http://127.0.0.1:8080` on existing tunnel `c22fa7d0-890d-44bf-b490-9d907a296834`):
+   ```bash
+   ./deploy/cloudflare/configure-tunnel.sh --apply
+   ```
+2. Deploy `siembox.com` static marketing/docs site (`site/dist` via Workers Static Assets):
+   ```bash
+   cd site && pnpm build && npx wrangler deploy
+   ```
