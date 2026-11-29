@@ -138,17 +138,17 @@ export function ExplorerView({
   const tailPausedRef = useRef(false);
   tailPausedRef.current = tailPaused;
 
-  useEffect(() => {
-    setTimeWindow(initialRange);
-  }, [initialRange]);
+  const queryGenRef = useRef(0);
+  const queryAbortRef = useRef<AbortController | null>(null);
+  const appliedQueryRef = useRef<{ query: string; range: string; limit: number } | null>(null);
 
   useEffect(() => {
-    setLimit(initialLimit);
-  }, [initialLimit]);
+    setTailSignal(initialTailSignal);
+  }, [initialTailSignal]);
 
   useEffect(() => {
-    setTailActive(initialTail);
-  }, [initialTail]);
+    setTailFilter(initialTailFilter);
+  }, [initialTailFilter]);
 
   const runQuery = useCallback(
     async (
@@ -159,6 +159,8 @@ export function ExplorerView({
       if (!q) return;
       const activeRange = opts?.range ?? timeWindow;
       const activeLimit = opts?.rowLimit ?? limit;
+      appliedQueryRef.current = { query: q, range: activeRange, limit: activeLimit };
+
       if (opts?.syncUrl) {
         onSyncRoute?.({
           query: q,
@@ -168,6 +170,12 @@ export function ExplorerView({
           replace: true,
         });
       }
+
+      queryAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      queryAbortRef.current = ctrl;
+      const gen = ++queryGenRef.current;
+
       setLoading(true);
       setError(null);
       setSelectedRowIdx(null);
@@ -178,32 +186,59 @@ export function ExplorerView({
         const nowNs = Date.now() * 1_000_000;
         const startNs = win && win.durationNs > 0 ? nowNs - win.durationNs : 0;
         const endNs = win && win.durationNs > 0 ? nowNs : 0;
-        const res = await api.query({
-          query: q,
-          start_ns: startNs,
-          end_ns: endNs,
-          limit: activeLimit,
-        });
+        const res = await api.query(
+          {
+            query: q,
+            start_ns: startNs,
+            end_ns: endNs,
+            limit: activeLimit,
+          },
+          { signal: ctrl.signal }
+        );
+        if (ctrl.signal.aborted || queryGenRef.current !== gen) return;
         setResult(res);
       } catch (err) {
+        if (ctrl.signal.aborted || queryGenRef.current !== gen) return;
         setError(err instanceof Error ? err.message : 'SiQL query failed.');
       } finally {
-        setLoading(false);
+        if (!ctrl.signal.aborted && queryGenRef.current === gen) {
+          setLoading(false);
+        }
       }
     },
     [api, query, timeWindow, limit, onSyncRoute]
   );
 
+  // Sync URL query, range, limit, and tail mode on mount, cross-view pivots, and Browser Back/Forward
   useEffect(() => {
-    const q = initialQuery ?? DEFAULT_SIQL_QUERY;
-    setQuery(q);
-    if (!initialTail) {
-      void runQuery(q);
-    } else {
+    const nextQ = (initialQuery ?? DEFAULT_SIQL_QUERY).trim();
+    setQuery(nextQ);
+    setTimeWindow(initialRange);
+    setLimit(initialLimit);
+    setTailActive(initialTail);
+
+    if (initialTail) {
       setLoading(false);
+      return;
+    }
+
+    const prev = appliedQueryRef.current;
+    if (
+      !prev ||
+      prev.query !== nextQ ||
+      prev.range !== initialRange ||
+      prev.limit !== initialLimit
+    ) {
+      void runQuery(nextQ, { range: initialRange, rowLimit: initialLimit, syncUrl: false });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialQuery]);
+  }, [initialQuery, initialRange, initialLimit, initialTail]);
+
+  useEffect(() => {
+    return () => {
+      queryAbortRef.current?.abort();
+    };
+  }, []);
 
   // Manage Live Tail WebSocket lifecycle
   useEffect(() => {
@@ -387,7 +422,11 @@ export function ExplorerView({
               options={TIME_WINDOWS.map((w) => ({ value: w.id, label: w.label }))}
               onChange={(val) => {
                 setTimeWindow(val);
-                onSyncRoute?.({ range: val, replace: true });
+                if (!tailActive) {
+                  void runQuery(undefined, { range: val, syncUrl: true });
+                } else {
+                  onSyncRoute?.({ range: val, replace: true });
+                }
               }}
             />
             <Select
@@ -402,7 +441,11 @@ export function ExplorerView({
               ]}
               onChange={(val) => {
                 setLimit(val);
-                onSyncRoute?.({ limit: val, replace: true });
+                if (!tailActive) {
+                  void runQuery(undefined, { rowLimit: val, syncUrl: true });
+                } else {
+                  onSyncRoute?.({ limit: val, replace: true });
+                }
               }}
             />
             <button
@@ -916,7 +959,20 @@ export function ExplorerView({
           </div>
 
           {/* Expandable JSON & Attribute Inspector Drawer */}
-          {selectedRow && (
+          {selectedRow && (() => {
+            const matchedTraceId =
+              typeof selectedRow.trace_id === 'string' && selectedRow.trace_id
+                ? selectedRow.trace_id
+                : Array.isArray(selectedRow.matched_trace_ids) &&
+                  typeof selectedRow.matched_trace_ids[0] === 'string' &&
+                  selectedRow.matched_trace_ids[0]
+                ? selectedRow.matched_trace_ids[0]
+                : undefined;
+            const matchedSpanId =
+              typeof selectedRow.span_id === 'string' && selectedRow.span_id
+                ? selectedRow.span_id
+                : undefined;
+            return (
             <div
               key={selectedRowIdx}
               className="sbx-panel sbx-inspector-enter"
@@ -925,22 +981,15 @@ export function ExplorerView({
               <div className="sbx-panel-header">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <span className="sbx-panel-title">Record inspector</span>
-                  {typeof selectedRow.trace_id === 'string' && selectedRow.trace_id && (
+                  {matchedTraceId && (
                     <button
                       type="button"
                       className="sbx-btn sbx-btn-primary sbx-btn-xs"
-                      onClick={() =>
-                        onJumpToTrace(
-                          String(selectedRow.trace_id),
-                          typeof selectedRow.span_id === 'string' && selectedRow.span_id
-                            ? selectedRow.span_id
-                            : undefined
-                        )
-                      }
+                      onClick={() => onJumpToTrace(matchedTraceId, matchedSpanId)}
                     >
-                      {typeof selectedRow.span_id === 'string' && selectedRow.span_id
-                        ? `Inspect Span (${selectedRow.span_id.slice(0, 8)}…)`
-                        : `Jump to Trace (${String(selectedRow.trace_id).slice(0, 8)}…)`}
+                      {matchedSpanId
+                        ? `Inspect Span (${matchedSpanId.slice(0, 8)}…)`
+                        : `Jump to Trace (${matchedTraceId.slice(0, 8)}…)`}
                     </button>
                   )}
                 </div>
@@ -1045,7 +1094,8 @@ export function ExplorerView({
                 </div>
               </div>
             </div>
-          )}
+            );
+          })()}
         </div>
       </div>
     </div>

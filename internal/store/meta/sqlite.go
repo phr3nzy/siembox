@@ -761,6 +761,18 @@ func (s *Store) TenantStorageBytes(ctx context.Context, tenantID string) (int64,
 	return total, nil
 }
 
+// CountTenantSegments returns the exact segment count for tenantID without loading segment metadata rows.
+func (s *Store) CountTenantSegments(ctx context.Context, tenantID string) (int, error) {
+	if tenantID == "" {
+		return 0, errors.New("meta: tenant_id is required")
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM segments WHERE tenant_id = ?`, tenantID).Scan(&count); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
 func scanSegments(rows *sql.Rows) ([]model.SegmentMeta, error) {
 	var out []model.SegmentMeta
 	for rows.Next() {
@@ -1012,6 +1024,41 @@ func (s *Store) ListSignals(ctx context.Context, tenantID string, filter SignalF
 	return out, rows.Err()
 }
 
+// CountActiveSignalsBySeverity aggregates non-benign signal counts per severity directly in SQLite
+// without deserializing signal JSON payloads or imposing arbitrary row caps.
+func (s *Store) CountActiveSignalsBySeverity(ctx context.Context, tenantID string) (map[string]int, error) {
+	counts := map[string]int{
+		"critical": 0,
+		"high":     0,
+		"medium":   0,
+		"low":      0,
+	}
+	if tenantID == "" {
+		return counts, errors.New("meta: tenant_id is required")
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT LOWER(TRIM(severity)), COUNT(*)
+		 FROM signals
+		 WHERE tenant_id = ? AND status != ?
+		 GROUP BY LOWER(TRIM(severity))`,
+		tenantID, model.SignalStatusBenign,
+	)
+	if err != nil {
+		return counts, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var sev string
+		var cnt int
+		if err := rows.Scan(&sev, &cnt); err != nil {
+			return counts, err
+		}
+		counts[sev] += cnt
+	}
+	return counts, rows.Err()
+}
+
 type rowScanner interface {
 	Scan(dest ...any) error
 }
@@ -1145,6 +1192,22 @@ func (s *Store) ListCases(ctx context.Context, tenantID string) ([]model.Case, e
 		out = append(out, *c)
 	}
 	return out, rows.Err()
+}
+
+// CountOpenCases counts open and investigating cases for tenantID directly in SQLite.
+func (s *Store) CountOpenCases(ctx context.Context, tenantID string) (int, error) {
+	if tenantID == "" {
+		return 0, errors.New("meta: tenant_id is required")
+	}
+	var count int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM cases WHERE tenant_id = ? AND status IN (?, ?)`,
+		tenantID, model.CaseStatusOpen, model.CaseStatusInvestigating,
+	).Scan(&count)
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
 }
 
 func (s *Store) UpdateCaseStatus(ctx context.Context, tenantID, caseID, status string) error {

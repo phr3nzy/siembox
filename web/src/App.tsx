@@ -434,6 +434,7 @@ export function App() {
               : next.findingId !== undefined
               ? next.findingId
               : prev.scansFindingId,
+          scansSnippet: next.snippet !== undefined ? next.snippet : prev.scansSnippet,
         }),
         { replace: next.replace ?? false }
       );
@@ -465,7 +466,7 @@ export function App() {
           <span className="sbx-brand-mark">SB</span>
           <span>Siembox</span>
         </div>
-        <span className="sbx-version-tag">v1.4.0</span>
+        <span className="sbx-version-tag">v1.4.1</span>
       </div>
 
       <nav className="sbx-nav">
@@ -665,6 +666,7 @@ export function App() {
                   initialRuntime={route.scansRuntime}
                   initialFilter={route.scansFilter}
                   initialFindingId={route.scansFindingId}
+                  initialSnippet={route.scansSnippet}
                   onSyncRoute={syncScansRoute}
                   onPivotExplorer={(q) => pivotToExplorer(q, false)}
                   onJumpToTraces={jumpToTracesByService}

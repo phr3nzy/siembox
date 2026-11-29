@@ -149,18 +149,23 @@ export class SiemboxApiClient {
   async getOverview(params?: {
     section?: 'posture' | 'entities' | 'services';
     limit?: number;
+    signal?: AbortSignal;
   }): Promise<OverviewResponse> {
     const qs = new URLSearchParams();
     if (params?.section) qs.set('section', params.section);
     if (params?.limit && params.limit > 0) qs.set('limit', String(params.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return this.request<OverviewResponse>(`/api/v1/overview${suffix}`);
+    return this.request<OverviewResponse>(
+      `/api/v1/overview${suffix}`,
+      params?.signal ? { signal: params.signal } : undefined
+    );
   }
 
-  async query(req: QueryRequest): Promise<QueryResult> {
+  async query(req: QueryRequest, opts?: { signal?: AbortSignal }): Promise<QueryResult> {
     return this.request<QueryResult>('/api/v1/query', {
       method: 'POST',
       body: JSON.stringify(req),
+      ...(opts?.signal ? { signal: opts.signal } : {}),
     });
   }
 
@@ -211,6 +216,7 @@ export class SiemboxApiClient {
     start_ns?: number;
     end_ns?: number;
     limit?: number;
+    signal?: AbortSignal;
   }): Promise<{ traces: TraceSummary[] }> {
     const qs = new URLSearchParams();
     if (params?.service) qs.set('service', params.service);
@@ -221,23 +227,39 @@ export class SiemboxApiClient {
     if (params?.start_ns) qs.set('start_ns', String(params.start_ns));
     if (params?.end_ns) qs.set('end_ns', String(params.end_ns));
     qs.set('limit', String(params?.limit ?? 50));
-    return this.request<{ traces: TraceSummary[] }>(`/api/v1/traces?${qs.toString()}`);
+    return this.request<{ traces: TraceSummary[] }>(
+      `/api/v1/traces?${qs.toString()}`,
+      params?.signal ? { signal: params.signal } : undefined
+    );
   }
 
-  async getTrace(traceId: string): Promise<TraceDetailResponse> {
-    return this.request<TraceDetailResponse>(`/api/v1/traces/${encodeURIComponent(traceId)}`);
+  async getTrace(traceId: string, opts?: { signal?: AbortSignal }): Promise<TraceDetailResponse> {
+    return this.request<TraceDetailResponse>(
+      `/api/v1/traces/${encodeURIComponent(traceId)}`,
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
   }
 
-  async getTopology(params?: { start_ns?: number; end_ns?: number }): Promise<TopologyResponse> {
+  async getTopology(params?: {
+    start_ns?: number;
+    end_ns?: number;
+    signal?: AbortSignal;
+  }): Promise<TopologyResponse> {
     const qs = new URLSearchParams();
     if (params?.start_ns) qs.set('start_ns', String(params.start_ns));
     if (params?.end_ns) qs.set('end_ns', String(params.end_ns));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return this.request<TopologyResponse>(`/api/v1/topology${suffix}`);
+    return this.request<TopologyResponse>(
+      `/api/v1/topology${suffix}`,
+      params?.signal ? { signal: params.signal } : undefined
+    );
   }
 
-  async listMetricNames(): Promise<{ names: string[] }> {
-    return this.request<{ names: string[] }>('/api/v1/metrics/names');
+  async listMetricNames(opts?: { signal?: AbortSignal }): Promise<{ names: string[] }> {
+    return this.request<{ names: string[] }>(
+      '/api/v1/metrics/names',
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
   }
 
   async getMetricSeries(params: {
@@ -245,23 +267,31 @@ export class SiemboxApiClient {
     start_ns?: number;
     end_ns?: number;
     step?: string;
+    signal?: AbortSignal;
   }): Promise<MetricSeriesResponse> {
     const qs = new URLSearchParams({ name: params.name, step: params.step ?? '1m' });
     if (params.start_ns) qs.set('start_ns', String(params.start_ns));
     if (params.end_ns) qs.set('end_ns', String(params.end_ns));
-    return this.request<MetricSeriesResponse>(`/api/v1/metrics/series?${qs.toString()}`);
+    return this.request<MetricSeriesResponse>(
+      `/api/v1/metrics/series?${qs.toString()}`,
+      params.signal ? { signal: params.signal } : undefined
+    );
   }
 
   async listSignals(params?: {
     status?: string;
     severity?: string;
     limit?: number;
+    signal?: AbortSignal;
   }): Promise<{ signals: SecuritySignal[] }> {
     const qs = new URLSearchParams();
     if (params?.status && params.status !== 'all') qs.set('status', params.status);
     if (params?.severity && params.severity !== 'all') qs.set('severity', params.severity);
     qs.set('limit', String(params?.limit ?? 100));
-    return this.request<{ signals: SecuritySignal[] }>(`/api/v1/siem/signals?${qs.toString()}`);
+    return this.request<{ signals: SecuritySignal[] }>(
+      `/api/v1/siem/signals?${qs.toString()}`,
+      params?.signal ? { signal: params.signal } : undefined
+    );
   }
 
   async updateSignalStatus(id: string, status: SignalStatus): Promise<{ ok: boolean }> {
@@ -366,12 +396,16 @@ export class SiemboxApiClient {
     repo?: string;
     scanner?: string;
     limit?: number;
+    signal?: AbortSignal;
   }): Promise<{ runs: ScanRun[] }> {
     const qs = new URLSearchParams();
     if (params?.repo && params.repo !== 'all') qs.set('repo', params.repo);
     if (params?.scanner && params.scanner !== 'all') qs.set('scanner', params.scanner);
     qs.set('limit', String(params?.limit ?? 50));
-    return this.request<{ runs: ScanRun[] }>(`/api/v1/scans/runs?${qs.toString()}`);
+    return this.request<{ runs: ScanRun[] }>(
+      `/api/v1/scans/runs?${qs.toString()}`,
+      params?.signal ? { signal: params.signal } : undefined
+    );
   }
 
   async listScanFindings(params?: {
@@ -384,6 +418,7 @@ export class SiemboxApiClient {
     service?: string;
     search?: string;
     limit?: number;
+    signal?: AbortSignal;
   }): Promise<{ findings: ScanFinding[] }> {
     const qs = new URLSearchParams();
     if (params?.status && params.status !== 'all') qs.set('status', params.status);
@@ -395,7 +430,10 @@ export class SiemboxApiClient {
     if (params?.service && params.service !== 'all') qs.set('service', params.service);
     if (params?.search) qs.set('search', params.search);
     qs.set('limit', String(params?.limit ?? 200));
-    return this.request<{ findings: ScanFinding[] }>(`/api/v1/scans/findings?${qs.toString()}`);
+    return this.request<{ findings: ScanFinding[] }>(
+      `/api/v1/scans/findings?${qs.toString()}`,
+      params?.signal ? { signal: params.signal } : undefined
+    );
   }
 
   async updateScanFindingStatus(id: string, status: FindingStatus): Promise<{ ok: boolean }> {

@@ -48,21 +48,26 @@ export function MetricsView({
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const seriesReqGenRef = useRef(0);
+  const seriesAbortRef = useRef<AbortController | null>(null);
 
-  // Sync from URL back/forward navigation
+  // Sync from URL back/forward navigation (including restoring defaults when query params are cleared)
   useEffect(() => {
-    if (initialName && initialName !== selectedName) setSelectedName(initialName);
+    const nextName = initialName ?? metricNames[0] ?? 'http.server.duration_ms';
+    if (nextName !== selectedName) setSelectedName(nextName);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialName]);
 
   useEffect(() => {
-    if (initialStep && initialStep !== step) setStep(initialStep);
+    const nextStep = initialStep ?? '1m';
+    if (nextStep !== step) setStep(nextStep);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialStep]);
 
   useEffect(() => {
-    if (initialShowQuantiles !== undefined && initialShowQuantiles !== showQuantiles) {
-      setShowQuantiles(initialShowQuantiles);
+    const nextQ = initialShowQuantiles ?? true;
+    if (nextQ !== showQuantiles) {
+      setShowQuantiles(nextQ);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialShowQuantiles]);
@@ -89,24 +94,36 @@ export function MetricsView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api]);
 
-  // Section 2: Time-series rollup + exemplars load independently
+  // Section 2: Time-series rollup + exemplars load independently with AbortController cancellation
   const loadSeries = useCallback(async () => {
     if (!selectedName) return;
+    seriesAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    seriesAbortRef.current = ctrl;
+    const gen = ++seriesReqGenRef.current;
+
     setLoading(true);
     setError(null);
     setScrubPoint(null);
     try {
-      const res = await api.getMetricSeries({ name: selectedName, step });
+      const res = await api.getMetricSeries({ name: selectedName, step, signal: ctrl.signal });
+      if (ctrl.signal.aborted || seriesReqGenRef.current !== gen) return;
       setSeriesRes(res);
     } catch (err) {
+      if (ctrl.signal.aborted || seriesReqGenRef.current !== gen) return;
       setError(err instanceof Error ? err.message : 'Failed to load metric series.');
     } finally {
-      setLoading(false);
+      if (!ctrl.signal.aborted && seriesReqGenRef.current === gen) {
+        setLoading(false);
+      }
     }
   }, [api, selectedName, step]);
 
   useEffect(() => {
     void loadSeries();
+    return () => {
+      seriesAbortRef.current?.abort();
+    };
   }, [loadSeries]);
 
   const updateRouteParams = (next: {
@@ -253,6 +270,7 @@ export function MetricsView({
       plotW,
       plotH,
       toX,
+      toY,
     };
   }, [seriesRes, showQuantiles, svgWidth]);
 
@@ -398,7 +416,14 @@ export function MetricsView({
               role="img"
               aria-label={`Time-series chart for ${selectedName}`}
               onPointerMove={handleSvgPointerMove}
-              onPointerLeave={() => setScrubPoint(null)}
+              onPointerLeave={() => {
+                setScrubPoint(null);
+                setHoverIdx(null);
+              }}
+              onMouseLeave={() => {
+                setScrubPoint(null);
+                setHoverIdx(null);
+              }}
             >
               {/* Horizontal Y Gridlines */}
               {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
@@ -466,7 +491,7 @@ export function MetricsView({
                   </g>
                 ))}
 
-              {/* Interactive Crosshair Scrub Readout */}
+              {/* Interactive Crosshair Scrub Readout (deflects away from top-band series & exemplars) */}
               {scrubPoint && (() => {
                 const rowLabels = scrubPoint.rows.map(
                   (r) =>
@@ -476,8 +501,29 @@ export function MetricsView({
                 );
                 const maxLen = Math.max(14, ...rowLabels.map((l) => l.length));
                 const cardW = Math.min(340, Math.max(194, Math.ceil(maxLen * 6.4 + 18)));
+                const cardH = 24 + scrubPoint.rows.length * 16;
                 const maxCardX = Math.max(chart.padL + 6, chart.padL + chart.plotW - cardW);
                 const cardX = Math.min(maxCardX, Math.max(chart.padL + 6, scrubPoint.x + 10));
+
+                let minOccupiedY = Infinity;
+                if (chart.toY) {
+                  for (const r of scrubPoint.rows) {
+                    minOccupiedY = Math.min(minOccupiedY, chart.toY(r.pt.value));
+                    if (showQuantiles && r.pt.p99 !== undefined) {
+                      minOccupiedY = Math.min(minOccupiedY, chart.toY(r.pt.p99));
+                    }
+                  }
+                }
+                for (const ex of chart.exemplars) {
+                  if (ex.x >= cardX - 10 && ex.x <= cardX + cardW + 10) {
+                    minOccupiedY = Math.min(minOccupiedY, ex.y - 8);
+                  }
+                }
+                const placeLow = minOccupiedY < chart.padT + cardH + 14;
+                const cardY = placeLow
+                  ? Math.max(chart.padT + 4, chart.padT + chart.plotH - cardH - 6)
+                  : chart.padT + 4;
+
                 return (
                   <g data-testid="metrics-scrub-tooltip" pointerEvents="none">
                     <line
@@ -488,36 +534,38 @@ export function MetricsView({
                       stroke="var(--border-strong)"
                       strokeDasharray="3 3"
                     />
-                    <g transform={`translate(${cardX}, ${chart.padT + 4})`}>
-                      <rect
-                        width={cardW}
-                        height={24 + scrubPoint.rows.length * 16}
-                        rx={5}
-                        fill="var(--bg-elevated)"
-                        stroke="var(--border-strong)"
-                      />
-                      <text
-                        x={8}
-                        y={15}
-                        fill="var(--text-muted)"
-                        fontSize={10}
-                        fontFamily="var(--font-mono)"
-                      >
-                        {formatShortTime(scrubPoint.timestamp)}
-                      </text>
-                      {scrubPoint.rows.map((r, rIdx) => (
+                    {hoverIdx === null && (
+                      <g transform={`translate(${cardX}, ${cardY})`}>
+                        <rect
+                          width={cardW}
+                          height={cardH}
+                          rx={5}
+                          fill="var(--bg-elevated)"
+                          stroke="var(--border-strong)"
+                        />
                         <text
-                          key={r.service}
                           x={8}
-                          y={31 + rIdx * 16}
-                          fill={r.color}
+                          y={15}
+                          fill="var(--text-muted)"
                           fontSize={10}
                           fontFamily="var(--font-mono)"
                         >
-                          {rowLabels[rIdx]}
+                          {formatShortTime(scrubPoint.timestamp)}
                         </text>
-                      ))}
-                    </g>
+                        {scrubPoint.rows.map((r, rIdx) => (
+                          <text
+                            key={r.service}
+                            x={8}
+                            y={31 + rIdx * 16}
+                            fill={r.color}
+                            fontSize={10}
+                            fontFamily="var(--font-mono)"
+                          >
+                            {rowLabels[rIdx]}
+                          </text>
+                        ))}
+                      </g>
+                    )}
                   </g>
                 );
               })()}
@@ -527,6 +575,7 @@ export function MetricsView({
                 .filter((ex) => !hiddenServices.has(ex.service))
                 .map((ex, idx) => {
                   const r = hoverIdx === idx ? 7.5 : 5.5;
+                  const tipY = ex.y - 36 < chart.padT ? ex.y + 12 : ex.y - 36;
                   return (
                     <g
                       key={`${ex.pt.exemplar_trace_id}-${idx}`}
@@ -566,7 +615,7 @@ export function MetricsView({
                           transform={`translate(${Math.min(
                             Math.max(chart.padL, chart.padL + chart.plotW - 210),
                             Math.max(chart.padL, ex.x - 95)
-                          )}, ${Math.max(8, ex.y - 36)})`}
+                          )}, ${tipY})`}
                         >
                           <rect
                             width={206}

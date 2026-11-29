@@ -1007,8 +1007,8 @@ func TestOverviewProgressiveSectionsAndSPADeepLinkRoutes(t *testing.T) {
 	if err := client.SendSpans(ctx, []model.SpanRecord{
 		{
 			Timestamp:    nowNS,
-			EndTimestamp: nowNS + int64(25*time.Millisecond),
-			DurationNS:   int64(25 * time.Millisecond),
+			EndTimestamp: nowNS + int64(40*time.Millisecond),
+			DurationNS:   int64(40 * time.Millisecond),
 			TraceID:      "11112222333344445555666677778888",
 			SpanID:       "aaaa1111bbbb2222",
 			Service:      "checkout-api",
@@ -1016,18 +1016,46 @@ func TestOverviewProgressiveSectionsAndSPADeepLinkRoutes(t *testing.T) {
 			Kind:         "SERVER",
 			StatusCode:   "ERROR",
 		},
+		{
+			Timestamp:    nowNS + int64(5*time.Millisecond),
+			EndTimestamp: nowNS + int64(30*time.Millisecond),
+			DurationNS:   int64(25 * time.Millisecond),
+			TraceID:      "11112222333344445555666677778888",
+			SpanID:       "cccc3333dddd4444",
+			ParentSpanID: "aaaa1111bbbb2222",
+			Service:      "payments-db",
+			Operation:    "INSERT ledger",
+			Kind:         "CLIENT",
+			StatusCode:   "ERROR",
+		},
 	}); err != nil {
 		t.Fatalf("SendSpans: %v", err)
 	}
 
-	// 1. Posture-only section skips expensive span topology calculation.
+	// Seed >1,000 non-benign signals to verify Overview posture never truncates at 1,000.
+	for i := 0; i < 1050; i++ {
+		if err := coord.Meta().InsertSignal(ctx, model.SecuritySignal{
+			ID:        fmt.Sprintf("sig-scale-%04d", i),
+			TenantID:  ten.ID,
+			Timestamp: nowNS + int64(i),
+			RuleID:    "rule-scale",
+			RuleTitle: "Scale Check",
+			Severity:  "critical",
+			Status:    model.SignalStatusOpen,
+		}); err != nil {
+			t.Fatalf("InsertSignal %d: %v", i, err)
+		}
+	}
+
+	// 1. Posture-only section skips expensive span topology calculation and returns exact uncapped signal counts.
 	respPosture, bodyPosture := doJSON(t, http.MethodGet, ts.URL+"/api/v1/overview?section=posture", adminKey, nil)
 	if respPosture.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 for section=posture, got %d (%s)", respPosture.StatusCode, string(bodyPosture))
 	}
 	var ovPosture struct {
-		QuotaBytes int64            `json:"quota_bytes"`
-		Services   []map[string]any `json:"services"`
+		QuotaBytes        int64            `json:"quota_bytes"`
+		SignalsBySeverity map[string]int   `json:"signals_by_severity"`
+		Services          []map[string]any `json:"services"`
 	}
 	if err := json.Unmarshal(bodyPosture, &ovPosture); err != nil {
 		t.Fatalf("unmarshal posture: %v", err)
@@ -1035,11 +1063,33 @@ func TestOverviewProgressiveSectionsAndSPADeepLinkRoutes(t *testing.T) {
 	if ovPosture.QuotaBytes <= 0 {
 		t.Fatalf("expected positive quota_bytes in posture section, got %d", ovPosture.QuotaBytes)
 	}
+	if ovPosture.SignalsBySeverity["critical"] < 1050 {
+		t.Fatalf("expected uncapped critical signals >= 1050 in posture section, got %d", ovPosture.SignalsBySeverity["critical"])
+	}
 	if len(ovPosture.Services) != 0 {
 		t.Fatalf("expected posture section to skip services scan, got %d services", len(ovPosture.Services))
 	}
 
-	// 2. Services-only section returns service RED metrics without computing posture quota.
+	// 2. Services-only section returns service RED metrics without computing posture quota, and topology edges include p50/p95/p99.
+	respTopo, bodyTopo := doJSON(t, http.MethodGet, ts.URL+"/api/v1/topology", adminKey, nil)
+	if respTopo.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for /topology, got %d", respTopo.StatusCode)
+	}
+	var topoPayload struct {
+		Edges []struct {
+			Source string  `json:"source"`
+			Target string  `json:"target"`
+			P50MS  float64 `json:"p50_ms"`
+			P95MS  float64 `json:"p95_ms"`
+			P99MS  float64 `json:"p99_ms"`
+		} `json:"edges"`
+	}
+	if err := json.Unmarshal(bodyTopo, &topoPayload); err != nil {
+		t.Fatalf("unmarshal topology: %v", err)
+	}
+	if len(topoPayload.Edges) != 1 || topoPayload.Edges[0].P99MS <= 0 || topoPayload.Edges[0].P50MS <= 0 {
+		t.Fatalf("expected topology edge with positive p50_ms/p95_ms/p99_ms, got %+v", topoPayload.Edges)
+	}
 	respSvc, bodySvc := doJSON(t, http.MethodGet, ts.URL+"/api/v1/overview?section=services", adminKey, nil)
 	if respSvc.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 for section=services, got %d", respSvc.StatusCode)
@@ -1056,8 +1106,8 @@ func TestOverviewProgressiveSectionsAndSPADeepLinkRoutes(t *testing.T) {
 	if ovSvc.QuotaBytes != 0 {
 		t.Fatalf("expected services section to skip posture quota query, got %d", ovSvc.QuotaBytes)
 	}
-	if len(ovSvc.Services) != 1 || ovSvc.Services[0].Service != "checkout-api" {
-		t.Fatalf("expected checkout-api in services section, got %+v", ovSvc.Services)
+	if len(ovSvc.Services) != 2 || ovSvc.Services[0].Service != "checkout-api" {
+		t.Fatalf("expected checkout-api and payments-db in services section, got %+v", ovSvc.Services)
 	}
 
 	// 3. Invalid section returns 400.

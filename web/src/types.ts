@@ -171,7 +171,9 @@ export interface TopologyEdge {
   target: string;
   calls: number;
   errors: number;
+  p50_ms?: number;
   p95_ms: number;
+  p99_ms?: number;
 }
 
 export interface TopologyResponse {

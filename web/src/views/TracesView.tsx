@@ -16,6 +16,7 @@ import {
   severityRank,
 } from '../utils/format';
 import { highlightCode } from '../utils/highlight';
+import { useContainerWidth } from '../utils/useContainerWidth';
 import { IconRefresh } from '../components/Icons';
 import { Select } from '../components/Select';
 import {
@@ -59,16 +60,50 @@ interface WaterfallNode {
 
 const TOPO_NODE_W = 220;
 const TOPO_NODE_H = 88;
-const TOPO_COL_GAP = 196;
-const TOPO_ROW_GAP = 68;
+const TOPO_COL_GAP = 228;
+const TOPO_ROW_GAP = 72;
 const TOPO_PAD_X = 56;
-const TOPO_PAD_Y = 52;
+const TOPO_PAD_Y = 56;
+const TOPO_PILL_H = 22;
+
+function formatCompactMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '0ms';
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  if (ms >= 10) return `${ms.toFixed(0)}ms`;
+  return ms % 1 === 0 ? `${ms.toFixed(0)}ms` : `${ms.toFixed(1)}ms`;
+}
+
+function truncateLabel(text: string, maxChars: number): string {
+  return text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text;
+}
+
+interface CubicCurve {
+  x1: number;
+  y1: number;
+  cx1: number;
+  cy1: number;
+  cx2: number;
+  cy2: number;
+  x2: number;
+  y2: number;
+}
+
+function evalCubicAt(c: CubicCurve, t: number): { x: number; y: number } {
+  const mt = 1 - t;
+  const mt2 = mt * mt;
+  const t2 = t * t;
+  return {
+    x: mt2 * mt * c.x1 + 3 * mt2 * t * c.cx1 + 3 * mt * t2 * c.cx2 + t2 * t * c.x2,
+    y: mt2 * mt * c.y1 + 3 * mt2 * t * c.cy1 + 3 * mt * t2 * c.cy2 + t2 * t * c.y2,
+  };
+}
 
 function computeSmartEdge(
   src: { x: number; y: number },
   dst: { x: number; y: number },
+  obstacles: Array<{ x: number; y: number }>,
   pairOffset = 0
-): { path: string; labelX: number; labelY: number } {
+): { path: string; curve: CubicCurve; labelX: number; labelY: number } {
   const srcCx = src.x + TOPO_NODE_W / 2;
   const srcCy = src.y + TOPO_NODE_H / 2;
   const dstCx = dst.x + TOPO_NODE_W / 2;
@@ -83,60 +118,106 @@ function computeSmartEdge(
   let cx2: number;
   let cy2: number;
 
-  if (dst.x >= src.x + TOPO_NODE_W * 0.55) {
-    // Standard left-to-right channel
-    x1 = src.x + TOPO_NODE_W;
+  const isLeftToRight = dst.x >= src.x + TOPO_NODE_W * 0.55;
+  const isRightToLeft = !isLeftToRight && dst.x + TOPO_NODE_W <= src.x + TOPO_NODE_W * 0.45;
+
+  if (isLeftToRight || isRightToLeft) {
+    x1 = isLeftToRight ? src.x + TOPO_NODE_W : src.x;
     y1 = srcCy + pairOffset;
-    x2 = dst.x;
+    x2 = isLeftToRight ? dst.x : dst.x + TOPO_NODE_W;
     y2 = dstCy + pairOffset;
-    const span = Math.max(56, (x2 - x1) * 0.5);
-    cx1 = x1 + span;
+    const span = Math.max(56, Math.abs(x2 - x1) * 0.5);
+    cx1 = isLeftToRight ? x1 + span : x1 - span;
     cy1 = y1;
-    cx2 = x2 - span;
+    cx2 = isLeftToRight ? x2 - span : x2 + span;
     cy2 = y2;
-  } else if (dst.x + TOPO_NODE_W <= src.x + TOPO_NODE_W * 0.45) {
-    // Dragged right-to-left
-    x1 = src.x;
-    y1 = srcCy + pairOffset;
-    x2 = dst.x + TOPO_NODE_W;
-    y2 = dstCy + pairOffset;
-    const span = Math.max(56, (x1 - x2) * 0.5);
-    cx1 = x1 - span;
-    cy1 = y1;
-    cx2 = x2 + span;
-    cy2 = y2;
-  } else if (dstCy >= srcCy) {
-    // Vertically stacked top-to-bottom
-    x1 = srcCx + pairOffset;
-    y1 = src.y + TOPO_NODE_H;
-    x2 = dstCx + pairOffset;
-    y2 = dst.y;
-    const span = Math.max(44, Math.abs(y2 - y1) * 0.5);
-    cx1 = x1;
-    cy1 = y1 + span;
-    cx2 = x2;
-    cy2 = y2 - span;
+
+    // Deflect skip-layer curves around any intermediate obstacle cards in the horizontal corridor
+    const minCorridorX = Math.min(x1, x2) + 8;
+    const maxCorridorX = Math.max(x1, x2) - 8;
+    const blocking = obstacles.filter((obs) => {
+      if (obs.x + TOPO_NODE_W < minCorridorX || obs.x > maxCorridorX) return false;
+      const ox = obs.x + TOPO_NODE_W / 2;
+      const frac = Math.max(0, Math.min(1, (ox - x1) / (x2 - x1 || 1)));
+      const lineY = y1 + (y2 - y1) * frac;
+      return lineY >= obs.y - 26 && lineY <= obs.y + TOPO_NODE_H + 26;
+    });
+
+    if (blocking.length > 0) {
+      const minTop = Math.min(...blocking.map((o) => o.y));
+      const maxBot = Math.max(...blocking.map((o) => o.y + TOPO_NODE_H));
+      const avgY = (y1 + y2) / 2;
+      const midAbove = minTop - 34;
+      const midBelow = maxBot + 34;
+      const targetMidY =
+        midAbove >= 26 && Math.abs(midAbove - avgY) <= Math.abs(midBelow - avgY)
+          ? midAbove
+          : midBelow;
+      const ctrlY = (targetMidY - 0.25 * avgY) / 0.75;
+      cy1 = ctrlY;
+      cy2 = ctrlY;
+    }
   } else {
-    // Vertically stacked bottom-to-top
-    x1 = srcCx + pairOffset;
-    y1 = src.y;
-    x2 = dstCx + pairOffset;
-    y2 = dst.y + TOPO_NODE_H;
-    const span = Math.max(44, Math.abs(y1 - y2) * 0.5);
-    cx1 = x1;
-    cy1 = y1 - span;
-    cx2 = x2;
-    cy2 = y2 + span;
+    // Same-column / vertically stacked: check if an intermediate row sits between src and dst
+    const topY = Math.min(src.y, dst.y) + TOPO_NODE_H;
+    const botY = Math.max(src.y, dst.y);
+    const blockingVert = obstacles.filter(
+      (obs) =>
+        obs.y + TOPO_NODE_H > topY + 4 &&
+        obs.y < botY - 4 &&
+        srcCx >= obs.x - 24 &&
+        srcCx <= obs.x + TOPO_NODE_W + 24
+    );
+
+    if (blockingVert.length > 0) {
+      // Arch cleanly around the right side of the column so intermediate cards stay untouched
+      x1 = src.x + TOPO_NODE_W;
+      y1 = srcCy + pairOffset;
+      x2 = dst.x + TOPO_NODE_W;
+      y2 = dstCy + pairOffset;
+      const maxRight = Math.max(
+        x1,
+        x2,
+        ...blockingVert.map((o) => o.x + TOPO_NODE_W)
+      );
+      const avgX = (x1 + x2) / 2;
+      const targetMidX = maxRight + 96;
+      const ctrlX = (targetMidX - 0.25 * avgX) / 0.75;
+      cx1 = ctrlX;
+      cy1 = y1;
+      cx2 = ctrlX;
+      cy2 = y2;
+    } else if (dstCy >= srcCy) {
+      x1 = srcCx + pairOffset;
+      y1 = src.y + TOPO_NODE_H;
+      x2 = dstCx + pairOffset;
+      y2 = dst.y;
+      const span = Math.max(44, Math.abs(y2 - y1) * 0.5);
+      cx1 = x1;
+      cy1 = y1 + span;
+      cx2 = x2;
+      cy2 = y2 - span;
+    } else {
+      x1 = srcCx + pairOffset;
+      y1 = src.y;
+      x2 = dstCx + pairOffset;
+      y2 = dst.y + TOPO_NODE_H;
+      const span = Math.max(44, Math.abs(y1 - y2) * 0.5);
+      cx1 = x1;
+      cy1 = y1 - span;
+      cx2 = x2;
+      cy2 = y2 + span;
+    }
   }
 
-  // Exact cubic Bezier midpoint at t = 0.5
-  const labelX = 0.125 * x1 + 0.375 * cx1 + 0.375 * cx2 + 0.125 * x2;
-  const labelY = 0.125 * y1 + 0.375 * cy1 + 0.375 * cy2 + 0.125 * y2;
+  const curve: CubicCurve = { x1, y1, cx1, cy1, cx2, cy2, x2, y2 };
+  const mid = evalCubicAt(curve, 0.5);
 
   return {
     path: `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${cx1.toFixed(1)} ${cy1.toFixed(1)}, ${cx2.toFixed(1)} ${cy2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`,
-    labelX,
-    labelY,
+    curve,
+    labelX: mid.x,
+    labelY: mid.y,
   };
 }
 
@@ -162,23 +243,31 @@ export function TracesView({
 
   // Section 1: Trace list state
   const [traces, setTraces] = useState<TraceSummary[] | null>(null);
-  const [tracesLoading, setTracesLoading] = useState(true);
+  const [tracesLoading, setTracesLoading] = useState(initialMode !== 'topology');
+  const tracesFetchedRef = useRef(false);
+  const traceListGenRef = useRef(0);
+  const traceListAbortRef = useRef<AbortController | null>(null);
 
   // Section 2: Active trace waterfall & logs state
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(focusedTraceId ?? null);
   const [traceDetail, setTraceDetail] = useState<TraceDetailResponse | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailLoading, setDetailLoading] = useState(Boolean(focusedTraceId));
   const [selectedSpanId, setSelectedSpanId] = useState<string | null>(focusedSpanId ?? null);
   const desiredSpanRef = useRef<string | null>(focusedSpanId ?? null);
 
   // Section 3: Service dependency topology state + interactive drag state
   const [topology, setTopology] = useState<TopologyResponse | null>(null);
-  const [topologyLoading, setTopologyLoading] = useState(true);
+  const [topologyLoading, setTopologyLoading] = useState(initialMode === 'topology');
+  const topoFetchedRef = useRef(false);
+  const topoGenRef = useRef(0);
+  const topoAbortRef = useRef<AbortController | null>(null);
   const [customPositions, setCustomPositions] = useState<Record<string, { x: number; y: number }>>(
     {}
   );
   const [hoveredService, setHoveredService] = useState<string | null>(null);
   const [draggingService, setDraggingService] = useState<string | null>(null);
+  const topoViewportRef = useRef<HTMLDivElement>(null);
+  const topoViewportWidth = useContainerWidth(topoViewportRef, 820);
   const topoSvgRef = useRef<SVGSVGElement>(null);
   const dragSessionRef = useRef<{
     service: string;
@@ -191,6 +280,11 @@ export function TracesView({
   } | null>(null);
 
   const [error, setError] = useState<string | null>(null);
+  const appliedFilterRef = useRef({
+    service: initialService ?? '',
+    status: initialStatus,
+    minMs: initialMinMs,
+  });
 
   // Sync external URL route changes (Back/Forward or deep-link jumps)
   useEffect(() => {
@@ -202,24 +296,13 @@ export function TracesView({
   }, [initialTab]);
 
   useEffect(() => {
-    if (initialService !== undefined) {
-      setServiceFilter(initialService);
-    }
-  }, [initialService]);
-
-  useEffect(() => {
-    setStatusFilter(initialStatus);
-  }, [initialStatus]);
-
-  useEffect(() => {
-    setMinDurationMs(initialMinMs);
-  }, [initialMinMs]);
-
-  useEffect(() => {
     desiredSpanRef.current = focusedSpanId ?? null;
     if (focusedSpanId) {
       setSelectedSpanId(focusedSpanId);
+    } else if (traceDetail && traceDetail.spans.length > 0) {
+      setSelectedSpanId(traceDetail.spans[0].span_id);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusedSpanId]);
 
   useEffect(() => {
@@ -234,7 +317,7 @@ export function TracesView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusedTraceId]);
 
-  // Independent loader: Trace summaries list
+  // Independent loader: Trace summaries list (with AbortController race protection)
   const loadTraceList = useCallback(
     async (overrides?: {
       service?: string;
@@ -242,18 +325,28 @@ export function TracesView({
       minMs?: string;
       ignoreFocused?: boolean;
     }) => {
+      traceListAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      traceListAbortRef.current = ctrl;
+      const gen = ++traceListGenRef.current;
+
+      const svc = overrides?.service !== undefined ? overrides.service : serviceFilter;
+      const st = overrides?.status !== undefined ? overrides.status : statusFilter;
+      const minMs = overrides?.minMs !== undefined ? overrides.minMs : minDurationMs;
+      appliedFilterRef.current = { service: svc, status: st, minMs };
+      tracesFetchedRef.current = true;
+
       setTracesLoading(true);
       setError(null);
       try {
-        const svc = overrides?.service !== undefined ? overrides.service : serviceFilter;
-        const st = overrides?.status !== undefined ? overrides.status : statusFilter;
-        const minMs = overrides?.minMs !== undefined ? overrides.minMs : minDurationMs;
         const traceListRes = await api.listTraces({
           service: svc.trim() || undefined,
           min_duration_ms: minMs ? Number(minMs) : undefined,
           status: st,
           limit: 50,
+          signal: ctrl.signal,
         });
+        if (ctrl.signal.aborted || traceListGenRef.current !== gen) return;
         const list = traceListRes.traces ?? [];
         setTraces(list);
         setSelectedTraceId((prev) => {
@@ -262,47 +355,101 @@ export function TracesView({
           return list[0]?.trace_id ?? null;
         });
       } catch (err) {
+        if (ctrl.signal.aborted || traceListGenRef.current !== gen) return;
         setError(err instanceof Error ? err.message : 'Failed to load distributed traces.');
         setTraces((prev) => prev ?? []);
       } finally {
-        setTracesLoading(false);
+        if (!ctrl.signal.aborted && traceListGenRef.current === gen) {
+          setTracesLoading(false);
+        }
       }
     },
     [api, serviceFilter, minDurationMs, statusFilter, focusedTraceId]
   );
 
-  // Independent loader: Service topology graph
+  // Independent loader: Service topology graph (only scanned when viewing Service Map)
   const loadTopology = useCallback(async () => {
+    topoAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    topoAbortRef.current = ctrl;
+    const gen = ++topoGenRef.current;
+    topoFetchedRef.current = true;
+
     setTopologyLoading(true);
     try {
-      const topoRes = await api.getTopology();
+      const topoRes = await api.getTopology({ signal: ctrl.signal });
+      if (ctrl.signal.aborted || topoGenRef.current !== gen) return;
       setTopology(topoRes);
     } catch (err) {
+      if (ctrl.signal.aborted || topoGenRef.current !== gen) return;
       setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load topology.'));
       setTopology((prev) => prev ?? { nodes: [], edges: [] });
     } finally {
-      setTopologyLoading(false);
+      if (!ctrl.signal.aborted && topoGenRef.current === gen) {
+        setTopologyLoading(false);
+      }
     }
   }, [api]);
 
+  // Progressive active-mode loading: only run expensive span queries for the active mode
   useEffect(() => {
-    void loadTraceList({ service: initialService });
-    void loadTopology();
+    if (mode === 'topology') {
+      if (!topoFetchedRef.current) {
+        void loadTopology();
+      }
+    } else if (!tracesFetchedRef.current) {
+      void loadTraceList({
+        service: initialService ?? '',
+        status: initialStatus,
+        minMs: initialMinMs,
+      });
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialService]);
+  }, [mode]);
+
+  // Re-sync trace filters & re-query when URL query params change (e.g. Browser Back/Forward)
+  useEffect(() => {
+    const nextSvc = initialService ?? '';
+    const nextSt = initialStatus;
+    const nextMin = initialMinMs;
+    setServiceFilter(nextSvc);
+    setStatusFilter(nextSt);
+    setMinDurationMs(nextMin);
+
+    const prev = appliedFilterRef.current;
+    if (prev.service !== nextSvc || prev.status !== nextSt || prev.minMs !== nextMin) {
+      if (mode === 'waterfall' || focusedTraceId) {
+        void loadTraceList({ service: nextSvc, status: nextSt, minMs: nextMin });
+      } else {
+        tracesFetchedRef.current = false;
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialService, initialStatus, initialMinMs]);
+
+  useEffect(() => {
+    return () => {
+      traceListAbortRef.current?.abort();
+      topoAbortRef.current?.abort();
+    };
+  }, []);
 
   // Independent loader: Selected trace waterfall & correlated logs
   useEffect(() => {
+    if (mode !== 'waterfall' && !focusedTraceId) {
+      return;
+    }
     if (!selectedTraceId) {
       setTraceDetail(null);
       return;
     }
+    const ctrl = new AbortController();
     let cancelled = false;
     setDetailLoading(true);
     api
-      .getTrace(selectedTraceId)
+      .getTrace(selectedTraceId, { signal: ctrl.signal })
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || ctrl.signal.aborted) return;
         setTraceDetail(res);
         const targetSpan = desiredSpanRef.current;
         if (targetSpan && res.spans.some((s) => s.span_id === targetSpan)) {
@@ -316,17 +463,18 @@ export function TracesView({
         }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && !ctrl.signal.aborted) {
           setError(err instanceof Error ? err.message : 'Failed to load trace waterfall.');
         }
       })
       .finally(() => {
-        if (!cancelled) setDetailLoading(false);
+        if (!cancelled && !ctrl.signal.aborted) setDetailLoading(false);
       });
     return () => {
       cancelled = true;
+      ctrl.abort();
     };
-  }, [api, selectedTraceId]);
+  }, [api, selectedTraceId, mode, focusedTraceId]);
 
   // Assemble hierarchical span waterfall rows
   const waterfallRows: WaterfallNode[] = useMemo(() => {
@@ -524,22 +672,26 @@ export function TracesView({
     const layerStepX = TOPO_NODE_W + TOPO_COL_GAP;
     const rowStepY = TOPO_NODE_H + TOPO_ROW_GAP;
 
+    const contentWidth = maxLayer * layerStepX + TOPO_NODE_W;
     const baseWidth = Math.max(
       820,
-      TOPO_PAD_X * 2 + maxLayer * layerStepX + TOPO_NODE_W
+      topoViewportWidth,
+      TOPO_PAD_X * 2 + contentWidth
     );
     const baseHeight = Math.max(
-      340,
+      360,
       TOPO_PAD_Y * 2 + (maxRows - 1) * rowStepY + TOPO_NODE_H
     );
+
+    const startX =
+      maxLayer === 0
+        ? Math.round((baseWidth - TOPO_NODE_W) / 2)
+        : Math.max(TOPO_PAD_X, Math.round((baseWidth - contentWidth) / 2));
 
     const defaultPosMap = new Map<string, { x: number; y: number; node: TopologyNode }>();
     sortedLayerKeys.forEach((rawLayer, colIdx) => {
       const arr = byLayer.get(rawLayer) ?? [];
-      const colX =
-        maxLayer === 0
-          ? Math.round((baseWidth - TOPO_NODE_W) / 2)
-          : TOPO_PAD_X + colIdx * layerStepX;
+      const colX = startX + colIdx * layerStepX;
       const colContentH = (arr.length - 1) * rowStepY + TOPO_NODE_H;
       const startY = Math.round((baseHeight - colContentH) / 2);
       arr.forEach((n, idx) => {
@@ -552,9 +704,9 @@ export function TracesView({
     });
 
     return { defaultPosMap, edges, baseWidth, baseHeight };
-  }, [topology]);
+  }, [topology, topoViewportWidth]);
 
-  // Merge canonical layout with user-dragged coordinates
+  // Merge canonical layout with user-dragged coordinates + obstacle-safe curves & pill de-collision
   const resolvedGraph = useMemo(() => {
     const posMap = new Map<string, { x: number; y: number; node: TopologyNode }>();
     let maxX = defaultGraphLayout.baseWidth;
@@ -569,23 +721,114 @@ export function TracesView({
       maxY = Math.max(maxY, y + TOPO_NODE_H + TOPO_PAD_Y);
     }
 
+    const allPositioned = Array.from(posMap.values());
     const edgeSet = new Set(defaultGraphLayout.edges.map((e) => `${e.source}->${e.target}`));
 
-    const renderedEdges = defaultGraphLayout.edges
+    const rawEdges = defaultGraphLayout.edges
       .map((edge) => {
         const src = posMap.get(edge.source);
         const dst = posMap.get(edge.target);
         if (!src || !dst) return null;
         const hasReverse = edgeSet.has(`${edge.target}->${edge.source}`);
-        const pairOffset = hasReverse ? (edge.source < edge.target ? -14 : 14) : 0;
-        const geom = computeSmartEdge(src, dst, pairOffset);
-        return { edge, ...geom };
+        const pairOffset = hasReverse ? (edge.source < edge.target ? -16 : 16) : 0;
+        const obstacles = allPositioned.filter(
+          (p) => p.node.service !== edge.source && p.node.service !== edge.target
+        );
+        const geom = computeSmartEdge(src, dst, obstacles, pairOffset);
+        const label =
+          edge.p99_ms !== undefined
+            ? `${formatNumber(edge.calls, 0)}c · p95 ${formatCompactMs(edge.p95_ms)} · p99 ${formatCompactMs(edge.p99_ms)}`
+            : `${formatNumber(edge.calls, 0)}c · p95 ${formatCompactMs(edge.p95_ms)}`;
+        const pillW = Math.max(106, Math.ceil(label.length * 5.9 + 16));
+        return {
+          edge,
+          path: geom.path,
+          curve: geom.curve,
+          label,
+          pillW,
+          labelX: geom.labelX,
+          labelY: geom.labelY,
+        };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
 
+    const overlapsAnyNode = (px: number, py: number, pw: number) =>
+      allPositioned.some(
+        (n) =>
+          px + pw / 2 + 4 > n.x &&
+          px - pw / 2 - 4 < n.x + TOPO_NODE_W &&
+          py + TOPO_PILL_H / 2 + 4 > n.y &&
+          py - TOPO_PILL_H / 2 - 4 < n.y + TOPO_NODE_H
+      );
+
+    // Separate crossing edge pills along their own Bezier curves first, then relax remaining overlaps
+    for (let i = 0; i < rawEdges.length; i++) {
+      for (let j = i + 1; j < rawEdges.length; j++) {
+        const a = rawEdges[i];
+        const b = rawEdges[j];
+        const minDx = (a.pillW + b.pillW) / 2 + 6;
+        if (Math.abs(a.labelX - b.labelX) < minDx && Math.abs(a.labelY - b.labelY) < TOPO_PILL_H + 4) {
+          const candA = evalCubicAt(a.curve, 0.36);
+          const candB = evalCubicAt(b.curve, 0.36);
+          if (
+            Math.abs(candA.y - candB.y) >= TOPO_PILL_H + 6 &&
+            !overlapsAnyNode(candA.x, candA.y, a.pillW) &&
+            !overlapsAnyNode(candB.x, candB.y, b.pillW)
+          ) {
+            a.labelX = candA.x;
+            a.labelY = candA.y;
+            b.labelX = candB.x;
+            b.labelY = candB.y;
+          }
+        }
+      }
+    }
+
+    for (let iter = 0; iter < 8; iter++) {
+      for (const item of rawEdges) {
+        for (const n of allPositioned) {
+          const halfW = item.pillW / 2 + 6;
+          const halfH = TOPO_PILL_H / 2 + 6;
+          if (
+            item.labelX + halfW > n.x &&
+            item.labelX - halfW < n.x + TOPO_NODE_W &&
+            item.labelY + halfH > n.y &&
+            item.labelY - halfH < n.y + TOPO_NODE_H
+          ) {
+            const nCy = n.y + TOPO_NODE_H / 2;
+            item.labelY =
+              item.labelY < nCy ? Math.max(18, n.y - halfH) : n.y + TOPO_NODE_H + halfH;
+          }
+        }
+      }
+      for (let i = 0; i < rawEdges.length; i++) {
+        for (let j = i + 1; j < rawEdges.length; j++) {
+          const a = rawEdges[i];
+          const b = rawEdges[j];
+          const minDx = (a.pillW + b.pillW) / 2 + 6;
+          const minDy = TOPO_PILL_H + 6;
+          if (Math.abs(a.labelX - b.labelX) < minDx && Math.abs(a.labelY - b.labelY) < minDy) {
+            const push = (minDy - Math.abs(a.labelY - b.labelY)) / 2 + 1;
+            if (a.labelY <= b.labelY) {
+              a.labelY = Math.max(18, a.labelY - push);
+              b.labelY += push;
+            } else {
+              a.labelY += push;
+              b.labelY = Math.max(18, b.labelY - push);
+            }
+          }
+        }
+      }
+    }
+
+    for (const item of rawEdges) {
+      maxX = Math.max(maxX, item.labelX + item.pillW / 2 + 24, item.curve.cx1 + 24, item.curve.cx2 + 24);
+      maxY = Math.max(maxY, item.labelY + TOPO_PILL_H / 2 + 24, item.curve.cy1 + 24, item.curve.cy2 + 24);
+    }
+
     return {
-      positioned: Array.from(posMap.values()),
-      renderedEdges,
+      positioned: allPositioned,
+      renderedEdges: rawEdges,
       width: Math.round(maxX),
       height: Math.round(maxY),
     };
@@ -648,11 +891,14 @@ export function TracesView({
 
     const svg = topoSvgRef.current;
     const rect = svg?.getBoundingClientRect();
-    const scaleX = rect && rect.width > 0 ? resolvedGraph.width / rect.width : 1;
-    const scaleY = rect && rect.height > 0 ? resolvedGraph.height / rect.height : 1;
+    const uniformScale =
+      rect && rect.width > 0 && rect.height > 0
+        ? Math.min(rect.width / resolvedGraph.width, rect.height / resolvedGraph.height)
+        : 1;
+    const invScale = uniformScale > 0 ? 1 / uniformScale : 1;
 
-    const nextX = Math.max(16, Math.round(sess.origX + rawDx * scaleX));
-    const nextY = Math.max(16, Math.round(sess.origY + rawDy * scaleY));
+    const nextX = Math.max(16, Math.round(sess.origX + rawDx * invScale));
+    const nextY = Math.max(16, Math.round(sess.origY + rawDy * invScale));
 
     setCustomPositions((prev) => ({
       ...prev,
@@ -693,8 +939,13 @@ export function TracesView({
       spanId: null,
       replace: true,
     });
-    void loadTraceList({ ignoreFocused: true });
-    void loadTopology();
+    if (mode === 'topology') {
+      tracesFetchedRef.current = false;
+      void loadTopology();
+    } else {
+      topoFetchedRef.current = false;
+      void loadTraceList({ ignoreFocused: true });
+    }
   };
 
   const connectedToHovered = useMemo(() => {
@@ -753,7 +1004,7 @@ export function TracesView({
                 }
               }}
             >
-              Service Map ({topology?.nodes.length ?? 0})
+              Service Map{topology !== null ? ` (${topology.nodes.length})` : ''}
             </button>
           </div>
 
@@ -838,26 +1089,30 @@ export function TracesView({
             </div>
           </div>
           <div className="sbx-panel-body">
-            {topology === null && topologyLoading ? (
-              <ChartSkeleton height={340} variant="topology" />
-            ) : resolvedGraph.positioned.length === 0 ? (
-              <div style={{ padding: 32, textAlign: 'center', color: 'var(--text-muted)' }}>
-                No service spans ingested yet.
-              </div>
-            ) : (
-              <div className="sbx-topo-viewport">
+            <div className="sbx-topo-viewport" ref={topoViewportRef}>
+              {topology === null && topologyLoading ? (
+                <ChartSkeleton height={360} variant="topology" />
+              ) : resolvedGraph.positioned.length === 0 ? (
+                <div style={{ padding: 32, textAlign: 'center', color: 'var(--text-muted)' }}>
+                  No service spans ingested yet.
+                </div>
+              ) : (
                 <svg
                   ref={topoSvgRef}
                   data-testid="service-topology-svg"
                   viewBox={`0 0 ${resolvedGraph.width} ${resolvedGraph.height}`}
+                  width={resolvedGraph.width}
+                  height={resolvedGraph.height}
                   style={{
-                    width: Math.max(resolvedGraph.width, 720),
-                    minWidth: '100%',
+                    width: resolvedGraph.width,
                     height: resolvedGraph.height,
                     display: 'block',
                   }}
                 >
                   <defs>
+                    <clipPath id="sbx-topo-title-clip">
+                      <rect x={0} y={0} width={TOPO_NODE_W - 28} height={34} />
+                    </clipPath>
                     <marker
                       id="sbx-arrow-cyan"
                       viewBox="0 0 10 10"
@@ -989,6 +1244,7 @@ export function TracesView({
                             <circle cx={TOPO_NODE_W - 13} cy={21} r={1.3} />
                           </g>
 
+                          {node.service.length > 22 && <title>{node.service}</title>}
                           <circle
                             cx={15}
                             cy={20}
@@ -998,12 +1254,13 @@ export function TracesView({
                           <text
                             x={25}
                             y={24}
+                            clipPath="url(#sbx-topo-title-clip)"
                             fill="var(--text-primary)"
                             fontWeight={600}
                             fontSize={12.5}
                             fontFamily="var(--font-mono)"
                           >
-                            {node.service}
+                            {truncateLabel(node.service, 22)}
                           </text>
 
                           <text
@@ -1031,19 +1288,17 @@ export function TracesView({
                             fontSize={10}
                             fontFamily="var(--font-mono)"
                           >
-                            p50 {node.p50_ms.toFixed(0)}ms · p95 {node.p95_ms.toFixed(0)}ms · p99{' '}
-                            {node.p99_ms.toFixed(0)}ms
+                            p50 {formatCompactMs(node.p50_ms)} · p95 {formatCompactMs(node.p95_ms)}{' '}
+                            · p99 {formatCompactMs(node.p99_ms)}
                           </text>
                         </g>
                       );
                     })}
                   </g>
 
-                  {/* Layer 3: Unobscured Edge Latency Pills */}
+                  {/* Layer 3: Unobscured Edge Latency Pills (with p95 + p99 & collision avoidance) */}
                   <g className="sbx-topo-labels" pointerEvents="none">
-                    {resolvedGraph.renderedEdges.map(({ edge, labelX, labelY }) => {
-                      const label = `${formatNumber(edge.calls, 0)}c · p95 ${edge.p95_ms.toFixed(0)}ms`;
-                      const pillW = Math.max(108, label.length * 6.2 + 16);
+                    {resolvedGraph.renderedEdges.map(({ edge, label, pillW, labelX, labelY }) => {
                       const dimmed =
                         hoveredService !== null &&
                         edge.source !== hoveredService &&
@@ -1059,7 +1314,7 @@ export function TracesView({
                             x={-pillW / 2}
                             y={-11}
                             width={pillW}
-                            height={22}
+                            height={TOPO_PILL_H}
                             rx={5}
                             fill="var(--bg-surface)"
                             stroke={
@@ -1083,8 +1338,8 @@ export function TracesView({
                     })}
                   </g>
                 </svg>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         </div>
       ) : (
@@ -1104,9 +1359,9 @@ export function TracesView({
               </span>
               {tracesLoading && traces !== null && <SectionSpinner label="Loading" />}
             </div>
-            <div style={{ maxHeight: 580, overflowY: 'auto', minHeight: 220 }}>
+            <div style={{ maxHeight: 580, overflowY: 'auto', minHeight: 280 }}>
               {traces === null && tracesLoading ? (
-                <ListSkeleton rows={5} />
+                <ListSkeleton rows={6} />
               ) : (traces ?? []).length === 0 ? (
                 <div style={{ padding: 24, textAlign: 'center', color: 'var(--text-muted)' }}>
                   No traces matched active filters.
@@ -1187,7 +1442,7 @@ export function TracesView({
             className="sbx-panel sbx-section-dim"
             data-refreshing={detailLoading && traceDetail !== null ? 'true' : 'false'}
           >
-            {detailLoading && !traceDetail ? (
+            {(detailLoading || tracesLoading) && !traceDetail ? (
               <div aria-busy="true" aria-label="Loading trace waterfall">
                 <div className="sbx-panel-header">
                   <div style={{ display: 'grid', gap: 5 }}>
@@ -1197,10 +1452,10 @@ export function TracesView({
                   <SkeletonBar width={210} height={28} radius={6} />
                 </div>
                 <div className="sbx-panel-body" style={{ display: 'grid', gap: 10 }}>
-                  {Array.from({ length: 5 }, (_, idx) => (
+                  {Array.from({ length: 6 }, (_, idx) => (
                     <SkeletonBar key={idx} width="100%" height={34} radius={5} />
                   ))}
-                  <SkeletonBar width="100%" height={110} radius={6} />
+                  <SkeletonBar width="100%" height={138} radius={6} />
                 </div>
               </div>
             ) : !traceDetail ? (
@@ -1311,7 +1566,7 @@ export function TracesView({
                               className={`sbx-waterfall-row ${
                                 selectedSpanId === span.span_id ? 'selected' : ''
                               }`}
-                              onClick={() => selectSpan(true)}
+                              onClick={() => selectSpan(false)}
                               onKeyDown={(e) => {
                                 if (e.key === 'Enter' || e.key === ' ') {
                                   e.preventDefault();

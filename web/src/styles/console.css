@@ -37,9 +37,11 @@
 }
 
 /* Custom Dark Scrollbars (Zero Browser Default Chrome) */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: var(--border-strong) transparent;
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
 }
 
 *::-webkit-scrollbar {
@@ -1097,7 +1099,7 @@ textarea {
   display: inline-block;
   background: var(--bg-elevated);
   border: 1px solid var(--border-hairline);
-  animation: sbxSkeletonPulse 1180ms ease-in-out infinite;
+  animation: sbxSkeletonPulse 1180ms var(--ease-in-out-morph) infinite;
 }
 
 .sbx-inline-loader {
@@ -1362,14 +1364,18 @@ textarea {
   color: var(--text-primary);
 }
 
-/* MITRE Self-Contained Scrollable Matrix */
+/* MITRE Self-Contained Scrollable Matrix (Zero Outer Page Scroll) */
 .sbx-mitre-viewport {
   width: 100%;
   max-width: 100%;
-  max-height: clamp(320px, calc(100vh - 252px), 680px);
+  max-height: clamp(220px, calc(100vh - 244px), 680px);
   overflow: auto;
   overscroll-behavior: contain;
   border-radius: 6px;
+}
+
+.sbx-mitre-viewport[data-has-inspector='true'] {
+  max-height: clamp(190px, calc(100vh - 356px), 580px);
 }
 
 .sbx-mitre-grid {

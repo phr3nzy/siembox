@@ -1,5 +1,7 @@
 import type { ConsoleViewId, ScansTabId, SiemTabId, SignalType } from '../types';
 
+export type ScansCiSnippetTab = 'cli' | 'gitlab' | 'github' | 'curl';
+
 export type OnboardingSnippetTab =
   | 'otel'
   | 'sdk'
@@ -46,12 +48,14 @@ export interface ConsoleRouteState {
   scansRuntime?: boolean;
   scansFilter?: string;
   scansFindingId?: string;
+  scansSnippet?: ScansCiSnippetTab;
   // Onboarding
   onboardingSnippet?: OnboardingSnippetTab;
 }
 
 const VALID_SIEM_TABS = new Set<SiemTabId>(['signals', 'mitre', 'entities', 'rules', 'cases']);
 const VALID_SCANS_TABS = new Set<ScansTabId>(['findings', 'runs', 'ci']);
+const VALID_SCANS_SNIPPETS = new Set<ScansCiSnippetTab>(['cli', 'gitlab', 'github', 'curl']);
 const VALID_SIGNALS = new Set<SignalType>(['logs', 'spans', 'metrics', 'signals', 'findings']);
 const VALID_SNIPPETS = new Set<OnboardingSnippetTab>([
   'otel',
@@ -133,6 +137,7 @@ export function parseConsoleUrl(pathname: string, search: string): ConsoleRouteS
   if (root === 'scans') {
     const rawTab = (sub || qs.get('tab') || 'findings') as ScansTabId;
     const scansTab: ScansTabId = VALID_SCANS_TABS.has(rawTab) ? rawTab : 'findings';
+    const rawSnip = (qs.get('snippet') ?? '') as ScansCiSnippetTab;
     return {
       view: 'scans',
       scansTab,
@@ -143,6 +148,7 @@ export function parseConsoleUrl(pathname: string, search: string): ConsoleRouteS
       scansRuntime: qs.get('runtime') === '1',
       scansFilter: qs.get('q') ?? undefined,
       scansFindingId: qs.get('finding') ?? undefined,
+      scansSnippet: VALID_SCANS_SNIPPETS.has(rawSnip) ? rawSnip : undefined,
     };
   }
 
@@ -237,6 +243,9 @@ export function buildConsoleUrl(route: ConsoleRouteState): string {
       if (route.scansRuntime) qs.set('runtime', '1');
       if (route.scansFilter?.trim()) qs.set('q', route.scansFilter.trim());
       if (route.scansFindingId) qs.set('finding', route.scansFindingId);
+      if (route.scansTab === 'ci' && route.scansSnippet && route.scansSnippet !== 'cli') {
+        qs.set('snippet', route.scansSnippet);
+      }
       break;
     }
     case 'onboarding': {

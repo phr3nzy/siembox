@@ -238,12 +238,12 @@ export function WorkspaceSkeleton() {
           className="sbx-panel-body"
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(148px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(172px, 1fr))',
             gap: 8,
           }}
         >
-          {Array.from({ length: 12 }, (_, idx) => (
-            <SkeletonBar key={idx} width="100%" height={74} radius={5} />
+          {Array.from({ length: 14 }, (_, idx) => (
+            <SkeletonBar key={idx} width="100%" height={67} radius={5} />
           ))}
         </div>
       </div>
@@ -255,10 +255,10 @@ export function WorkspaceSkeleton() {
               <SkeletonBar width={110} height={14} />
               <SkeletonBar width={76} height={24} radius={5} />
             </div>
-            <div className="sbx-table-wrap">
+            <div className="sbx-table-wrap" style={{ minHeight: 248 }}>
               <table className="sbx-table">
                 <tbody>
-                  <TableSkeleton columns={5} rows={4} />
+                  <TableSkeleton columns={5} rows={6} />
                 </tbody>
               </table>
             </div>

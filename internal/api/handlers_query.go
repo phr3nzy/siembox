@@ -1,7 +1,6 @@
 package api
 
 import (
-	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -68,29 +67,15 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		if ten, err := s.coord.Meta().GetTenant(ctx, p.TenantID); err == nil && ten.QuotaBytes > 0 {
 			quotaBytes = ten.QuotaBytes
 		}
-		segs, _ := s.coord.Meta().ListSegments(ctx, p.TenantID, "", 0, math.MaxInt64)
-		segCount = len(segs)
+		segCount, _ = s.coord.Meta().CountTenantSegments(ctx, p.TenantID)
 		hotStats := s.coord.Ring().Stats()
 		hotBytes = hotStats.TenantBytes[p.TenantID]
 		eps, bps = s.coord.IngestRates(p.TenantID)
 
-		if sigs, err := s.coord.SIEM().ListSignals(ctx, p.TenantID, model.SignalFilter{Limit: 1000}); err == nil {
-			for _, sig := range sigs {
-				if sig.Status == model.SignalStatusBenign {
-					continue
-				}
-				sev := strings.ToLower(strings.TrimSpace(sig.Severity))
-				sevCounts[sev]++
-			}
+		if grouped, err := s.coord.Meta().CountActiveSignalsBySeverity(ctx, p.TenantID); err == nil {
+			sevCounts = grouped
 		}
-
-		if cases, err := s.coord.SIEM().ListCases(ctx, p.TenantID); err == nil {
-			for _, c := range cases {
-				if c.Status == model.CaseStatusOpen || c.Status == model.CaseStatusInvestigating {
-					openCases++
-				}
-			}
-		}
+		openCases, _ = s.coord.Meta().CountOpenCases(ctx, p.TenantID)
 	}
 
 	topEntities := []model.EntityRisk{}
@@ -265,7 +250,9 @@ type topologyEdgeDTO struct {
 	Target string  `json:"target"`
 	Calls  int64   `json:"calls"`
 	Errors int64   `json:"errors"`
+	P50MS  float64 `json:"p50_ms"`
 	P95MS  float64 `json:"p95_ms"`
+	P99MS  float64 `json:"p99_ms"`
 }
 
 func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
@@ -299,7 +286,9 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 			Target: e.Target,
 			Calls:  e.Calls,
 			Errors: e.Errors,
+			P50MS:  e.P50MS,
 			P95MS:  e.P95MS,
+			P99MS:  e.P99MS,
 		})
 	}
 
