@@ -1,0 +1,11 @@
+.git
+.github
+.worktrees
+bin
+data
+web/node_modules
+site/node_modules
+site/dist
+web/dist
+RESUME.md
+decisions.tsv

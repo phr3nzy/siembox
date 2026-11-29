@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet (pure Go)
+        run: CGO_ENABLED=0 go vet ./...
+      - name: Test (CGO_ENABLED=0)
+        run: CGO_ENABLED=0 go test -count=1 ./...
+      - name: Test (-race; ThreadSanitizer needs cgo, binaries stay pure Go)
+        run: CGO_ENABLED=1 go test -race -count=1 ./...
+      - name: Build static binaries
+        run: make build
+      - name: Binary size budget (<40 MiB)
+        run: |
+          for b in bin/siemboxd bin/siembox; do
+            sz=$(stat -c %s "$b"); echo "$b $sz"
+            [ "$sz" -lt 41943040 ] || { echo "$b over budget"; exit 1; }
+          done
+
+  web:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        dir: [web, site]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ${{ matrix.dir }}/pnpm-lock.yaml
+      - run: pnpm --dir ${{ matrix.dir }} install --frozen-lockfile
+      - if: matrix.dir == 'web'
+        run: pnpm --dir web test --run
+      - run: pnpm --dir ${{ matrix.dir }} build
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

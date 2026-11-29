@@ -63,7 +63,7 @@ make build
 # 2. Launch unified OTLP ingest + SiQL + SIEM + Embedded Web Console
 ./bin/siemboxd \\
   --data-dir ./data \\
-  --http-addr 127.0.0.1:8080 \\
+  --listen-addr 127.0.0.1:8080 \\
   --grpc-addr 127.0.0.1:4317 \\
   --demo-workspace
 

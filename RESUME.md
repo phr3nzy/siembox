@@ -10,7 +10,7 @@
 ## Quick Start (Local Host + Demo Workspace)
 
 ```bash
-./bin/siemboxd --listen-http :8080 --listen-grpc :4317 --data-dir ./data --demo-workspace
+./bin/siemboxd --listen-addr :8080 --grpc-addr :4317 --data-dir ./data --demo-workspace
 ```
 
 ## Optional Live Cloudflare Free-Tier Cutover ($0/mo)
