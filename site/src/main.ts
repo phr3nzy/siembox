@@ -373,9 +373,9 @@ function renderSite(): void {
         <div class="container">
           <h1>OTLP observability and streaming Sigma SIEM in one static Go binary</h1>
           <p class="hero-lead">
-            Ingest OpenTelemetry logs, distributed traces, metrics, and Syslog/CEF into Zstd Parquet segments with
-            <code>.sbidx</code> Bloom sidecars. Query hot and cold tiers with <code>SiQL</code>, inspect critical-path waterfalls,
-            and correlate attack sequences across spans and logs.
+            Ingest OpenTelemetry logs, distributed traces, metrics, Syslog/CEF, and CI security scans (SARIF 2.1.0, Trivy,
+            Semgrep, Gitleaks) into Zstd Parquet segments with <code>.sbidx</code> Bloom sidecars. Query hot and cold tiers
+            with <code>SiQL</code>, inspect critical-path waterfalls, and correlate attack sequences across spans and logs.
           </p>
 
           <div class="hero-actions">
@@ -392,8 +392,8 @@ function renderSite(): void {
 
           <div class="proof-ledger" aria-label="Verified binary and benchmark specifications">
             <div class="proof-primary">
-              <div class="proof-primary-val">25.2 MiB</div>
-              <div class="proof-primary-lbl">Stripped <code>CGO_ENABLED=0</code> binary with embedded console and 20 Sigma rules</div>
+              <div class="proof-primary-val">26 MiB</div>
+              <div class="proof-primary-lbl">Stripped <code>CGO_ENABLED=0</code> binary with embedded console and 40 Sigma rules</div>
             </div>
             <div class="proof-cell">
               <div class="proof-val">59.4k EPS</div>
@@ -559,7 +559,7 @@ function renderSite(): void {
                 <tbody>
                   <tr>
                     <td>Runtime footprint</td>
-                    <td class="cmp-highlight">Single 25.2 MiB Go binary</td>
+                    <td class="cmp-highlight">Single 26 MiB Go binary</td>
                     <td>Single Rust binary</td>
                     <td>Managed SaaS</td>
                     <td>Multi-node JVM cluster</td>
@@ -580,10 +580,17 @@ function renderSite(): void {
                   </tr>
                   <tr>
                     <td>MITRE ATT&amp;CK matrix + YAML rule replay</td>
-                    <td class="cmp-highlight">20 built-in rules + sandbox</td>
+                    <td class="cmp-highlight">40 built-in rules + sandbox</td>
                     <td>Not included</td>
                     <td>Supported</td>
                     <td>Supported</td>
+                  </tr>
+                  <tr>
+                    <td>CI scans (SARIF, Trivy, Semgrep, Gitleaks)</td>
+                    <td class="cmp-highlight">Auto-reconciled + live trace correlation</td>
+                    <td>Not included</td>
+                    <td>Separate AppSec SKU</td>
+                    <td>External integration</td>
                   </tr>
                 </tbody>
               </table>
@@ -646,7 +653,7 @@ function renderSite(): void {
                 <div class="spec-list">
                   <div class="spec-row">
                     <span class="spec-key">Sources</span>
-                    <span class="spec-val"><code>logs</code>, <code>spans</code>, <code>metrics</code>, <code>signals</code></span>
+                    <span class="spec-val"><code>logs</code>, <code>spans</code>, <code>metrics</code>, <code>signals</code>, <code>findings</code></span>
                   </div>
                   <div class="spec-row">
                     <span class="spec-key">Stages</span>

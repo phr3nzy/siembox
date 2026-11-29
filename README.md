@@ -19,14 +19,20 @@ Run with a single-org workspace and live read-only demo workspace:
 - Operator Console SPA: `http://127.0.0.1:8080/`
 - OTLP HTTP Ingest: `http://127.0.0.1:8080/v1/{logs,traces,metrics}`
 - OTLP gRPC Ingest: `127.0.0.1:4317`
-- NDJSON / Cloudflare Logpush: `http://127.0.0.1:8080/api/v1/ingest/ndjson`
+- NDJSON / AWS WAFv2 / CloudTrail / Cloudflare Logpush: `http://127.0.0.1:8080/api/v1/ingest/ndjson`
+- CI Security Scans (SARIF 2.1.0, Trivy, Semgrep, Gitleaks): `http://127.0.0.1:8080/api/v1/ingest/scan`
 - Syslog / CEF: `http://127.0.0.1:8080/api/v1/ingest/syslog`
 
 ## CLI (`siembox`)
 
 ```bash
-# Query logs via SiQL
+# Query logs or CI security findings via SiQL
 ./bin/siembox --token "$SIEMBOX_TOKEN" query 'logs | where severity == "ERROR" | limit 20' --format table
+./bin/siembox --token "$SIEMBOX_TOKEN" query 'findings | where status == "open" and severity == "critical"' --format table
+
+# Upload CI scan reports (auto-detects format & GitHub Actions / GitLab CI provenance)
+./bin/siembox --token "$SIEMBOX_TOKEN" scan upload --service checkout-api --fail-on critical trivy.json semgrep.json gitleaks.json
+./bin/siembox --token "$SIEMBOX_TOKEN" scan list --status open --format table
 
 # Live WebSocket tail with SiQL filter
 ./bin/siembox --token "$SIEMBOX_TOKEN" tail --signal logs --filter 'severity == "ERROR"'
@@ -60,8 +66,8 @@ res, err := cli.Query(ctx, `logs | where service == "checkout-api" | limit 50`)
 
 - **Durability & Hot Path:** CRC32C-framed segmented WAL (`internal/wal`) + byte-bounded multi-tenant `hotring` (`internal/hotring`) for <50ms tail and recent queries.
 - **Columnar Storage:** Zstandard-compressed Apache Parquet segments with `.sbidx` Bloom + roaring-style row-group posting sidecars (`internal/storage`) and SQLite WAL control-plane metadata (`internal/store/meta`).
-- **Query Engine:** `SiQL` (`internal/siql`) merges cold Parquet segments and hot ring records deduplicated by monotonic `seq`.
-- **SIEM Engine:** 20 built-in rules (`rules/builtin/*.yml`) supporting stateless, threshold, cross-signal sequence, first-seen, and Welford z-score anomaly detection, MITRE ATT&CK matrix, exponential-decay entity risk, cases, and SSRF-safe webhooks (`internal/siem`).
+- **Query Engine:** `SiQL` (`internal/siql`) merges cold Parquet segments, hot ring records deduplicated by monotonic `seq`, and deduplicated CI security findings (`findings`), paired with real-time syntax highlighting and context-aware autocomplete in the console.
+- **SIEM & Posture Engine:** 40 built-in rules (`rules/builtin/*.yml`) supporting stateless, threshold, cross-signal sequence, first-seen, and Welford z-score anomaly detection across web/API, cloud/IAM, container/supply-chain, database/Redis, and Linux runtime telemetry, plus SARIF/Trivy/Semgrep/Gitleaks reconciliation with live runtime exposure correlation.
 
 ## Deployment (Docker, Systemd, Cloudflare Free Tier)
 
