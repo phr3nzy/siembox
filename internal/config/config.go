@@ -1,0 +1,282 @@
+package config
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Config holds runtime configuration for siemboxd.
+type Config struct {
+	ListenAddr              string        `yaml:"listen_addr"`
+	GRPCAddr                string        `yaml:"grpc_addr"`
+	DataDir                 string        `yaml:"data_dir"`
+	SingleOrg               bool          `yaml:"single_org"`
+	DemoWorkspace           bool          `yaml:"demo_workspace"`
+	AllowPrivateWebhooks    bool          `yaml:"allow_private_webhooks"`
+	GlobalHotRingBytes      int64         `yaml:"global_hot_ring_bytes"`
+	TenantHotRingBytes      int64         `yaml:"tenant_hot_ring_bytes"`
+	TenantDiskQuotaBytes    int64         `yaml:"tenant_disk_quota_bytes"`
+	TenantIngestBytesPerSec int64         `yaml:"tenant_ingest_bytes_per_sec"`
+	TenantIngestBurstBytes  int64         `yaml:"tenant_ingest_burst_bytes"`
+	FlushInterval           time.Duration `yaml:"flush_interval"`
+	FlushMaxBytes           int64         `yaml:"flush_max_bytes"`
+	RuleMaxGroupKeys        int           `yaml:"rule_max_group_keys"`
+	RetentionLogsDays       int           `yaml:"retention_logs_days"`
+	RetentionMetricsDays    int           `yaml:"retention_metrics_days"`
+	AdminBootstrapToken     string        `yaml:"admin_bootstrap_token"`
+}
+
+// Default returns a Config populated with production-safe bounded defaults.
+func Default() *Config {
+	return &Config{
+		ListenAddr:              ":8080",
+		GRPCAddr:                ":4317",
+		DataDir:                 "./data",
+		SingleOrg:               false,
+		DemoWorkspace:           false,
+		AllowPrivateWebhooks:    false,
+		GlobalHotRingBytes:      256 << 20, // 256 MiB
+		TenantHotRingBytes:      64 << 20,  // 64 MiB
+		TenantDiskQuotaBytes:    10 << 30,  // 10 GiB
+		TenantIngestBytesPerSec: 32 << 20,  // 32 MiB/s
+		TenantIngestBurstBytes:  64 << 20,  // 64 MiB
+		FlushInterval:           10 * time.Second,
+		FlushMaxBytes:           32 << 20, // 32 MiB
+		RuleMaxGroupKeys:        50000,
+		RetentionLogsDays:       30,
+		RetentionMetricsDays:    90,
+		AdminBootstrapToken:     "",
+	}
+}
+
+// Load builds a validated Config with precedence: defaults < YAML file < env < CLI flags.
+func Load(args []string, env func(string) string) (*Config, error) {
+	if env == nil {
+		env = func(string) string { return "" }
+	}
+	cfg := Default()
+
+	// Pre-scan for --config/-config flag or SIEMBOX_CONFIG env before applying layers.
+	cfgFile := strings.TrimSpace(env("SIEMBOX_CONFIG"))
+	if flagPath, err := extractConfigPath(args); err != nil {
+		return nil, err
+	} else if flagPath != "" {
+		cfgFile = flagPath
+	}
+
+	if cfgFile != "" {
+		raw, err := os.ReadFile(cfgFile)
+		if err != nil {
+			return nil, fmt.Errorf("config: read %s: %w", cfgFile, err)
+		}
+		if err := yaml.Unmarshal(raw, cfg); err != nil {
+			return nil, fmt.Errorf("config: parse yaml %s: %w", cfgFile, err)
+		}
+	}
+
+	if err := applyEnv(cfg, env); err != nil {
+		return nil, err
+	}
+	if err := applyFlags(cfg, args); err != nil {
+		return nil, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// Validate checks memory, disk, and network configuration bounds.
+func (c *Config) Validate() error {
+	if strings.TrimSpace(c.ListenAddr) == "" {
+		return errors.New("config: listen_addr must not be empty")
+	}
+	if strings.TrimSpace(c.GRPCAddr) == "" {
+		return errors.New("config: grpc_addr must not be empty")
+	}
+	if strings.TrimSpace(c.DataDir) == "" {
+		return errors.New("config: data_dir must not be empty")
+	}
+	if c.GlobalHotRingBytes <= 0 {
+		return errors.New("config: global_hot_ring_bytes must be > 0")
+	}
+	if c.TenantHotRingBytes <= 0 {
+		return errors.New("config: tenant_hot_ring_bytes must be > 0")
+	}
+	if c.TenantHotRingBytes > c.GlobalHotRingBytes {
+		return errors.New("config: tenant_hot_ring_bytes must not exceed global_hot_ring_bytes")
+	}
+	if c.TenantDiskQuotaBytes <= 0 {
+		return errors.New("config: tenant_disk_quota_bytes must be > 0")
+	}
+	if c.TenantIngestBytesPerSec <= 0 || c.TenantIngestBurstBytes <= 0 {
+		return errors.New("config: tenant ingest rate limit and burst bytes must be > 0")
+	}
+	if c.FlushInterval <= 0 {
+		return errors.New("config: flush_interval must be > 0")
+	}
+	if c.FlushMaxBytes <= 0 {
+		return errors.New("config: flush_max_bytes must be > 0")
+	}
+	if c.RuleMaxGroupKeys <= 0 {
+		return errors.New("config: rule_max_group_keys must be > 0")
+	}
+	if c.RetentionLogsDays <= 0 || c.RetentionMetricsDays <= 0 {
+		return errors.New("config: retention days must be > 0")
+	}
+	return nil
+}
+
+func extractConfigPath(args []string) (string, error) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--config" || a == "-config" {
+			if i+1 >= len(args) {
+				return "", errors.New("config: --config requires a file path")
+			}
+			return args[i+1], nil
+		}
+		if strings.HasPrefix(a, "--config=") {
+			return strings.TrimPrefix(a, "--config="), nil
+		}
+		if strings.HasPrefix(a, "-config=") {
+			return strings.TrimPrefix(a, "-config="), nil
+		}
+	}
+	return "", nil
+}
+
+func applyEnv(cfg *Config, env func(string) string) error {
+	setStr := func(key string, dst *string) {
+		if v := strings.TrimSpace(env(key)); v != "" {
+			*dst = v
+		}
+	}
+	setBool := func(key string, dst *bool) error {
+		v := strings.TrimSpace(env(key))
+		if v == "" {
+			return nil
+		}
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("config: invalid bool for %s=%q: %w", key, v, err)
+		}
+		*dst = b
+		return nil
+	}
+	setInt64 := func(key string, dst *int64) error {
+		v := strings.TrimSpace(env(key))
+		if v == "" {
+			return nil
+		}
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return fmt.Errorf("config: invalid int64 for %s=%q: %w", key, v, err)
+		}
+		*dst = n
+		return nil
+	}
+	setInt := func(key string, dst *int) error {
+		v := strings.TrimSpace(env(key))
+		if v == "" {
+			return nil
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("config: invalid int for %s=%q: %w", key, v, err)
+		}
+		*dst = n
+		return nil
+	}
+
+	setStr("SIEMBOX_LISTEN_ADDR", &cfg.ListenAddr)
+	setStr("SIEMBOX_GRPC_ADDR", &cfg.GRPCAddr)
+	setStr("SIEMBOX_DATA_DIR", &cfg.DataDir)
+	setStr("SIEMBOX_ADMIN_BOOTSTRAP_TOKEN", &cfg.AdminBootstrapToken)
+
+	if err := setBool("SIEMBOX_SINGLE_ORG", &cfg.SingleOrg); err != nil {
+		return err
+	}
+	if err := setBool("SIEMBOX_DEMO_WORKSPACE", &cfg.DemoWorkspace); err != nil {
+		return err
+	}
+	if err := setBool("SIEMBOX_ALLOW_PRIVATE_WEBHOOKS", &cfg.AllowPrivateWebhooks); err != nil {
+		return err
+	}
+	if err := setInt64("SIEMBOX_GLOBAL_HOT_RING_BYTES", &cfg.GlobalHotRingBytes); err != nil {
+		return err
+	}
+	if err := setInt64("SIEMBOX_TENANT_HOT_RING_BYTES", &cfg.TenantHotRingBytes); err != nil {
+		return err
+	}
+	if err := setInt64("SIEMBOX_TENANT_DISK_QUOTA_BYTES", &cfg.TenantDiskQuotaBytes); err != nil {
+		return err
+	}
+	if err := setInt64("SIEMBOX_TENANT_INGEST_BYTES_PER_SEC", &cfg.TenantIngestBytesPerSec); err != nil {
+		return err
+	}
+	if err := setInt64("SIEMBOX_TENANT_INGEST_BURST_BYTES", &cfg.TenantIngestBurstBytes); err != nil {
+		return err
+	}
+	if v := strings.TrimSpace(env("SIEMBOX_FLUSH_INTERVAL")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("config: invalid duration for SIEMBOX_FLUSH_INTERVAL=%q: %w", v, err)
+		}
+		cfg.FlushInterval = d
+	}
+	if err := setInt64("SIEMBOX_FLUSH_MAX_BYTES", &cfg.FlushMaxBytes); err != nil {
+		return err
+	}
+	if err := setInt("SIEMBOX_RULE_MAX_GROUP_KEYS", &cfg.RuleMaxGroupKeys); err != nil {
+		return err
+	}
+	if err := setInt("SIEMBOX_RETENTION_LOGS_DAYS", &cfg.RetentionLogsDays); err != nil {
+		return err
+	}
+	if err := setInt("SIEMBOX_RETENTION_METRICS_DAYS", &cfg.RetentionMetricsDays); err != nil {
+		return err
+	}
+	return nil
+}
+
+func applyFlags(cfg *Config, args []string) error {
+	if len(args) == 0 {
+		return nil
+	}
+	fs := flag.NewFlagSet("siembox", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var ignoredConfigPath string
+	fs.StringVar(&ignoredConfigPath, "config", "", "path to yaml config file")
+	fs.StringVar(&cfg.ListenAddr, "listen-addr", cfg.ListenAddr, "HTTP listen address")
+	fs.StringVar(&cfg.GRPCAddr, "grpc-addr", cfg.GRPCAddr, "OTLP gRPC listen address")
+	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "data directory")
+	fs.BoolVar(&cfg.SingleOrg, "single-org", cfg.SingleOrg, "provision single-org workspace")
+	fs.BoolVar(&cfg.DemoWorkspace, "demo-workspace", cfg.DemoWorkspace, "enable read-only demo workspace")
+	fs.BoolVar(&cfg.AllowPrivateWebhooks, "allow-private-webhooks", cfg.AllowPrivateWebhooks, "allow private/loopback webhook targets")
+	fs.Int64Var(&cfg.GlobalHotRingBytes, "global-hot-ring-bytes", cfg.GlobalHotRingBytes, "global hot ring cap in bytes")
+	fs.Int64Var(&cfg.TenantHotRingBytes, "tenant-hot-ring-bytes", cfg.TenantHotRingBytes, "per-tenant hot ring cap in bytes")
+	fs.Int64Var(&cfg.TenantDiskQuotaBytes, "tenant-disk-quota-bytes", cfg.TenantDiskQuotaBytes, "per-tenant disk quota in bytes")
+	fs.Int64Var(&cfg.TenantIngestBytesPerSec, "tenant-ingest-bytes-per-sec", cfg.TenantIngestBytesPerSec, "per-tenant ingest rate limit bytes/sec")
+	fs.Int64Var(&cfg.TenantIngestBurstBytes, "tenant-ingest-burst-bytes", cfg.TenantIngestBurstBytes, "per-tenant ingest burst bytes")
+	fs.DurationVar(&cfg.FlushInterval, "flush-interval", cfg.FlushInterval, "columnar segment flush interval")
+	fs.Int64Var(&cfg.FlushMaxBytes, "flush-max-bytes", cfg.FlushMaxBytes, "max bytes per tenant before segment flush")
+	fs.IntVar(&cfg.RuleMaxGroupKeys, "rule-max-group-keys", cfg.RuleMaxGroupKeys, "max active correlation group keys per SIEM rule")
+	fs.IntVar(&cfg.RetentionLogsDays, "retention-logs-days", cfg.RetentionLogsDays, "retention in days for logs and spans")
+	fs.IntVar(&cfg.RetentionMetricsDays, "retention-metrics-days", cfg.RetentionMetricsDays, "retention in days for metrics and security signals")
+	fs.StringVar(&cfg.AdminBootstrapToken, "admin-bootstrap-token", cfg.AdminBootstrapToken, "deterministic admin bootstrap API key")
+
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("config: parse flags: %w", err)
+	}
+	return nil
+}

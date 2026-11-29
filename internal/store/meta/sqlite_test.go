@@ -1,0 +1,396 @@
+package meta_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"reflect"
+	"sync"
+	"testing"
+
+	"github.com/phr3nzy/siembox/internal/model"
+	"github.com/phr3nzy/siembox/internal/store/meta"
+)
+
+func openTestStore(t *testing.T) *meta.Store {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "meta.db")
+	st, err := meta.Open(dbPath)
+	if err != nil {
+		t.Fatalf("meta.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("st.Close: %v", err)
+		}
+	})
+	return st
+}
+
+func TestSegmentsOverlapCompactionRetentionAndStorageBytes(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	segs := []model.SegmentMeta{
+		// Tenant A logs segments across distinct windows:
+		{ID: "seg-before", TenantID: "ten-a", Signal: model.SignalLogs, Level: 0, MinTS: 100, MaxTS: 199, MinSeq: 1, MaxSeq: 10, RowCount: 10, SizeBytes: 1000, ObjectKey: "a/1.parquet", IndexKey: "a/1.sbidx"},
+		{ID: "seg-left-overlap", TenantID: "ten-a", Signal: model.SignalLogs, Level: 0, MinTS: 150, MaxTS: 200, MinSeq: 11, MaxSeq: 20, RowCount: 10, SizeBytes: 2000, ObjectKey: "a/2.parquet", IndexKey: "a/2.sbidx"},
+		{ID: "seg-inside", TenantID: "ten-a", Signal: model.SignalLogs, Level: 0, MinTS: 220, MaxTS: 280, MinSeq: 21, MaxSeq: 30, RowCount: 10, SizeBytes: 3000, ObjectKey: "a/3.parquet", IndexKey: "a/3.sbidx"},
+		{ID: "seg-enclosing", TenantID: "ten-a", Signal: model.SignalLogs, Level: 0, MinTS: 180, MaxTS: 350, MinSeq: 31, MaxSeq: 40, RowCount: 10, SizeBytes: 4000, ObjectKey: "a/4.parquet", IndexKey: "a/4.sbidx"},
+		{ID: "seg-right-overlap", TenantID: "ten-a", Signal: model.SignalLogs, Level: 0, MinTS: 300, MaxTS: 400, MinSeq: 41, MaxSeq: 50, RowCount: 10, SizeBytes: 5000, ObjectKey: "a/5.parquet", IndexKey: "a/5.sbidx"},
+		{ID: "seg-after", TenantID: "ten-a", Signal: model.SignalLogs, Level: 0, MinTS: 301, MaxTS: 500, MinSeq: 51, MaxSeq: 60, RowCount: 10, SizeBytes: 6000, ObjectKey: "a/6.parquet", IndexKey: "a/6.sbidx"},
+		// Different signal for Tenant A:
+		{ID: "seg-spans", TenantID: "ten-a", Signal: model.SignalSpans, Level: 0, MinTS: 220, MaxTS: 280, MinSeq: 1, MaxSeq: 5, RowCount: 5, SizeBytes: 500, ObjectKey: "a/s1.parquet", IndexKey: "a/s1.sbidx"},
+		// Different tenant overlapping exact same timestamps:
+		{ID: "seg-ten-b", TenantID: "ten-b", Signal: model.SignalLogs, Level: 0, MinTS: 210, MaxTS: 290, MinSeq: 1, MaxSeq: 99, RowCount: 99, SizeBytes: 99000, ObjectKey: "b/1.parquet", IndexKey: "b/1.sbidx"},
+	}
+
+	for _, s := range segs {
+		if err := st.RegisterSegment(ctx, s); err != nil {
+			t.Fatalf("RegisterSegment(%s): %v", s.ID, err)
+		}
+	}
+
+	// Query window [200, 300] for ten-a logs:
+	// Must satisfy segment.MaxTS >= 200 && segment.MinTS <= 300 for ten-a & logs only.
+	got, err := st.ListSegments(ctx, "ten-a", model.SignalLogs, 200, 300)
+	if err != nil {
+		t.Fatalf("ListSegments: %v", err)
+	}
+	var gotIDs []string
+	for _, s := range got {
+		if s.TenantID != "ten-a" || s.Signal != model.SignalLogs {
+			t.Fatalf("cross-tenant or cross-signal leak: %+v", s)
+		}
+		gotIDs = append(gotIDs, s.ID)
+	}
+	wantIDs := []string{"seg-left-overlap", "seg-enclosing", "seg-inside", "seg-right-overlap"}
+	if !reflect.DeepEqual(gotIDs, wantIDs) {
+		t.Fatalf("ListSegments IDs = %v, want %v", gotIDs, wantIDs)
+	}
+
+	// Verify TenantStorageBytes sums all signals strictly for ten-a: 1000+2000+3000+4000+5000+6000+500 = 21500.
+	totalA, err := st.TenantStorageBytes(ctx, "ten-a")
+	if err != nil {
+		t.Fatalf("TenantStorageBytes(ten-a): %v", err)
+	}
+	if totalA != 21500 {
+		t.Errorf("TenantStorageBytes(ten-a) = %d, want 21500", totalA)
+	}
+
+	// Atomic L0 -> L1 replacement: replace seg-left-overlap (2000) + seg-inside (3000) with l1-merged (2400).
+	merged := model.SegmentMeta{
+		ID:        "seg-l1-merged",
+		TenantID:  "ten-a",
+		Signal:    model.SignalLogs,
+		Level:     1,
+		MinTS:     150,
+		MaxTS:     280,
+		MinSeq:    11,
+		MaxSeq:    30,
+		RowCount:  20,
+		SizeBytes: 2400,
+		ObjectKey: "a/l1_merged.parquet",
+		IndexKey:  "a/l1_merged.sbidx",
+	}
+	if err := st.ReplaceCompactedSegments(ctx, "ten-a", []string{"seg-left-overlap", "seg-inside"}, merged); err != nil {
+		t.Fatalf("ReplaceCompactedSegments: %v", err)
+	}
+
+	// Re-attempting compaction on already-replaced segment IDs must fail atomically without inserting duplicate.
+	dupMerged := merged
+	dupMerged.ID = "seg-l1-dup"
+	if err := st.ReplaceCompactedSegments(ctx, "ten-a", []string{"seg-left-overlap"}, dupMerged); err == nil {
+		t.Fatalf("expected error replacing already-deleted segment, got nil")
+	}
+
+	// Storage bytes should now be 21500 - 2000 - 3000 + 2400 = 18900.
+	totalAfterCompact, err := st.TenantStorageBytes(ctx, "ten-a")
+	if err != nil {
+		t.Fatalf("TenantStorageBytes after compact: %v", err)
+	}
+	if totalAfterCompact != 18900 {
+		t.Errorf("TenantStorageBytes after compact = %d, want 18900", totalAfterCompact)
+	}
+
+	// Retention: ListExpiredSegments beforeTS = 290 should return seg-before (MaxTS 199) and seg-l1-merged (MaxTS 280).
+	expired, err := st.ListExpiredSegments(ctx, "ten-a", model.SignalLogs, 290)
+	if err != nil {
+		t.Fatalf("ListExpiredSegments: %v", err)
+	}
+	if len(expired) != 2 || expired[0].ID != "seg-before" || expired[1].ID != "seg-l1-merged" {
+		t.Fatalf("ListExpiredSegments = %+v, want [seg-before, seg-l1-merged]", expired)
+	}
+
+	if err := st.DeleteSegments(ctx, []string{"seg-before"}); err != nil {
+		t.Fatalf("DeleteSegments: %v", err)
+	}
+	totalAfterDelete, err := st.TenantStorageBytes(ctx, "ten-a")
+	if err != nil {
+		t.Fatalf("TenantStorageBytes after delete: %v", err)
+	}
+	if totalAfterDelete != 17900 {
+		t.Errorf("TenantStorageBytes after delete = %d, want 17900", totalAfterDelete)
+	}
+}
+
+func TestTenantUserSessionAPIKeyAndSIEMCRUD(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	// 1. Tenants
+	ten := model.Tenant{ID: "t1", Slug: "acme", Name: "Acme Corp", QuotaBytes: 10 << 30, CreatedAt: 1000}
+	if err := st.CreateTenant(ctx, ten); err != nil {
+		t.Fatalf("CreateTenant: %v", err)
+	}
+	gotTen, err := st.GetTenant(ctx, "t1")
+	if err != nil || gotTen.Slug != "acme" {
+		t.Fatalf("GetTenant: %+v, %v", gotTen, err)
+	}
+	bySlug, err := st.GetTenantBySlug(ctx, "acme")
+	if err != nil || bySlug.ID != "t1" {
+		t.Fatalf("GetTenantBySlug: %+v, %v", bySlug, err)
+	}
+	if _, err := st.GetTenant(ctx, "missing"); !errors.Is(err, meta.ErrNotFound) {
+		t.Fatalf("GetTenant(missing) err = %v, want ErrNotFound", err)
+	}
+	allTenants, err := st.ListTenants(ctx)
+	if err != nil || len(allTenants) != 1 {
+		t.Fatalf("ListTenants: %+v, %v", allTenants, err)
+	}
+
+	// 2. Users & Sessions
+	usr := model.User{ID: "u1", TenantID: "t1", Email: "secops@acme.io", PasswordHash: "$argon2id$...", Role: "admin", CreatedAt: 1001}
+	if err := st.CreateUser(ctx, usr); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	gotUsr, err := st.GetUserByEmail(ctx, "secops@acme.io")
+	if err != nil || gotUsr.ID != "u1" {
+		t.Fatalf("GetUserByEmail: %+v, %v", gotUsr, err)
+	}
+
+	sess := model.Session{TokenHash: "hash123", UserID: "u1", TenantID: "t1", ExpiresAt: 9999, CreatedAt: 1002}
+	if err := st.CreateSession(ctx, sess); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	gotSess, err := st.GetSession(ctx, "hash123")
+	if err != nil || gotSess.UserID != "u1" {
+		t.Fatalf("GetSession: %+v, %v", gotSess, err)
+	}
+	if err := st.DeleteSession(ctx, "hash123"); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	if _, err := st.GetSession(ctx, "hash123"); !errors.Is(err, meta.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after DeleteSession, got %v", err)
+	}
+
+	// 3. API Keys
+	keyRec := model.APIKey{
+		ID:        "k1",
+		TenantID:  "t1",
+		Name:      "prod-otel",
+		Prefix:    "sbx_ing_a1b2c3d4",
+		KeyHash:   "deadbeef",
+		Scope:     model.ScopeIngest,
+		CreatedAt: 1003,
+	}
+	if err := st.CreateAPIKeyRecord(ctx, keyRec); err != nil {
+		t.Fatalf("CreateAPIKeyRecord: %v", err)
+	}
+	byPrefix, err := st.ListAPIKeyRecordsByPrefix(ctx, "sbx_ing_a1b2c3d4")
+	if err != nil || len(byPrefix) != 1 || byPrefix[0].ID != "k1" {
+		t.Fatalf("ListAPIKeyRecordsByPrefix: %+v, %v", byPrefix, err)
+	}
+	if err := st.RevokeAPIKey(ctx, "t1", "k1"); err != nil {
+		t.Fatalf("RevokeAPIKey: %v", err)
+	}
+	forTenant, err := st.ListAPIKeysForTenant(ctx, "t1")
+	if err != nil || len(forTenant) != 1 || forTenant[0].RevokedAt == 0 {
+		t.Fatalf("ListAPIKeysForTenant after revoke: %+v, %v", forTenant, err)
+	}
+
+	// 4. Rules
+	rule := model.RuleRecord{
+		ID:        "rule-ssh",
+		TenantID:  "t1",
+		Name:      "SSH Brute Force",
+		YAMLBody:  "title: SSH Brute Force\n",
+		Enabled:   true,
+		CreatedAt: 2000,
+		UpdatedAt: 2000,
+	}
+	if err := st.UpsertRule(ctx, rule); err != nil {
+		t.Fatalf("UpsertRule: %v", err)
+	}
+	rule.Enabled = false
+	rule.UpdatedAt = 2005
+	if err := st.UpsertRule(ctx, rule); err != nil {
+		t.Fatalf("UpsertRule update: %v", err)
+	}
+	gotRule, err := st.GetRule(ctx, "t1", "rule-ssh")
+	if err != nil || gotRule.Enabled {
+		t.Fatalf("GetRule: %+v, %v", gotRule, err)
+	}
+	rules, err := st.ListRules(ctx, "t1")
+	if err != nil || len(rules) != 1 {
+		t.Fatalf("ListRules: %+v, %v", rules, err)
+	}
+	if err := st.DeleteRule(ctx, "t1", "rule-ssh"); err != nil {
+		t.Fatalf("DeleteRule: %v", err)
+	}
+
+	// 5. Security Signals & Dedup
+	sig := model.SecuritySignal{
+		ID:              "sig-1",
+		TenantID:        "t1",
+		Timestamp:       5000,
+		RuleID:          "rule-ssh",
+		RuleTitle:       "SSH Brute Force",
+		Severity:        "high",
+		DedupKey:        "t1:rule-ssh:198.51.100.9",
+		Status:          model.SignalStatusOpen,
+		MITRETactics:    []string{"credential-access"},
+		MITRETechniques: []string{"T1110"},
+		EntityType:      "ip",
+		EntityID:        "198.51.100.9",
+		Summary:         "12 failed SSH logins",
+		MatchedLogSeqs:  []uint64{101, 102},
+		MatchedTraceIDs: []string{"trace-abc"},
+		Attrs:           map[string]string{"src_ip": "198.51.100.9"},
+	}
+	if err := st.InsertSignal(ctx, sig); err != nil {
+		t.Fatalf("InsertSignal: %v", err)
+	}
+	dup, err := st.FindOpenDuplicateSignal(ctx, "t1", "t1:rule-ssh:198.51.100.9", 4500)
+	if err != nil || dup == nil || dup.ID != "sig-1" {
+		t.Fatalf("FindOpenDuplicateSignal: %+v, %v", dup, err)
+	}
+	if err := st.UpdateSignalStatus(ctx, "t1", "sig-1", model.SignalStatusBenign); err != nil {
+		t.Fatalf("UpdateSignalStatus: %v", err)
+	}
+	dupAfterBenign, err := st.FindOpenDuplicateSignal(ctx, "t1", "t1:rule-ssh:198.51.100.9", 4500)
+	if err != nil || dupAfterBenign != nil {
+		t.Fatalf("expected nil duplicate after marking benign, got %+v, %v", dupAfterBenign, err)
+	}
+	listedSigs, err := st.ListSignals(ctx, "t1", meta.SignalFilter{Status: model.SignalStatusBenign, Limit: 10})
+	if err != nil || len(listedSigs) != 1 || !reflect.DeepEqual(listedSigs[0].MatchedLogSeqs, []uint64{101, 102}) {
+		t.Fatalf("ListSignals: %+v, %v", listedSigs, err)
+	}
+
+	// 6. Cases & Comments
+	cs := model.Case{
+		ID:        "case-1",
+		TenantID:  "t1",
+		Title:     "Investigate 198.51.100.9",
+		Severity:  "high",
+		Status:    model.CaseStatusOpen,
+		SignalIDs: []string{"sig-1"},
+		TraceIDs:  []string{"trace-abc"},
+		IOCTags:   []string{"198.51.100.9"},
+		CreatedAt: 6000,
+		UpdatedAt: 6000,
+	}
+	if err := st.CreateCase(ctx, cs); err != nil {
+		t.Fatalf("CreateCase: %v", err)
+	}
+	if err := st.UpdateCaseStatus(ctx, "t1", "case-1", model.CaseStatusInvestigating); err != nil {
+		t.Fatalf("UpdateCaseStatus: %v", err)
+	}
+	gotCase, err := st.GetCase(ctx, "t1", "case-1")
+	if err != nil || gotCase.Status != model.CaseStatusInvestigating {
+		t.Fatalf("GetCase: %+v, %v", gotCase, err)
+	}
+	if err := st.AddCaseComment(ctx, model.CaseComment{
+		ID: "c-1", CaseID: "case-1", TenantID: "t1", Author: "secops@acme.io", Body: "Blocked at firewall", CreatedAt: 6010,
+	}); err != nil {
+		t.Fatalf("AddCaseComment: %v", err)
+	}
+	comments, err := st.ListCaseComments(ctx, "t1", "case-1")
+	if err != nil || len(comments) != 1 || comments[0].Body != "Blocked at firewall" {
+		t.Fatalf("ListCaseComments: %+v, %v", comments, err)
+	}
+	cases, err := st.ListCases(ctx, "t1")
+	if err != nil || len(cases) != 1 {
+		t.Fatalf("ListCases: %+v, %v", cases, err)
+	}
+
+	// 7. Entity Risk & Checkpoints
+	if err := st.UpsertEntityRisk(ctx, model.EntityRisk{
+		TenantID: "t1", EntityType: "ip", EntityID: "198.51.100.9", Score: 75.5, SignalCount: 2, LastSeenTS: 5000, RecentRules: []string{"rule-ssh"}, UpdatedAt: 5000,
+	}); err != nil {
+		t.Fatalf("UpsertEntityRisk 1: %v", err)
+	}
+	if err := st.UpsertEntityRisk(ctx, model.EntityRisk{
+		TenantID: "t1", EntityType: "user", EntityID: "root", Score: 120.0, SignalCount: 3, LastSeenTS: 5100, RecentRules: []string{"rule-sudo"}, UpdatedAt: 5100,
+	}); err != nil {
+		t.Fatalf("UpsertEntityRisk 2: %v", err)
+	}
+	topRisks, err := st.ListTopEntityRisks(ctx, "t1", 5)
+	if err != nil || len(topRisks) != 2 || topRisks[0].EntityID != "root" {
+		t.Fatalf("ListTopEntityRisks: %+v, %v", topRisks, err)
+	}
+
+	if err := st.SaveRuleCheckpoint(ctx, "t1", "rule-ssh", []byte(`{"buckets":3}`), 7000); err != nil {
+		t.Fatalf("SaveRuleCheckpoint: %v", err)
+	}
+	ckpts, err := st.LoadRuleCheckpoints(ctx, "t1")
+	if err != nil || string(ckpts["rule-ssh"]) != `{"buckets":3}` {
+		t.Fatalf("LoadRuleCheckpoints: %+v, %v", ckpts, err)
+	}
+}
+
+func TestConcurrentWritersAndReadersRaceFree(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	const workers = 24
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*4)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			seg := model.SegmentMeta{
+				ID:        fmt.Sprintf("seg-%d", id),
+				TenantID:  "ten-concurrent",
+				Signal:    model.SignalLogs,
+				Level:     0,
+				MinTS:     int64(id * 10),
+				MaxTS:     int64(id*10 + 50),
+				MinSeq:    uint64(id),
+				MaxSeq:    uint64(id),
+				RowCount:  1,
+				SizeBytes: 128,
+				ObjectKey: fmt.Sprintf("seg-%d.parquet", id),
+				IndexKey:  fmt.Sprintf("seg-%d.sbidx", id),
+			}
+			if err := st.RegisterSegment(ctx, seg); err != nil {
+				errCh <- fmt.Errorf("RegisterSegment(%d): %w", id, err)
+				return
+			}
+			if _, err := st.ListSegments(ctx, "ten-concurrent", model.SignalLogs, 0, 10000); err != nil {
+				errCh <- fmt.Errorf("ListSegments(%d): %w", id, err)
+				return
+			}
+			if err := st.SaveRuleCheckpoint(ctx, "ten-concurrent", fmt.Sprintf("r-%d", id%4), []byte(`{}`), int64(id)); err != nil {
+				errCh <- fmt.Errorf("SaveRuleCheckpoint(%d): %w", id, err)
+			}
+		}(i)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Errorf("concurrent error: %v", err)
+	}
+
+	bytesUsed, err := st.TenantStorageBytes(ctx, "ten-concurrent")
+	if err != nil {
+		t.Fatalf("TenantStorageBytes: %v", err)
+	}
+	if want := int64(workers * 128); bytesUsed != want {
+		t.Fatalf("TenantStorageBytes = %d, want %d", bytesUsed, want)
+	}
+}
