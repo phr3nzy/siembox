@@ -8,7 +8,9 @@ import {
   formatShortTime,
   severityRank,
 } from '../utils/format';
-import { IconArrowRight, IconClose, IconPause, IconPlay } from '../components/Icons';
+import { highlightCode } from '../utils/highlight';
+import { toast } from '../components/ToastHost';
+import { IconClose, IconCopy, IconPause, IconPlay } from '../components/Icons';
 
 interface ExplorerViewProps {
   api: SiemboxApiClient;
@@ -270,7 +272,7 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
       <div className="sbx-panel">
         <div className="sbx-panel-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span className="sbx-panel-title">Unified SiQL Explorer</span>
+            <span className="sbx-panel-title">SiQL explorer</span>
             <div className="sbx-pill-row">
               {SIQL_PRESETS.map((p) => (
                 <button
@@ -432,15 +434,14 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                   Rows scanned: <strong>{formatNumber(result.stats.rows_scanned, 0)}</strong> (
                   {formatNumber(result.stats.hot_rows_scanned, 0)} HotRing)
                 </span>
-                <span>
-                  Segments: <strong>{result.stats.segments_evaluated} evaluated</strong> ·{' '}
+                  <span>
+                  Segments: <strong>{result.stats.segments_evaluated} evaluated</strong>,{' '}
                   <strong style={{ color: 'var(--sev-ok)' }}>
                     {result.stats.segments_pruned} pruned
-                  </strong>{' '}
-                  (.sbidx Bloom/postings)
+                  </strong>
                 </span>
               </div>
-              <span>Showing {displayedRows.length} rows</span>
+              <span>{displayedRows.length} rows</span>
             </div>
           )}
         </div>
@@ -452,9 +453,7 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
       {histogram.bins.length > 0 && (
         <div className="sbx-panel">
           <div className="sbx-panel-header">
-            <span className="sbx-panel-title">
-              Event Volume Distribution (Click or drag bars to zoom time slice)
-            </span>
+            <span className="sbx-panel-title">Event volume</span>
             {brushStartBin !== null && brushEndBin !== null && (
               <button
                 type="button"
@@ -696,31 +695,44 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
           {selectedRow && (
             <div className="sbx-panel" data-testid="explorer-row-drawer">
               <div className="sbx-panel-header">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <span className="sbx-panel-title">Telemetry Record Inspector</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span className="sbx-panel-title">Record inspector</span>
                   {typeof selectedRow.trace_id === 'string' && selectedRow.trace_id && (
                     <button
                       type="button"
                       className="sbx-btn sbx-btn-primary sbx-btn-xs"
                       onClick={() => onJumpToTrace(String(selectedRow.trace_id))}
                     >
-                      Jump to Trace ({String(selectedRow.trace_id).slice(0, 8)}…) <IconArrowRight size={11} />
+                      Jump to Trace ({String(selectedRow.trace_id).slice(0, 8)}…)
                     </button>
                   )}
                 </div>
-                <button
-                  type="button"
-                  className="sbx-btn sbx-btn-xs"
-                  onClick={() => setSelectedRowIdx(null)}
-                >
-                  <IconClose size={12} /> Close
-                </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <button
+                    type="button"
+                    className="sbx-btn sbx-btn-xs"
+                    onClick={() => {
+                      const raw = JSON.stringify(selectedRow, null, 2);
+                      if (navigator.clipboard?.writeText) void navigator.clipboard.writeText(raw);
+                      toast.success('Copied record JSON');
+                    }}
+                  >
+                    <IconCopy size={11} /> Copy JSON
+                  </button>
+                  <button
+                    type="button"
+                    className="sbx-btn sbx-btn-xs"
+                    onClick={() => setSelectedRowIdx(null)}
+                  >
+                    <IconClose size={12} /> Close
+                  </button>
+                </div>
               </div>
 
               <div className="sbx-panel-body" style={{ display: 'grid', gap: 12 }}>
                 <div style={{ display: 'grid', gap: 6 }}>
-                  <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)' }}>
-                    STRUCTURED FIELDS & ATTRIBUTES (1-CLICK SIQL FILTER)
+                  <div style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-muted)' }}>
+                    Fields
                   </div>
                   <div
                     style={{
@@ -764,15 +776,20 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                 <div>
                   <div
                     style={{
-                      fontSize: 11,
-                      fontWeight: 600,
+                      fontSize: 11.5,
+                      fontWeight: 500,
                       color: 'var(--text-muted)',
-                      marginBottom: 5,
+                      marginBottom: 6,
                     }}
                   >
-                    RAW EVENT JSON
+                    Raw JSON
                   </div>
-                  <pre className="sbx-pre">{JSON.stringify(selectedRow, null, 2)}</pre>
+                  <pre
+                    className="sbx-pre"
+                    dangerouslySetInnerHTML={{
+                      __html: highlightCode('json', JSON.stringify(selectedRow, null, 2)),
+                    }}
+                  />
                 </div>
               </div>
             </div>

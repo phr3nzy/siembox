@@ -4,7 +4,7 @@ GO ?= go
 LDFLAGS := -s -w
 BIN_DIR := bin
 
-.PHONY: all build build-ui test lint clean
+.PHONY: all build build-ui test lint clean bench
 
 all: lint test build
 
@@ -24,6 +24,9 @@ build:
 test:
 	CGO_ENABLED=0 $(GO) test -count=1 ./...
 	CGO_ENABLED=1 $(GO) test -race -count=1 ./...
+
+bench:
+	CGO_ENABLED=0 $(GO) test -bench=. ./...
 
 lint:
 	CGO_ENABLED=0 $(GO) vet ./...

@@ -16,7 +16,8 @@ import type {
   SpanRecord,
 } from '../types';
 import { formatNsTimestamp, severityRank } from '../utils/format';
-import { IconArrowRight, IconClose, IconPlay, IconRefresh } from '../components/Icons';
+import { toast } from '../components/ToastHost';
+import { IconClose, IconPlay, IconRefresh } from '../components/Icons';
 
 interface SiemViewProps {
   api: SiemboxApiClient;
@@ -191,16 +192,21 @@ export function SiemView({
     return signals.filter((s) => (s.mitre_techniques ?? []).includes(techniqueFilter));
   }, [signals, techniqueFilter]);
 
+  // Optimistic <50ms triage update with rollback on error (Saarinen L3)
   const handleTriage = async (sigId: string, nextStatus: SignalStatus) => {
     setError(null);
+    const snapshot = signals;
+    setSignals((prev) =>
+      prev.map((s) => (s.id === sigId ? { ...s, status: nextStatus } : s))
+    );
     try {
       await api.updateSignalStatus(sigId, nextStatus);
-      setSignals((prev) =>
-        prev.map((s) => (s.id === sigId ? { ...s, status: nextStatus } : s))
-      );
-      setStatusNotice(`Signal ${sigId} marked ${nextStatus}`);
+      toast.success(`Signal ${sigId} marked ${nextStatus}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to update signal status');
+      setSignals(snapshot);
+      const msg = err instanceof Error ? err.message : 'Unable to update signal status.';
+      setError(msg);
+      toast.error(msg);
     }
   };
 
@@ -262,22 +268,33 @@ export function SiemView({
     try {
       const res = await api.saveRule(ruleYaml, true);
       setRules((prev) => [res.rule, ...prev.filter((r) => r.id !== res.rule.id)]);
-      setStatusNotice(`Saved rule ${res.rule.title || res.rule.id}`);
+      const msg = `Saved rule ${res.rule.title || res.rule.id}`;
+      setStatusNotice(msg);
+      toast.success(msg);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save rule');
+      const msg = err instanceof Error ? err.message : 'Failed to save rule.';
+      setError(msg);
+      toast.error(msg);
     }
   };
 
   const handleCaseStatus = async (id: string, status: CaseStatus) => {
     setError(null);
+    const prevCases = cases;
+    const prevDetail = caseDetail;
+    setCases((prev) => prev.map((c) => (c.id === id ? { ...c, status } : c)));
+    setCaseDetail((prev) =>
+      prev && prev.case.id === id ? { ...prev, case: { ...prev.case, status } } : prev
+    );
     try {
       await api.updateCaseStatus(id, status);
-      setCases((prev) => prev.map((c) => (c.id === id ? { ...c, status } : c)));
-      setCaseDetail((prev) =>
-        prev && prev.case.id === id ? { ...prev, case: { ...prev.case, status } } : prev
-      );
+      toast.success(`Case marked ${status}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to update case status');
+      setCases(prevCases);
+      setCaseDetail(prevDetail);
+      const msg = err instanceof Error ? err.message : 'Unable to update case status.';
+      setError(msg);
+      toast.error(msg);
     }
   };
 
@@ -471,7 +488,7 @@ export function SiemView({
                                 className="sbx-btn sbx-btn-xs mono"
                                 onClick={() => onJumpToTrace(tid)}
                               >
-                                Trace {tid.slice(0, 10)}… <IconArrowRight size={10} />
+                                Trace {tid.slice(0, 10)}…
                               </button>
                             ))}
                           </div>
@@ -542,9 +559,7 @@ export function SiemView({
         <div style={{ display: 'grid', gap: 12 }}>
           <div className="sbx-panel">
             <div className="sbx-panel-header">
-              <span className="sbx-panel-title">
-                MITRE ATT&CK Enterprise Coverage Matrix (Click a technique cell to filter detections)
-              </span>
+              <span className="sbx-panel-title">MITRE ATT&amp;CK matrix</span>
               <div style={{ display: 'flex', gap: 8 }}>
                 <span className="sbx-badge sbx-badge-critical">Active Signal</span>
                 <span className="sbx-badge sbx-badge-ok">Covered by Rule</span>
@@ -621,7 +636,7 @@ export function SiemView({
                       setTab('signals');
                     }}
                   >
-                    Filter Signals Queue by {selectedMitreCell.id} <IconArrowRight size={11} />
+                    Filter Signals Queue by {selectedMitreCell.id}
                   </button>
                   <button
                     type="button"
@@ -645,9 +660,7 @@ export function SiemView({
       {tab === 'entities' && (
         <div className="sbx-panel">
           <div className="sbx-panel-header">
-            <span className="sbx-panel-title">
-              Entity Risk Leaderboard — Exponential Decay R(t) = R₀ · exp(-λ·Δt)
-            </span>
+            <span className="sbx-panel-title">Entity risk</span>
           </div>
           <div
             className="sbx-panel-body"
@@ -1001,7 +1014,7 @@ export function SiemView({
                       className="sbx-btn sbx-btn-xs mono"
                       onClick={() => onJumpToTrace(tid)}
                     >
-                      Linked Trace {tid.slice(0, 10)}… <IconArrowRight size={10} />
+                      Linked Trace {tid.slice(0, 10)}…
                     </button>
                   ))}
                 </div>

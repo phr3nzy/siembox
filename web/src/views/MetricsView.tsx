@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { SiemboxApiClient } from '../api/client';
 import type { MetricSamplePoint, MetricSeriesResponse } from '../types';
 import { formatNsTimestamp, formatShortTime } from '../utils/format';
-import { IconArrowRight, IconRefresh } from '../components/Icons';
+import { IconRefresh } from '../components/Icons';
 
 interface MetricsViewProps {
   api: SiemboxApiClient;
@@ -179,7 +179,7 @@ export function MetricsView({ api, onJumpToTrace }: MetricsViewProps) {
       <div className="sbx-panel">
         <div className="sbx-panel-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <span className="sbx-panel-title">Metrics Studio & Trace Exemplars</span>
+            <span className="sbx-panel-title">Metrics</span>
             <select
               aria-label="Metric Name"
               className="sbx-select mono"
@@ -334,7 +334,7 @@ export function MetricsView({ api, onJumpToTrace }: MetricsViewProps) {
                       fontSize={10}
                       fontFamily="var(--font-mono)"
                     >
-                      Exemplar {ex.pt.exemplar_trace_id?.slice(0, 10)}… (Click)
+                      Exemplar {ex.pt.exemplar_trace_id?.slice(0, 10)}…
                     </text>
                   </g>
                 )}
@@ -367,26 +367,29 @@ export function MetricsView({ api, onJumpToTrace }: MetricsViewProps) {
             )}
           </svg>
 
-          {/* Legend */}
+          {/* Compact Series Strip */}
           <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginTop: 8, fontSize: 11.5 }}>
-            {chart.series.map((s) => (
-              <span key={s.service} className="mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ width: 10, height: 10, borderRadius: 2, background: s.color }} />
-                {s.service} (value)
-              </span>
-            ))}
+            {chart.series.map((s) => {
+              const latest = s.points[s.points.length - 1];
+              return (
+                <span key={s.service} className="mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <span style={{ width: 8, height: 8, borderRadius: 2, background: s.color }} />
+                  {s.service}{latest ? ` ${latest.value.toFixed(1)}` : ''}
+                </span>
+              );
+            })}
             {showQuantiles && (
               <>
                 <span className="mono" style={{ color: 'var(--sev-high)' }}>
-                  -- p95 quantile
+                  -- p95
                 </span>
                 <span className="mono" style={{ color: 'var(--sev-critical)' }}>
-                  ·· p99 quantile
+                  ·· p99
                 </span>
               </>
             )}
             <span className="mono" style={{ color: 'var(--sev-critical)' }}>
-              ◆ Trace Exemplar (Click diamond to open waterfall)
+              ◆ Exemplar
             </span>
           </div>
         </div>
@@ -396,7 +399,7 @@ export function MetricsView({ api, onJumpToTrace }: MetricsViewProps) {
       <div className="sbx-panel">
         <div className="sbx-panel-header">
           <span className="sbx-panel-title">
-            Captured High-Latency Trace Exemplars ({chart.exemplars.length})
+            Trace exemplars ({chart.exemplars.length})
           </span>
         </div>
         <div className="sbx-table-wrap">
@@ -438,7 +441,7 @@ export function MetricsView({ api, onJumpToTrace }: MetricsViewProps) {
                         className="sbx-btn sbx-btn-primary sbx-btn-xs"
                         onClick={() => onJumpToTrace(ex.pt.exemplar_trace_id!)}
                       >
-                        Inspect Waterfall <IconArrowRight size={11} />
+                        Inspect Waterfall
                       </button>
                     </td>
                   </tr>
