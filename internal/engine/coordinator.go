@@ -540,12 +540,21 @@ func (c *Coordinator) FlushAll(ctx context.Context) error {
 }
 
 // FetchTenantSpans returns deduplicated spans for tenantID in [minTS, maxTS] across cold Parquet and HotRing.
+// When both minTS <= 0 and maxTS <= 0, it defaults to [now - 1h, now + 1m] and caps total scanned spans at 10000.
 func (c *Coordinator) FetchTenantSpans(ctx context.Context, tenantID string, minTS, maxTS int64) ([]model.SpanRecord, error) {
-	if minTS < 0 {
-		minTS = 0
-	}
-	if maxTS <= 0 {
-		maxTS = math.MaxInt64
+	const maxSpans = 10000
+
+	if minTS <= 0 && maxTS <= 0 {
+		now := time.Now().UTC()
+		minTS = now.Add(-1 * time.Hour).UnixNano()
+		maxTS = now.Add(1 * time.Minute).UnixNano()
+	} else {
+		if minTS < 0 {
+			minTS = 0
+		}
+		if maxTS <= 0 {
+			maxTS = math.MaxInt64
+		}
 	}
 	if maxTS < minTS {
 		return nil, nil
@@ -560,15 +569,21 @@ func (c *Coordinator) FetchTenantSpans(ctx context.Context, tenantID string, min
 	seenSeq := make(map[uint64]bool)
 	var out []model.SpanRecord
 
-	opts := storage.ScanOptions{MinTS: minTS, MaxTS: maxTS}
 	for _, seg := range segs {
+		if len(out) >= maxSpans {
+			break
+		}
 		if seg.TenantID != tenantID {
 			continue
 		}
 		if seg.MaxSeq > maxFlushedSeq {
 			maxFlushedSeq = seg.MaxSeq
 		}
+		opts := storage.ScanOptions{MinTS: minTS, MaxTS: maxTS, Limit: maxSpans - len(out)}
 		if _, _, err := c.storage.ScanSpans(ctx, seg, opts, func(sp model.SpanRecord) bool {
+			if len(out) >= maxSpans {
+				return false
+			}
 			if sp.TenantID != tenantID {
 				return true
 			}
@@ -579,24 +594,29 @@ func (c *Coordinator) FetchTenantSpans(ctx context.Context, tenantID string, min
 				seenSeq[sp.Seq] = true
 			}
 			out = append(out, sp)
-			return true
+			return len(out) < maxSpans
 		}); err != nil {
 			return nil, err
 		}
 	}
 
-	hot := c.ring.SnapshotSpans(tenantID, minTS, maxTS, maxFlushedSeq)
-	for _, sp := range hot {
-		if sp.TenantID != tenantID {
-			continue
-		}
-		if sp.Seq > 0 {
-			if seenSeq[sp.Seq] {
+	if len(out) < maxSpans {
+		hot := c.ring.SnapshotSpans(tenantID, minTS, maxTS, maxFlushedSeq)
+		for _, sp := range hot {
+			if sp.TenantID != tenantID {
 				continue
 			}
-			seenSeq[sp.Seq] = true
+			if sp.Seq > 0 {
+				if seenSeq[sp.Seq] {
+					continue
+				}
+				seenSeq[sp.Seq] = true
+			}
+			out = append(out, sp)
+			if len(out) >= maxSpans {
+				break
+			}
 		}
-		out = append(out, sp)
 	}
 	return out, nil
 }

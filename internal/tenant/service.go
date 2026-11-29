@@ -66,7 +66,7 @@ type Principal struct {
 
 // CanIngest reports whether the principal may append telemetry batches.
 func (p *Principal) CanIngest() bool {
-	if p == nil || p.Scope == ScopeReadOnlyDemo {
+	if p == nil || p.IsDemo || p.Scope == ScopeReadOnlyDemo {
 		return false
 	}
 	return p.Scope == ScopeIngest || p.Scope == ScopeAdmin
@@ -267,6 +267,13 @@ func (s *Service) CreateAPIKey(ctx context.Context, tenantID, name string, scope
 	if tenantID == "" || strings.TrimSpace(name) == "" {
 		return "", APIKey{}, errors.New("tenant: tenantID and key name are required")
 	}
+	ten, err := s.store.GetTenant(ctx, tenantID)
+	if err != nil {
+		return "", APIKey{}, err
+	}
+	if ten.IsDemo && scope != ScopeReadOnlyDemo {
+		return "", APIKey{}, fmt.Errorf("%w: demo workspace only allows readonly_demo keys", ErrForbidden)
+	}
 	prefixTag, err := scopeKeyPrefix(scope)
 	if err != nil {
 		return "", APIKey{}, err
@@ -340,9 +347,13 @@ func (s *Service) VerifyAPIKey(ctx context.Context, bearerToken string) (*Princi
 		}
 		return nil, err
 	}
+	scope := matched.Scope
+	if ten.IsDemo {
+		scope = ScopeReadOnlyDemo
+	}
 	return &Principal{
 		TenantID: ten.ID,
-		Scope:    matched.Scope,
+		Scope:    scope,
 		KeyID:    matched.ID,
 		IsDemo:   ten.IsDemo,
 	}, nil
@@ -579,6 +590,9 @@ func verifyPasswordArgon2id(password, encoded string) (bool, error) {
 	var parallelism uint8
 	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &memory, &iterations, &parallelism); err != nil {
 		return false, err
+	}
+	if version != argon2.Version || iterations < 1 || parallelism < 1 || memory < 8 {
+		return false, errors.New("tenant: invalid argon2id parameters")
 	}
 
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])

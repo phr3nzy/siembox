@@ -147,10 +147,19 @@ func (w *WAL) Append(tenantID string, signal model.SignalType, payload []byte, f
 			if err := w.rotateLocked(seq); err != nil {
 				return 0, err
 			}
+		} else if w.active == nil {
+			if err := w.reopenActiveLocked(cur); err != nil {
+				return 0, err
+			}
 		}
 	}
 
 	cur := w.segments[len(w.segments)-1]
+	if w.active == nil {
+		if err := w.reopenActiveLocked(cur); err != nil {
+			return 0, err
+		}
+	}
 	prevSize := cur.size
 	n, err := w.active.Write(frame)
 	if err != nil || n != len(frame) {
@@ -261,10 +270,18 @@ func (w *WAL) TruncateBefore(seq uint64) error {
 	}
 
 	var kept []*segmentInfo
-	for _, seg := range w.segments {
+	restoreActiveOnErr := func(idx int) {
+		remaining := append(kept, w.segments[idx:]...)
+		w.segments = remaining
+		if len(w.segments) > 0 && w.active == nil {
+			_ = w.reopenActiveLocked(w.segments[len(w.segments)-1])
+		}
+	}
+	for idx, seg := range w.segments {
 		// Entirely empty segment or all frames strictly below seq: delete file.
 		if (seg.maxSeq > 0 && seg.maxSeq < seq) || (seg.maxSeq == 0 && seg.baseSeq < seq) {
 			if err := os.Remove(seg.path); err != nil && !os.IsNotExist(err) {
+				restoreActiveOnErr(idx)
 				return fmt.Errorf("wal: remove truncated segment %s: %w", seg.path, err)
 			}
 			continue
@@ -274,6 +291,7 @@ func (w *WAL) TruncateBefore(seq uint64) error {
 		if seg.minSeq > 0 && seg.minSeq < seq && seg.maxSeq >= seq {
 			rewritten, err := w.rewriteSegmentFromLocked(seg, seq)
 			if err != nil {
+				restoreActiveOnErr(idx)
 				return err
 			}
 			kept = append(kept, rewritten)

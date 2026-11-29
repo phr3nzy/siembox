@@ -278,7 +278,23 @@ func (p *parser) parseParseStage() (Stage, error) {
 	}
 	p.next()
 
-	re, fields, err := compileParsePattern(patTok.val)
+	var aliases []string
+	if p.consumeIdentFold("as") {
+		for {
+			al, err := p.parseFieldPath()
+			if err != nil {
+				return nil, err
+			}
+			aliases = append(aliases, al)
+			if p.peek().kind == tokComma {
+				p.next()
+				continue
+			}
+			break
+		}
+	}
+
+	re, fields, err := compileParsePattern(patTok.val, aliases)
 	if err != nil {
 		return nil, p.syntaxErr(patTok, "%v", err)
 	}
@@ -290,7 +306,7 @@ func (p *parser) parseParseStage() (Stage, error) {
 	}, nil
 }
 
-func compileParsePattern(pattern string) (*regexp.Regexp, []string, error) {
+func compileParsePattern(pattern string, aliases []string) (*regexp.Regexp, []string, error) {
 	if len(pattern) > MaxRegexLen {
 		return nil, nil, fmt.Errorf("parse pattern exceeds max length (%d)", MaxRegexLen)
 	}
@@ -306,6 +322,8 @@ func compileParsePattern(pattern string) (*regexp.Regexp, []string, error) {
 	var lit strings.Builder
 	i := 0
 	n := len(pattern)
+	namedCount := 0
+	wildCount := 0
 
 	flushLit := func() {
 		if lit.Len() > 0 {
@@ -327,6 +345,7 @@ func compileParsePattern(pattern string) (*regexp.Regexp, []string, error) {
 			}
 			flushLit()
 			segs = append(segs, seg{isCapture: true, fieldName: name})
+			namedCount++
 			i = i + 1 + closeIdx + 1
 		case '*':
 			// Check whether the literal immediately before '*' ends with "<key>=".
@@ -334,9 +353,11 @@ func compileParsePattern(pattern string) (*regexp.Regexp, []string, error) {
 			if key, ok := trailingKVKey(litStr); ok {
 				flushLit()
 				segs = append(segs, seg{isCapture: true, fieldName: key})
+				namedCount++
 			} else {
 				flushLit()
 				segs = append(segs, seg{isWild: true})
+				wildCount++
 			}
 			i++
 		default:
@@ -346,24 +367,52 @@ func compileParsePattern(pattern string) (*regexp.Regexp, []string, error) {
 	}
 	flushLit()
 
+	captureBareWildcards := false
+	if len(aliases) > 0 {
+		switch len(aliases) {
+		case namedCount + wildCount:
+			captureBareWildcards = true
+		case namedCount:
+			captureBareWildcards = false
+		default:
+			return nil, nil, fmt.Errorf("parse pattern has %d capture(s) but 'as' specifies %d field(s)", namedCount+wildCount, len(aliases))
+		}
+	}
+
 	var reBuf strings.Builder
 	reBuf.WriteString("(?s)")
 	var fields []string
+	aliasIdx := 0
 	for idx, s := range segs {
 		isLast := idx == len(segs)-1
 		switch {
 		case s.isCapture:
-			fields = append(fields, s.fieldName)
+			name := s.fieldName
+			if len(aliases) > 0 {
+				name = aliases[aliasIdx]
+				aliasIdx++
+			}
+			fields = append(fields, name)
 			if isLast {
 				reBuf.WriteString("(.*)")
 			} else {
 				reBuf.WriteString("(.*?)")
 			}
 		case s.isWild:
-			if isLast {
-				reBuf.WriteString("(?:.*)")
+			if captureBareWildcards {
+				fields = append(fields, aliases[aliasIdx])
+				aliasIdx++
+				if isLast {
+					reBuf.WriteString("(.*)")
+				} else {
+					reBuf.WriteString("(.*?)")
+				}
 			} else {
-				reBuf.WriteString("(?:.*?)")
+				if isLast {
+					reBuf.WriteString("(?:.*)")
+				} else {
+					reBuf.WriteString("(?:.*?)")
+				}
 			}
 		default:
 			reBuf.WriteString(regexp.QuoteMeta(s.literal))

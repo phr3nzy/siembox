@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -19,6 +20,13 @@ import (
 	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/store/meta"
 )
+
+// ErrSegmentNotFound indicates a segment's underlying blob disappeared concurrently (e.g. via compaction or retention).
+var ErrSegmentNotFound = ErrBlobNotFound
+
+func isMissingBlobErr(err error) bool {
+	return errors.Is(err, ErrBlobNotFound) || errors.Is(err, ErrSegmentNotFound) || errors.Is(err, os.ErrNotExist)
+}
 
 // ScanOptions specifies pushdown predicates for pruning segments, row groups, and rows.
 type ScanOptions struct {
@@ -313,6 +321,9 @@ func (e *Engine) ScanLogs(ctx context.Context, seg model.SegmentMeta, opts ScanO
 
 	rc, size, err := e.blob.Get(ctx, seg.ObjectKey)
 	if err != nil {
+		if isMissingBlobErr(err) {
+			return 0, true, nil
+		}
 		return 0, false, err
 	}
 	ra, raSize, closeFn, err := toReaderAt(rc, size)
@@ -388,6 +399,9 @@ func (e *Engine) ScanSpans(ctx context.Context, seg model.SegmentMeta, opts Scan
 
 	rc, size, err := e.blob.Get(ctx, seg.ObjectKey)
 	if err != nil {
+		if isMissingBlobErr(err) {
+			return 0, true, nil
+		}
 		return 0, false, err
 	}
 	ra, raSize, closeFn, err := toReaderAt(rc, size)
@@ -463,6 +477,9 @@ func (e *Engine) ScanMetrics(ctx context.Context, seg model.SegmentMeta, opts Sc
 
 	rc, size, err := e.blob.Get(ctx, seg.ObjectKey)
 	if err != nil {
+		if isMissingBlobErr(err) {
+			return 0, true, nil
+		}
 		return 0, false, err
 	}
 	ra, raSize, closeFn, err := toReaderAt(rc, size)

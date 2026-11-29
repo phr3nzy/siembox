@@ -32,6 +32,19 @@ type Config struct {
 	RetentionLogsDays       int           `yaml:"retention_logs_days"`
 	RetentionMetricsDays    int           `yaml:"retention_metrics_days"`
 	AdminBootstrapToken     string        `yaml:"admin_bootstrap_token"`
+	AllowedOrigins          []string      `yaml:"allowed_origins"`
+}
+
+// DefaultAllowedOrigins returns the default CORS and WebSocket allowed origin list.
+func DefaultAllowedOrigins() []string {
+	return []string{
+		"https://app.siembox.com",
+		"https://siembox.com",
+		"http://localhost:8080",
+		"http://127.0.0.1:8080",
+		"http://localhost:5173",
+		"http://127.0.0.1:5173",
+	}
 }
 
 // Default returns a Config populated with production-safe bounded defaults.
@@ -54,6 +67,7 @@ func Default() *Config {
 		RetentionLogsDays:       30,
 		RetentionMetricsDays:    90,
 		AdminBootstrapToken:     "",
+		AllowedOrigins:          DefaultAllowedOrigins(),
 	}
 }
 
@@ -201,6 +215,17 @@ func applyEnv(cfg *Config, env func(string) string) error {
 	setStr("SIEMBOX_GRPC_ADDR", &cfg.GRPCAddr)
 	setStr("SIEMBOX_DATA_DIR", &cfg.DataDir)
 	setStr("SIEMBOX_ADMIN_BOOTSTRAP_TOKEN", &cfg.AdminBootstrapToken)
+	if rawOrigins := strings.TrimSpace(env("SIEMBOX_ALLOWED_ORIGINS")); rawOrigins != "" {
+		var origins []string
+		for _, part := range strings.Split(rawOrigins, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				origins = append(origins, p)
+			}
+		}
+		if len(origins) > 0 {
+			cfg.AllowedOrigins = origins
+		}
+	}
 
 	if err := setBool("SIEMBOX_SINGLE_ORG", &cfg.SingleOrg); err != nil {
 		return err

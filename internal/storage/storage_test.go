@@ -618,3 +618,51 @@ func TestCompactionL0ToL1AndEnforceRetention(t *testing.T) {
 		return nil
 	})
 }
+
+func TestScanAndLookupTolerateMissingBlob(t *testing.T) {
+	ctx := context.Background()
+	eng, spy, _, _ := newTestEngine(t)
+	nowNS := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC).UnixNano()
+
+	logSeg, err := eng.WriteLogSegment(ctx, "tenant-race", 0, []model.LogRecord{
+		{Seq: 1, Timestamp: nowNS, TraceID: "tr-missing", Service: "api", Body: "vanishing log"},
+	})
+	if err != nil {
+		t.Fatalf("WriteLogSegment: %v", err)
+	}
+	spanSeg, err := eng.WriteSpanSegment(ctx, "tenant-race", 0, []model.SpanRecord{
+		{Seq: 2, Timestamp: nowNS, EndTimestamp: nowNS + 100, TraceID: "tr-missing", SpanID: "sp1", Service: "api", Operation: "GET"},
+	})
+	if err != nil {
+		t.Fatalf("WriteSpanSegment: %v", err)
+	}
+	metSeg, err := eng.WriteMetricSegment(ctx, "tenant-race", 0, []model.MetricPoint{
+		{Seq: 3, Timestamp: nowNS, Name: "cpu", Kind: "gauge", Value: 1.0, Service: "api"},
+	})
+	if err != nil {
+		t.Fatalf("WriteMetricSegment: %v", err)
+	}
+
+	// Simulate concurrent compaction/retention deleting blobs before scan reads them.
+	for _, k := range []string{logSeg.ObjectKey, spanSeg.ObjectKey, metSeg.ObjectKey} {
+		if err := spy.Delete(ctx, k); err != nil {
+			t.Fatalf("Delete(%s): %v", k, err)
+		}
+	}
+
+	scanned, pruned, err := eng.ScanLogs(ctx, *logSeg, storage.ScanOptions{}, nil)
+	if err != nil || !pruned || scanned != 0 {
+		t.Fatalf("ScanLogs missing blob expected (0, true, nil), got (%d, %v, %v)", scanned, pruned, err)
+	}
+	scanned, pruned, err = eng.ScanSpans(ctx, *spanSeg, storage.ScanOptions{}, nil)
+	if err != nil || !pruned || scanned != 0 {
+		t.Fatalf("ScanSpans missing blob expected (0, true, nil), got (%d, %v, %v)", scanned, pruned, err)
+	}
+	scanned, pruned, err = eng.ScanMetrics(ctx, *metSeg, storage.ScanOptions{}, nil)
+	if err != nil || !pruned || scanned != 0 {
+		t.Fatalf("ScanMetrics missing blob expected (0, true, nil), got (%d, %v, %v)", scanned, pruned, err)
+	}
+	if _, _, err := eng.LookupTrace(ctx, "tenant-race", "tr-missing"); err != nil {
+		t.Fatalf("LookupTrace missing blob expected nil error, got %v", err)
+	}
+}

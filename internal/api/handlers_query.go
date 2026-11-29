@@ -78,7 +78,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		topEntities = []model.EntityRisk{}
 	}
 
-	spans, _ := s.coord.FetchTenantSpans(ctx, p.TenantID, 0, math.MaxInt64)
+	spans, _ := s.coord.FetchTenantSpans(ctx, p.TenantID, 0, 0)
 	topo := traces.BuildServiceTopology(spans)
 	services := make([]serviceRED, 0, len(topo.Nodes))
 	for _, n := range topo.Nodes {
@@ -113,8 +113,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	var req model.QueryRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid query JSON: "+err.Error())
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeJSONError(w, "invalid query JSON: ", err)
 		return
 	}
 	res, err := s.coord.SIQL().Execute(r.Context(), p.TenantID, req)
@@ -136,10 +136,7 @@ func (s *Server) handleListTraces(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 
 	startNS := parseInt64Param(q.Get("start_ns"), 0)
-	endNS := parseInt64Param(q.Get("end_ns"), math.MaxInt64)
-	if endNS <= 0 {
-		endNS = math.MaxInt64
-	}
+	endNS := parseInt64Param(q.Get("end_ns"), 0)
 	limit := int(parseInt64Param(q.Get("limit"), 50))
 	if limit <= 0 {
 		limit = 50
@@ -246,10 +243,7 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	q := r.URL.Query()
 	startNS := parseInt64Param(q.Get("start_ns"), 0)
-	endNS := parseInt64Param(q.Get("end_ns"), math.MaxInt64)
-	if endNS <= 0 {
-		endNS = math.MaxInt64
-	}
+	endNS := parseInt64Param(q.Get("end_ns"), 0)
 
 	spans, err := s.coord.FetchTenantSpans(r.Context(), p.TenantID, startNS, endNS)
 	if err != nil {

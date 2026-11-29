@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -45,7 +46,7 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
 	r.Use(cors.Handler(cors.Options{
-		AllowedOrigins: []string{"*"},
+		AllowedOrigins: s.allowedOrigins(),
 		AllowedMethods: []string{"GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"},
 		AllowedHeaders: []string{"Accept", "Authorization", "Content-Type", "X-Siembox-Demo"},
 		MaxAge:         300,
@@ -116,12 +117,14 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 			authed.With(requireMutate).Post("/siem/cases/{id}/comments", s.handleAddCaseComment)
 
 			// Admin routes
-			authed.With(requireQuery).Get("/admin/keys", s.handleListKeys)
+			authed.With(requireMutate).Get("/admin/keys", s.handleListKeys)
 			authed.With(requireMutate).Post("/admin/keys", s.handleCreateKey)
 			authed.With(requireMutate).Delete("/admin/keys/{id}", s.handleRevokeKey)
-			authed.With(requireMutate).Get("/admin/tenants", s.handleListTenants)
-			authed.With(requireMutate).Post("/admin/tenants", s.handleCreateTenant)
 		})
+
+		// Platform-admin multi-tenant management routes (requires AdminBootstrapToken)
+		apiRouter.With(s.requirePlatformAdmin).Get("/admin/tenants", s.handleListTenants)
+		apiRouter.With(s.requirePlatformAdmin).Post("/admin/tenants", s.handleCreateTenant)
 	})
 
 	// Embedded React SPA fallback for all non-/api/* and non-/v1/* GET routes
@@ -189,18 +192,52 @@ func (s *Server) resolvePrincipal(r *http.Request, allowDemoFallback bool) (*ten
 	return nil, tenant.ErrUnauthorized
 }
 
-func extractToken(r *http.Request) string {
+func extractBearerToken(r *http.Request) string {
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
-	if auth != "" {
-		if len(auth) >= 7 && strings.EqualFold(auth[:7], "bearer ") {
-			return strings.TrimSpace(auth[7:])
-		}
-		return auth
+	if auth == "" {
+		return ""
+	}
+	if len(auth) >= 7 && strings.EqualFold(auth[:7], "bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	return auth
+}
+
+func extractToken(r *http.Request) string {
+	if tok := extractBearerToken(r); tok != "" {
+		return tok
 	}
 	if qTok := strings.TrimSpace(r.URL.Query().Get("token")); qTok != "" {
 		return qTok
 	}
 	return ""
+}
+
+func (s *Server) allowedOrigins() []string {
+	if s != nil && s.cfg != nil && len(s.cfg.AllowedOrigins) > 0 {
+		return s.cfg.AllowedOrigins
+	}
+	return config.DefaultAllowedOrigins()
+}
+
+func (s *Server) requirePlatformAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := extractBearerToken(r)
+		boot := strings.TrimSpace(s.cfg.AdminBootstrapToken)
+		if boot != "" && tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(boot)) == 1 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if _, err := s.resolvePrincipal(r, true); err != nil {
+			if errors.Is(err, tenant.ErrUnauthorized) {
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, "authentication error")
+			return
+		}
+		writeJSONError(w, http.StatusForbidden, "platform bootstrap token required for multi-tenant management")
+	})
 }
 
 func principalFromContext(ctx context.Context) *tenant.Principal {
@@ -252,10 +289,26 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-func decodeJSON(r *http.Request, dst any) error {
+const maxJSONBodyBytes = 4 << 20 // 4 MiB
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	if r.Body == nil {
 		return errors.New("empty request body")
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	defer r.Body.Close()
 	return json.NewDecoder(r.Body).Decode(dst)
+}
+
+func writeDecodeJSONError(w http.ResponseWriter, prefix string, err error) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds 4 MiB limit")
+		return
+	}
+	msg := err.Error()
+	if prefix != "" {
+		msg = prefix + msg
+	}
+	writeJSONError(w, http.StatusBadRequest, msg)
 }

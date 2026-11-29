@@ -43,8 +43,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 		APIKey   string `json:"api_key"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeDecodeJSONError(w, "", err)
 		return
 	}
 
@@ -129,8 +129,8 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		Name  string         `json:"name"`
 		Scope model.KeyScope `json:"scope"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeDecodeJSONError(w, "", err)
 		return
 	}
 	plainKey, rec, err := s.coord.Tenants().CreateAPIKey(r.Context(), p.TenantID, body.Name, body.Scope)
@@ -175,8 +175,8 @@ func (s *Server) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 		Slug string `json:"slug"`
 		Name string `json:"name"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeDecodeJSONError(w, "", err)
 		return
 	}
 	ten, err := s.coord.Tenants().CreateTenant(r.Context(), body.Slug, body.Name)

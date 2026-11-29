@@ -55,6 +55,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.AdminBootstrapToken != "" {
 		t.Errorf("AdminBootstrapToken = %q, want empty", cfg.AdminBootstrapToken)
 	}
+	if len(cfg.AllowedOrigins) != 6 || cfg.AllowedOrigins[0] != "https://app.siembox.com" {
+		t.Errorf("AllowedOrigins = %v, want 6 default origins", cfg.AllowedOrigins)
+	}
 }
 
 func TestLoadYAMLAndEnvAndFlagPrecedence(t *testing.T) {
@@ -85,6 +88,7 @@ retention_logs_days: 14
 		"SIEMBOX_FLUSH_MAX_BYTES":         "16777216",
 		"SIEMBOX_RETENTION_METRICS_DAYS":  "120",
 		"SIEMBOX_ADMIN_BOOTSTRAP_TOKEN":   "sbx_adm_envtoken1234567890",
+		"SIEMBOX_ALLOWED_ORIGINS":         "https://custom.example, http://localhost:3000",
 	}
 
 	args := []string{
@@ -136,6 +140,9 @@ retention_logs_days: 14
 	}
 	if cfg.RetentionMetricsDays != 120 {
 		t.Errorf("RetentionMetricsDays = %d, want 120", cfg.RetentionMetricsDays)
+	}
+	if len(cfg.AllowedOrigins) != 2 || cfg.AllowedOrigins[0] != "https://custom.example" || cfg.AllowedOrigins[1] != "http://localhost:3000" {
+		t.Errorf("AllowedOrigins = %v, want [https://custom.example http://localhost:3000]", cfg.AllowedOrigins)
 	}
 
 	// YAML beats defaults when untouched by env/flags.

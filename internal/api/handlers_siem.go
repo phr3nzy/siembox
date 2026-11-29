@@ -40,8 +40,8 @@ func (s *Server) handleUpdateSignalStatus(w http.ResponseWriter, r *http.Request
 	var body struct {
 		Status string `json:"status"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeDecodeJSONError(w, "", err)
 		return
 	}
 	if err := s.coord.SIEM().UpdateSignalStatus(r.Context(), p.TenantID, id, body.Status); err != nil {
@@ -158,8 +158,8 @@ func (s *Server) handleSaveRule(w http.ResponseWriter, r *http.Request) {
 		YAMLBody string `json:"yaml_body"`
 		Enabled  *bool  `json:"enabled"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeDecodeJSONError(w, "", err)
 		return
 	}
 	enabled := true
@@ -180,8 +180,8 @@ func (s *Server) handleReplayRule(w http.ResponseWriter, r *http.Request) {
 		Logs     []model.LogRecord  `json:"logs"`
 		Spans    []model.SpanRecord `json:"spans"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeDecodeJSONError(w, "", err)
 		return
 	}
 	res, err := s.coord.SIEM().Replay(r.Context(), []byte(body.YAMLBody), body.Logs, body.Spans)
@@ -222,8 +222,8 @@ func (s *Server) handleCreateCase(w http.ResponseWriter, r *http.Request) {
 		TraceIDs    []string `json:"trace_ids"`
 		IOCTags     []string `json:"ioc_tags"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeDecodeJSONError(w, "", err)
 		return
 	}
 
@@ -300,8 +300,8 @@ func (s *Server) handleUpdateCaseStatus(w http.ResponseWriter, r *http.Request) 
 	var body struct {
 		Status string `json:"status"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeDecodeJSONError(w, "", err)
 		return
 	}
 	actor := p.Email
@@ -326,8 +326,8 @@ func (s *Server) handleAddCaseComment(w http.ResponseWriter, r *http.Request) {
 		Author string `json:"author"`
 		Body   string `json:"body"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeDecodeJSONError(w, "", err)
 		return
 	}
 	author := strings.TrimSpace(body.Author)

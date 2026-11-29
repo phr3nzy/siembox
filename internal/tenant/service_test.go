@@ -2,13 +2,17 @@ package tenant_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"math"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/phr3nzy/siembox/internal/config"
+	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/store/meta"
 	"github.com/phr3nzy/siembox/internal/tenant"
 )
@@ -295,6 +299,84 @@ func TestAllowIngestOverflowAndNegativeBytes(t *testing.T) {
 	}
 	if err := svc.AllowIngest("ten-overflow", 100, -1); err == nil {
 		t.Fatalf("expected error on negative currentDiskBytes, got nil")
+	}
+}
+
+func TestDemoWorkspaceKeyLockdownAndMalformedArgon2id(t *testing.T) {
+	ctx := context.Background()
+	svc, st := newTestTenantService(t, func(cfg *config.Config) {
+		cfg.DemoWorkspace = true
+	})
+
+	demoTen, err := svc.BootstrapDemoWorkspace(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapDemoWorkspace: %v", err)
+	}
+
+	// 1. Principal.CanIngest must reject IsDemo regardless of Scope.
+	pDemoAdmin := &tenant.Principal{
+		TenantID: demoTen.ID,
+		Scope:    tenant.ScopeAdmin,
+		IsDemo:   true,
+	}
+	if pDemoAdmin.CanIngest() {
+		t.Fatalf("expected Principal{IsDemo: true, Scope: admin}.CanIngest() == false")
+	}
+
+	// 2. CreateAPIKey must reject ScopeIngest, ScopeQuery, ScopeAdmin on demo tenant.
+	for _, disallowed := range []tenant.KeyScope{tenant.ScopeIngest, tenant.ScopeQuery, tenant.ScopeAdmin} {
+		if _, _, err := svc.CreateAPIKey(ctx, demoTen.ID, "bad-"+string(disallowed), disallowed); err == nil {
+			t.Fatalf("expected CreateAPIKey(%s) on demo tenant to fail, got nil", disallowed)
+		}
+	}
+
+	// 3. Even if an ingest key is raw-inserted in SQLite for demo tenant, VerifyAPIKey must force ScopeReadOnlyDemo & IsDemo=true.
+	rawIngestKey := "sbx_ing_deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+	sum := sha256.Sum256([]byte(rawIngestKey))
+	if err := st.CreateAPIKeyRecord(ctx, model.APIKey{
+		ID:        "raw-demo-ingest",
+		TenantID:  demoTen.ID,
+		Name:      "raw-ingest",
+		Prefix:    rawIngestKey[:16],
+		KeyHash:   hex.EncodeToString(sum[:]),
+		Scope:     model.ScopeIngest,
+		CreatedAt: time.Now().UnixNano(),
+	}); err != nil {
+		t.Fatalf("CreateAPIKeyRecord: %v", err)
+	}
+
+	pVerified, err := svc.VerifyAPIKey(ctx, rawIngestKey)
+	if err != nil {
+		t.Fatalf("VerifyAPIKey(raw demo key): %v", err)
+	}
+	if !pVerified.IsDemo || pVerified.Scope != tenant.ScopeReadOnlyDemo || pVerified.CanIngest() || pVerified.CanMutate() {
+		t.Fatalf("expected forced readonly_demo & CanIngest()==false, got %+v", pVerified)
+	}
+
+	// 4. Malformed Argon2id parameters (e.g. t=0, p=0, m<8, wrong version) must fail safely without panicking.
+	badHashes := []struct {
+		email string
+		hash  string
+	}{
+		{"zero-t@example.com", "$argon2id$v=19$m=65536,t=0,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+		{"zero-p@example.com", "$argon2id$v=19$m=65536,t=2,p=0$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+		{"low-m@example.com", "$argon2id$v=19$m=4,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+		{"bad-v@example.com", "$argon2id$v=18$m=65536,t=2,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+	}
+	for i, bh := range badHashes {
+		if err := st.CreateUser(ctx, model.User{
+			ID:           "bad-u-" + string(rune('a'+i)),
+			TenantID:     demoTen.ID,
+			Email:        bh.email,
+			PasswordHash: bh.hash,
+			Role:         "viewer",
+			CreatedAt:    time.Now().UnixNano(),
+		}); err != nil {
+			t.Fatalf("CreateUser(%s): %v", bh.email, err)
+		}
+		if _, _, err := svc.AuthenticateUser(ctx, bh.email, "password"); !errors.Is(err, tenant.ErrUnauthorized) {
+			t.Fatalf("expected ErrUnauthorized for malformed hash %s, got %v", bh.email, err)
+		}
 	}
 }
 

@@ -660,3 +660,82 @@ func TestStrictTenantIsolationAdversarial(t *testing.T) {
 		t.Fatalf("expected error for empty tenantID")
 	}
 }
+
+func TestExecuteToleratesMissingSegmentBlob(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+	now := time.Now().UTC().UnixNano()
+
+	segGone, err := h.storage.WriteLogSegment(ctx, "t-race", 0, []model.LogRecord{
+		{TenantID: "t-race", Seq: 1, Timestamp: now, Service: "api", Severity: "INFO", Body: "compacted away"},
+	})
+	if err != nil {
+		t.Fatalf("WriteLogSegment 1: %v", err)
+	}
+	if _, err := h.storage.WriteLogSegment(ctx, "t-race", 0, []model.LogRecord{
+		{TenantID: "t-race", Seq: 2, Timestamp: now + 1000, Service: "api", Severity: "INFO", Body: "still present"},
+	}); err != nil {
+		t.Fatalf("WriteLogSegment 2: %v", err)
+	}
+
+	if err := h.blob.Delete(ctx, segGone.ObjectKey); err != nil {
+		t.Fatalf("Delete blob: %v", err)
+	}
+
+	res, err := h.engine.Execute(ctx, "t-race", model.QueryRequest{Query: `logs`})
+	if err != nil {
+		t.Fatalf("Execute after missing blob should not fail, got: %v", err)
+	}
+	if len(res.Rows) != 1 || res.Rows[0]["body"] != "still present" {
+		t.Fatalf("expected remaining segment row, got %+v", res.Rows)
+	}
+}
+
+func TestParseStageWithOptionalAsAliases(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+	now := time.Now().UTC().UnixNano()
+
+	h.ring.PushLogs("t-parse", []model.LogRecord{
+		{TenantID: "t-parse", Seq: 1, Timestamp: now, Service: "auth", Body: "user=alice ip=10.0.0.1"},
+		{TenantID: "t-parse", Seq: 2, Timestamp: now + 100, Service: "proxy", Body: "web-1 -> db-1"},
+	})
+
+	// 1. Key=value pattern with matching `as user, ip` (matches ExplorerView.tsx helper).
+	res1, err := h.engine.Execute(ctx, "t-parse", model.QueryRequest{
+		Query: `logs | parse body "user=* ip=*" as user, ip | where user == "alice" and ip == "10.0.0.1" | fields user, ip`,
+	})
+	if err != nil {
+		t.Fatalf("Execute parse kv with aliases: %v", err)
+	}
+	if len(res1.Rows) != 1 || res1.Rows[0]["user"] != "alice" || res1.Rows[0]["ip"] != "10.0.0.1" {
+		t.Fatalf("unexpected parse kv alias rows: %+v", res1.Rows)
+	}
+
+	// 2. Key=value pattern renamed via `as actor, client_ip`.
+	res2, err := h.engine.Execute(ctx, "t-parse", model.QueryRequest{
+		Query: `logs | parse body "user=* ip=*" as actor, client_ip | where actor == "alice" | fields actor, client_ip`,
+	})
+	if err != nil {
+		t.Fatalf("Execute parse kv renamed: %v", err)
+	}
+	if len(res2.Rows) != 1 || res2.Rows[0]["actor"] != "alice" || res2.Rows[0]["client_ip"] != "10.0.0.1" {
+		t.Fatalf("unexpected renamed alias rows: %+v", res2.Rows)
+	}
+
+	// 3. Bare `*` wildcards mapped to `as src, dst`.
+	res3, err := h.engine.Execute(ctx, "t-parse", model.QueryRequest{
+		Query: `logs | parse body "* -> *" as src, dst | where src == "web-1" and dst == "db-1" | fields src, dst`,
+	})
+	if err != nil {
+		t.Fatalf("Execute parse bare wildcards with aliases: %v", err)
+	}
+	if len(res3.Rows) != 1 || res3.Rows[0]["src"] != "web-1" || res3.Rows[0]["dst"] != "db-1" {
+		t.Fatalf("unexpected bare wildcard alias rows: %+v", res3.Rows)
+	}
+
+	// 4. Mismatched alias count fails parse cleanly.
+	if _, err := siql.Parse(`logs | parse body "user=* ip=*" as only_one`); err == nil {
+		t.Fatalf("expected syntax error on mismatched alias count")
+	}
+}

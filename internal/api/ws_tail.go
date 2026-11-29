@@ -34,7 +34,7 @@ func (s *Server) handleTailWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
+		OriginPatterns: s.allowedOrigins(),
 	})
 	if err != nil {
 		return

@@ -774,3 +774,211 @@ func TestE2ERouteCoverageAuthAndIngestFormats(t *testing.T) {
 		t.Fatalf("expected 401 after logout, got %d", resp.StatusCode)
 	}
 }
+
+func TestAdminTenantsRequiresPlatformBootstrapToken(t *testing.T) {
+	t.Run("with_bootstrap_token", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := newTestConfig(dir)
+		cfg.AdminBootstrapToken = "sbx_adm_platform_bootstrap_secret_001"
+		coord, _, ts := startTestServer(t, cfg)
+		defer func() {
+			ts.Close()
+			_ = coord.Close()
+		}()
+
+		ctx := context.Background()
+		tenA, err := coord.Tenants().CreateTenant(ctx, "tenant-a", "Tenant A")
+		if err != nil {
+			t.Fatalf("CreateTenant A: %v", err)
+		}
+		adminKeyA, _, err := coord.Tenants().CreateAPIKey(ctx, tenA.ID, "a-admin", tenant.ScopeAdmin)
+		if err != nil {
+			t.Fatalf("CreateAPIKey A: %v", err)
+		}
+
+		// Per-tenant sbx_adm_* must NOT list or create global tenants.
+		resp, body := doJSON(t, http.MethodGet, ts.URL+"/api/v1/admin/tenants", adminKeyA, nil)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for tenant admin on GET /admin/tenants, got %d body=%s", resp.StatusCode, body)
+		}
+		resp, body = doJSON(t, http.MethodPost, ts.URL+"/api/v1/admin/tenants", adminKeyA, map[string]string{
+			"slug": "evil-org",
+			"name": "Evil Org",
+		})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for tenant admin on POST /admin/tenants, got %d body=%s", resp.StatusCode, body)
+		}
+
+		// Platform AdminBootstrapToken MUST succeed.
+		resp, body = doJSON(t, http.MethodGet, ts.URL+"/api/v1/admin/tenants", cfg.AdminBootstrapToken, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 for platform bootstrap token on GET /admin/tenants, got %d body=%s", resp.StatusCode, body)
+		}
+		resp, body = doJSON(t, http.MethodPost, ts.URL+"/api/v1/admin/tenants", cfg.AdminBootstrapToken, map[string]string{
+			"slug": "tenant-b",
+			"name": "Tenant B",
+		})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("expected 201 for platform bootstrap token on POST /admin/tenants, got %d body=%s", resp.StatusCode, body)
+		}
+	})
+
+	t.Run("empty_bootstrap_token_denies_all", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := newTestConfig(dir)
+		cfg.AdminBootstrapToken = ""
+		coord, _, ts := startTestServer(t, cfg)
+		defer func() {
+			ts.Close()
+			_ = coord.Close()
+		}()
+
+		ctx := context.Background()
+		tenA, _ := coord.Tenants().CreateTenant(ctx, "tenant-a", "Tenant A")
+		adminKeyA, _, _ := coord.Tenants().CreateAPIKey(ctx, tenA.ID, "a-admin", tenant.ScopeAdmin)
+
+		resp, _ := doJSON(t, http.MethodGet, ts.URL+"/api/v1/admin/tenants", adminKeyA, nil)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 when AdminBootstrapToken is empty on GET /admin/tenants, got %d", resp.StatusCode)
+		}
+		resp, _ = doJSON(t, http.MethodPost, ts.URL+"/api/v1/admin/tenants", adminKeyA, map[string]string{
+			"slug": "tenant-b",
+			"name": "Tenant B",
+		})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 when AdminBootstrapToken is empty on POST /admin/tenants, got %d", resp.StatusCode)
+		}
+	})
+}
+
+func TestListKeysRequiresMutateScope(t *testing.T) {
+	dir := t.TempDir()
+	cfg := newTestConfig(dir)
+	cfg.DemoWorkspace = true
+	coord, _, ts := startTestServer(t, cfg)
+	defer func() {
+		ts.Close()
+		_ = coord.Close()
+	}()
+
+	ctx := context.Background()
+	tenA, _ := coord.Tenants().CreateTenant(ctx, "keys-org", "Keys Org")
+	qryKey, _, _ := coord.Tenants().CreateAPIKey(ctx, tenA.ID, "q-key", tenant.ScopeQuery)
+	admKey, _, _ := coord.Tenants().CreateAPIKey(ctx, tenA.ID, "a-key", tenant.ScopeAdmin)
+
+	resp, _ := doJSON(t, http.MethodGet, ts.URL+"/api/v1/admin/keys", qryKey, nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for ScopeQuery on GET /admin/keys, got %d", resp.StatusCode)
+	}
+
+	resp, _ = doJSON(t, http.MethodGet, ts.URL+"/api/v1/admin/keys", "", nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for anonymous demo caller on GET /admin/keys, got %d", resp.StatusCode)
+	}
+
+	resp, _ = doJSON(t, http.MethodGet, ts.URL+"/api/v1/admin/keys", admKey, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for ScopeAdmin on GET /admin/keys, got %d", resp.StatusCode)
+	}
+}
+
+func TestJSONBodySizeLimitReturns413(t *testing.T) {
+	dir := t.TempDir()
+	cfg := newTestConfig(dir)
+	coord, _, ts := startTestServer(t, cfg)
+	defer func() {
+		ts.Close()
+		_ = coord.Close()
+	}()
+
+	ctx := context.Background()
+	tenA, _ := coord.Tenants().CreateTenant(ctx, "limit-org", "Limit Org")
+	admKey, _, _ := coord.Tenants().CreateAPIKey(ctx, tenA.ID, "a-key", tenant.ScopeAdmin)
+
+	oversized := strings.Repeat("a", (4<<20)+1024)
+
+	resp, body := doJSON(t, http.MethodPost, ts.URL+"/api/v1/query", admKey, map[string]string{
+		"query": `logs | where body == "` + oversized + `"`,
+	})
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 on oversized /api/v1/query body, got %d body=%s", resp.StatusCode, body)
+	}
+
+	resp, body = doJSON(t, http.MethodPost, ts.URL+"/api/v1/auth/login", "", map[string]string{
+		"email":    oversized,
+		"password": "pass",
+	})
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 on oversized /api/v1/auth/login body, got %d body=%s", resp.StatusCode, body)
+	}
+}
+
+func TestWebSocketOriginValidation(t *testing.T) {
+	dir := t.TempDir()
+	cfg := newTestConfig(dir)
+	coord, _, ts := startTestServer(t, cfg)
+	defer func() {
+		ts.Close()
+		_ = coord.Close()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	tenA, _ := coord.Tenants().CreateTenant(ctx, "ws-org", "WS Org")
+	keyA, _, _ := coord.Tenants().CreateAPIKey(ctx, tenA.ID, "ws-admin", tenant.ScopeAdmin)
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + `/api/v1/tail?signal=logs&token=` + keyA
+
+	// Untrusted cross-site origin must be rejected with 403.
+	connEvil, respEvil, errEvil := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": {"https://evil.example"}},
+	})
+	if errEvil == nil {
+		_ = connEvil.CloseNow()
+		t.Fatalf("expected WebSocket dial with Origin https://evil.example to fail with 403")
+	}
+	if respEvil == nil || respEvil.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for untrusted Origin, got resp=%+v err=%v", respEvil, errEvil)
+	}
+
+	// Trusted configured origin must succeed.
+	connGood, respGood, errGood := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": {"https://app.siembox.com"}},
+	})
+	if errGood != nil {
+		t.Fatalf("expected trusted Origin https://app.siembox.com to succeed, got resp=%+v err=%v", respGood, errGood)
+	}
+	_ = connGood.Close(websocket.StatusNormalClosure, "ok")
+
+	// Empty Origin (CLI / non-browser client) must succeed.
+	connCLI, _, errCLI := websocket.Dial(ctx, wsURL, nil)
+	if errCLI != nil {
+		t.Fatalf("expected empty Origin to succeed, got %v", errCLI)
+	}
+	_ = connCLI.Close(websocket.StatusNormalClosure, "ok")
+
+	// CORS preflight should allow https://app.siembox.com and NOT echo https://evil.example.
+	reqGood, _ := http.NewRequest(http.MethodOptions, ts.URL+"/api/v1/auth/status", nil)
+	reqGood.Header.Set("Origin", "https://app.siembox.com")
+	reqGood.Header.Set("Access-Control-Request-Method", "GET")
+	corsGood, err := http.DefaultClient.Do(reqGood)
+	if err != nil {
+		t.Fatalf("OPTIONS good origin: %v", err)
+	}
+	_ = corsGood.Body.Close()
+	if got := corsGood.Header.Get("Access-Control-Allow-Origin"); got != "https://app.siembox.com" {
+		t.Fatalf("expected Access-Control-Allow-Origin=https://app.siembox.com, got %q", got)
+	}
+
+	reqEvil, _ := http.NewRequest(http.MethodOptions, ts.URL+"/api/v1/auth/status", nil)
+	reqEvil.Header.Set("Origin", "https://evil.example")
+	reqEvil.Header.Set("Access-Control-Request-Method", "GET")
+	corsEvil, err := http.DefaultClient.Do(reqEvil)
+	if err != nil {
+		t.Fatalf("OPTIONS evil origin: %v", err)
+	}
+	_ = corsEvil.Body.Close()
+	if got := corsEvil.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("expected empty Access-Control-Allow-Origin for evil origin, got %q", got)
+	}
+}
