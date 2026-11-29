@@ -284,25 +284,50 @@ func (e *Engine) ActiveGroupKeys(tenantID, ruleID string) int {
 	return 0
 }
 
-// TenantRuntimeStats returns enabled/total rule counts and active stateful correlation group keys for tenantID.
+// TenantRuntimeStats returns enabled/total rule counts and active stateful correlation group keys for tenantID
+// without allocating full RuleInfo slices or YAML copies.
 func (e *Engine) TenantRuntimeStats(ctx context.Context, tenantID string) (enabledRules int, totalRules int, correlationKeys int, err error) {
 	if e == nil || strings.TrimSpace(tenantID) == "" {
 		return 0, 0, 0, nil
 	}
-	rules, err := e.ListRules(ctx, tenantID)
-	if err != nil {
+	if err := e.ensureTenantRulesLoaded(ctx, tenantID); err != nil {
 		return 0, 0, 0, err
-	}
-	totalRules = len(rules)
-	for _, r := range rules {
-		if r.Enabled {
-			enabledRules++
-		}
 	}
 
 	e.mu.RLock()
+	customMap := e.tenantRules[tenantID]
+	var overridden int
+	for _, b := range e.builtinRules {
+		totalRules++
+		if custom, ok := customMap[b.ID]; ok {
+			overridden++
+			if custom.record.Enabled {
+				enabledRules++
+			}
+			continue
+		}
+		enabledRules++
+	}
+	if len(customMap) > overridden {
+		for id, custom := range customMap {
+			isBuiltin := false
+			for _, b := range e.builtinRules {
+				if b.ID == id {
+					isBuiltin = true
+					break
+				}
+			}
+			if !isBuiltin {
+				totalRules++
+				if custom.record.Enabled {
+					enabledRules++
+				}
+			}
+		}
+	}
 	rt := e.runtimes[tenantID]
 	e.mu.RUnlock()
+
 	if rt != nil {
 		rt.mu.Lock()
 		for _, rc := range rt.correlators {

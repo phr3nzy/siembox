@@ -224,7 +224,7 @@ func (c *Coordinator) Start(ctx context.Context) error {
 		}
 	}
 
-	_ = c.storage.BackfillLegacySegmentRawBytes(ctx)
+	moreRawBackfill, _ := c.storage.BackfillLegacySegmentRawBytesLimit(ctx, 64)
 
 	if err := c.replayWAL(ctx); err != nil {
 		return err
@@ -232,6 +232,14 @@ func (c *Coordinator) Start(ctx context.Context) error {
 
 	bgCtx, cancel := context.WithCancel(context.Background())
 	c.bgCancel = cancel
+
+	if moreRawBackfill {
+		c.bgWG.Add(1)
+		go func() {
+			defer c.bgWG.Done()
+			_ = c.storage.BackfillLegacySegmentRawBytes(bgCtx)
+		}()
+	}
 
 	if c.cfg.DemoWorkspace {
 		existingRuns, _ := c.meta.ListScanRuns(ctx, "demo", "", "", 1)

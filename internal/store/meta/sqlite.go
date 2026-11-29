@@ -808,13 +808,13 @@ func (s *Store) ListSegmentsMissingRawBytes(ctx context.Context, limit int) ([]m
 	return scanSegments(rows)
 }
 
-// UpdateSegmentRawBytes updates the uncompressed raw_bytes total on an existing segment record by primary key.
+// UpdateSegmentRawBytes updates the uncompressed raw_bytes total on an existing legacy segment record by primary key.
 func (s *Store) UpdateSegmentRawBytes(ctx context.Context, segID string, rawBytes int64) (bool, error) {
 	if segID == "" || rawBytes <= 0 {
 		return false, nil
 	}
 	res, err := s.execWrite(ctx,
-		`UPDATE segments SET raw_bytes = ? WHERE id = ?`,
+		`UPDATE segments SET raw_bytes = ? WHERE id = ? AND raw_bytes <= 0`,
 		rawBytes, segID,
 	)
 	if err != nil {
@@ -825,6 +825,7 @@ func (s *Store) UpdateSegmentRawBytes(ctx context.Context, segID string, rawByte
 }
 
 // GetTenantStorageSummary computes compressed bytes, uncompressed raw bytes, row counts, and L0/L1 segment counts per signal in a single SQL query.
+// Legacy segments still awaiting background raw_bytes backfill (raw_bytes <= 0) fall back neutrally to size_bytes so compression ratios never underflow mid-backfill.
 func (s *Store) GetTenantStorageSummary(ctx context.Context, tenantID string) (*TenantStorageSummary, error) {
 	if tenantID == "" {
 		return nil, errors.New("meta: tenant_id is required")
@@ -833,7 +834,7 @@ func (s *Store) GetTenantStorageSummary(ctx context.Context, tenantID string) (*
 		BySignal: make(map[model.SignalType]SignalStorageStats),
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT signal, level, COUNT(*), COALESCE(SUM(row_count), 0), COALESCE(SUM(size_bytes), 0), COALESCE(SUM(raw_bytes), 0), COALESCE(MIN(min_ts), 0), COALESCE(MAX(max_ts), 0)
+		`SELECT signal, level, COUNT(*), COALESCE(SUM(row_count), 0), COALESCE(SUM(size_bytes), 0), COALESCE(SUM(CASE WHEN raw_bytes > 0 THEN raw_bytes ELSE size_bytes END), 0), COALESCE(MIN(min_ts), 0), COALESCE(MAX(max_ts), 0)
 		 FROM segments
 		 WHERE tenant_id = ?
 		 GROUP BY signal, level`,
@@ -1220,6 +1221,9 @@ func (s *Store) CountActiveSignalsBySeverity(ctx context.Context, tenantID strin
 		var cnt int
 		if err := rows.Scan(&sev, &cnt); err != nil {
 			return counts, err
+		}
+		if sev == "info" || sev == "informational" {
+			sev = "low"
 		}
 		counts[sev] += cnt
 	}

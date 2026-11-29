@@ -303,6 +303,7 @@ export function App() {
         technique?: string;
         filter?: string;
         caseId?: string;
+        ruleId?: string;
       },
       instant = false
     ) => {
@@ -315,6 +316,7 @@ export function App() {
           siemTechnique: opts.technique,
           siemFilter: opts.filter,
           siemCaseId: opts.caseId,
+          siemRuleId: opts.ruleId,
         },
         { replace: false, instant }
       );
@@ -515,7 +517,7 @@ export function App() {
           <span className="sbx-brand-mark">SB</span>
           <span>Siembox</span>
         </div>
-        <span className="sbx-version-tag">v1.5.0</span>
+        <span className="sbx-version-tag">v1.5.1</span>
       </div>
 
       <nav className="sbx-nav">

@@ -60,9 +60,11 @@ export interface ServiceRED {
 
 export interface OverviewStreamStats {
   signal: 'logs' | 'spans' | 'metrics' | SignalType;
+  ingest_eps?: number;
   total_rows: number;
   cold_rows: number;
   l0_rows: number;
+  l0_raw_bytes?: number;
   hot_rows: number;
   raw_bytes: number;
   storage_bytes: number;

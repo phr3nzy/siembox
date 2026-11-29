@@ -367,7 +367,15 @@ textarea {
   border-radius: 5px;
 }
 
+.sbx-btn-compact {
+  height: 22px;
+  padding: 0 6px;
+  font-size: 10.5px;
+  border-radius: 4px;
+}
+
 .sbx-btn:active:not(:disabled),
+button.sbx-badge:active:not(:disabled),
 .sbx-nav-btn:active:not(:disabled),
 .sbx-tab:active:not(:disabled),
 .sbx-chip:active:not(:disabled),
@@ -378,6 +386,7 @@ textarea {
 }
 
 .sbx-btn:focus-visible,
+button.sbx-badge:focus-visible,
 .sbx-nav-btn:focus-visible,
 .sbx-tab:focus-visible,
 .sbx-chip:focus-visible,
@@ -779,7 +788,8 @@ textarea {
 }
 
 .sbx-posture-primary {
-  padding: 16px;
+  padding: 14px 15px;
+  min-width: 0;
   background: var(--bg-elevated);
   border-right: 1px solid var(--border-hairline);
   display: flex;
@@ -789,7 +799,8 @@ textarea {
 }
 
 .sbx-posture-cell {
-  padding: 16px;
+  padding: 14px 15px;
+  min-width: 0;
   border-right: 1px solid var(--border-hairline);
   display: flex;
   flex-direction: column;
@@ -838,8 +849,13 @@ textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
+  min-width: 0;
   font-variant-numeric: tabular-nums;
+}
+
+.sbx-kpi-sub > span {
+  white-space: nowrap;
 }
 
 /* Grids */
@@ -869,6 +885,16 @@ textarea {
   font-weight: 500;
   border: 1px solid transparent;
   white-space: nowrap;
+}
+
+button.sbx-badge {
+  cursor: pointer;
+  user-select: none;
+  transition:
+    transform var(--dur-press) var(--ease-out-strong),
+    border-color var(--dur-press) var(--ease-out-strong),
+    background-color var(--dur-press) var(--ease-out-strong),
+    color var(--dur-press) var(--ease-out-strong);
 }
 
 .sbx-badge-critical {
@@ -929,6 +955,25 @@ textarea {
   padding: 8px 12px;
   border-bottom: 1px solid var(--border-hairline);
   vertical-align: middle;
+}
+
+.sbx-table-compact th {
+  padding: 7px 7px;
+}
+
+.sbx-table-compact td {
+  padding: 7px 7px;
+  white-space: nowrap;
+}
+
+.sbx-table-compact th:first-child,
+.sbx-table-compact td:first-child {
+  padding-left: 11px;
+}
+
+.sbx-table-compact th:last-child,
+.sbx-table-compact td:last-child {
+  padding-right: 11px;
 }
 
 .sbx-table tbody tr:last-child td {
@@ -1873,6 +1918,14 @@ textarea {
     text-decoration: underline;
     color: #7dd3fc;
   }
+  button.sbx-badge:hover:not(:disabled) {
+    border-color: currentColor;
+  }
+  button.sbx-badge.sbx-badge-low:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
   .sbx-topo-node:hover rect.sbx-topo-card {
     stroke-width: 2;
   }
@@ -1908,6 +1961,7 @@ textarea {
     transform: none;
   }
   .sbx-btn:active:not(:disabled),
+  button.sbx-badge:active:not(:disabled),
   .sbx-nav-btn:active:not(:disabled),
   .sbx-tab:active:not(:disabled),
   .sbx-chip:active:not(:disabled),
@@ -1921,19 +1975,49 @@ textarea {
   }
 }
 
-@media (max-width: 1100px) {
+@media (max-width: 1240px) {
   .sbx-posture-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .sbx-posture-primary,
-  .sbx-posture-cell {
+  .sbx-posture-strip > :nth-child(1),
+  .sbx-posture-strip > :nth-child(2) {
     border-bottom: 1px solid var(--border-hairline);
   }
-  .sbx-two-col,
+  .sbx-posture-strip > :nth-child(2n) {
+    border-right: none;
+  }
+}
+
+@media (max-width: 1360px) {
+  .sbx-two-col-dense {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 1200px) {
+  .sbx-two-col {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 1100px) {
   .sbx-explorer-grid,
   .sbx-traces-split,
   .sbx-rules-split {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .sbx-posture-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .sbx-posture-strip > * {
+    border-right: none;
+    border-bottom: 1px solid var(--border-hairline);
+  }
+  .sbx-posture-strip > :last-child {
+    border-bottom: none;
   }
 }
 

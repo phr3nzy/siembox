@@ -232,21 +232,51 @@ export function WorkspaceSkeleton() {
       </div>
 
       <div className="sbx-two-col">
-        {[0, 1].map((col) => (
-          <div key={`stream-scan-${col}`} className="sbx-panel">
-            <div className="sbx-panel-header">
-              <SkeletonBar width={132} height={14} />
-              <SkeletonBar width={84} height={22} radius={5} />
+        <div className="sbx-panel">
+          <div className="sbx-panel-header">
+            <SkeletonBar width={132} height={14} />
+            <SkeletonBar width={96} height={14} />
+          </div>
+          <div className="sbx-table-wrap" style={{ minHeight: 220 }}>
+            <table className="sbx-table sbx-table-compact">
+              <tbody>
+                <TableSkeleton columns={6} rows={4} />
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div className="sbx-panel">
+          <div className="sbx-panel-header">
+            <SkeletonBar width={120} height={14} />
+            <SkeletonBar width={56} height={24} radius={5} />
+          </div>
+          <div style={{ minHeight: 220, display: 'flex', flexDirection: 'column' }}>
+            <div
+              style={{
+                padding: '9px 12px',
+                borderBottom: '1px solid var(--border-hairline)',
+                display: 'flex',
+                justifyContent: 'space-between',
+                gap: 8,
+              }}
+            >
+              <div style={{ display: 'flex', gap: 6 }}>
+                <SkeletonBar width={48} height={18} radius={4} />
+                <SkeletonBar width={36} height={18} radius={4} />
+                <SkeletonBar width={36} height={18} radius={4} />
+                <SkeletonBar width={36} height={18} radius={4} />
+              </div>
+              <SkeletonBar width={110} height={16} radius={4} />
             </div>
-            <div className="sbx-table-wrap" style={{ minHeight: 196 }}>
-              <table className="sbx-table">
+            <div className="sbx-table-wrap">
+              <table className="sbx-table sbx-table-compact">
                 <tbody>
-                  <TableSkeleton columns={5} rows={4} />
+                  <TableSkeleton columns={4} rows={4} />
                 </tbody>
               </table>
             </div>
           </div>
-        ))}
+        </div>
       </div>
 
       <div className="sbx-panel">
@@ -268,7 +298,7 @@ export function WorkspaceSkeleton() {
         </div>
       </div>
 
-      <div className="sbx-two-col">
+      <div className="sbx-two-col sbx-two-col-dense">
         {[0, 1].map((col) => (
           <div key={col} className="sbx-panel">
             <div className="sbx-panel-header">

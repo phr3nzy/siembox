@@ -14,6 +14,7 @@ import {
   escapeSiqlString,
   formatBytes,
   formatCompactCount,
+  formatCompactRuleLabel,
   formatCompressionRatio,
   formatDurationMs,
   formatNsTimestamp,
@@ -32,6 +33,7 @@ interface OverviewViewProps {
     status?: string;
     technique?: string;
     filter?: string;
+    ruleId?: string;
   }) => void;
   onJumpToTraces: (service?: string, mode?: 'waterfall' | 'topology') => void;
   onPivotExplorer: (query: string) => void;
@@ -52,16 +54,26 @@ const STREAM_LABELS: Record<string, string> = {
 };
 
 function buildFallbackStreams(posture: OverviewResponse | null): OverviewStreamStats[] {
+  const epsBySignal: Record<string, number> = {
+    logs: posture?.ingest_logs_eps ?? 0,
+    spans: posture?.ingest_spans_eps ?? 0,
+    metrics: posture?.ingest_metrics_eps ?? 0,
+  };
   if (posture?.streams && posture.streams.length > 0) {
-    return posture.streams;
+    return posture.streams.map((st) => ({
+      ...st,
+      ingest_eps: st.ingest_eps ?? epsBySignal[st.signal] ?? 0,
+    }));
   }
   const retLogs = posture?.retention_logs_days ?? 30;
   const retMetrics = posture?.retention_metrics_days ?? 90;
   return (['logs', 'spans', 'metrics'] as const).map((signal) => ({
     signal,
+    ingest_eps: epsBySignal[signal] ?? 0,
     total_rows: 0,
     cold_rows: 0,
     l0_rows: 0,
+    l0_raw_bytes: 0,
     hot_rows: 0,
     raw_bytes: 0,
     storage_bytes: 0,
@@ -121,7 +133,7 @@ export function OverviewView({
 
     // Fire all 5 sections independently (never blocking each other behind Promise.all)
     void api
-      .getOverview({ section: 'entities', limit: 10, signal: ctrl.signal })
+      .getOverview({ section: 'entities', limit: 7, signal: ctrl.signal })
       .then((res) => {
         if (!isStale()) setEntities(res.top_entities ?? []);
       })
@@ -220,11 +232,10 @@ export function OverviewView({
     postureLoading || scansLoading || mitreLoading || entitiesLoading || servicesLoading;
 
   const sevCounts = posture?.signals_by_severity ?? {};
-  const totalOpenSignals =
-    (sevCounts.critical ?? 0) +
-    (sevCounts.high ?? 0) +
-    (sevCounts.medium ?? 0) +
-    (sevCounts.low ?? 0);
+  const totalOpenSignals = Object.values(sevCounts).reduce(
+    (sum, n) => sum + (typeof n === 'number' && Number.isFinite(n) ? n : 0),
+    0
+  );
 
   const sigStatus = posture?.signals_by_status ?? {};
   const triagingSignals = sigStatus.triaging ?? 0;
@@ -350,7 +361,6 @@ export function OverviewView({
                       key={sev}
                       type="button"
                       className={`sbx-badge sbx-badge-${severityRank(sev)}`}
-                      style={{ cursor: 'pointer' }}
                       title={`${formatNumber(count, 0)} ${sev} signals`}
                       onClick={() => onJumpToSiem({ tab: 'signals', severity: sev })}
                     >
@@ -482,9 +492,16 @@ export function OverviewView({
                 ) : storageCompression ? (
                   <span
                     className="sbx-badge sbx-badge-low"
-                    title={`${formatBytes(posture?.storage_raw_bytes)} uncompressed vs ${formatBytes(posture?.storage_bytes)} on disk`}
+                    title={`${formatBytes(posture?.storage_raw_bytes)} uncompressed vs ${formatBytes(posture?.storage_bytes)} on disk (Parquet + Bloom sidecar header overhead on small L0 segments before L1 compaction)`}
                   >
                     {storageCompression.ratioText} ratio
+                  </span>
+                ) : (posture?.l0_buffered_rows ?? 0) > 0 ? (
+                  <span
+                    style={{ color: 'var(--text-muted)' }}
+                    title={`${formatNumber(posture?.l0_buffered_rows ?? 0, 0)} rows buffered in L0 awaiting Parquet flush`}
+                  >
+                    L0 pending
                   </span>
                 ) : (
                   <span style={{ color: 'var(--text-muted)' }}>Zstd Parquet</span>
@@ -588,33 +605,35 @@ export function OverviewView({
               </span>
             )}
           </div>
-          <div className="sbx-table-wrap" style={{ minHeight: 196 }}>
-            <table className="sbx-table">
+          <div className="sbx-table-wrap" style={{ minHeight: 220 }}>
+            <table className="sbx-table sbx-table-compact">
               <thead>
                 <tr>
                   <th>Stream</th>
                   <th>Records</th>
+                  <th>EPS</th>
                   <th>Raw</th>
                   <th>On disk</th>
                   <th>Ratio</th>
-                  <th>Segments</th>
+                  <th>Segs</th>
                   <th />
                 </tr>
               </thead>
               <tbody>
                 {posture === null && postureLoading ? (
-                  <TableSkeleton columns={7} rows={3} />
+                  <TableSkeleton columns={8} rows={3} />
                 ) : (
                   streams.map((st) => {
                     const comp = formatCompressionRatio(st.raw_bytes, st.storage_bytes);
                     const label = STREAM_LABELS[st.signal] ?? st.signal;
+                    const l0Only = st.storage_bytes === 0 && st.l0_rows > 0;
                     return (
                       <tr key={st.signal} className="sbx-fade-in">
                         <td style={{ fontWeight: 500 }}>
                           <span>{label}</span>
                           <span
                             className="mono"
-                            style={{ marginLeft: 6, fontSize: 10.5, color: 'var(--text-muted)' }}
+                            style={{ marginLeft: 5, fontSize: 10.5, color: 'var(--text-muted)' }}
                             title={`${st.retention_days} day retention policy`}
                           >
                             {st.retention_days}d
@@ -628,15 +647,34 @@ export function OverviewView({
                         </td>
                         <td
                           className="mono"
-                          title={`${formatNumber(st.raw_bytes, 0)} B uncompressed`}
+                          style={{ color: 'var(--text-secondary)' }}
+                          title={`${formatNumber(st.ingest_eps ?? 0, 1)} events/sec (10s window)`}
                         >
-                          {formatBytes(st.raw_bytes)}
+                          {formatNumber(st.ingest_eps ?? 0, 1)}
+                        </td>
+                        <td
+                          className="mono"
+                          title={
+                            l0Only
+                              ? `${formatNumber(st.l0_rows, 0)} rows (${formatBytes(st.l0_raw_bytes ?? 0)} raw) buffered in L0 awaiting Parquet flush`
+                              : `${formatNumber(st.raw_bytes, 0)} B uncompressed cold Parquet`
+                          }
+                        >
+                          {l0Only ? (
+                            <span style={{ color: 'var(--text-muted)' }}>pending</span>
+                          ) : (
+                            formatBytes(st.raw_bytes)
+                          )}
                         </td>
                         <td
                           className="mono"
                           title={`${formatNumber(st.storage_bytes, 0)} B compressed on disk`}
                         >
-                          {formatBytes(st.storage_bytes)}
+                          {l0Only ? (
+                            <span style={{ color: 'var(--text-muted)' }}>—</span>
+                          ) : (
+                            formatBytes(st.storage_bytes)
+                          )}
                         </td>
                         <td>
                           {comp?.isCompressing ? (
@@ -651,7 +689,12 @@ export function OverviewView({
                               {comp.ratioText}
                             </span>
                           ) : comp ? (
-                            <span className="sbx-badge sbx-badge-low">{comp.ratioText}</span>
+                            <span
+                              className="sbx-badge sbx-badge-low"
+                              title={`${formatBytes(st.raw_bytes)} raw vs ${formatBytes(st.storage_bytes)} on disk (Parquet + Bloom sidecar header overhead on small L0 segments before L1 compaction)`}
+                            >
+                              {comp.ratioText}
+                            </span>
                           ) : (
                             <span className="mono" style={{ color: 'var(--text-muted)' }}>
                               —
@@ -664,9 +707,8 @@ export function OverviewView({
                         >
                           {formatCompactCount(st.segment_count)}
                           {st.l1_segments > 0 && (
-                            <span style={{ color: 'var(--text-muted)', fontSize: 10.5 }}>
-                              {' '}
-                              ({formatCompactCount(st.l1_segments)} L1)
+                            <span style={{ color: 'var(--text-muted)', fontSize: 10 }}>
+                              /{formatCompactCount(st.l1_segments)}L1
                             </span>
                           )}
                         </td>
@@ -674,7 +716,7 @@ export function OverviewView({
                           {st.signal === 'spans' ? (
                             <button
                               type="button"
-                              className="sbx-btn sbx-btn-xs"
+                              className="sbx-btn sbx-btn-compact"
                               onClick={() => onJumpToTraces(undefined, 'waterfall')}
                             >
                               Traces
@@ -682,7 +724,7 @@ export function OverviewView({
                           ) : st.signal === 'metrics' ? (
                             <button
                               type="button"
-                              className="sbx-btn sbx-btn-xs"
+                              className="sbx-btn sbx-btn-compact"
                               onClick={() =>
                                 onJumpToMetrics
                                   ? onJumpToMetrics()
@@ -696,7 +738,7 @@ export function OverviewView({
                           ) : (
                             <button
                               type="button"
-                              className="sbx-btn sbx-btn-xs"
+                              className="sbx-btn sbx-btn-compact"
                               onClick={() =>
                                 onPivotExplorer('logs | sort by timestamp desc | limit 200')
                               }
@@ -737,88 +779,152 @@ export function OverviewView({
             </button>
           </div>
           {scans === null && scansLoading ? (
-            <div className="sbx-table-wrap" style={{ minHeight: 196 }}>
-              <table className="sbx-table">
-                <tbody>
-                  <TableSkeleton columns={4} rows={4} />
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <div style={{ minHeight: 196, display: 'flex', flexDirection: 'column' }}>
+            <div style={{ minHeight: 220, display: 'flex', flexDirection: 'column' }}>
               <div
                 style={{
                   padding: '9px 12px',
                   borderBottom: '1px solid var(--border-hairline)',
                   display: 'flex',
-                  flexWrap: 'wrap',
-                  alignItems: 'center',
                   justifyContent: 'space-between',
                   gap: 8,
                 }}
               >
-                <div className="sbx-pill-row">
-                  <span
-                    className="mono"
-                    style={{ fontSize: 11.5, fontWeight: 600, marginRight: 2 }}
-                    title={`${formatNumber(scans?.open_findings ?? 0, 0)} open CI security findings`}
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <SkeletonBar width={48} height={18} radius={4} />
+                  <SkeletonBar width={36} height={18} radius={4} />
+                  <SkeletonBar width={36} height={18} radius={4} />
+                  <SkeletonBar width={36} height={18} radius={4} />
+                </div>
+                <SkeletonBar width={110} height={16} radius={4} />
+              </div>
+              <div className="sbx-table-wrap">
+                <table className="sbx-table sbx-table-compact">
+                  <tbody>
+                    <TableSkeleton columns={4} rows={4} />
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : (
+            <div style={{ minHeight: 220, display: 'flex', flexDirection: 'column' }}>
+              <div
+                style={{
+                  padding: '8px 11px',
+                  borderBottom: '1px solid var(--border-hairline)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 6,
+                  }}
+                >
+                  <div className="sbx-pill-row">
+                    <span
+                      className="mono"
+                      style={{ fontSize: 11.5, fontWeight: 600, marginRight: 2 }}
+                      title={`${formatNumber(scans?.open_findings ?? 0, 0)} open CI security findings`}
+                    >
+                      {formatCompactCount(scans?.open_findings ?? 0)} open
+                    </span>
+                    {(
+                      [
+                        ['critical', scans?.critical_open ?? 0],
+                        ['high', scans?.high_open ?? 0],
+                        ['medium', scans?.medium_open ?? 0],
+                        ['low', scans?.low_open ?? 0],
+                      ] as const
+                    ).map(([sev, cnt]) => (
+                      <button
+                        key={sev}
+                        type="button"
+                        className={`sbx-badge sbx-badge-${severityRank(sev)}`}
+                        title={`${formatNumber(cnt, 0)} open ${sev} scan findings`}
+                        onClick={() => onJumpToScans?.({ tab: 'findings', severity: sev })}
+                      >
+                        {sev[0].toUpperCase()} {formatCompactCount(cnt)}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="sbx-pill-row">
+                    {(scans?.runtime_exposed_count ?? 0) > 0 && (
+                      <button
+                        type="button"
+                        className="sbx-badge sbx-badge-critical"
+                        title="Open findings affecting services with active runtime traffic"
+                        onClick={() => onJumpToScans?.({ tab: 'findings', runtime: true })}
+                      >
+                        {formatCompactCount(scans?.runtime_exposed_count ?? 0)} runtime
+                      </button>
+                    )}
+                    {(scans?.secrets_open ?? 0) > 0 && (
+                      <button
+                        type="button"
+                        className="sbx-badge sbx-badge-high"
+                        title="Open leaked credentials or API tokens"
+                        onClick={() => onJumpToScans?.({ tab: 'findings', category: 'secret' })}
+                      >
+                        {formatCompactCount(scans?.secrets_open ?? 0)}{' '}
+                        {(scans?.secrets_open ?? 0) === 1 ? 'secret' : 'secrets'}
+                      </button>
+                    )}
+                    <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      {formatCompactCount(scans?.fixable_open ?? 0)} fixable,{' '}
+                      {formatCompactCount(scans?.resolved_total ?? 0)} resolved
+                    </span>
+                  </div>
+                </div>
+
+                {scannerEntries.length > 0 && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 6,
+                    }}
                   >
-                    {formatCompactCount(scans?.open_findings ?? 0)} open
-                  </span>
-                  {(
-                    [
-                      ['critical', scans?.critical_open ?? 0],
-                      ['high', scans?.high_open ?? 0],
-                      ['medium', scans?.medium_open ?? 0],
-                      ['low', scans?.low_open ?? 0],
-                    ] as const
-                  ).map(([sev, cnt]) => (
-                    <button
-                      key={sev}
-                      type="button"
-                      className={`sbx-badge sbx-badge-${severityRank(sev)}`}
-                      style={{ cursor: 'pointer' }}
-                      title={`${formatNumber(cnt, 0)} open ${sev} scan findings`}
-                      onClick={() => onJumpToScans?.({ tab: 'findings', severity: sev })}
-                    >
-                      {sev[0].toUpperCase()} {formatCompactCount(cnt)}
-                    </button>
-                  ))}
-                </div>
-                <div className="sbx-pill-row">
-                  {(scans?.runtime_exposed_count ?? 0) > 0 && (
-                    <button
-                      type="button"
-                      className="sbx-badge sbx-badge-critical"
-                      style={{ cursor: 'pointer' }}
-                      title="Open findings affecting services with active runtime traffic"
-                      onClick={() => onJumpToScans?.({ tab: 'findings', runtime: true })}
-                    >
-                      {formatCompactCount(scans?.runtime_exposed_count ?? 0)} runtime
-                    </button>
-                  )}
-                  {(scans?.secrets_open ?? 0) > 0 && (
-                    <button
-                      type="button"
-                      className="sbx-badge sbx-badge-high"
-                      style={{ cursor: 'pointer' }}
-                      title="Open leaked credentials or API tokens"
-                      onClick={() => onJumpToScans?.({ tab: 'findings', category: 'secret' })}
-                    >
-                      {formatCompactCount(scans?.secrets_open ?? 0)}{' '}
-                      {(scans?.secrets_open ?? 0) === 1 ? 'secret' : 'secrets'}
-                    </button>
-                  )}
-                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                    {formatCompactCount(scans?.fixable_open ?? 0)} fixable,{' '}
-                    {formatCompactCount(scans?.resolved_total ?? 0)} resolved
-                  </span>
-                </div>
+                    <div className="sbx-pill-row" data-testid="overview-scanner-pills">
+                      {scannerEntries.map(([scanner, cnt]) => (
+                        <button
+                          key={scanner}
+                          type="button"
+                          className="sbx-badge sbx-badge-low"
+                          title={`Filter open findings reported by ${scanner}`}
+                          onClick={() => onJumpToScans?.({ tab: 'findings', scanner })}
+                        >
+                          {scanner} {formatCompactCount(cnt)}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="sbx-pill-row">
+                      <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                        {formatCompactCount(scans?.repos_monitored ?? 0)}{' '}
+                        {(scans?.repos_monitored ?? 0) === 1 ? 'repo' : 'repos'}
+                      </span>
+                      <button
+                        type="button"
+                        className="sbx-link-btn"
+                        style={{ fontSize: 11 }}
+                        onClick={() => onJumpToScans?.({ tab: 'runs' })}
+                      >
+                        Scan runs
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {scanRecentRuns.length > 0 ? (
                 <div className="sbx-table-wrap">
-                  <table className="sbx-table">
+                  <table className="sbx-table sbx-table-compact">
                     <thead>
                       <tr>
                         <th>Repo</th>
@@ -830,7 +936,16 @@ export function OverviewView({
                     <tbody>
                       {scanRecentRuns.map((run) => (
                         <tr key={run.id} className="sbx-fade-in">
-                          <td className="mono" style={{ fontSize: 11.5 }}>
+                          <td
+                            className="mono"
+                            style={{
+                              fontSize: 11.5,
+                              maxWidth: 190,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                            }}
+                            title={`${run.repo || run.target || 'scan'}${run.commit_sha ? ` @ ${run.commit_sha}` : ''}`}
+                          >
                             <span>{run.repo || run.target || 'scan'}</span>
                             {run.commit_sha && (
                               <span style={{ color: 'var(--text-muted)', marginLeft: 5 }}>
@@ -842,7 +957,6 @@ export function OverviewView({
                             <button
                               type="button"
                               className="sbx-badge sbx-badge-low"
-                              style={{ cursor: 'pointer' }}
                               onClick={() =>
                                 onJumpToScans?.({ tab: 'findings', scanner: run.scanner })
                               }
@@ -853,7 +967,7 @@ export function OverviewView({
                           <td className="mono" style={{ fontSize: 11.5 }}>
                             <span>{formatCompactCount(run.total_findings)}</span>
                             {(run.new_findings > 0 || run.resolved_findings > 0) && (
-                              <span style={{ color: 'var(--text-muted)', marginLeft: 6 }}>
+                              <span style={{ color: 'var(--text-muted)', marginLeft: 5 }}>
                                 {run.new_findings > 0 ? `+${run.new_findings}` : ''}
                                 {run.new_findings > 0 && run.resolved_findings > 0 ? ' / ' : ''}
                                 {run.resolved_findings > 0 ? `-${run.resolved_findings}` : ''}
@@ -861,69 +975,28 @@ export function OverviewView({
                             )}
                           </td>
                           <td>
-                            <span
+                            <button
+                              type="button"
                               className={`sbx-badge ${
                                 run.gate_failed ? 'sbx-badge-critical' : 'sbx-badge-ok'
                               }`}
+                              title="Inspect CI scan run history"
+                              onClick={() =>
+                                onJumpToScans?.({ tab: 'runs', scanner: run.scanner })
+                              }
                             >
                               {run.gate_failed ? 'FAILED' : 'PASS'}
-                            </span>
+                            </button>
                           </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
-              ) : scannerEntries.length > 0 ? (
-                <div
-                  style={{
-                    padding: 12,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    justifyContent: 'space-between',
-                    gap: 10,
-                    flex: 1,
-                  }}
-                >
-                  <div className="sbx-pill-row">
-                    {scannerEntries.map(([scanner, cnt]) => (
-                      <button
-                        key={scanner}
-                        type="button"
-                        className="sbx-chip"
-                        onClick={() => onJumpToScans?.({ tab: 'findings', scanner })}
-                      >
-                        {scanner}: {formatCompactCount(cnt)}
-                      </button>
-                    ))}
-                  </div>
-                  <div
-                    className="mono"
-                    style={{
-                      fontSize: 11,
-                      color: 'var(--text-muted)',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                    }}
-                  >
-                    <span>
-                      {formatCompactCount(scans?.repos_monitored ?? 0)}{' '}
-                      {(scans?.repos_monitored ?? 0) === 1 ? 'repository' : 'repositories'} monitored
-                    </span>
-                    <button
-                      type="button"
-                      className="sbx-btn sbx-btn-xs"
-                      onClick={() => onJumpToScans?.({ tab: 'runs' })}
-                    >
-                      Scan runs
-                    </button>
-                  </div>
-                </div>
               ) : (
                 <div
                   style={{
-                    padding: 20,
+                    padding: '16px 12px',
                     color: 'var(--text-muted)',
                     fontSize: 12,
                     display: 'flex',
@@ -933,13 +1006,19 @@ export function OverviewView({
                     flex: 1,
                   }}
                 >
-                  <span>No CI scan reports ingested yet.</span>
+                  <span>
+                    {scannerEntries.length > 0
+                      ? 'Open findings reconciled; no recent CI gate runs in window.'
+                      : 'No CI scan reports ingested yet.'}
+                  </span>
                   <button
                     type="button"
                     className="sbx-btn sbx-btn-xs"
-                    onClick={() => onJumpToScans?.({ tab: 'ci' })}
+                    onClick={() =>
+                      onJumpToScans?.({ tab: scannerEntries.length > 0 ? 'runs' : 'ci' })
+                    }
                   >
-                    CI setup
+                    {scannerEntries.length > 0 ? 'Scan runs' : 'CI setup'}
                   </button>
                 </div>
               )}
@@ -1080,7 +1159,7 @@ export function OverviewView({
       </div>
 
       {/* Band 4: Risky Entities & Service Health (independent section queries) */}
-      <div className="sbx-two-col">
+      <div className="sbx-two-col sbx-two-col-dense">
         <div
           className="sbx-panel sbx-section-dim"
           data-refreshing={entitiesLoading && entities !== null ? 'true' : 'false'}
@@ -1099,14 +1178,14 @@ export function OverviewView({
             </button>
           </div>
           <div className="sbx-table-wrap" style={{ minHeight: 248 }}>
-            <table className="sbx-table">
+            <table className="sbx-table sbx-table-compact">
               <thead>
                 <tr>
                   <th>Entity</th>
                   <th>Score</th>
-                  <th>Signals</th>
-                  <th>Last seen</th>
-                  <th>Rules</th>
+                  <th>Sig</th>
+                  <th>Seen</th>
+                  <th>Rule</th>
                   <th />
                 </tr>
               </thead>
@@ -1123,101 +1202,129 @@ export function OverviewView({
                     </td>
                   </tr>
                 ) : (
-                  entities!.map((ent) => (
-                    <tr key={`${ent.entity_type}:${ent.entity_id}`} className="sbx-fade-in">
-                      <td style={{ whiteSpace: 'nowrap' }}>
-                        <span className="sbx-badge sbx-badge-low" style={{ marginRight: 6 }}>
-                          {ent.entity_type}
-                        </span>
-                        <span className="mono" style={{ fontWeight: 500 }}>
-                          {ent.entity_id}
-                        </span>
-                      </td>
-                      <td className="mono" style={{ minWidth: 100 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                          <span
-                            style={{
-                              color:
-                                ent.score >= 75
-                                  ? 'var(--sev-critical)'
-                                  : ent.score >= 45
-                                  ? 'var(--sev-high)'
-                                  : 'var(--accent-cyan)',
-                              fontWeight: 600,
-                            }}
-                          >
-                            {ent.score.toFixed(1)}
+                  entities!.map((ent) => {
+                    const rules = ent.recent_rules ?? [];
+                    const primaryRule = rules[0];
+                    const extraRuleCount = Math.max(0, rules.length - 1);
+                    return (
+                      <tr key={`${ent.entity_type}:${ent.entity_id}`} className="sbx-fade-in">
+                        <td
+                          style={{
+                            maxWidth: 146,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                          }}
+                          title={`${ent.entity_type}:${ent.entity_id}`}
+                        >
+                          <span className="sbx-badge sbx-badge-low" style={{ marginRight: 5 }}>
+                            {ent.entity_type}
                           </span>
-                          <div className="sbx-progress-track" style={{ width: 46 }}>
-                            <div
-                              className="sbx-progress-fill"
-                              style={{
-                                width: `${Math.min(100, ent.score)}%`,
-                                background:
-                                  ent.score >= 75 ? 'var(--sev-critical)' : 'var(--sev-high)',
-                              }}
-                            />
-                          </div>
-                        </div>
-                      </td>
-                      <td className="mono" title={`${formatNumber(ent.signal_count, 0)} signals`}>
-                        {formatCompactCount(ent.signal_count)}
-                      </td>
-                      <td
-                        className="mono"
-                        style={{ fontSize: 11, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}
-                        title={formatNsTimestamp(ent.last_seen_ts)}
-                      >
-                        {formatRelativeAge(ent.last_seen_ts)}
-                      </td>
-                      <td>
-                        <div className="sbx-pill-row">
-                          {(ent.recent_rules ?? []).slice(0, 2).map((r) => (
+                          <span className="mono" style={{ fontWeight: 500 }}>
+                            {ent.entity_id}
+                          </span>
+                        </td>
+                        <td className="mono">
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                             <span
-                              key={r}
-                              title={r}
-                              className="sbx-badge sbx-badge-high"
                               style={{
-                                maxWidth: 180,
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                display: 'inline-block',
+                                color:
+                                  ent.score >= 75
+                                    ? 'var(--sev-critical)'
+                                    : ent.score >= 45
+                                    ? 'var(--sev-high)'
+                                    : 'var(--accent-cyan)',
+                                fontWeight: 600,
                               }}
                             >
-                              {r}
+                              {ent.score.toFixed(1)}
                             </span>
-                          ))}
-                        </div>
-                      </td>
-                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                        <div style={{ display: 'inline-flex', gap: 4 }}>
-                          <button
-                            type="button"
-                            className="sbx-btn sbx-btn-xs"
-                            onClick={() =>
-                              onJumpToSiem({
-                                tab: 'signals',
-                                filter: `entity_id == "${escapeSiqlString(ent.entity_id)}"`,
-                              })
-                            }
-                          >
-                            Signals
-                          </button>
-                          <button
-                            type="button"
-                            className="sbx-btn sbx-btn-xs"
-                            onClick={() =>
-                              onPivotExplorer(
-                                `logs | search "${escapeSiqlString(ent.entity_id)}" | sort by timestamp desc | limit 200`
-                              )
-                            }
-                          >
-                            Logs
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))
+                            <div className="sbx-progress-track" style={{ width: 24 }}>
+                              <div
+                                className="sbx-progress-fill"
+                                style={{
+                                  width: `${Math.min(100, ent.score)}%`,
+                                  background:
+                                    ent.score >= 75 ? 'var(--sev-critical)' : 'var(--sev-high)',
+                                }}
+                              />
+                            </div>
+                          </div>
+                        </td>
+                        <td className="mono" title={`${formatNumber(ent.signal_count, 0)} signals`}>
+                          {formatCompactCount(ent.signal_count)}
+                        </td>
+                        <td
+                          className="mono"
+                          style={{ fontSize: 11, color: 'var(--text-secondary)' }}
+                          title={formatNsTimestamp(ent.last_seen_ts)}
+                        >
+                          {formatRelativeAge(ent.last_seen_ts)}
+                        </td>
+                        <td>
+                          {primaryRule ? (
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <button
+                                type="button"
+                                title={`Inspect rule ${primaryRule}`}
+                                className="sbx-badge sbx-badge-high"
+                                style={{
+                                  maxWidth: 96,
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  display: 'inline-block',
+                                  verticalAlign: 'middle',
+                                }}
+                                onClick={() =>
+                                  onJumpToSiem({ tab: 'rules', ruleId: primaryRule })
+                                }
+                              >
+                                {formatCompactRuleLabel(primaryRule)}
+                              </button>
+                              {extraRuleCount > 0 && (
+                                <span
+                                  className="sbx-badge sbx-badge-low"
+                                  title={rules.join(', ')}
+                                >
+                                  +{extraRuleCount}
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="mono" style={{ color: 'var(--text-muted)' }}>
+                              —
+                            </span>
+                          )}
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          <div style={{ display: 'inline-flex', gap: 3 }}>
+                            <button
+                              type="button"
+                              className="sbx-btn sbx-btn-compact"
+                              onClick={() =>
+                                onJumpToSiem({
+                                  tab: 'signals',
+                                  filter: `entity_id == "${escapeSiqlString(ent.entity_id)}"`,
+                                })
+                              }
+                            >
+                              Signals
+                            </button>
+                            <button
+                              type="button"
+                              className="sbx-btn sbx-btn-compact"
+                              onClick={() =>
+                                onPivotExplorer(
+                                  `logs | search "${escapeSiqlString(ent.entity_id)}" | sort by timestamp desc | limit 200`
+                                )
+                              }
+                            >
+                              Logs
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -1248,13 +1355,12 @@ export function OverviewView({
             </button>
           </div>
           <div className="sbx-table-wrap" style={{ minHeight: 248 }}>
-            <table className="sbx-table">
+            <table className="sbx-table sbx-table-compact">
               <thead>
                 <tr>
                   <th>Service</th>
-                  <th>Requests</th>
-                  <th>Errors</th>
-                  <th>Error %</th>
+                  <th>Reqs</th>
+                  <th>Err %</th>
                   <th>p50</th>
                   <th>p95</th>
                   <th>p99</th>
@@ -1263,11 +1369,11 @@ export function OverviewView({
               </thead>
               <tbody>
                 {services === null && servicesLoading ? (
-                  <TableSkeleton columns={8} rows={6} />
+                  <TableSkeleton columns={7} rows={6} />
                 ) : (services ?? []).length === 0 ? (
                   <tr>
                     <td
-                      colSpan={8}
+                      colSpan={7}
                       style={{ color: 'var(--text-muted)', textAlign: 'center', padding: 24 }}
                     >
                       No span telemetry ingested yet.
@@ -1278,14 +1384,23 @@ export function OverviewView({
                     const errPct = svc.error_rate * 100;
                     return (
                       <tr key={svc.service} className="sbx-fade-in">
-                        <td className="mono" style={{ fontWeight: 500, whiteSpace: 'nowrap' }}>
+                        <td
+                          className="mono"
+                          style={{
+                            fontWeight: 500,
+                            maxWidth: 118,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                          }}
+                          title={svc.service}
+                        >
                           {svc.service}
                         </td>
-                        <td className="mono" title={`${formatNumber(svc.requests, 0)} requests`}>
+                        <td
+                          className="mono"
+                          title={`${formatNumber(svc.requests, 0)} requests (${formatNumber(svc.errors, 0)} errors)`}
+                        >
                           {formatCompactCount(svc.requests)}
-                        </td>
-                        <td className="mono" title={`${formatNumber(svc.errors, 0)} errors`}>
-                          {formatCompactCount(svc.errors)}
                         </td>
                         <td>
                           <span
@@ -1296,31 +1411,30 @@ export function OverviewView({
                                 ? 'sbx-badge-high'
                                 : 'sbx-badge-ok'
                             }`}
+                            title={`${formatNumber(svc.errors, 0)} errors / ${formatNumber(svc.requests, 0)} requests (${errPct.toFixed(2)}%)`}
                           >
-                            {errPct.toFixed(2)}%
+                            {errPct >= 10 ? errPct.toFixed(1) : errPct.toFixed(2)}%
                           </span>
                         </td>
-                        <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                        <td className="mono">
                           {svc.p50_ms !== undefined ? formatDurationMs(svc.p50_ms) : '—'}
                         </td>
-                        <td className="mono" style={{ whiteSpace: 'nowrap' }}>
-                          {formatDurationMs(svc.p95_ms)}
-                        </td>
-                        <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                        <td className="mono">{formatDurationMs(svc.p95_ms)}</td>
+                        <td className="mono">
                           {svc.p99_ms !== undefined ? formatDurationMs(svc.p99_ms) : '—'}
                         </td>
-                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                          <div style={{ display: 'inline-flex', gap: 4 }}>
+                        <td style={{ textAlign: 'right' }}>
+                          <div style={{ display: 'inline-flex', gap: 3 }}>
                             <button
                               type="button"
-                              className="sbx-btn sbx-btn-xs"
+                              className="sbx-btn sbx-btn-compact"
                               onClick={() => onJumpToTraces(svc.service, 'waterfall')}
                             >
                               Traces
                             </button>
                             <button
                               type="button"
-                              className="sbx-btn sbx-btn-xs"
+                              className="sbx-btn sbx-btn-compact"
                               onClick={() =>
                                 onPivotExplorer(
                                   `logs | where service == "${escapeSiqlString(svc.service)}" | sort by timestamp desc | limit 200`

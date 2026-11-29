@@ -658,6 +658,7 @@ func (r *Ring) removeNodeLocked(n *entryNode) {
 	n.span = model.SpanRecord{}
 	n.metric = model.MetricPoint{}
 	n.secSig = model.SecuritySignal{}
+	n.finding = model.ScanFinding{}
 }
 
 func cloneMap(src map[string]string) map[string]string {
