@@ -1,0 +1,34 @@
+title: First-Seen Source IP for Privileged Account Login
+id: siembox-builtin-005-first-seen-privileged-ip
+status: stable
+description: Alerts when a privileged administrative account authenticates from a previously unseen source IP after initial baseline warmup.
+level: high
+tags:
+  - attack.initial_access
+  - attack.privilege_escalation
+  - attack.t1078
+logsource:
+  product: linux
+  service: auth
+  signal: logs
+detection:
+  sel_priv_user:
+    user.name:
+      - root
+      - admin
+      - administrator
+      - breakglass
+      - ops-admin
+  sel_login_ok:
+    body|contains:
+      - "Accepted password"
+      - "Accepted publickey"
+      - "session opened"
+      - "authentication succeeded"
+      - "login_success"
+  condition: sel_priv_user and sel_login_ok
+correlation:
+  type: first_seen
+  entity_field: user.name
+  value_field: src_ip
+  warmup_events: 5

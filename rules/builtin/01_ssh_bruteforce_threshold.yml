@@ -1,0 +1,29 @@
+title: SSH Brute-Force Authentication Threshold
+id: siembox-builtin-001-ssh-bruteforce
+status: stable
+description: Detects rapid failed SSH password or invalid-user login attempts from a single external IP within 5 minutes.
+level: high
+tags:
+  - attack.credential_access
+  - attack.t1110.001
+logsource:
+  product: linux
+  service: sshd
+  signal: logs
+detection:
+  sel_failed:
+    body|contains:
+      - "Failed password for"
+      - "Invalid user "
+      - "pam_unix(sshd:auth): authentication failure"
+  filter_loopback:
+    src_ip|cidr:
+      - 127.0.0.0/8
+      - ::1/128
+  condition: sel_failed and not filter_loopback
+correlation:
+  type: threshold
+  group_by:
+    - src_ip
+  window: 5m
+  count: 10

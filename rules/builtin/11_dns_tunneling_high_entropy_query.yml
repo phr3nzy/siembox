@@ -1,0 +1,22 @@
+title: DNS Tunneling High-Entropy Encoded Subdomain Query
+id: siembox-builtin-011-dns-tunneling
+status: stable
+description: Detects unusually long hex/base32/base64-encoded subdomain labels indicative of DNS C2 or exfiltration tools such as iodine, dnscat2, or dns2tcp.
+level: high
+tags:
+  - attack.command_and_control
+  - attack.exfiltration
+  - attack.t1071.004
+  - attack.t1048.003
+logsource:
+  category: dns
+  signal: logs
+detection:
+  sel_encoded_qname:
+    dns.question.name|re: "^[a-zA-Z0-9+/=-]{48,}\\.[a-zA-Z0-9.-]+$"
+  filter_dkim_dmarc:
+    dns.question.name|contains:
+      - "_domainkey."
+      - "_dmarc."
+      - "_acme-challenge."
+  condition: sel_encoded_qname and not filter_dkim_dmarc

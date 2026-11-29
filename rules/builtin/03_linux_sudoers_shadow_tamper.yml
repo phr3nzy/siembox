@@ -1,0 +1,27 @@
+title: Linux Sudoers or Shadow File Tampering and Credential Access
+id: siembox-builtin-003-sudoers-shadow-tamper
+status: stable
+description: Detects unauthorized modification of /etc/sudoers or direct reading/tampering of /etc/shadow and /etc/gshadow.
+level: critical
+tags:
+  - attack.privilege_escalation
+  - attack.credential_access
+  - attack.t1548.003
+  - attack.t1003.008
+logsource:
+  product: linux
+  category: process_creation
+  signal: logs
+detection:
+  sel_sudoers_tamper:
+    body|contains:
+      - "/etc/sudoers"
+      - "NOPASSWD:ALL"
+      - "NOPASSWD: ALL"
+    body|re: "(?i)(echo|tee|sed|chmod|chown|visudo|>>|NOPASSWD)"
+  sel_shadow_dump:
+    body|contains:
+      - "/etc/shadow"
+      - "/etc/gshadow"
+    body|re: "(?i)(cat|unshadow|john|hashcat|cp|scp|base64|awk|grep|chmod|vim|nano)"
+  condition: sel_sudoers_tamper or sel_shadow_dump

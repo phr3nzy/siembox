@@ -1,0 +1,27 @@
+title: Web SQL Injection, Path Traversal, or Cloud Metadata SSRF in Trace Span
+id: siembox-builtin-006-web-sqli-lfi-ssrf-span
+status: stable
+description: Detects SQL injection payloads, directory traversal sequences, or cloud instance metadata SSRF probes inside distributed trace spans.
+level: high
+tags:
+  - attack.initial_access
+  - attack.t1190
+logsource:
+  category: traces
+  signal: spans
+detection:
+  sel_sqli_target:
+    http.target|re: "(?i)(union(\\s+|%20)+select|'\\s*or\\s+'?1'?='?1|;\\s*drop\\s+table|sleep\\(\\d+\\))"
+  sel_sqli_db:
+    db.statement|re: "(?i)('\\s*or\\s+'?1'?='?1|union\\s+all\\s+select.*information_schema)"
+  sel_path_traversal:
+    http.target|contains:
+      - "../../etc/passwd"
+      - "..%2f..%2fetc%2fpasswd"
+      - "../proc/self/environ"
+  sel_ssrf_imds:
+    http.target|contains:
+      - "169.254.169.254"
+      - "metadata.google.internal"
+      - "100.100.100.200/latest/meta-data"
+  condition: 1 of sel_*

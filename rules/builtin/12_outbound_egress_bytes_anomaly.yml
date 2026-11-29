@@ -1,0 +1,29 @@
+title: Outbound Egress Volume Z-Score Exfiltration Anomaly
+id: siembox-builtin-012-egress-bytes-anomaly
+status: stable
+description: Uses streaming Welford baseline statistics per service to alert when outbound network bytes spike above 3.5 standard deviations after at least 20 baseline samples.
+level: high
+tags:
+  - attack.exfiltration
+  - attack.t1041
+logsource:
+  category: network_connection
+  signal: logs
+detection:
+  sel_egress:
+    direction: outbound
+    bytes_out|gt: 0
+  filter_internal_dst:
+    dst_ip|cidr:
+      - 10.0.0.0/8
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+      - 127.0.0.0/8
+  condition: sel_egress and not filter_internal_dst
+correlation:
+  type: anomaly
+  group_by:
+    - service
+  metric_field: bytes_out
+  z_score: 3.5
+  min_samples: 20

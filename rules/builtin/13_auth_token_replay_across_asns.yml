@@ -1,0 +1,27 @@
+title: Session or Bearer Token Replay Across Multiple Autonomous Systems
+id: siembox-builtin-013-token-replay-multi-asn
+status: stable
+description: Detects a single session or API token ID being presented from 3 or more distinct autonomous systems (src_asn) within 10 minutes, indicating stolen token replay.
+level: high
+tags:
+  - attack.credential_access
+  - attack.defense_evasion
+  - attack.t1550.001
+logsource:
+  category: authentication
+  signal: logs
+detection:
+  sel_token_use:
+    auth.outcome: success
+    token_id|startswith:
+      - "tok_"
+      - "sess_"
+      - "jwt_"
+  condition: sel_token_use
+correlation:
+  type: threshold
+  group_by:
+    - token_id
+  distinct_field: src_asn
+  window: 10m
+  count: 3
