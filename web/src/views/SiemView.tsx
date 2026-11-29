@@ -16,9 +16,11 @@ import type {
   SpanRecord,
 } from '../types';
 import { formatNsTimestamp, severityRank } from '../utils/format';
+import { collectObservedSchema, evaluateSiqlFilter } from '../utils/siql';
 import { toast } from '../components/ToastHost';
 import { IconClose, IconPlay, IconRefresh } from '../components/Icons';
 import { Select } from '../components/Select';
+import { SiqlEditor } from '../components/SiqlEditor';
 import { Modal } from '../components/Dialog';
 
 interface SiemViewProps {
@@ -103,6 +105,7 @@ export function SiemView({
   const [severityFilter, setSeverityFilter] = useState(initialSeverity);
   const [statusFilter, setStatusFilter] = useState('all');
   const [techniqueFilter, setTechniqueFilter] = useState<string | null>(initialTechnique ?? null);
+  const [signalSiqlFilter, setSignalSiqlFilter] = useState('');
 
   const [signals, setSignals] = useState<SecuritySignal[]>([]);
   const [mitre, setMitre] = useState<MITREResponse | null>(null);
@@ -189,10 +192,28 @@ export function SiemView({
       .catch(() => undefined);
   }, [api, selectedCaseId]);
 
-  const visibleSignals = useMemo(() => {
-    if (!techniqueFilter) return signals;
-    return signals.filter((s) => (s.mitre_techniques ?? []).includes(techniqueFilter));
-  }, [signals, techniqueFilter]);
+  const signalObservedSchema = useMemo(
+    () => collectObservedSchema(signals as unknown as Array<Record<string, unknown>>),
+    [signals]
+  );
+
+  const signalFilterState = useMemo(() => {
+    const base = techniqueFilter
+      ? signals.filter((s) => (s.mitre_techniques ?? []).includes(techniqueFilter))
+      : signals;
+    if (!signalSiqlFilter.trim()) {
+      return { rows: base, valid: true };
+    }
+    let valid = true;
+    const rows = base.filter((s) => {
+      const res = evaluateSiqlFilter(signalSiqlFilter, s as unknown as Record<string, unknown>);
+      if (!res.valid) valid = false;
+      return res.ok;
+    });
+    return { rows, valid };
+  }, [signals, techniqueFilter, signalSiqlFilter]);
+
+  const visibleSignals = signalFilterState.rows;
 
   // Optimistic <50ms triage update with rollback on error (Saarinen L3)
   const handleTriage = async (sigId: string, nextStatus: SignalStatus) => {
@@ -432,6 +453,40 @@ export function SiemView({
                     <IconClose size={10} />
                   </button>
                 </span>
+              )}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, maxWidth: 460 }}>
+              <SiqlEditor
+                ariaLabel="Filter Signals SiQL"
+                mode="filter"
+                compact
+                defaultSignal="signals"
+                invalid={!signalFilterState.valid}
+                observedFields={signalObservedSchema.fields}
+                observedValues={signalObservedSchema.values}
+                placeholder='Filter signals, e.g. entity_type == "ip" or summary contains "SSH"'
+                value={signalSiqlFilter}
+                onChange={setSignalSiqlFilter}
+                onSubmit={() => {
+                  if (signalSiqlFilter.trim()) {
+                    onPivotExplorer(
+                      `signals | where ${signalSiqlFilter.trim()} | limit 200`
+                    );
+                  }
+                }}
+              />
+              {signalSiqlFilter.trim() && (
+                <button
+                  type="button"
+                  className="sbx-btn sbx-btn-xs"
+                  onClick={() =>
+                    onPivotExplorer(
+                      `signals | where ${signalSiqlFilter.trim()} | limit 200`
+                    )
+                  }
+                >
+                  Open in Explorer
+                </button>
               )}
             </div>
           </div>

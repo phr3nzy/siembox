@@ -1,3 +1,5 @@
+import { highlightSiql } from './siql';
+
 type Rule = readonly [cls: string, re: RegExp];
 
 const STRING = /"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/;
@@ -69,6 +71,7 @@ function esc(raw: string): string {
 }
 
 export function highlightCode(lang: string, code: string): string {
+  if (lang === 'siql') return highlightSiql(code);
   const compiled = compile(lang);
   if (!compiled) return esc(code);
   const { re, classes } = compiled;

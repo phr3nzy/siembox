@@ -9,9 +9,11 @@ import {
   severityRank,
 } from '../utils/format';
 import { highlightCode } from '../utils/highlight';
+import { collectObservedSchema } from '../utils/siql';
 import { toast } from '../components/ToastHost';
 import { IconClose, IconCopy, IconPause, IconPlay } from '../components/Icons';
 import { Select } from '../components/Select';
+import { SiqlEditor } from '../components/SiqlEditor';
 import { Tooltip } from '../components/Tooltip';
 
 interface ExplorerViewProps {
@@ -269,6 +271,11 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
       ? displayedRows[selectedRowIdx]
       : null;
 
+  const observedSchema = useMemo(
+    () => collectObservedSchema(displayedRows),
+    [displayedRows]
+  );
+
   const columns = useMemo(() => {
     if (result?.columns && result.columns.length > 0 && !tailActive) {
       return result.columns.filter((c) => c !== 'attrs');
@@ -334,24 +341,21 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
         <div className="sbx-panel-body" style={{ display: 'grid', gap: 9 }}>
           {!tailActive ? (
             <>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <input
-                  aria-label="SiQL Query"
-                  className="sbx-input mono"
-                  style={{ flex: 1, fontSize: 12.5, padding: '8px 11px' }}
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <SiqlEditor
+                  ariaLabel="SiQL Query"
+                  mode="query"
                   value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey || !e.shiftKey)) {
-                      e.preventDefault();
-                      void runQuery();
-                    }
-                  }}
+                  onChange={setQuery}
+                  onSubmit={() => void runQuery()}
+                  observedFields={observedSchema.fields}
+                  observedValues={observedSchema.values}
                   placeholder='logs | where severity == "ERROR" | limit 200'
                 />
                 <button
                   type="button"
                   className="sbx-btn sbx-btn-primary"
+                  style={{ height: 34 }}
                   onClick={() => void runQuery()}
                   disabled={loading}
                 >
@@ -391,13 +395,16 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                 ]}
                 onChange={(val) => setTailSignal(val)}
               />
-              <input
-                aria-label="Live Tail Filter"
-                className="sbx-input mono"
-                style={{ flex: 1 }}
+              <SiqlEditor
+                ariaLabel="Live Tail Filter"
+                mode="filter"
+                compact
+                defaultSignal={tailSignal}
+                observedFields={observedSchema.fields}
+                observedValues={observedSchema.values}
                 placeholder='Optional pushdown filter, e.g. severity == "ERROR"'
                 value={tailFilter}
-                onChange={(e) => setTailFilter(e.target.value)}
+                onChange={setTailFilter}
               />
               <button
                 type="button"
