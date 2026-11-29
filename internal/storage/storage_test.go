@@ -785,6 +785,21 @@ func TestRawBytesCompressionMigrationAndLegacyBackfill(t *testing.T) {
 		IndexKey:  "segments/tenant-comp/spans/missing.sbidx",
 	})
 
+	// Verify mid-backfill summary never divides 0 raw_bytes by positive size_bytes (neutral >= size_bytes fallback).
+	sumBeforeBackfill, err := ms.GetTenantStorageSummary(ctx, "tenant-comp")
+	if err != nil {
+		t.Fatalf("GetTenantStorageSummary pre-backfill: %v", err)
+	}
+	if sumBeforeBackfill.RawBytes < sumBeforeBackfill.StorageBytes {
+		t.Fatalf("expected pre-backfill RawBytes >= StorageBytes fallback, got raw=%d disk=%d",
+			sumBeforeBackfill.RawBytes, sumBeforeBackfill.StorageBytes)
+	}
+
+	// Bounded batch backfill (limit=1) leaves remaining=true, then full backfill finishes remaining=false.
+	more, err := eng.BackfillLegacySegmentRawBytesLimit(ctx, 1)
+	if err != nil || !more {
+		t.Fatalf("expected BackfillLegacySegmentRawBytesLimit(1) more=true, got more=%v err=%v", more, err)
+	}
 	if err := eng.BackfillLegacySegmentRawBytes(ctx); err != nil {
 		t.Fatalf("BackfillLegacySegmentRawBytes: %v", err)
 	}

@@ -140,16 +140,26 @@ export function formatCompressionRatio(
   if (rawPct >= 99.5) {
     const clamped = Math.min(99.9, Math.floor(rawPct * 10) / 10);
     savedPctText = `${clamped.toFixed(1)}% saved`;
+  } else if (rawPct < 0.5) {
+    savedPctText = '<1% saved';
   } else {
-    savedPctText = `${Math.max(1, Math.round(rawPct))}% saved`;
+    savedPctText = `${Math.round(rawPct)}% saved`;
   }
 
   return {
     ratioText,
     savedPctText,
     savedBytes,
-    isCompressing: true,
+    isCompressing: ratio >= 1.05,
   };
+}
+
+/**
+ * Strips the redundant `siembox-builtin-` prefix from built-in Sigma rule IDs
+ * so compact overview badges show the distinguishing rule number and slug immediately.
+ */
+export function formatCompactRuleLabel(raw: string): string {
+  return raw.replace(/^siembox-builtin-/i, '');
 }
 
 export function escapeSiqlString(raw: string): string {

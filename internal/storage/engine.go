@@ -322,30 +322,52 @@ func (e *Engine) putSegmentBlobs(
 // BackfillLegacySegmentRawBytes scans any legacy segments whose raw_bytes column is <= 0
 // and persists their exact uncompressed telemetry byte footprint in SQLite.
 func (e *Engine) BackfillLegacySegmentRawBytes(ctx context.Context) error {
+	_, err := e.BackfillLegacySegmentRawBytesLimit(ctx, 0)
+	return err
+}
+
+// BackfillLegacySegmentRawBytesLimit scans up to maxSegments legacy segments (or all when maxSegments <= 0)
+// whose raw_bytes column is <= 0 without holding compactMu across Parquet reads, returning remaining=true
+// if additional legacy segments still need background backfill.
+func (e *Engine) BackfillLegacySegmentRawBytesLimit(ctx context.Context, maxSegments int) (bool, error) {
 	if e == nil || e.meta == nil {
-		return nil
+		return false, nil
 	}
-	e.compactMu.Lock()
-	defer e.compactMu.Unlock()
 
 	seen := make(map[string]bool)
+	var processed int
 	for {
-		missing, err := e.meta.ListSegmentsMissingRawBytes(ctx, 500)
+		batchSize := 250
+		if maxSegments > 0 && maxSegments-processed < batchSize {
+			batchSize = maxSegments - processed
+		}
+		if batchSize <= 0 {
+			more, err := e.meta.ListSegmentsMissingRawBytes(ctx, 1)
+			return len(more) > 0, err
+		}
+
+		missing, err := e.meta.ListSegmentsMissingRawBytes(ctx, batchSize+1)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if len(missing) == 0 {
-			return nil
+			return false, nil
 		}
+		hasMore := maxSegments > 0 && len(missing) > batchSize
+		if hasMore {
+			missing = missing[:batchSize]
+		}
+
 		var progressed bool
 		for _, seg := range missing {
 			if err := ctx.Err(); err != nil {
-				return err
+				return false, err
 			}
 			if seen[seg.ID] {
 				continue
 			}
 			seen[seg.ID] = true
+			processed++
 
 			var raw int64
 			switch seg.Signal {
@@ -370,14 +392,17 @@ func (e *Engine) BackfillLegacySegmentRawBytes(ctx context.Context) error {
 			}
 			updated, err := e.meta.UpdateSegmentRawBytes(ctx, seg.ID, raw)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if updated {
 				progressed = true
 			}
 		}
+		if hasMore {
+			return true, nil
+		}
 		if !progressed {
-			return nil
+			return false, nil
 		}
 	}
 }

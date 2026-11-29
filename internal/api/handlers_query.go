@@ -24,9 +24,11 @@ type serviceRED struct {
 
 type overviewStreamDTO struct {
 	Signal           model.SignalType `json:"signal"`
+	IngestEPS        float64          `json:"ingest_eps"`
 	TotalRows        int64            `json:"total_rows"`
 	ColdRows         int64            `json:"cold_rows"`
 	L0Rows           int64            `json:"l0_rows"`
+	L0RawBytes       int64            `json:"l0_raw_bytes"`
 	HotRows          int64            `json:"hot_rows"`
 	RawBytes         int64            `json:"raw_bytes"`
 	StorageBytes     int64            `json:"storage_bytes"`
@@ -212,13 +214,15 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		metricsEPS = rates.MetricsEPS
 
 		streamDefs := []struct {
-			sig    model.SignalType
-			l0Rows int64
-			retDay int
+			sig        model.SignalType
+			eps        float64
+			l0Rows     int64
+			l0RawBytes int64
+			retDay     int
 		}{
-			{sig: model.SignalLogs, l0Rows: l0St.LogsRows, retDay: retentionLogsDays},
-			{sig: model.SignalSpans, l0Rows: l0St.SpansRows, retDay: retentionLogsDays},
-			{sig: model.SignalMetrics, l0Rows: l0St.MetricsRows, retDay: retentionMetricsDays},
+			{sig: model.SignalLogs, eps: logsEPS, l0Rows: l0St.LogsRows, l0RawBytes: l0St.LogsRawBytes, retDay: retentionLogsDays},
+			{sig: model.SignalSpans, eps: spansEPS, l0Rows: l0St.SpansRows, l0RawBytes: l0St.SpansRawBytes, retDay: retentionLogsDays},
+			{sig: model.SignalMetrics, eps: metricsEPS, l0Rows: l0St.MetricsRows, l0RawBytes: l0St.MetricsRawBytes, retDay: retentionMetricsDays},
 		}
 		streams = make([]overviewStreamDTO, 0, len(streamDefs))
 		for _, sd := range streamDefs {
@@ -239,9 +243,11 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			savedB, sRatio, sPct := computeCompressionMetrics(rawB, storB)
 			streams = append(streams, overviewStreamDTO{
 				Signal:           sd.sig,
+				IngestEPS:        sd.eps,
 				TotalRows:        coldCnt + sd.l0Rows,
 				ColdRows:         coldCnt,
 				L0Rows:           sd.l0Rows,
+				L0RawBytes:       sd.l0RawBytes,
 				HotRows:          ringStats.SignalCounts[sd.sig],
 				RawBytes:         rawB,
 				StorageBytes:     storB,

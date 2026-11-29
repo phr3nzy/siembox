@@ -1270,9 +1270,11 @@ func TestOverviewRichStatsCompressionRowInvarianceAndTenantIsolation(t *testing.
 
 	type streamDTO struct {
 		Signal           string  `json:"signal"`
+		IngestEPS        float64 `json:"ingest_eps"`
 		TotalRows        int64   `json:"total_rows"`
 		ColdRows         int64   `json:"cold_rows"`
 		L0Rows           int64   `json:"l0_rows"`
+		L0RawBytes       int64   `json:"l0_raw_bytes"`
 		HotRows          int64   `json:"hot_rows"`
 		RawBytes         int64   `json:"raw_bytes"`
 		StorageBytes     int64   `json:"storage_bytes"`
@@ -1332,6 +1334,9 @@ func TestOverviewRichStatsCompressionRowInvarianceAndTenantIsolation(t *testing.
 	}
 	if beforeFlush.StorageBytes != 0 || beforeFlush.CompressionRatio != 0 {
 		t.Fatalf("expected 0 cold storage before flush, got storage=%d ratio=%f", beforeFlush.StorageBytes, beforeFlush.CompressionRatio)
+	}
+	if len(beforeFlush.Streams) != 3 || beforeFlush.Streams[0].IngestEPS <= 0 || beforeFlush.Streams[0].L0RawBytes <= 0 {
+		t.Fatalf("expected per-stream IngestEPS and L0RawBytes populated before flush, got %+v", beforeFlush.Streams)
 	}
 
 	// Flush batch 1, ingest batch 2 (60 more logs), flush batch 2, then compact L0 -> L1!

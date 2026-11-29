@@ -21,6 +21,8 @@ func (s *Server) handleListSignals(w http.ResponseWriter, r *http.Request) {
 	filter := model.SignalFilter{
 		Status:   strings.TrimSpace(q.Get("status")),
 		Severity: strings.TrimSpace(q.Get("severity")),
+		RuleID:   strings.TrimSpace(q.Get("rule_id")),
+		EntityID: strings.TrimSpace(q.Get("entity_id")),
 		Limit:    limit,
 	}
 	sigs, err := s.coord.SIEM().ListSignals(r.Context(), p.TenantID, filter)

@@ -3,6 +3,7 @@ import { render, screen, fireEvent, waitFor, within } from '@testing-library/rea
 import { App } from '../App';
 import {
   formatCompactCount,
+  formatCompactRuleLabel,
   formatCompressionRatio,
   formatRelativeAge,
 } from '../utils/format';
@@ -1006,6 +1007,24 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
       isCompressing: false,
     });
 
+    // Near-1:1 ratio that rounds to "1.0x" must NOT render as emerald isCompressing, and <0.5% saved reports "<1% saved"
+    const nearOne = formatCompressionRatio(8769, 8571);
+    expect(nearOne).toEqual({
+      ratioText: '1.0x',
+      savedPctText: '2% saved',
+      savedBytes: 198,
+      isCompressing: false,
+    });
+    const tinySaved = formatCompressionRatio(10_000, 9_999);
+    expect(tinySaved?.savedPctText).toBe('<1% saved');
+    expect(tinySaved?.isCompressing).toBe(false);
+
+    // Compact rule label strips redundant siembox-builtin- prefix while preserving custom titles/IDs
+    expect(formatCompactRuleLabel('siembox-builtin-007-http500-sqli-shell')).toBe(
+      '007-http500-sqli-shell'
+    );
+    expect(formatCompactRuleLabel('rule-sqli-shell')).toBe('rule-sqli-shell');
+
     // Realistic Zstd Parquet compression (64 MiB raw -> 8.4 MiB stored)
     const normal = formatCompressionRatio(67_108_864, 8_808_038);
     expect(normal?.isCompressing).toBe(true);
@@ -1263,8 +1282,11 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     expect(screen.getByText(/950 segments \(933 L1\)/i)).toBeInTheDocument();
     expect(screen.getByText('1 open, 2 active')).toBeInTheDocument();
 
-    // 3. Telemetry streams table renders per-signal compression & pivots to Metrics
+    // 3. Telemetry streams table renders per-signal live EPS, compression & pivots to Metrics
     const streamsPanel = screen.getByTestId('overview-streams-panel');
+    expect(within(streamsPanel).getByText('710.2')).toBeInTheDocument();
+    expect(within(streamsPanel).getByText('220.1')).toBeInTheDocument();
+    expect(within(streamsPanel).getByText('50.1')).toBeInTheDocument();
     expect(within(streamsPanel).getByText('9.9x')).toBeInTheDocument();
     expect(within(streamsPanel).getByText('7.9x')).toBeInTheDocument();
     expect(within(streamsPanel).getByText('2.0x')).toBeInTheDocument();
@@ -1281,14 +1303,25 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     expect(screen.getByText('48.2 ms')).toBeInTheDocument();
     expect(screen.getByText('142.6 ms')).toBeInTheDocument();
 
-    // 5. CI scan posture panel renders runtime-exposed badge, recent scan gate FAILED, and pivots to /scans?runtime=1
+    // 5. CI scan posture panel renders scanner pills ALONGSIDE recent scan runs (not hidden behind else-if), runtime badge, and pivots
     const scansPanel = await screen.findByTestId('overview-scans-panel');
-    expect(within(scansPanel).getByText('FAILED')).toBeInTheDocument();
+    const scannerPills = within(scansPanel).getByTestId('overview-scanner-pills');
+    expect(within(scannerPills).getByRole('button', { name: 'trivy 3' })).toBeInTheDocument();
+    expect(within(scannerPills).getByRole('button', { name: 'semgrep 2' })).toBeInTheDocument();
+    expect(within(scannerPills).getByRole('button', { name: 'gitleaks 1' })).toBeInTheDocument();
+    expect(within(scansPanel).getByRole('button', { name: 'FAILED' })).toBeInTheDocument();
     fireEvent.click(within(scansPanel).getByRole('button', { name: '2 runtime' }));
     expect(window.location.pathname).toBe('/scans');
     expect(window.location.search).toContain('runtime=1');
 
-    // Return to Overview and test Risky Entity "Signals" pivot -> valid SiQL predicate filtering signals
+    // Return to Overview, test Risky Entity rule deep-link (/siem/rules?rule=...) and "Signals" SiQL pivot
+    window.history.back();
+    fireEvent(window, new PopStateEvent('popstate'));
+    await screen.findByText('198.51.100.88');
+    fireEvent.click(screen.getByRole('button', { name: 'rule-sqli-shell' }));
+    expect(window.location.pathname).toBe('/siem/rules');
+    expect(window.location.search).toContain('rule=rule-sqli-shell');
+
     window.history.back();
     fireEvent(window, new PopStateEvent('popstate'));
     await screen.findByText('198.51.100.88');
