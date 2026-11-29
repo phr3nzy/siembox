@@ -77,6 +77,81 @@ export function formatDurationNs(ns: number | undefined | null): string {
   return formatDurationMs(ns / 1_000_000);
 }
 
+export function formatRelativeAge(ns: number | undefined | null, nowMs = Date.now()): string {
+  if (!ns || Number.isNaN(ns) || ns <= 0) return '—';
+  const eventMs = ns > 1e15 ? Math.floor(ns / 1_000_000) : ns > 1e12 ? ns : ns * 1000;
+  if (!Number.isFinite(eventMs) || eventMs <= 0) return '—';
+  const diffSec = Math.max(0, Math.floor((nowMs - eventMs) / 1_000));
+  if (diffSec < 5) return 'just now';
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 48) return `${diffHr}h ago`;
+  const diffDays = Math.floor(diffHr / 24);
+  return `${diffDays}d ago`;
+}
+
+export interface CompressionDisplay {
+  ratioText: string;
+  savedPctText: string | null;
+  savedBytes: number;
+  isCompressing: boolean;
+}
+
+/**
+ * Computes human-scannable Zstd Parquet compression metrics (e.g. `7.6x`, `87% saved`)
+ * without dividing by zero, reporting negative savings on tiny 1-row L0 headers,
+ * or rounding 99.97% prematurely to `"100% saved"` when storedBytes > 0.
+ */
+export function formatCompressionRatio(
+  rawBytes: number | undefined | null,
+  storedBytes: number | undefined | null
+): CompressionDisplay | null {
+  if (
+    rawBytes === undefined ||
+    rawBytes === null ||
+    storedBytes === undefined ||
+    storedBytes === null ||
+    !Number.isFinite(rawBytes) ||
+    !Number.isFinite(storedBytes) ||
+    rawBytes <= 0 ||
+    storedBytes <= 0
+  ) {
+    return null;
+  }
+
+  const ratio = rawBytes / storedBytes;
+  const ratioText =
+    ratio >= 100 ? `${Math.floor(ratio)}x` : `${ratio.toFixed(1)}x`;
+
+  if (rawBytes <= storedBytes) {
+    return {
+      ratioText,
+      savedPctText: null,
+      savedBytes: 0,
+      isCompressing: false,
+    };
+  }
+
+  const savedBytes = rawBytes - storedBytes;
+  const rawPct = (savedBytes / rawBytes) * 100;
+  let savedPctText: string;
+  if (rawPct >= 99.5) {
+    const clamped = Math.min(99.9, Math.floor(rawPct * 10) / 10);
+    savedPctText = `${clamped.toFixed(1)}% saved`;
+  } else {
+    savedPctText = `${Math.max(1, Math.round(rawPct))}% saved`;
+  }
+
+  return {
+    ratioText,
+    savedPctText,
+    savedBytes,
+    isCompressing: true,
+  };
+}
+
 export function escapeSiqlString(raw: string): string {
   return raw.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }

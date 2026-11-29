@@ -254,3 +254,78 @@ func TestRingSubscribeIsolationAndSlowSubscriberBackpressure(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestTenantStatsEvictionInvariantsAndIsolation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Tight caps so both per-tenant and global eviction paths fire repeatedly.
+	ring := hotring.New(6000, 3600)
+	_, unsubA := ring.Subscribe(ctx, "tenant-a", model.SignalLogs, nil)
+	defer unsubA()
+
+	for i := 0; i < 60; i++ {
+		ring.PushLogs("tenant-a", []model.LogRecord{{
+			Seq:       uint64(i + 1),
+			Timestamp: int64(i + 1),
+			Service:   "api-gateway",
+			Host:      "gw-01",
+			Body:      "log payload padding 0123456789abcdef",
+		}})
+		ring.PushSpans("tenant-a", []model.SpanRecord{{
+			Seq:          uint64(1000 + i),
+			Timestamp:    int64(i + 1),
+			EndTimestamp: int64(i + 10),
+			TraceID:      "tr-1",
+			SpanID:       "sp-1",
+			Service:      "payments-db",
+			Host:         "db-01",
+			Operation:    "SELECT",
+		}})
+		ring.PushLogs("tenant-b", []model.LogRecord{{
+			Seq:       uint64(2000 + i),
+			Timestamp: int64(i + 1),
+			Service:   "secret-b-svc",
+			Host:      "secret-b-host",
+			Body:      "tenant b confidential payload 0123456789abcdef",
+		}})
+	}
+	// Synthetic CI scan log must NOT pollute active runtime services.
+	ring.PushLogs("tenant-a", []model.LogRecord{{
+		Seq:       9999,
+		Timestamp: 9999,
+		Service:   "ci-scanner",
+		Body:      "ci scan",
+		Attrs:     map[string]string{"activity_name": "ci_security_scan"},
+	}})
+
+	stA := ring.TenantStats("tenant-a")
+	stB := ring.TenantStats("tenant-b")
+
+	if stA.Subscribers != 1 || stB.Subscribers != 0 {
+		t.Fatalf("expected subscriber isolation (A=1, B=0), got A=%d B=%d", stA.Subscribers, stB.Subscribers)
+	}
+	if _, leaked := stA.Services["secret-b-svc"]; leaked {
+		t.Fatalf("tenant-b service leaked into tenant-a stats: %+v", stA.Services)
+	}
+	if _, polluted := stA.Services["ci-scanner"]; polluted {
+		t.Fatalf("ci-scanner synthetic log should be excluded from runtime services: %+v", stA.Services)
+	}
+
+	snapLogsA := ring.SnapshotLogs("tenant-a", 0, 1_000_000, 0)
+	snapSpansA := ring.SnapshotSpans("tenant-a", 0, 1_000_000, 0)
+	if stA.SignalCounts[model.SignalLogs] != int64(len(snapLogsA)) {
+		t.Fatalf("SignalLogs count mismatch after eviction: stats=%d snapshot=%d", stA.SignalCounts[model.SignalLogs], len(snapLogsA))
+	}
+	if stA.SignalCounts[model.SignalSpans] != int64(len(snapSpansA)) {
+		t.Fatalf("SignalSpans count mismatch after eviction: stats=%d snapshot=%d", stA.SignalCounts[model.SignalSpans], len(snapSpansA))
+	}
+
+	var sumBytesA int64
+	for _, b := range stA.SignalBytes {
+		sumBytesA += b
+	}
+	if sumBytesA != stA.Bytes {
+		t.Fatalf("expected SignalBytes sum (%d) == TenantStats.Bytes (%d)", sumBytesA, stA.Bytes)
+	}
+}

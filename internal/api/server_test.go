@@ -1137,3 +1137,284 @@ func TestOverviewProgressiveSectionsAndSPADeepLinkRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestOverviewRichStatsCompressionRowInvarianceAndTenantIsolation(t *testing.T) {
+	dir := t.TempDir()
+	coord, _, ts := startTestServer(t, newTestConfig(dir))
+	defer func() {
+		ts.Close()
+		_ = coord.Close()
+	}()
+
+	ctx := context.Background()
+	tenA, err := coord.Tenants().CreateTenant(ctx, "alpha-ops", "Alpha Ops")
+	if err != nil {
+		t.Fatalf("CreateTenant A: %v", err)
+	}
+	keyA, _, err := coord.Tenants().CreateAPIKey(ctx, tenA.ID, "alpha-admin", tenant.ScopeAdmin)
+	if err != nil {
+		t.Fatalf("CreateAPIKey A: %v", err)
+	}
+
+	tenB, err := coord.Tenants().CreateTenant(ctx, "beta-empty", "Beta Empty")
+	if err != nil {
+		t.Fatalf("CreateTenant B: %v", err)
+	}
+	keyB, _, err := coord.Tenants().CreateAPIKey(ctx, tenB.ID, "beta-admin", tenant.ScopeAdmin)
+	if err != nil {
+		t.Fatalf("CreateAPIKey B: %v", err)
+	}
+
+	clientA := sdk.New(ts.URL, keyA)
+	nowNS := time.Now().UTC().UnixNano()
+
+	// Ingest batch 1 (60 logs, 10 spans across 2 services, 5 metrics).
+	makeLogs := func(offset int) []model.LogRecord {
+		out := make([]model.LogRecord, 60)
+		for i := range out {
+			out[i] = model.LogRecord{
+				Timestamp: nowNS + int64(offset+i)*int64(time.Millisecond),
+				Severity:  "WARN",
+				Service:   "auth-service",
+				Host:      "prod-auth-01",
+				Body:      fmt.Sprintf("Failed password for root from 198.51.100.42 port %d ssh2", 50000+offset+i),
+				Attrs: map[string]string{
+					"src_ip":         "198.51.100.42",
+					"user.name":      "root",
+					"event.category": "authentication",
+					"event.outcome":  "failure",
+				},
+			}
+		}
+		return out
+	}
+
+	var spans []model.SpanRecord
+	for i := 0; i < 10; i++ {
+		trID := fmt.Sprintf("4bf92f3577b34da6a3ce929d0e0e%04d", i+1)
+		rootID := fmt.Sprintf("00f067aa0ba9%04d", i+1)
+		dbID := fmt.Sprintf("b7ad6b716920%04d", i+1)
+		durRoot := int64((15 + i*12) * int(time.Millisecond))
+		durDB := int64((8 + i*9) * int(time.Millisecond))
+		status := "OK"
+		if i == 9 {
+			status = "ERROR"
+		}
+		spans = append(spans,
+			model.SpanRecord{
+				Timestamp:    nowNS + int64(i)*int64(time.Millisecond),
+				EndTimestamp: nowNS + int64(i)*int64(time.Millisecond) + durRoot,
+				DurationNS:   durRoot,
+				TraceID:      trID,
+				SpanID:       rootID,
+				Service:      "api-gateway",
+				Operation:    "POST /v1/login",
+				Kind:         "SERVER",
+				StatusCode:   status,
+				Host:         "prod-gw-01",
+			},
+			model.SpanRecord{
+				Timestamp:    nowNS + int64(i)*int64(time.Millisecond) + int64(time.Millisecond),
+				EndTimestamp: nowNS + int64(i)*int64(time.Millisecond) + int64(time.Millisecond) + durDB,
+				DurationNS:   durDB,
+				TraceID:      trID,
+				SpanID:       dbID,
+				ParentSpanID: rootID,
+				Service:      "payments-db",
+				Operation:    "SELECT users",
+				Kind:         "CLIENT",
+				StatusCode:   status,
+				Host:         "prod-db-01",
+			},
+		)
+	}
+
+	metrics := []model.MetricPoint{
+		{Timestamp: nowNS, Name: "system.cpu.utilization", Kind: "gauge", Value: 0.61, Service: "api-gateway", Host: "prod-gw-01"},
+		{Timestamp: nowNS, Name: "db.connections.active", Kind: "gauge", Value: 28, Service: "payments-db", Host: "prod-db-01"},
+	}
+
+	if err := clientA.SendLogs(ctx, makeLogs(0)); err != nil {
+		t.Fatalf("SendLogs 1: %v", err)
+	}
+	if err := clientA.SendSpans(ctx, spans); err != nil {
+		t.Fatalf("SendSpans: %v", err)
+	}
+	if err := clientA.SendMetrics(ctx, metrics); err != nil {
+		t.Fatalf("SendMetrics: %v", err)
+	}
+
+	// Create 3 cases across statuses (open, investigating, resolved).
+	for idx, st := range []string{"open", "investigating", "resolved"} {
+		respC, bodyC := doJSON(t, http.MethodPost, ts.URL+"/api/v1/siem/cases", keyA, map[string]any{
+			"title":       fmt.Sprintf("Case %d", idx+1),
+			"description": "test case",
+			"severity":    "high",
+		})
+		if respC.StatusCode != http.StatusCreated {
+			t.Fatalf("create case %d: status=%d body=%s", idx+1, respC.StatusCode, bodyC)
+		}
+		var created struct {
+			Case struct {
+				ID string `json:"id"`
+			} `json:"case"`
+		}
+		_ = json.Unmarshal(bodyC, &created)
+		if st != "open" {
+			respU, _ := doJSON(t, http.MethodPatch, ts.URL+"/api/v1/siem/cases/"+created.Case.ID, keyA, map[string]any{"status": st})
+			if respU.StatusCode != http.StatusOK {
+				t.Fatalf("patch case status %s: %d", st, respU.StatusCode)
+			}
+		}
+	}
+
+	type streamDTO struct {
+		Signal           string  `json:"signal"`
+		TotalRows        int64   `json:"total_rows"`
+		ColdRows         int64   `json:"cold_rows"`
+		L0Rows           int64   `json:"l0_rows"`
+		HotRows          int64   `json:"hot_rows"`
+		RawBytes         int64   `json:"raw_bytes"`
+		StorageBytes     int64   `json:"storage_bytes"`
+		CompressionRatio float64 `json:"compression_ratio"`
+		SegmentCount     int     `json:"segment_count"`
+		L1Segments       int     `json:"l1_segments"`
+	}
+	type overviewDTO struct {
+		IngestEPS         float64        `json:"ingest_eps"`
+		IngestLogsEPS     float64        `json:"ingest_logs_eps"`
+		IngestSpansEPS    float64        `json:"ingest_spans_eps"`
+		IngestMetricsEPS  float64        `json:"ingest_metrics_eps"`
+		StorageBytes      int64          `json:"storage_bytes"`
+		StorageRawBytes   int64          `json:"storage_raw_bytes"`
+		StorageSavedBytes int64          `json:"storage_saved_bytes"`
+		CompressionRatio  float64        `json:"compression_ratio"`
+		CompressionPct    float64        `json:"compression_pct"`
+		HotRingBytes      int64          `json:"hot_ring_bytes"`
+		HotRingCapBytes   int64          `json:"hot_ring_cap_bytes"`
+		WALBytes          int64          `json:"wal_bytes"`
+		L0BufferedRows    int64          `json:"l0_buffered_rows"`
+		SegmentCount      int            `json:"segment_count"`
+		L0Segments        int            `json:"l0_segments"`
+		L1Segments        int            `json:"l1_segments"`
+		ColdRows          int64          `json:"cold_rows"`
+		EnabledRules      int            `json:"enabled_rules"`
+		TotalRules        int            `json:"total_rules"`
+		OpenCases         int            `json:"open_cases"`
+		CasesByStatus     map[string]int `json:"cases_by_status"`
+		SignalsByStatus   map[string]int `json:"signals_by_status"`
+		ActiveServices    int            `json:"active_services"`
+		ActiveHosts       int            `json:"active_hosts"`
+		MetricSeries      int            `json:"metric_series"`
+		MetricNames       int            `json:"metric_names"`
+		Streams           []streamDTO    `json:"streams"`
+		ServiceEdges      int            `json:"service_edges"`
+		Services          []struct {
+			Service string  `json:"service"`
+			P50MS   float64 `json:"p50_ms"`
+			P95MS   float64 `json:"p95_ms"`
+			P99MS   float64 `json:"p99_ms"`
+		} `json:"services"`
+	}
+
+	// 1. Before flush: rows live in L0 + WAL + HotRing; StorageBytes == 0 and CompressionRatio == 0.
+	_, bodyBefore := doJSON(t, http.MethodGet, ts.URL+"/api/v1/overview?section=posture", keyA, nil)
+	var beforeFlush overviewDTO
+	if err := json.Unmarshal(bodyBefore, &beforeFlush); err != nil {
+		t.Fatalf("decode beforeFlush: %v", err)
+	}
+	if beforeFlush.L0BufferedRows != 82 || beforeFlush.WALBytes <= 0 {
+		t.Fatalf("expected 82 L0 rows (60+20+2) and positive WALBytes before flush, got rows=%d wal=%d",
+			beforeFlush.L0BufferedRows, beforeFlush.WALBytes)
+	}
+	if beforeFlush.IngestLogsEPS <= 0 || beforeFlush.IngestSpansEPS <= 0 || beforeFlush.IngestMetricsEPS <= 0 {
+		t.Fatalf("expected positive per-signal EPS, got %+v", beforeFlush)
+	}
+	if beforeFlush.StorageBytes != 0 || beforeFlush.CompressionRatio != 0 {
+		t.Fatalf("expected 0 cold storage before flush, got storage=%d ratio=%f", beforeFlush.StorageBytes, beforeFlush.CompressionRatio)
+	}
+
+	// Flush batch 1, ingest batch 2 (60 more logs), flush batch 2, then compact L0 -> L1!
+	if err := coord.FlushAll(ctx); err != nil {
+		t.Fatalf("FlushAll 1: %v", err)
+	}
+	if err := clientA.SendLogs(ctx, makeLogs(60)); err != nil {
+		t.Fatalf("SendLogs 2: %v", err)
+	}
+	if err := coord.FlushAll(ctx); err != nil {
+		t.Fatalf("FlushAll 2: %v", err)
+	}
+
+	_, bodyFlushed := doJSON(t, http.MethodGet, ts.URL+"/api/v1/overview?section=posture", keyA, nil)
+	var afterFlush overviewDTO
+	_ = json.Unmarshal(bodyFlushed, &afterFlush)
+
+	if _, err := coord.Storage().CompactOnce(ctx, tenA.ID); err != nil {
+		t.Fatalf("CompactOnce: %v", err)
+	}
+
+	_, bodyCompacted := doJSON(t, http.MethodGet, ts.URL+"/api/v1/overview?section=posture", keyA, nil)
+	var afterCompact overviewDTO
+	if err := json.Unmarshal(bodyCompacted, &afterCompact); err != nil {
+		t.Fatalf("decode afterCompact: %v", err)
+	}
+
+	// Verify row-count invariance (120 logs + 20 spans + 2 metrics = 142 cold rows, 0 L0 rows, zero double-counting with HotRing).
+	if afterFlush.ColdRows != 142 || afterCompact.ColdRows != 142 || afterCompact.L0BufferedRows != 0 {
+		t.Fatalf("expected invariant 142 cold rows and 0 L0 rows across flush & compaction, got flush=%d compact=%d l0=%d",
+			afterFlush.ColdRows, afterCompact.ColdRows, afterCompact.L0BufferedRows)
+	}
+	if afterCompact.Streams[0].Signal != "logs" || afterCompact.Streams[0].TotalRows != 120 || afterCompact.Streams[0].L1Segments != 1 {
+		t.Fatalf("expected logs stream TotalRows=120 and L1Segments=1, got %+v", afterCompact.Streams[0])
+	}
+	if afterCompact.StorageRawBytes <= afterCompact.StorageBytes || afterCompact.CompressionRatio <= 1.2 || afterCompact.CompressionPct <= 15 {
+		t.Fatalf("expected positive Zstd Parquet compression savings, got raw=%d disk=%d ratio=%.2f pct=%.1f",
+			afterCompact.StorageRawBytes, afterCompact.StorageBytes, afterCompact.CompressionRatio, afterCompact.CompressionPct)
+	}
+	if afterCompact.StorageSavedBytes != afterCompact.StorageRawBytes-afterCompact.StorageBytes {
+		t.Fatalf("saved bytes mismatch: %d != %d - %d", afterCompact.StorageSavedBytes, afterCompact.StorageRawBytes, afterCompact.StorageBytes)
+	}
+	if afterCompact.OpenCases != 2 || afterCompact.CasesByStatus["open"] != 1 || afterCompact.CasesByStatus["investigating"] != 1 || afterCompact.CasesByStatus["resolved"] != 1 {
+		t.Fatalf("unexpected case status breakdown: open_cases=%d map=%+v", afterCompact.OpenCases, afterCompact.CasesByStatus)
+	}
+	if afterCompact.EnabledRules < 35 || afterCompact.TotalRules < afterCompact.EnabledRules {
+		t.Fatalf("expected built-in SIEM rules reported, got enabled=%d total=%d", afterCompact.EnabledRules, afterCompact.TotalRules)
+	}
+	if afterCompact.ActiveServices < 3 || afterCompact.ActiveHosts < 3 || afterCompact.MetricSeries < 2 || afterCompact.MetricNames < 2 {
+		t.Fatalf("expected active inventory facets >= (3 svcs, 3 hosts, 2 series, 2 names), got svcs=%d hosts=%d series=%d names=%d",
+			afterCompact.ActiveServices, afterCompact.ActiveHosts, afterCompact.MetricSeries, afterCompact.MetricNames)
+	}
+
+	// 2. Services section exposes p50_ms, p95_ms, p99_ms, and service_edges.
+	_, bodySvc := doJSON(t, http.MethodGet, ts.URL+"/api/v1/overview?section=services", keyA, nil)
+	var svcRes overviewDTO
+	if err := json.Unmarshal(bodySvc, &svcRes); err != nil {
+		t.Fatalf("decode services: %v", err)
+	}
+	if svcRes.ServiceEdges != 1 || len(svcRes.Services) != 2 {
+		t.Fatalf("expected 2 services and 1 edge, got edges=%d services=%+v", svcRes.ServiceEdges, svcRes.Services)
+	}
+	for _, sv := range svcRes.Services {
+		if sv.P50MS <= 0 || sv.P95MS < sv.P50MS || sv.P99MS < sv.P95MS {
+			t.Fatalf("expected monotonic quantiles 0 < p50 <= p95 <= p99 for %s, got %+v", sv.Service, sv)
+		}
+	}
+
+	// 3. Strict Multi-Tenant Isolation: Tenant B must observe ZERO telemetry from Tenant A!
+	_, bodyB := doJSON(t, http.MethodGet, ts.URL+"/api/v1/overview", keyB, nil)
+	var resB overviewDTO
+	if err := json.Unmarshal(bodyB, &resB); err != nil {
+		t.Fatalf("decode tenant B overview: %v", err)
+	}
+	if resB.StorageBytes != 0 || resB.StorageRawBytes != 0 || resB.WALBytes != 0 ||
+		resB.L0BufferedRows != 0 || resB.IngestEPS != 0 || resB.HotRingBytes != 0 ||
+		resB.ActiveServices != 0 || resB.ActiveHosts != 0 || resB.MetricSeries != 0 ||
+		resB.OpenCases != 0 || len(resB.Services) != 0 {
+		t.Fatalf("CRITICAL cross-tenant overview leak into Tenant B: %+v", resB)
+	}
+	for _, st := range resB.Streams {
+		if st.TotalRows != 0 || st.RawBytes != 0 || st.StorageBytes != 0 {
+			t.Fatalf("CRITICAL cross-tenant stream leak into Tenant B: %+v", st)
+		}
+	}
+}

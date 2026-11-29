@@ -162,6 +162,7 @@ CREATE TABLE IF NOT EXISTS segments (
 	max_seq    INTEGER NOT NULL,
 	row_count  INTEGER NOT NULL,
 	size_bytes INTEGER NOT NULL,
+	raw_bytes  INTEGER NOT NULL DEFAULT 0,
 	object_key TEXT NOT NULL,
 	index_key  TEXT NOT NULL,
 	created_at INTEGER NOT NULL
@@ -323,6 +324,41 @@ CREATE INDEX IF NOT EXISTS idx_scan_findings_scope ON scan_findings(tenant_id, r
 `
 	if _, err := db.Exec(schema); err != nil {
 		return fmt.Errorf("meta: migrate schema: %w", err)
+	}
+	if err := ensureColumnExists(db, "segments", "raw_bytes", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func ensureColumnExists(db *sql.DB, table, column, colDef string) error {
+	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s);", table))
+	if err != nil {
+		return fmt.Errorf("meta: pragma table_info(%s): %w", table, err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			colType string
+			notNull int
+			dfltVal sql.NullString
+			pk      int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltVal, &pk); err != nil {
+			return fmt.Errorf("meta: scan table_info(%s): %w", table, err)
+		}
+		if strings.EqualFold(name, column) {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if _, err := db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s;", table, column, colDef)); err != nil {
+		return fmt.Errorf("meta: alter table %s add column %s: %w", table, column, err)
 	}
 	return nil
 }
@@ -578,6 +614,32 @@ func scanAPIKeys(rows *sql.Rows) ([]model.APIKey, error) {
 
 // --- Segments ---
 
+// SignalStorageStats summarizes cold segment rows, compressed bytes, and uncompressed raw bytes for a single signal stream.
+type SignalStorageStats struct {
+	Signal       model.SignalType `json:"signal"`
+	SegmentCount int              `json:"segment_count"`
+	L0Segments   int              `json:"l0_segments"`
+	L1Segments   int              `json:"l1_segments"`
+	RowCount     int64            `json:"row_count"`
+	StorageBytes int64            `json:"storage_bytes"`
+	RawBytes     int64            `json:"raw_bytes"`
+	MinTS        int64            `json:"min_ts"`
+	MaxTS        int64            `json:"max_ts"`
+}
+
+// TenantStorageSummary aggregates cold segment posture across all telemetry streams for a tenant.
+type TenantStorageSummary struct {
+	StorageBytes int64                                   `json:"storage_bytes"`
+	RawBytes     int64                                   `json:"raw_bytes"`
+	RowCount     int64                                   `json:"row_count"`
+	SegmentCount int                                     `json:"segment_count"`
+	L0Segments   int                                     `json:"l0_segments"`
+	L1Segments   int                                     `json:"l1_segments"`
+	MinTS        int64                                   `json:"min_ts"`
+	MaxTS        int64                                   `json:"max_ts"`
+	BySignal     map[model.SignalType]SignalStorageStats `json:"by_signal"`
+}
+
 func (s *Store) RegisterSegment(ctx context.Context, seg model.SegmentMeta) error {
 	if seg.ID == "" || seg.TenantID == "" || seg.Signal == "" {
 		return errors.New("meta: segment id, tenant_id, and signal are required")
@@ -586,10 +648,10 @@ func (s *Store) RegisterSegment(ctx context.Context, seg model.SegmentMeta) erro
 	defer s.writeMu.Unlock()
 
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO segments (id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, object_key, index_key, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO segments (id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		seg.ID, seg.TenantID, string(seg.Signal), seg.Level, seg.MinTS, seg.MaxTS,
-		int64(seg.MinSeq), int64(seg.MaxSeq), seg.RowCount, seg.SizeBytes, seg.ObjectKey, seg.IndexKey, time.Now().UnixNano(),
+		int64(seg.MinSeq), int64(seg.MaxSeq), seg.RowCount, seg.SizeBytes, seg.RawBytes, seg.ObjectKey, seg.IndexKey, time.Now().UnixNano(),
 	)
 	if err != nil {
 		return err
@@ -616,7 +678,7 @@ func (s *Store) ListSegments(ctx context.Context, tenantID string, signal model.
 	)
 	if signal == "" {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, object_key, index_key
+			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
 			 FROM segments
 			 WHERE tenant_id = ? AND max_ts >= ? AND min_ts <= ?
 			 ORDER BY min_ts ASC, min_seq ASC, id ASC`,
@@ -624,7 +686,7 @@ func (s *Store) ListSegments(ctx context.Context, tenantID string, signal model.
 		)
 	} else {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, object_key, index_key
+			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
 			 FROM segments
 			 WHERE tenant_id = ? AND signal = ? AND max_ts >= ? AND min_ts <= ?
 			 ORDER BY min_ts ASC, min_seq ASC, id ASC`,
@@ -663,10 +725,10 @@ func (s *Store) ReplaceCompactedSegments(ctx context.Context, tenantID string, o
 			}
 		}
 		_, err := tx.ExecContext(ctx,
-			`INSERT INTO segments (id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, object_key, index_key, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO segments (id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			newSeg.ID, newSeg.TenantID, string(newSeg.Signal), newSeg.Level, newSeg.MinTS, newSeg.MaxTS,
-			int64(newSeg.MinSeq), int64(newSeg.MaxSeq), newSeg.RowCount, newSeg.SizeBytes, newSeg.ObjectKey, newSeg.IndexKey, time.Now().UnixNano(),
+			int64(newSeg.MinSeq), int64(newSeg.MaxSeq), newSeg.RowCount, newSeg.SizeBytes, newSeg.RawBytes, newSeg.ObjectKey, newSeg.IndexKey, time.Now().UnixNano(),
 		)
 		return err
 	}, func() {
@@ -704,7 +766,7 @@ func (s *Store) ListExpiredSegments(ctx context.Context, tenantID string, signal
 	)
 	if signal == "" {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, object_key, index_key
+			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
 			 FROM segments
 			 WHERE tenant_id = ? AND max_ts < ?
 			 ORDER BY max_ts ASC, id ASC`,
@@ -712,7 +774,7 @@ func (s *Store) ListExpiredSegments(ctx context.Context, tenantID string, signal
 		)
 	} else {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, object_key, index_key
+			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
 			 FROM segments
 			 WHERE tenant_id = ? AND signal = ? AND max_ts < ?
 			 ORDER BY max_ts ASC, id ASC`,
@@ -724,6 +786,111 @@ func (s *Store) ListExpiredSegments(ctx context.Context, tenantID string, signal
 	}
 	defer rows.Close()
 	return scanSegments(rows)
+}
+
+// ListSegmentsMissingRawBytes returns legacy segments whose raw_bytes column is <= 0 for one-time startup backfill.
+func (s *Store) ListSegmentsMissingRawBytes(ctx context.Context, limit int) ([]model.SegmentMeta, error) {
+	if limit <= 0 {
+		limit = 5000
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
+		 FROM segments
+		 WHERE raw_bytes <= 0
+		 ORDER BY created_at ASC, id ASC
+		 LIMIT ?`,
+		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSegments(rows)
+}
+
+// UpdateSegmentRawBytes updates the uncompressed raw_bytes total on an existing segment record by primary key.
+func (s *Store) UpdateSegmentRawBytes(ctx context.Context, segID string, rawBytes int64) (bool, error) {
+	if segID == "" || rawBytes <= 0 {
+		return false, nil
+	}
+	res, err := s.execWrite(ctx,
+		`UPDATE segments SET raw_bytes = ? WHERE id = ?`,
+		rawBytes, segID,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// GetTenantStorageSummary computes compressed bytes, uncompressed raw bytes, row counts, and L0/L1 segment counts per signal in a single SQL query.
+func (s *Store) GetTenantStorageSummary(ctx context.Context, tenantID string) (*TenantStorageSummary, error) {
+	if tenantID == "" {
+		return nil, errors.New("meta: tenant_id is required")
+	}
+	sum := &TenantStorageSummary{
+		BySignal: make(map[model.SignalType]SignalStorageStats),
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT signal, level, COUNT(*), COALESCE(SUM(row_count), 0), COALESCE(SUM(size_bytes), 0), COALESCE(SUM(raw_bytes), 0), COALESCE(MIN(min_ts), 0), COALESCE(MAX(max_ts), 0)
+		 FROM segments
+		 WHERE tenant_id = ?
+		 GROUP BY signal, level`,
+		tenantID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			sigRaw                string
+			level, cnt            int
+			rowCnt, sizeB, rawB   int64
+			minTS, maxTS          int64
+		)
+		if err := rows.Scan(&sigRaw, &level, &cnt, &rowCnt, &sizeB, &rawB, &minTS, &maxTS); err != nil {
+			return nil, err
+		}
+		sig := model.SignalType(sigRaw)
+		st := sum.BySignal[sig]
+		st.Signal = sig
+		st.SegmentCount += cnt
+		if level <= 0 {
+			st.L0Segments += cnt
+			sum.L0Segments += cnt
+		} else {
+			st.L1Segments += cnt
+			sum.L1Segments += cnt
+		}
+		st.RowCount += rowCnt
+		st.StorageBytes += sizeB
+		st.RawBytes += rawB
+		if minTS > 0 && (st.MinTS == 0 || minTS < st.MinTS) {
+			st.MinTS = minTS
+		}
+		if maxTS > st.MaxTS {
+			st.MaxTS = maxTS
+		}
+		sum.BySignal[sig] = st
+
+		sum.SegmentCount += cnt
+		sum.RowCount += rowCnt
+		sum.StorageBytes += sizeB
+		sum.RawBytes += rawB
+		if minTS > 0 && (sum.MinTS == 0 || minTS < sum.MinTS) {
+			sum.MinTS = minTS
+		}
+		if maxTS > sum.MaxTS {
+			sum.MaxTS = maxTS
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return sum, nil
 }
 
 func (s *Store) TenantStorageBytes(ctx context.Context, tenantID string) (int64, error) {
@@ -781,7 +948,7 @@ func scanSegments(rows *sql.Rows) ([]model.SegmentMeta, error) {
 		var minSeq, maxSeq int64
 		if err := rows.Scan(
 			&seg.ID, &seg.TenantID, &sig, &seg.Level, &seg.MinTS, &seg.MaxTS,
-			&minSeq, &maxSeq, &seg.RowCount, &seg.SizeBytes, &seg.ObjectKey, &seg.IndexKey,
+			&minSeq, &maxSeq, &seg.RowCount, &seg.SizeBytes, &seg.RawBytes, &seg.ObjectKey, &seg.IndexKey,
 		); err != nil {
 			return nil, err
 		}
@@ -1059,6 +1226,40 @@ func (s *Store) CountActiveSignalsBySeverity(ctx context.Context, tenantID strin
 	return counts, rows.Err()
 }
 
+// CountSignalsByStatus aggregates security signal counts grouped by lifecycle status directly in SQLite.
+func (s *Store) CountSignalsByStatus(ctx context.Context, tenantID string) (map[string]int, error) {
+	counts := map[string]int{
+		model.SignalStatusOpen:      0,
+		model.SignalStatusTriaging:  0,
+		model.SignalStatusEscalated: 0,
+		model.SignalStatusBenign:    0,
+	}
+	if tenantID == "" {
+		return counts, errors.New("meta: tenant_id is required")
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT LOWER(TRIM(status)), COUNT(*)
+		 FROM signals
+		 WHERE tenant_id = ?
+		 GROUP BY LOWER(TRIM(status))`,
+		tenantID,
+	)
+	if err != nil {
+		return counts, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var st string
+		var cnt int
+		if err := rows.Scan(&st, &cnt); err != nil {
+			return counts, err
+		}
+		counts[st] += cnt
+	}
+	return counts, rows.Err()
+}
+
 type rowScanner interface {
 	Scan(dest ...any) error
 }
@@ -1208,6 +1409,40 @@ func (s *Store) CountOpenCases(ctx context.Context, tenantID string) (int, error
 		return 0, err
 	}
 	return count, nil
+}
+
+// CountCasesByStatus aggregates incident case counts grouped by lifecycle status directly in SQLite.
+func (s *Store) CountCasesByStatus(ctx context.Context, tenantID string) (map[string]int, error) {
+	counts := map[string]int{
+		model.CaseStatusOpen:          0,
+		model.CaseStatusInvestigating: 0,
+		model.CaseStatusResolved:      0,
+		model.CaseStatusFalsePositive: 0,
+	}
+	if tenantID == "" {
+		return counts, errors.New("meta: tenant_id is required")
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT LOWER(TRIM(status)), COUNT(*)
+		 FROM cases
+		 WHERE tenant_id = ?
+		 GROUP BY LOWER(TRIM(status))`,
+		tenantID,
+	)
+	if err != nil {
+		return counts, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var st string
+		var cnt int
+		if err := rows.Scan(&st, &cnt); err != nil {
+			return counts, err
+		}
+		counts[st] += cnt
+	}
+	return counts, rows.Err()
 }
 
 func (s *Store) UpdateCaseStatus(ctx context.Context, tenantID, caseID, status string) error {
@@ -1417,6 +1652,18 @@ func (s *Store) ListTopEntityRisks(ctx context.Context, tenantID string, limit i
 		out = append(out, er)
 	}
 	return out, rows.Err()
+}
+
+// CountTrackedEntities returns the total number of entities tracked in entity_risk for tenantID.
+func (s *Store) CountTrackedEntities(ctx context.Context, tenantID string) (int, error) {
+	if tenantID == "" {
+		return 0, errors.New("meta: tenant_id is required")
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM entity_risk WHERE tenant_id = ?`, tenantID).Scan(&count); err != nil {
+		return 0, err
+	}
+	return count, nil
 }
 
 // --- Rule Checkpoints ---

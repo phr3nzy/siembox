@@ -140,6 +140,7 @@ func (e *Engine) writeLogSegmentBlobs(ctx context.Context, tenantID string, leve
 
 	minTS, maxTS := sorted[0].Timestamp, sorted[0].Timestamp
 	minSeq, maxSeq := sorted[0].Seq, sorted[0].Seq
+	rawBytes := EstimateRawLogBytes(&sorted[0])
 	for i := 1; i < len(sorted); i++ {
 		if sorted[i].Timestamp < minTS {
 			minTS = sorted[i].Timestamp
@@ -153,13 +154,14 @@ func (e *Engine) writeLogSegmentBlobs(ctx context.Context, tenantID string, leve
 		if sorted[i].Seq > maxSeq {
 			maxSeq = sorted[i].Seq
 		}
+		rawBytes += EstimateRawLogBytes(&sorted[i])
 	}
 
 	pBytes, iBytes, err := encodeLogSegmentData(sorted, int(e.rowsPerRowGroup.Load()), level)
 	if err != nil {
 		return nil, err
 	}
-	return e.putSegmentBlobs(ctx, tenantID, model.SignalLogs, level, minTS, maxTS, minSeq, maxSeq, int64(len(sorted)), pBytes, iBytes)
+	return e.putSegmentBlobs(ctx, tenantID, model.SignalLogs, level, minTS, maxTS, minSeq, maxSeq, int64(len(sorted)), rawBytes, pBytes, iBytes)
 }
 
 func (e *Engine) writeSpanSegmentBlobs(ctx context.Context, tenantID string, level int, rows []model.SpanRecord) (*model.SegmentMeta, error) {
@@ -193,6 +195,7 @@ func (e *Engine) writeSpanSegmentBlobs(ctx context.Context, tenantID string, lev
 
 	minTS, maxTS := sorted[0].Timestamp, sorted[0].Timestamp
 	minSeq, maxSeq := sorted[0].Seq, sorted[0].Seq
+	rawBytes := EstimateRawSpanBytes(&sorted[0])
 	for i := 1; i < len(sorted); i++ {
 		if sorted[i].Timestamp < minTS {
 			minTS = sorted[i].Timestamp
@@ -206,13 +209,14 @@ func (e *Engine) writeSpanSegmentBlobs(ctx context.Context, tenantID string, lev
 		if sorted[i].Seq > maxSeq {
 			maxSeq = sorted[i].Seq
 		}
+		rawBytes += EstimateRawSpanBytes(&sorted[i])
 	}
 
 	pBytes, iBytes, err := encodeSpanSegmentData(sorted, int(e.rowsPerRowGroup.Load()), level)
 	if err != nil {
 		return nil, err
 	}
-	return e.putSegmentBlobs(ctx, tenantID, model.SignalSpans, level, minTS, maxTS, minSeq, maxSeq, int64(len(sorted)), pBytes, iBytes)
+	return e.putSegmentBlobs(ctx, tenantID, model.SignalSpans, level, minTS, maxTS, minSeq, maxSeq, int64(len(sorted)), rawBytes, pBytes, iBytes)
 }
 
 func (e *Engine) writeMetricSegmentBlobs(ctx context.Context, tenantID string, level int, rows []model.MetricPoint) (*model.SegmentMeta, error) {
@@ -249,6 +253,7 @@ func (e *Engine) writeMetricSegmentBlobs(ctx context.Context, tenantID string, l
 
 	minTS, maxTS := sorted[0].Timestamp, sorted[0].Timestamp
 	minSeq, maxSeq := sorted[0].Seq, sorted[0].Seq
+	rawBytes := EstimateRawMetricBytes(&sorted[0])
 	for i := 1; i < len(sorted); i++ {
 		if sorted[i].Timestamp < minTS {
 			minTS = sorted[i].Timestamp
@@ -262,13 +267,14 @@ func (e *Engine) writeMetricSegmentBlobs(ctx context.Context, tenantID string, l
 		if sorted[i].Seq > maxSeq {
 			maxSeq = sorted[i].Seq
 		}
+		rawBytes += EstimateRawMetricBytes(&sorted[i])
 	}
 
 	pBytes, iBytes, err := encodeMetricSegmentData(sorted, int(e.rowsPerRowGroup.Load()), level)
 	if err != nil {
 		return nil, err
 	}
-	return e.putSegmentBlobs(ctx, tenantID, model.SignalMetrics, level, minTS, maxTS, minSeq, maxSeq, int64(len(sorted)), pBytes, iBytes)
+	return e.putSegmentBlobs(ctx, tenantID, model.SignalMetrics, level, minTS, maxTS, minSeq, maxSeq, int64(len(sorted)), rawBytes, pBytes, iBytes)
 }
 
 func (e *Engine) putSegmentBlobs(
@@ -279,6 +285,7 @@ func (e *Engine) putSegmentBlobs(
 	minTS, maxTS int64,
 	minSeq, maxSeq uint64,
 	rowCount int64,
+	rawBytes int64,
 	pBytes, iBytes []byte,
 ) (*model.SegmentMeta, error) {
 	id := uuid.NewString()
@@ -306,9 +313,73 @@ func (e *Engine) putSegmentBlobs(
 		MaxSeq:    maxSeq,
 		RowCount:  rowCount,
 		SizeBytes: int64(len(pBytes) + len(iBytes)),
+		RawBytes:  rawBytes,
 		ObjectKey: objectKey,
 		IndexKey:  indexKey,
 	}, nil
+}
+
+// BackfillLegacySegmentRawBytes scans any legacy segments whose raw_bytes column is <= 0
+// and persists their exact uncompressed telemetry byte footprint in SQLite.
+func (e *Engine) BackfillLegacySegmentRawBytes(ctx context.Context) error {
+	if e == nil || e.meta == nil {
+		return nil
+	}
+	e.compactMu.Lock()
+	defer e.compactMu.Unlock()
+
+	seen := make(map[string]bool)
+	for {
+		missing, err := e.meta.ListSegmentsMissingRawBytes(ctx, 500)
+		if err != nil {
+			return err
+		}
+		if len(missing) == 0 {
+			return nil
+		}
+		var progressed bool
+		for _, seg := range missing {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if seen[seg.ID] {
+				continue
+			}
+			seen[seg.ID] = true
+
+			var raw int64
+			switch seg.Signal {
+			case model.SignalLogs:
+				_, _, _ = e.ScanLogs(ctx, seg, ScanOptions{}, func(r model.LogRecord) bool {
+					raw += EstimateRawLogBytes(&r)
+					return true
+				})
+			case model.SignalSpans:
+				_, _, _ = e.ScanSpans(ctx, seg, ScanOptions{}, func(r model.SpanRecord) bool {
+					raw += EstimateRawSpanBytes(&r)
+					return true
+				})
+			case model.SignalMetrics:
+				_, _, _ = e.ScanMetrics(ctx, seg, ScanOptions{}, func(r model.MetricPoint) bool {
+					raw += EstimateRawMetricBytes(&r)
+					return true
+				})
+			}
+			if raw <= 0 {
+				raw = max(seg.SizeBytes, seg.RowCount*256, int64(1))
+			}
+			updated, err := e.meta.UpdateSegmentRawBytes(ctx, seg.ID, raw)
+			if err != nil {
+				return err
+			}
+			if updated {
+				progressed = true
+			}
+		}
+		if !progressed {
+			return nil
+		}
+	}
 }
 
 // ScanLogs evaluates .sbidx first to prune the segment or non-matching row groups,

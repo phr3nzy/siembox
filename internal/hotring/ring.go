@@ -26,6 +26,17 @@ type RingStats struct {
 	Subscribers int              `json:"subscribers"`
 }
 
+// TenantRingStats reports strictly tenant-isolated live memory, per-signal counts, and active facet sets.
+type TenantRingStats struct {
+	Bytes        int64                      `json:"bytes"`
+	CapBytes     int64                      `json:"cap_bytes"`
+	Subscribers  int                        `json:"subscribers"`
+	SignalCounts map[model.SignalType]int64 `json:"signal_counts"`
+	SignalBytes  map[model.SignalType]int64 `json:"signal_bytes"`
+	Services     map[string]struct{}        `json:"-"`
+	Hosts        map[string]struct{}        `json:"-"`
+}
+
 type entryNode struct {
 	tenantID string
 	signal   model.SignalType
@@ -46,9 +57,11 @@ type entryNode struct {
 }
 
 type tenantBucket struct {
-	bytes int64
-	head  *entryNode
-	tail  *entryNode
+	bytes        int64
+	signalCounts [6]int64
+	signalBytes  [6]int64
+	head         *entryNode
+	tail         *entryNode
 }
 
 type subscriber struct {
@@ -455,6 +468,78 @@ func (r *Ring) Stats() RingStats {
 	}
 }
 
+// TenantStats returns strictly tenant-isolated live memory, per-signal counts/bytes, subscriber count,
+// and active service/host facets sampled from up to maxFacetScan most recent buffered events.
+func (r *Ring) TenantStats(tenantID string) TenantRingStats {
+	const maxFacetScan = 5000
+	out := TenantRingStats{
+		CapBytes:     r.tenantCapBytes,
+		SignalCounts: make(map[model.SignalType]int64, 5),
+		SignalBytes:  make(map[model.SignalType]int64, 5),
+		Services:     make(map[string]struct{}),
+		Hosts:        make(map[string]struct{}),
+	}
+	if r == nil || tenantID == "" {
+		return out
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	for _, sub := range r.subs {
+		if sub.tenantID == tenantID {
+			out.Subscribers++
+		}
+	}
+
+	tb := r.tenants[tenantID]
+	if tb == nil {
+		return out
+	}
+
+	out.Bytes = tb.bytes
+	for _, sig := range []model.SignalType{
+		model.SignalLogs,
+		model.SignalSpans,
+		model.SignalMetrics,
+		model.SignalSecurity,
+		model.SignalFindings,
+	} {
+		idx := sig.Byte()
+		if idx < uint8(len(tb.signalCounts)) {
+			out.SignalCounts[sig] = tb.signalCounts[idx]
+			out.SignalBytes[sig] = tb.signalBytes[idx]
+		}
+	}
+
+	scanned := 0
+	for cur := tb.tail; cur != nil && scanned < maxFacetScan; cur = cur.tenantPrev {
+		scanned++
+		var svc, host string
+		switch cur.signal {
+		case model.SignalLogs:
+			if cur.log.Attrs["activity_name"] == "ci_security_scan" {
+				continue
+			}
+			svc = cur.log.Service
+			host = cur.log.Host
+		case model.SignalSpans:
+			svc = cur.span.Service
+			host = cur.span.Host
+		case model.SignalMetrics:
+			svc = cur.metric.Service
+			host = cur.metric.Host
+		}
+		if s := strings.ToLower(strings.TrimSpace(svc)); s != "" && s != "ci-scanner" {
+			out.Services[s] = struct{}{}
+		}
+		if h := strings.ToLower(strings.TrimSpace(host)); h != "" {
+			out.Hosts[h] = struct{}{}
+		}
+	}
+	return out
+}
+
 func (r *Ring) insertSlabAndMatchingSubs(tenantID string, signal model.SignalType, slab []entryNode) []*subscriber {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -489,6 +574,10 @@ func (r *Ring) insertSlabAndMatchingSubs(tenantID string, signal model.SignalTyp
 		}
 		tb.tail = n
 		tb.bytes += n.size
+		if idx := n.signal.Byte(); idx < uint8(len(tb.signalCounts)) {
+			tb.signalCounts[idx]++
+			tb.signalBytes[idx] += n.size
+		}
 
 		// Append to global list.
 		n.globalPrev = r.globalTail
@@ -532,6 +621,12 @@ func (r *Ring) removeNodeLocked(n *entryNode) {
 			tb.tail = n.tenantPrev
 		}
 		tb.bytes -= n.size
+		if idx := n.signal.Byte(); idx < uint8(len(tb.signalCounts)) {
+			if tb.signalCounts[idx] > 0 {
+				tb.signalCounts[idx]--
+			}
+			tb.signalBytes[idx] = max(0, tb.signalBytes[idx]-n.size)
+		}
 		if tb.bytes <= 0 || tb.head == nil {
 			tb.bytes = 0
 			if tb.head == nil {

@@ -210,7 +210,7 @@ export function WorkspaceSkeleton() {
       </div>
 
       <div className="sbx-posture-strip">
-        <div className="sbx-posture-primary" style={{ minHeight: 112 }}>
+        <div className="sbx-posture-primary" style={{ minHeight: 136 }}>
           <SkeletonBar width={84} height={11} />
           <SkeletonBar width={68} height={30} radius={5} />
           <div style={{ display: 'flex', gap: 6 }}>
@@ -219,12 +219,32 @@ export function WorkspaceSkeleton() {
             <SkeletonBar width={38} height={18} radius={4} />
             <SkeletonBar width={38} height={18} radius={4} />
           </div>
+          <SkeletonBar width="72%" height={11} />
         </div>
         {[0, 1, 2].map((cell) => (
-          <div key={cell} className="sbx-posture-cell" style={{ minHeight: 112 }}>
+          <div key={cell} className="sbx-posture-cell" style={{ minHeight: 136 }}>
             <SkeletonBar width={76} height={11} />
             <SkeletonBar width={96} height={22} radius={5} />
-            <SkeletonBar width="65%" height={12} />
+            <SkeletonBar width="78%" height={11} />
+            <SkeletonBar width="65%" height={11} />
+          </div>
+        ))}
+      </div>
+
+      <div className="sbx-two-col">
+        {[0, 1].map((col) => (
+          <div key={`stream-scan-${col}`} className="sbx-panel">
+            <div className="sbx-panel-header">
+              <SkeletonBar width={132} height={14} />
+              <SkeletonBar width={84} height={22} radius={5} />
+            </div>
+            <div className="sbx-table-wrap" style={{ minHeight: 196 }}>
+              <table className="sbx-table">
+                <tbody>
+                  <TableSkeleton columns={5} rows={4} />
+                </tbody>
+              </table>
+            </div>
           </div>
         ))}
       </div>
@@ -258,7 +278,7 @@ export function WorkspaceSkeleton() {
             <div className="sbx-table-wrap" style={{ minHeight: 248 }}>
               <table className="sbx-table">
                 <tbody>
-                  <TableSkeleton columns={5} rows={6} />
+                  <TableSkeleton columns={6} rows={6} />
                 </tbody>
               </table>
             </div>

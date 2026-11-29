@@ -303,6 +303,14 @@ func (a *Aggregator) Record(tenantID string, pts []model.MetricPoint) {
 	}
 }
 
+// TenantMetricStats summarizes bounded metric series cardinality and observed services/hosts for a tenant.
+type TenantMetricStats struct {
+	ActiveSeries int
+	MetricNames  int
+	Services     map[string]struct{}
+	Hosts        map[string]struct{}
+}
+
 // ListNames returns all sorted metric names recorded for tenantID.
 func (a *Aggregator) ListNames(tenantID string) []string {
 	if tenantID == "" {
@@ -323,6 +331,37 @@ func (a *Aggregator) ListNames(tenantID string) []string {
 	}
 	slices.Sort(names)
 	return names
+}
+
+// TenantStats returns active series count, distinct metric names, and observed services/hosts for tenantID.
+func (a *Aggregator) TenantStats(tenantID string) TenantMetricStats {
+	out := TenantMetricStats{
+		Services: make(map[string]struct{}),
+		Hosts:    make(map[string]struct{}),
+	}
+	if a == nil || tenantID == "" {
+		return out
+	}
+	nameSet := make(map[string]struct{})
+	a.mu.RLock()
+	for sk := range a.series {
+		if sk.tenantID != tenantID {
+			continue
+		}
+		out.ActiveSeries++
+		if sk.name != "" {
+			nameSet[sk.name] = struct{}{}
+		}
+		if svc := strings.ToLower(strings.TrimSpace(sk.service)); svc != "" && svc != "ci-scanner" {
+			out.Services[svc] = struct{}{}
+		}
+		if h := strings.ToLower(strings.TrimSpace(sk.host)); h != "" {
+			out.Hosts[h] = struct{}{}
+		}
+	}
+	a.mu.RUnlock()
+	out.MetricNames = len(nameSet)
+	return out
 }
 
 // QuerySeries returns bucketed time-series points for (tenantID, name) in [startNS, endNS],

@@ -301,8 +301,11 @@ export class SiemboxApiClient {
     });
   }
 
-  async getMitre(): Promise<MITREResponse> {
-    return this.request<MITREResponse>('/api/v1/siem/mitre');
+  async getMitre(opts?: { signal?: AbortSignal }): Promise<MITREResponse> {
+    return this.request<MITREResponse>(
+      '/api/v1/siem/mitre',
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
   }
 
   async listEntities(limit = 50): Promise<{ entities: EntityRisk[] }> {
@@ -388,8 +391,11 @@ export class SiemboxApiClient {
     });
   }
 
-  async getScanSummary(): Promise<ScanSummaryResponse> {
-    return this.request<ScanSummaryResponse>('/api/v1/scans/summary');
+  async getScanSummary(opts?: { signal?: AbortSignal }): Promise<ScanSummaryResponse> {
+    return this.request<ScanSummaryResponse>(
+      '/api/v1/scans/summary',
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
   }
 
   async listScanRuns(params?: {
