@@ -41,7 +41,7 @@ export function SiqlEditor({
   placeholder,
   mode = 'query',
   defaultSignal = 'logs',
-  enableFindingsSource = false,
+  enableFindingsSource = true,
   observedFields,
   observedValues,
   compact = false,

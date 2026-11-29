@@ -7,6 +7,7 @@ import type {
   CaseStatus,
   CreateKeyResponse,
   EntityRisk,
+  FindingStatus,
   KeyScope,
   LoginRequest,
   LoginResponse,
@@ -17,6 +18,9 @@ import type {
   QueryResult,
   ReplayRequest,
   ReplayResponse,
+  ScanFinding,
+  ScanRun,
+  ScanSummaryResponse,
   SecuritySignal,
   SiemRule,
   SignalStatus,
@@ -344,6 +348,53 @@ export class SiemboxApiClient {
   async revokeKey(id: string): Promise<{ ok: boolean }> {
     return this.request<{ ok: boolean }>(`/api/v1/admin/keys/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+    });
+  }
+
+  async getScanSummary(): Promise<ScanSummaryResponse> {
+    return this.request<ScanSummaryResponse>('/api/v1/scans/summary');
+  }
+
+  async listScanRuns(params?: {
+    repo?: string;
+    scanner?: string;
+    limit?: number;
+  }): Promise<{ runs: ScanRun[] }> {
+    const qs = new URLSearchParams();
+    if (params?.repo && params.repo !== 'all') qs.set('repo', params.repo);
+    if (params?.scanner && params.scanner !== 'all') qs.set('scanner', params.scanner);
+    qs.set('limit', String(params?.limit ?? 50));
+    return this.request<{ runs: ScanRun[] }>(`/api/v1/scans/runs?${qs.toString()}`);
+  }
+
+  async listScanFindings(params?: {
+    status?: string;
+    severity?: string;
+    scanner?: string;
+    category?: string;
+    repo?: string;
+    branch?: string;
+    service?: string;
+    search?: string;
+    limit?: number;
+  }): Promise<{ findings: ScanFinding[] }> {
+    const qs = new URLSearchParams();
+    if (params?.status && params.status !== 'all') qs.set('status', params.status);
+    if (params?.severity && params.severity !== 'all') qs.set('severity', params.severity);
+    if (params?.scanner && params.scanner !== 'all') qs.set('scanner', params.scanner);
+    if (params?.category && params.category !== 'all') qs.set('category', params.category);
+    if (params?.repo && params.repo !== 'all') qs.set('repo', params.repo);
+    if (params?.branch && params.branch !== 'all') qs.set('branch', params.branch);
+    if (params?.service && params.service !== 'all') qs.set('service', params.service);
+    if (params?.search) qs.set('search', params.search);
+    qs.set('limit', String(params?.limit ?? 200));
+    return this.request<{ findings: ScanFinding[] }>(`/api/v1/scans/findings?${qs.toString()}`);
+  }
+
+  async updateScanFindingStatus(id: string, status: FindingStatus): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(`/api/v1/scans/findings/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
     });
   }
 }

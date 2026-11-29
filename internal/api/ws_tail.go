@@ -33,6 +33,13 @@ func (s *Server) handleTailWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Register subscriber BEFORE sending HTTP 101 Switching Protocols so events arriving
+	// immediately after WebSocket handshake completion cannot race ahead of subscription.
+	subCtx, subCancel := context.WithCancel(r.Context())
+	defer subCancel()
+	ch, unsub := s.coord.Ring().Subscribe(subCtx, p.TenantID, sigType, filterFn)
+	defer unsub()
+
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		OriginPatterns: s.allowedOrigins(),
 	})
@@ -41,9 +48,7 @@ func (s *Server) handleTailWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "")
 
-	readCtx := conn.CloseRead(r.Context())
-	ch, unsub := s.coord.Ring().Subscribe(readCtx, p.TenantID, sigType, filterFn)
-	defer unsub()
+	readCtx := conn.CloseRead(subCtx)
 
 	type tailFrame struct {
 		Signal model.SignalType `json:"signal"`

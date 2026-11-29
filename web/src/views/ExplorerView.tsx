@@ -43,6 +43,11 @@ const SIQL_PRESETS: Array<{ label: string; signal: SignalType; query: string }> 
     signal: 'signals',
     query: 'signals | where severity == "critical" or severity == "high" | limit 100',
   },
+  {
+    label: 'Open Scan Findings',
+    signal: 'findings',
+    query: 'findings | where status == "open" | sort by timestamp desc | limit 200',
+  },
 ];
 
 const STAGE_HELPERS: Array<{ label: string; snippet: string }> = [
@@ -214,7 +219,7 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
 
   // Dynamic Facet Counts from rows
   const facets = useMemo(() => {
-    const fields = ['severity', 'service', 'host', 'status_code'];
+    const fields = ['severity', 'service', 'host', 'status_code', 'scanner', 'category', 'repo'];
     const groups: Array<{ field: string; values: Array<{ val: string; count: number }> }> = [];
 
     for (const f of fields) {
@@ -280,8 +285,11 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
     if (result?.columns && result.columns.length > 0 && !tailActive) {
       return result.columns.filter((c) => c !== 'attrs');
     }
+    if (tailActive && tailSignal === 'findings') {
+      return ['timestamp', 'severity', 'scanner', 'category', 'service', 'rule_id', 'title'];
+    }
     return ['timestamp', 'severity', 'service', 'host', 'trace_id', 'body'];
-  }, [result, tailActive]);
+  }, [result, tailActive, tailSignal]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -392,6 +400,7 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                   { value: 'logs', label: 'logs' },
                   { value: 'spans', label: 'spans' },
                   { value: 'signals', label: 'signals' },
+                  { value: 'findings', label: 'findings' },
                 ]}
                 onChange={(val) => setTailSignal(val)}
               />
@@ -683,9 +692,10 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                         {columns.map((col) => {
                           const val = row[col];
                           if (col === 'timestamp') {
+                            const tsVal = val ?? row.last_seen_ts;
                             return (
                               <td key={col} className="mono" style={{ whiteSpace: 'nowrap', fontSize: 11.5 }}>
-                                {formatNsTimestamp(Number(val))}
+                                {formatNsTimestamp(Number(tsVal))}
                               </td>
                             );
                           }
@@ -783,7 +793,21 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                       gap: 6,
                     }}
                   >
-                    {(['service', 'severity', 'host', 'trace_id'] as const)
+                    {(
+                      [
+                        'service',
+                        'severity',
+                        'host',
+                        'trace_id',
+                        'scanner',
+                        'category',
+                        'rule_id',
+                        'cve',
+                        'package',
+                        'repo',
+                        'branch',
+                      ] as const
+                    )
                       .filter((k) => selectedRow[k] !== undefined && selectedRow[k] !== '')
                       .map((k) => {
                         const v = String(selectedRow[k]);

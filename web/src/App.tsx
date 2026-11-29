@@ -14,6 +14,7 @@ import {
   IconMetrics,
   IconOnboarding,
   IconOverview,
+  IconScans,
   IconSearch,
   IconSiem,
   IconTraces,
@@ -28,6 +29,7 @@ import { ExplorerView } from './views/ExplorerView';
 import { TracesView } from './views/TracesView';
 import { MetricsView } from './views/MetricsView';
 import { SiemView } from './views/SiemView';
+import { ScansView } from './views/ScansView';
 import { OnboardingView } from './views/OnboardingView';
 import './styles/console.css';
 
@@ -141,6 +143,7 @@ export function App() {
           t: 'traces',
           m: 'metrics',
           s: 'siem',
+          c: 'scans',
           k: 'onboarding',
         };
         clearChord();
@@ -164,7 +167,8 @@ export function App() {
         '3': 'traces',
         '4': 'metrics',
         '5': 'siem',
-        '6': 'onboarding',
+        '6': 'scans',
+        '7': 'onboarding',
       };
       if (directView[key]) {
         e.preventDefault();
@@ -236,7 +240,8 @@ export function App() {
     { id: 'traces', label: 'Traces', shortcut: '3', icon: <IconTraces /> },
     { id: 'metrics', label: 'Metrics', shortcut: '4', icon: <IconMetrics /> },
     { id: 'siem', label: 'SIEM', shortcut: '5', icon: <IconSiem /> },
-    { id: 'onboarding', label: 'Onboarding', shortcut: '6', icon: <IconOnboarding /> },
+    { id: 'scans', label: 'Scans', shortcut: '6', icon: <IconScans /> },
+    { id: 'onboarding', label: 'Onboarding', shortcut: '7', icon: <IconOnboarding /> },
   ];
 
   const renderNavBody = (onSelect?: () => void) => (
@@ -272,7 +277,7 @@ export function App() {
       <div className="sbx-rail-footer">
         <div className="sbx-shortcut-row">
           <span>Switch view</span>
-          <span className="sbx-kbd">1–6</span>
+          <span className="sbx-kbd">1–7</span>
         </div>
         <div className="sbx-shortcut-row">
           <span>Jump chord</span>
@@ -318,7 +323,7 @@ export function App() {
             {isDemoMode && <span className="sbx-demo-banner">READ-ONLY DEMO</span>}
             {chordArmed && (
               <span className="sbx-chord-pill" role="status">
-                G … (O / E / T / M / S / K)
+                G … (O / E / T / M / S / C / K)
               </span>
             )}
           </div>
@@ -398,6 +403,14 @@ export function App() {
                   initialTechnique={siemNav.technique}
                   onJumpToTrace={jumpToTrace}
                   onPivotExplorer={pivotToExplorer}
+                />
+              )}
+              {activeView === 'scans' && (
+                <ScansView
+                  api={api}
+                  onPivotExplorer={pivotToExplorer}
+                  onJumpToTraces={jumpToTracesByService}
+                  onJumpToSiem={jumpToSiem}
                 />
               )}
               {activeView === 'onboarding' && (

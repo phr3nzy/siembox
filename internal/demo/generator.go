@@ -347,7 +347,121 @@ func (g *Generator) EmitCycle(ctx context.Context, now time.Time) error {
 		})
 	}
 
-	// --- 5. Service & host metrics with latency spike exemplar linked to the SQLi trace ---
+	// --- 5. Full-stack NestJS / Next.js / AWS WAF / Redis / Postgres attack telemetry ---
+	nextTraceID := detTraceID(seq, 3)
+	nextWebSpanID := detSpanID(seq, 20)
+	nestApiSpanID := detSpanID(seq, 21)
+	redisSpanID := detSpanID(seq, 22)
+
+	spans = append(spans,
+		model.SpanRecord{
+			TenantID:     g.tenantID,
+			Timestamp:    baseNS + 1350*ms,
+			EndTimestamp: baseNS + 1390*ms,
+			DurationNS:   40 * ms,
+			TraceID:      nextTraceID,
+			SpanID:       nextWebSpanID,
+			Service:      "b2b-platform-web",
+			Operation:    "GET /dashboard/admin",
+			Kind:         "SERVER",
+			StatusCode:   "ERROR",
+			Host:         "ecs-web-01",
+			Attrs: map[string]string{
+				"http.method":                                   "GET",
+				"http.target":                                   "/dashboard/admin",
+				"http.status_code":                              "403",
+				"src_ip":                                        "198.51.100.140",
+				"http.request.header.x_middleware_subrequest": "middleware:middleware:middleware",
+			},
+		},
+		model.SpanRecord{
+			TenantID:     g.tenantID,
+			Timestamp:    baseNS + 1355*ms,
+			EndTimestamp: baseNS + 1380*ms,
+			DurationNS:   25 * ms,
+			TraceID:      nextTraceID,
+			SpanID:       nestApiSpanID,
+			ParentSpanID: nextWebSpanID,
+			Service:      "b2b-platform-api",
+			Operation:    "PATCH /v1/merchants/members",
+			Kind:         "SERVER",
+			StatusCode:   "OK",
+			Host:         "ecs-api-01",
+			Attrs: map[string]string{
+				"http.method":      "PATCH",
+				"http.target":      "/v1/merchants/members",
+				"http.status_code": "200",
+			},
+		},
+		model.SpanRecord{
+			TenantID:     g.tenantID,
+			Timestamp:    baseNS + 1360*ms,
+			EndTimestamp: baseNS + 1365*ms,
+			DurationNS:   5 * ms,
+			TraceID:      nextTraceID,
+			SpanID:       redisSpanID,
+			ParentSpanID: nestApiSpanID,
+			Service:      "elasticache-redis",
+			Operation:    "CONFIG SET",
+			Kind:         "CLIENT",
+			StatusCode:   "ERROR",
+			Host:         "redis-prod-01",
+			Attrs: map[string]string{
+				"db.system":    "redis",
+				"db.statement": "CONFIG SET dir /var/spool/cron",
+			},
+		},
+	)
+
+	logs = append(logs, model.LogRecord{
+		TenantID:    g.tenantID,
+		Timestamp:   baseNS + 1370*ms,
+		IngestTS:    baseNS + 1370*ms,
+		TraceID:     nextTraceID,
+		SpanID:      nestApiSpanID,
+		Severity:    "WARN",
+		SeverityNum: 13,
+		Service:     "b2b-platform-api",
+		Host:        "ecs-api-01",
+		Body:        "SecurityAuditListener: merchant_member_updated escalated VIEWER -> ADMIN",
+		Attrs: map[string]string{
+			"activity_name":  "merchant_member_updated",
+			"event.category": "identity",
+			"role":           "ADMIN",
+			"previous_role":  "VIEWER",
+			"actor_id":       "usr_compromised_09",
+			"user.name":      "usr_compromised_09",
+			"merchant_id":    "merch_enterprise_01",
+		},
+	})
+
+	// AWS WAF OTP rate-limit block burst on cycle 1 and every 6th cycle
+	if seq == 1 || seq%6 == 0 {
+		wafAttacker := "198.51.100.212"
+		for i := 0; i < 10; i++ {
+			ts := baseNS + int64(1400+i*12)*ms
+			logs = append(logs, model.LogRecord{
+				TenantID:    g.tenantID,
+				Timestamp:   ts,
+				IngestTS:    ts,
+				Severity:    "WARN",
+				SeverityNum: 13,
+				Service:     "aws-waf",
+				Host:        "increo-prod-api-waf",
+				Body:        "AWS WAF BLOCK POST /v1/auth/otp/request (RateLimitOtpRequests)",
+				Attrs: map[string]string{
+					"src_ip":          wafAttacker,
+					"aws.waf.action":  "BLOCK",
+					"aws.waf.rule_id": "RateLimitOtpRequests",
+					"http.method":     "POST",
+					"http.target":     "/v1/auth/otp/request",
+					"geo.country":     "RU",
+				},
+			})
+		}
+	}
+
+	// --- 6. Service & host metrics with latency spike exemplar linked to the SQLi trace ---
 	metrics = append(metrics,
 		model.MetricPoint{
 			TenantID:        g.tenantID,
@@ -395,7 +509,205 @@ func (g *Generator) EmitCycle(ctx context.Context, now time.Time) error {
 	if err := g.sink.IngestLogs(ctx, g.tenantID, logs); err != nil {
 		return err
 	}
-	return g.sink.IngestMetrics(ctx, g.tenantID, metrics)
+	if err := g.sink.IngestMetrics(ctx, g.tenantID, metrics); err != nil {
+		return err
+	}
+
+	// Seed realistic CI security scan runs (Trivy, Semgrep, Gitleaks) on initial bootstrap cycle.
+	if seq == 1 {
+		if scanSink, ok := g.sink.(ingest.ScanSink); ok {
+			g.seedDemoScans(ctx, scanSink)
+		}
+	}
+	return nil
+}
+
+func (g *Generator) seedDemoScans(ctx context.Context, scanSink ingest.ScanSink) {
+	// 1. Trivy FS + IaC report on b2b-platform-web (Next.js CVE-2025-29927 actively exploited in demo spans!)
+	trivyWeb := []byte(`{
+		"SchemaVersion": 2,
+		"ArtifactName": "apps/b2b-platform-web",
+		"ArtifactType": "repository",
+		"Metadata": {
+			"RepoURL": "git@gitlab.com:acme/b2b-mono.git",
+			"Branch": "main",
+			"Commit": "7f31a92c4019e8b12a880019c4d2e01a9b441021"
+		},
+		"Results": [
+			{
+				"Target": "pnpm-lock.yaml",
+				"Class": "lang-pkgs",
+				"Type": "pnpm",
+				"Vulnerabilities": [
+					{
+						"VulnerabilityID": "CVE-2025-29927",
+						"PkgName": "next",
+						"InstalledVersion": "15.1.2",
+						"FixedVersion": "15.2.3",
+						"Severity": "CRITICAL",
+						"Title": "Next.js Middleware Authorization Bypass via x-middleware-subrequest",
+						"Description": "Attackers can spoof x-middleware-subrequest header to bypass Next.js authorization middleware.",
+						"CweIDs": ["CWE-285"],
+						"CVSS": {"nvd": {"V3Score": 9.1}},
+						"PkgIdentifier": {"PURL": "pkg:npm/next@15.1.2"}
+					},
+					{
+						"VulnerabilityID": "CVE-2024-45801",
+						"PkgName": "dompurify",
+						"InstalledVersion": "3.1.2",
+						"FixedVersion": "3.1.7",
+						"Severity": "HIGH",
+						"Title": "DOMPurify Prototype Pollution mXSS Bypass",
+						"Description": "Depth-checking bypass allows DOM clobbering and XSS.",
+						"CweIDs": ["CWE-79"],
+						"CVSS": {"ghsa": {"V3Score": 7.5}},
+						"PkgIdentifier": {"PURL": "pkg:npm/dompurify@3.1.2"}
+					}
+				]
+			},
+			{
+				"Target": "apps/b2b-platform-api/Dockerfile",
+				"Class": "config",
+				"Type": "dockerfile",
+				"Misconfigurations": [
+					{
+						"AVDID": "AVD-DS-0002",
+						"Title": "Image user should not be 'root'",
+						"Message": "Container runs as root without USER directive",
+						"Resolution": "Add non-root USER instruction in runtime stage",
+						"Severity": "HIGH",
+						"CauseMetadata": {"StartLine": 28, "EndLine": 31}
+					}
+				]
+			}
+		]
+	}`)
+	_, _ = scanSink.IngestScan(ctx, g.tenantID, model.ScanIngestMetadata{
+		Format:     "trivy",
+		Repo:       "acme/b2b-mono",
+		Branch:     "main",
+		CommitSHA:  "7f31a92c4019",
+		PipelineID: "ci-88410",
+		Service:    "b2b-platform-web",
+		Target:     "web-fs",
+	}, trivyWeb)
+
+	// 2. Semgrep SAST run #1 (3 findings) followed by commit run #2 (2 findings -> 1 auto-resolved!)
+	semgrepCommit1 := []byte(`{
+		"version": "1.104.0",
+		"results": [
+			{
+				"check_id": "typescript.nestjs.security.audit.raw-sql-query-injection",
+				"path": "apps/b2b-platform-api/src/modules/invoices/invoices.repository.ts",
+				"start": {"line": 84},
+				"end": {"line": 87},
+				"extra": {
+					"message": "Unsanitized string interpolation inside $queryRawUnsafe allows SQL injection.",
+					"severity": "ERROR",
+					"fingerprint": "requires login",
+					"metadata": {"cwe": ["CWE-89: SQL Injection"], "owasp": ["A03:2021 - Injection"], "impact": "HIGH", "likelihood": "HIGH"}
+				}
+			},
+			{
+				"check_id": "yaml.docker-compose.security.no-new-privileges.no-new-privileges",
+				"path": "apps/b2b-platform-api/docker-compose.yml",
+				"start": {"line": 25},
+				"end": {"line": 25},
+				"extra": {
+					"message": "Service 'redis' allows privilege escalation via setuid binaries; set no-new-privileges:true.",
+					"severity": "WARNING",
+					"fingerprint": "requires login",
+					"metadata": {"cwe": ["CWE-732"], "impact": "MEDIUM", "likelihood": "LOW"}
+				}
+			},
+			{
+				"check_id": "typescript.express.security.cors-misconfiguration",
+				"path": "apps/b2b-platform-api/src/main.ts",
+				"start": {"line": 41},
+				"end": {"line": 48},
+				"extra": {
+					"message": "Wildcard CORS reflection with credentials enabled.",
+					"severity": "ERROR",
+					"fingerprint": "requires login",
+					"metadata": {"cwe": ["CWE-942"], "impact": "MEDIUM", "likelihood": "MEDIUM"}
+				}
+			}
+		]
+	}`)
+	_, _ = scanSink.IngestScan(ctx, g.tenantID, model.ScanIngestMetadata{
+		Format:     "semgrep",
+		Repo:       "acme/b2b-mono",
+		Branch:     "main",
+		CommitSHA:  "6a10b22019f1",
+		PipelineID: "ci-88402",
+		Service:    "b2b-platform-api",
+		Target:     "sast",
+	}, semgrepCommit1)
+
+	semgrepCommit2 := []byte(`{
+		"version": "1.104.0",
+		"results": [
+			{
+				"check_id": "typescript.nestjs.security.audit.raw-sql-query-injection",
+				"path": "apps/b2b-platform-api/src/modules/invoices/invoices.repository.ts",
+				"start": {"line": 84},
+				"end": {"line": 87},
+				"extra": {
+					"message": "Unsanitized string interpolation inside $queryRawUnsafe allows SQL injection.",
+					"severity": "ERROR",
+					"fingerprint": "requires login",
+					"metadata": {"cwe": ["CWE-89: SQL Injection"], "owasp": ["A03:2021 - Injection"], "impact": "HIGH", "likelihood": "HIGH"}
+				}
+			},
+			{
+				"check_id": "yaml.docker-compose.security.no-new-privileges.no-new-privileges",
+				"path": "apps/b2b-platform-api/docker-compose.yml",
+				"start": {"line": 25},
+				"end": {"line": 25},
+				"extra": {
+					"message": "Service 'redis' allows privilege escalation via setuid binaries; set no-new-privileges:true.",
+					"severity": "WARNING",
+					"fingerprint": "requires login",
+					"metadata": {"cwe": ["CWE-732"], "impact": "MEDIUM", "likelihood": "LOW"}
+				}
+			}
+		]
+	}`)
+	_, _ = scanSink.IngestScan(ctx, g.tenantID, model.ScanIngestMetadata{
+		Format:     "semgrep",
+		Repo:       "acme/b2b-mono",
+		Branch:     "main",
+		CommitSHA:  "7f31a92c4019",
+		PipelineID: "ci-88410",
+		Service:    "b2b-platform-api",
+		Target:     "sast",
+	}, semgrepCommit2)
+
+	// 3. Gitleaks secret detection report
+	gitleaksReport := []byte(`[
+		{
+			"RuleID": "stripe-access-token",
+			"Description": "Detected a Stripe live secret key in staging environment config.",
+			"StartLine": 14,
+			"EndLine": 14,
+			"Match": "STRIPE_SECRET_KEY=REDACTED",
+			"Secret": "REDACTED",
+			"File": "sdks/shopify/.env.staging",
+			"Commit": "7f31a92c4019",
+			"Entropy": 4.21,
+			"Author": "dev@acme.io",
+			"Fingerprint": "sdks/shopify/.env.staging:stripe-access-token:14"
+		}
+	]`)
+	_, _ = scanSink.IngestScan(ctx, g.tenantID, model.ScanIngestMetadata{
+		Format:     "gitleaks",
+		Repo:       "acme/b2b-mono",
+		Branch:     "main",
+		CommitSHA:  "7f31a92c4019",
+		PipelineID: "ci-88410",
+		Service:    "b2b-platform-api",
+		Target:     "secrets",
+	}, gitleaksReport)
 }
 
 func detTraceID(cycle, item uint64) string {

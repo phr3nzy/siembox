@@ -57,6 +57,17 @@ export const IconSiem = ({ size, className }: IconProps) => (
   </svg>
 );
 
+export const IconScans = ({ size, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <path d="M3 7V5a2 2 0 0 1 2-2h2" />
+    <path d="M17 3h2a2 2 0 0 1 2 2v2" />
+    <path d="M21 17v2a2 2 0 0 1-2 2h-2" />
+    <path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+    <circle cx="12" cy="12" r="4" />
+    <line x1="12" y1="8" x2="12" y2="16" />
+  </svg>
+);
+
 export const IconOnboarding = ({ size, className }: IconProps) => (
   <svg {...base(size, className)}>
     <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" />

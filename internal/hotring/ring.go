@@ -33,10 +33,11 @@ type entryNode struct {
 	ts       int64
 	size     int64
 
-	log    model.LogRecord
-	span   model.SpanRecord
-	metric model.MetricPoint
-	secSig model.SecuritySignal
+	log     model.LogRecord
+	span    model.SpanRecord
+	metric  model.MetricPoint
+	secSig  model.SecuritySignal
+	finding model.ScanFinding
 
 	globalPrev *entryNode
 	globalNext *entryNode
@@ -239,6 +240,40 @@ func (r *Ring) PushSignals(tenantID string, rows []model.SecuritySignal) {
 			for _, sub := range subs {
 				if sub.tenantID == tenantID {
 					sub.deliver(cloneSignal(tenantID, slab[i].secSig))
+				}
+			}
+		}
+	}
+}
+
+// PushFindings appends CI/security scan findings for tenantID and fans out to live-tail subscribers.
+func (r *Ring) PushFindings(tenantID string, rows []model.ScanFinding) {
+	if tenantID == "" || len(rows) == 0 {
+		return
+	}
+
+	slab := make([]entryNode, len(rows))
+	for i := range rows {
+		cp := cloneFinding(tenantID, rows[i])
+		ts := cp.LastSeenTS
+		if ts <= 0 {
+			ts = cp.FirstSeenTS
+		}
+		slab[i] = entryNode{
+			tenantID: tenantID,
+			signal:   model.SignalFindings,
+			ts:       ts,
+			size:     estimateFindingBytes(&cp),
+			finding:  cp,
+		}
+	}
+
+	subs := r.insertSlabAndMatchingSubs(tenantID, model.SignalFindings, slab)
+	if len(subs) > 0 {
+		for i := range slab {
+			for _, sub := range subs {
+				if sub.tenantID == tenantID {
+					sub.deliver(cloneFinding(tenantID, slab[i].finding))
 				}
 			}
 		}
@@ -655,4 +690,25 @@ func estimateSignalBytes(r *model.SecuritySignal) int64 {
 	}
 	n += mapBytes(r.Attrs)
 	return n
+}
+
+func cloneFinding(tenantID string, f model.ScanFinding) model.ScanFinding {
+	cp := f
+	cp.TenantID = tenantID
+	if len(f.Attrs) > 0 {
+		cp.Attrs = make(map[string]string, len(f.Attrs))
+		for k, v := range f.Attrs {
+			cp.Attrs[k] = v
+		}
+	}
+	return cp
+}
+
+func estimateFindingBytes(r *model.ScanFinding) int64 {
+	return int64(baseRecordOverhead+
+		len(r.ID)+len(r.TenantID)+len(r.Fingerprint)+len(r.Scanner)+
+		len(r.Category)+len(r.RuleID)+len(r.Title)+len(r.Description)+
+		len(r.Severity)+len(r.Status)+len(r.CVE)+len(r.CWE)+
+		len(r.Package)+len(r.FilePath)+len(r.Repo)+len(r.Branch)+len(r.Service)) +
+		mapBytes(r.Attrs)
 }

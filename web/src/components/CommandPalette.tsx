@@ -72,6 +72,13 @@ export function CommandPalette({
         action: () => onNavigate('siem'),
       },
       {
+        id: 'nav-scans',
+        group: 'Views',
+        label: 'Scans & Code Posture',
+        hint: 'G C',
+        action: () => onNavigate('scans'),
+      },
+      {
         id: 'nav-onboarding',
         group: 'Views',
         label: 'Settings & Onboarding',
@@ -115,6 +122,16 @@ export function CommandPalette({
         action: () =>
           onRunSiqlPreset(
             'spans | where duration_ns > 100000000 or status_code == "ERROR" | limit 200'
+          ),
+      },
+      {
+        id: 'siql-open-findings',
+        group: 'SiQL presets',
+        label: 'Open critical & high scan findings',
+        hint: 'SiQL',
+        action: () =>
+          onRunSiqlPreset(
+            'findings | where status == "open" and (severity == "critical" or severity == "high") | sort by timestamp desc | limit 200'
           ),
       },
       {

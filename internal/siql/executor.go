@@ -206,6 +206,9 @@ func (e *Engine) scanSource(
 	if source == model.SignalSecurity {
 		return e.scanSignals(ctx, tenantID, plan, stats, emit)
 	}
+	if source == model.SignalFindings {
+		return e.scanFindings(ctx, tenantID, plan, stats, emit)
+	}
 
 	var (
 		maxFlushedSeq uint64
@@ -426,6 +429,37 @@ func (e *Engine) scanSignals(
 	return nil
 }
 
+func (e *Engine) scanFindings(
+	ctx context.Context,
+	tenantID string,
+	plan *Plan,
+	stats *model.QueryStats,
+	emit func(*evalRow) bool,
+) error {
+	if plan.Impossible || e.meta == nil {
+		return nil
+	}
+	rows, err := e.meta.ListScanFindings(ctx, tenantID, model.FindingFilter{
+		MinTS: plan.MinTS,
+		MaxTS: plan.MaxTS,
+		Limit: 50000,
+	})
+	if err != nil {
+		return err
+	}
+	stats.RowsScanned += int64(len(rows))
+	for i := range rows {
+		f := &rows[i]
+		if f.TenantID != tenantID {
+			continue
+		}
+		if !emit(findingToEvalRow(f)) {
+			return nil
+		}
+	}
+	return nil
+}
+
 // --- Row Representation & Lookup ---
 
 type evalRow struct {
@@ -602,6 +636,54 @@ func signalToEvalRow(r *model.SecuritySignal) *evalRow {
 	}
 }
 
+func findingToEvalRow(r *model.ScanFinding) *evalRow {
+	attrs := cloneStringMap(r.Attrs)
+	ts := r.LastSeenTS
+	if ts <= 0 {
+		ts = r.FirstSeenTS
+	}
+	return &evalRow{
+		primaryText: strings.TrimSpace(r.Title + " " + r.RuleID + " " + r.Package + " " + r.FilePath),
+		attrs:       attrs,
+		fields: map[string]any{
+			"id":                r.ID,
+			"tenant_id":         r.TenantID,
+			"timestamp":         ts,
+			"first_seen_ts":     r.FirstSeenTS,
+			"last_seen_ts":      r.LastSeenTS,
+			"resolved_at":       r.ResolvedAt,
+			"fingerprint":       r.Fingerprint,
+			"scanner":           r.Scanner,
+			"category":          r.Category,
+			"rule_id":           r.RuleID,
+			"title":             r.Title,
+			"description":       r.Description,
+			"severity":          r.Severity,
+			"status":            r.Status,
+			"cve":               r.CVE,
+			"cwe":               r.CWE,
+			"owasp":             r.OWASP,
+			"cvss_score":        r.CVSSScore,
+			"package":           r.Package,
+			"installed_version": r.InstalledVersion,
+			"fixed_version":     r.FixedVersion,
+			"purl":              r.PURL,
+			"file_path":         r.FilePath,
+			"start_line":        r.StartLine,
+			"end_line":          r.EndLine,
+			"repo":              r.Repo,
+			"branch":            r.Branch,
+			"commit_sha":        r.CommitSHA,
+			"service":           r.Service,
+			"environment":       r.Environment,
+			"target":            r.Target,
+			"image_digest":      r.ImageDigest,
+			"occurrences":       r.Occurrences,
+			"attrs":             attrs,
+		},
+	}
+}
+
 func recordToEvalMap(signal model.SignalType, rec any) (*evalRow, bool) {
 	switch signal {
 	case model.SignalLogs:
@@ -643,6 +725,16 @@ func recordToEvalMap(signal model.SignalType, rec any) (*evalRow, bool) {
 				return nil, false
 			}
 			return signalToEvalRow(v), true
+		}
+	case model.SignalFindings:
+		switch v := rec.(type) {
+		case model.ScanFinding:
+			return findingToEvalRow(&v), true
+		case *model.ScanFinding:
+			if v == nil {
+				return nil, false
+			}
+			return findingToEvalRow(v), true
 		}
 	}
 	return nil, false
@@ -1383,7 +1475,7 @@ func computeEffectiveLimit(reqLimit int, stages []Stage) int {
 }
 
 func defaultRawSortKeys(source model.SignalType) []SortKey {
-	if source == model.SignalSecurity {
+	if source == model.SignalSecurity || source == model.SignalFindings {
 		return []SortKey{{Field: "timestamp", Desc: true}, {Field: "id", Desc: true}}
 	}
 	return []SortKey{{Field: "timestamp", Desc: true}, {Field: "seq", Desc: true}}
@@ -1520,6 +1612,8 @@ func defaultColumns(source model.SignalType, extra map[string]struct{}) []string
 		base = []string{"timestamp", "seq", "name", "kind", "value", "service", "host", "attrs"}
 	case model.SignalSecurity:
 		base = []string{"timestamp", "id", "rule_id", "rule_title", "severity", "status", "entity_type", "entity_id", "summary", "attrs"}
+	case model.SignalFindings:
+		base = []string{"timestamp", "severity", "status", "scanner", "category", "rule_id", "title", "package", "fixed_version", "file_path", "repo", "branch", "service", "attrs"}
 	}
 	if len(extra) > 0 {
 		extras := make([]string, 0, len(extra))

@@ -251,6 +251,75 @@ CREATE TABLE IF NOT EXISTS rule_checkpoints (
 	updated_at INTEGER NOT NULL,
 	PRIMARY KEY (tenant_id, rule_id)
 );
+
+CREATE TABLE IF NOT EXISTS scan_runs (
+	id                TEXT NOT NULL,
+	tenant_id         TEXT NOT NULL,
+	timestamp         INTEGER NOT NULL,
+	scanner           TEXT NOT NULL,
+	format            TEXT NOT NULL,
+	repo              TEXT NOT NULL DEFAULT '',
+	branch            TEXT NOT NULL DEFAULT '',
+	commit_sha        TEXT NOT NULL DEFAULT '',
+	pipeline_id       TEXT NOT NULL DEFAULT '',
+	service           TEXT NOT NULL DEFAULT '',
+	environment       TEXT NOT NULL DEFAULT '',
+	target            TEXT NOT NULL DEFAULT '',
+	image_digest      TEXT NOT NULL DEFAULT '',
+	total_findings    INTEGER NOT NULL DEFAULT 0,
+	new_findings      INTEGER NOT NULL DEFAULT 0,
+	resolved_findings INTEGER NOT NULL DEFAULT 0,
+	critical_count    INTEGER NOT NULL DEFAULT 0,
+	high_count        INTEGER NOT NULL DEFAULT 0,
+	medium_count      INTEGER NOT NULL DEFAULT 0,
+	low_count         INTEGER NOT NULL DEFAULT 0,
+	secret_count      INTEGER NOT NULL DEFAULT 0,
+	gate_failed       INTEGER NOT NULL DEFAULT 0,
+	attrs             TEXT NOT NULL DEFAULT '{}',
+	PRIMARY KEY (tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_scan_runs_tenant_ts ON scan_runs(tenant_id, timestamp DESC);
+
+CREATE TABLE IF NOT EXISTS scan_findings (
+	id                TEXT NOT NULL,
+	tenant_id         TEXT NOT NULL,
+	fingerprint       TEXT NOT NULL,
+	last_scan_id      TEXT NOT NULL DEFAULT '',
+	scanner           TEXT NOT NULL,
+	category          TEXT NOT NULL,
+	rule_id           TEXT NOT NULL,
+	title             TEXT NOT NULL,
+	description       TEXT NOT NULL DEFAULT '',
+	severity          TEXT NOT NULL,
+	status            TEXT NOT NULL,
+	cve               TEXT NOT NULL DEFAULT '',
+	cwe               TEXT NOT NULL DEFAULT '',
+	owasp             TEXT NOT NULL DEFAULT '',
+	cvss_score        REAL NOT NULL DEFAULT 0,
+	package           TEXT NOT NULL DEFAULT '',
+	installed_version TEXT NOT NULL DEFAULT '',
+	fixed_version     TEXT NOT NULL DEFAULT '',
+	purl              TEXT NOT NULL DEFAULT '',
+	file_path         TEXT NOT NULL DEFAULT '',
+	start_line        INTEGER NOT NULL DEFAULT 0,
+	end_line          INTEGER NOT NULL DEFAULT 0,
+	repo              TEXT NOT NULL DEFAULT '',
+	branch            TEXT NOT NULL DEFAULT '',
+	commit_sha        TEXT NOT NULL DEFAULT '',
+	service           TEXT NOT NULL DEFAULT '',
+	environment       TEXT NOT NULL DEFAULT '',
+	target            TEXT NOT NULL DEFAULT '',
+	image_digest      TEXT NOT NULL DEFAULT '',
+	occurrences       INTEGER NOT NULL DEFAULT 1,
+	first_seen_ts     INTEGER NOT NULL,
+	last_seen_ts      INTEGER NOT NULL,
+	resolved_at       INTEGER NOT NULL DEFAULT 0,
+	attrs             TEXT NOT NULL DEFAULT '{}',
+	PRIMARY KEY (tenant_id, id),
+	UNIQUE (tenant_id, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS idx_scan_findings_posture ON scan_findings(tenant_id, status, severity, last_seen_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_scan_findings_scope ON scan_findings(tenant_id, repo, branch, scanner, target);
 `
 	if _, err := db.Exec(schema); err != nil {
 		return fmt.Errorf("meta: migrate schema: %w", err)
