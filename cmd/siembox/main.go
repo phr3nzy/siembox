@@ -30,6 +30,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
+var version = "v1.3.0"
+
 type cliOpts struct {
 	url     string
 	token   string
@@ -53,8 +55,9 @@ func newRootCmd() *cobra.Command {
 	}
 
 	root := &cobra.Command{
-		Use:   "siembox",
-		Short: "Siembox operator CLI for SiQL queries, live tail, CI scans, SIEM rules, orgs, and benchmarking",
+		Use:     "siembox",
+		Version: version,
+		Short:   "Siembox operator CLI for SiQL queries, live tail, CI scans, SIEM rules, orgs, and benchmarking",
 	}
 	root.PersistentFlags().StringVar(&opts.url, "url", opts.url, "Siembox HTTP base URL (env: SIEMBOX_URL)")
 	root.PersistentFlags().StringVar(&opts.url, "endpoint", opts.url, "Alias for --url")

@@ -19,7 +19,16 @@ import (
 	"github.com/phr3nzy/siembox/internal/tenant"
 )
 
+var version = "v1.3.0"
+
 func main() {
+	for _, arg := range os.Args[1:] {
+		if arg == "--version" || arg == "-version" || arg == "-v" {
+			fmt.Printf("siemboxd version %s\n", version)
+			return
+		}
+	}
+
 	cfg, err := config.Load(os.Args[1:], os.Getenv)
 	if err != nil {
 		log.Fatalf("siemboxd: %v", err)
@@ -66,7 +75,7 @@ func main() {
 
 	errCh := make(chan error, 2)
 	go func() {
-		log.Printf("siemboxd: HTTP/OTLP/SPA listening on %s (data_dir=%s)", cfg.ListenAddr, cfg.DataDir)
+		log.Printf("siemboxd %s: HTTP/OTLP/SPA listening on %s (data_dir=%s)", version, cfg.ListenAddr, cfg.DataDir)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("http server: %w", err)
 		}
