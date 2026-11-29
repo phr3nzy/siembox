@@ -37,32 +37,41 @@ type cliOpts struct {
 }
 
 func main() {
+	root := newRootCmd()
+	if err := root.Execute(); err != nil {
+		os.Exit(1)
+	}
+}
+
+func newRootCmd() *cobra.Command {
+	defaultURL := envOrDefault("SIEMBOX_URL", envOrDefault("SIEMBOX_ENDPOINT", "http://127.0.0.1:8080"))
+	defaultToken := envOrDefault("SIEMBOX_TOKEN", os.Getenv("SIEMBOX_API_KEY"))
 	opts := &cliOpts{
-		url:     envOrDefault("SIEMBOX_URL", "http://127.0.0.1:8080"),
-		token:   os.Getenv("SIEMBOX_TOKEN"),
+		url:     defaultURL,
+		token:   defaultToken,
 		dataDir: envOrDefault("SIEMBOX_DATA_DIR", "./data"),
 	}
 
 	root := &cobra.Command{
 		Use:   "siembox",
-		Short: "Siembox operator CLI for SiQL queries, live tail, SIEM rules, orgs, and benchmarking",
+		Short: "Siembox operator CLI for SiQL queries, live tail, CI scans, SIEM rules, orgs, and benchmarking",
 	}
-	root.PersistentFlags().StringVar(&opts.url, "url", opts.url, "Siembox HTTP base URL")
-	root.PersistentFlags().StringVar(&opts.token, "token", opts.token, "Siembox Bearer API key or session token")
+	root.PersistentFlags().StringVar(&opts.url, "url", opts.url, "Siembox HTTP base URL (env: SIEMBOX_URL)")
+	root.PersistentFlags().StringVar(&opts.url, "endpoint", opts.url, "Alias for --url")
+	_ = root.PersistentFlags().MarkHidden("endpoint")
+	root.PersistentFlags().StringVar(&opts.token, "token", opts.token, "Siembox Bearer API key or session token (env: SIEMBOX_TOKEN / SIEMBOX_API_KEY)")
 	root.PersistentFlags().StringVar(&opts.dataDir, "data-dir", opts.dataDir, "Local data directory for offline admin commands")
 
 	root.AddCommand(
 		newQueryCmd(opts),
 		newTailCmd(opts),
 		newRulesCmd(),
+		newScanCmd(opts),
 		newOrgsCmd(opts),
 		newTokensCmd(opts),
 		newBenchCmd(opts),
 	)
-
-	if err := root.Execute(); err != nil {
-		os.Exit(1)
-	}
+	return root
 }
 
 func newQueryCmd(opts *cliOpts) *cobra.Command {
@@ -144,7 +153,7 @@ func newTailCmd(opts *cliOpts) *cobra.Command {
 			}
 		},
 	}
-	cmd.Flags().StringVar(&sig, "signal", "logs", "Signal stream: logs|spans|metrics|signals")
+	cmd.Flags().StringVar(&sig, "signal", "logs", "Signal stream: logs|spans|metrics|signals|findings")
 	cmd.Flags().StringVar(&filter, "filter", "", "Optional SiQL filter expression")
 	return cmd
 }

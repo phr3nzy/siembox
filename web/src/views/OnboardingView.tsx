@@ -15,7 +15,7 @@ interface OnboardingViewProps {
   onOpenAuthModal: () => void;
 }
 
-type SnippetTab = 'otel' | 'sdk' | 'curl' | 'vector' | 'rsyslog';
+type SnippetTab = 'otel' | 'sdk' | 'ci_scans' | 'curl' | 'vector' | 'rsyslog';
 
 export function OnboardingView({
   api,
@@ -116,6 +116,25 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${tokenPlaceholder}"
 # Go Siembox SDK quick client
 # import "github.com/phr3nzy/siembox/pkg/sdk"
 # cli := sdk.New("https://ingest.siembox.com", "${tokenPlaceholder}")`,
+      },
+      ci_scans: {
+        title: 'CI security scan upload (Trivy, Semgrep, Gitleaks, SARIF)',
+        lang: 'bash',
+        code: `# CLI upload (auto-detects GitHub Actions & GitLab CI repo/branch/commit)
+export SIEMBOX_TOKEN="${tokenPlaceholder}"
+siembox --url https://ingest.siembox.com scan upload \\
+  --service checkout-api \\
+  --fail-on critical \\
+  trivy.json semgrep.json gitleaks.json
+
+# Or zero-dependency cURL in CI pipelines
+curl -fsSL -X POST "https://ingest.siembox.com/api/v1/ingest/scan?service=checkout-api" \\
+  -H "Authorization: Bearer ${tokenPlaceholder}" \\
+  -H "X-Siembox-Repo: acme/checkout-api" \\
+  -H "X-Siembox-Branch: main" \\
+  -H "X-Siembox-Commit: $(git rev-parse HEAD)" \\
+  -H "Content-Type: application/json" \\
+  --data-binary @trivy.json`,
       },
       curl: {
         title: 'NDJSON HTTP ingest',
@@ -324,6 +343,7 @@ action(
               [
                 { id: 'otel', label: 'OTel Collector' },
                 { id: 'sdk', label: 'Go / Node OTLP' },
+                { id: 'ci_scans', label: 'CI Scans' },
                 { id: 'curl', label: 'cURL NDJSON' },
                 { id: 'vector', label: 'Vector' },
                 { id: 'rsyslog', label: 'Syslog (rsyslog)' },

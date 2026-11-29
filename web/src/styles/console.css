@@ -971,6 +971,12 @@ textarea {
     color var(--dur-press) var(--ease-out-strong);
 }
 
+.sbx-chip.active {
+  background: var(--accent-cyan-dim);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: var(--accent-cyan);
+}
+
 /* Progress Track (Solid neutral/accent, zero gradient per U17) */
 .sbx-progress-track {
   width: 100%;

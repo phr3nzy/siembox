@@ -48,8 +48,14 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins: s.allowedOrigins(),
 		AllowedMethods: []string{"GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"},
-		AllowedHeaders: []string{"Accept", "Authorization", "Content-Type", "X-Siembox-Demo"},
-		MaxAge:         300,
+		AllowedHeaders: []string{
+			"Accept", "Authorization", "Content-Type", "X-Siembox-Demo",
+			"X-Siembox-Format", "X-Siembox-Scanner", "X-Siembox-Repo",
+			"X-Siembox-Branch", "X-Siembox-Commit", "X-Siembox-Pipeline",
+			"X-Siembox-Service", "X-Siembox-Env", "X-Siembox-Target",
+			"X-Siembox-Image-Digest", "X-Siembox-Reconcile", "X-Siembox-Gate-Failed",
+		},
+		MaxAge: 300,
 	}))
 
 	// Health & Readiness
@@ -68,6 +74,7 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 	otlpHandler := ingest.NewOTLPHTTPHandler(coord, coord.Tenants(), coord.Meta())
 	syslogHandler := ingest.NewSyslogHandler(coord, coord.Tenants(), coord.Meta())
 	ndjsonHandler := ingest.NewNDJSONHandler(coord, coord.Tenants(), coord.Meta())
+	scanHandler := ingest.NewScanHandler(coord, coord, coord.Tenants(), coord.Meta())
 
 	r.Post("/v1/logs", otlpHandler.HandleLogs)
 	r.Post("/v1/traces", otlpHandler.HandleTraces)
@@ -77,6 +84,7 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 		// Ingest endpoints
 		apiRouter.Post("/ingest/syslog", syslogHandler.HandleSyslogHTTP)
 		apiRouter.Post("/ingest/ndjson", ndjsonHandler.HandleNDJSONHTTP)
+		apiRouter.Post("/ingest/scan", scanHandler.HandleScanHTTP)
 
 		// Public auth endpoints
 		apiRouter.Get("/auth/status", s.handleAuthStatus)
@@ -109,8 +117,14 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 			authed.With(requireQuery).Get("/siem/cases", s.handleListCases)
 			authed.With(requireQuery).Get("/siem/cases/{id}", s.handleGetCase)
 
-			// SIEM Mutating routes (403 for demo or non-admin)
+			// CI Security Scans & Posture routes
+			authed.With(requireQuery).Get("/scans/summary", s.handleGetScanSummary)
+			authed.With(requireQuery).Get("/scans/runs", s.handleListScanRuns)
+			authed.With(requireQuery).Get("/scans/findings", s.handleListScanFindings)
+
+			// SIEM & Scan Mutating routes (403 for demo or non-admin)
 			authed.With(requireMutate).Patch("/siem/signals/{id}", s.handleUpdateSignalStatus)
+			authed.With(requireMutate).Patch("/scans/findings/{id}", s.handleUpdateScanFindingStatus)
 			authed.With(requireMutate).Post("/siem/rules", s.handleSaveRule)
 			authed.With(requireMutate).Post("/siem/cases", s.handleCreateCase)
 			authed.With(requireMutate).Patch("/siem/cases/{id}", s.handleUpdateCaseStatus)

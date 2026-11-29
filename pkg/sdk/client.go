@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -355,6 +357,192 @@ func (c *Client) SendNDJSON(ctx context.Context, rawNDJSON []byte) error {
 		return nil
 	}
 	return c.postBytes(ctx, "/api/v1/ingest/ndjson", "application/x-ndjson", rawNDJSON)
+}
+
+// ScanUploadResponse describes the outcome returned by POST /api/v1/ingest/scan.
+type ScanUploadResponse struct {
+	Run              model.ScanRun `json:"run"`
+	IngestedFindings int           `json:"ingested_findings"`
+	NewFindings      int           `json:"new_findings"`
+	ResolvedFindings int           `json:"resolved_findings"`
+	CriticalCount    int           `json:"critical_count"`
+	HighCount        int           `json:"high_count"`
+	MediumCount      int           `json:"medium_count"`
+	LowCount         int           `json:"low_count"`
+	SecretCount      int           `json:"secret_count"`
+	GateFailed       bool          `json:"gate_failed"`
+}
+
+// UploadScan uploads a SARIF 2.1.0, Trivy, Semgrep, or Gitleaks JSON report to POST /api/v1/ingest/scan.
+func (c *Client) UploadScan(ctx context.Context, meta model.ScanIngestMetadata, rawReport []byte) (*ScanUploadResponse, error) {
+	if strings.TrimSpace(c.baseURL) == "" {
+		return nil, errors.New("sdk: baseURL is required")
+	}
+	if len(bytes.TrimSpace(rawReport)) == 0 {
+		return nil, errors.New("sdk: scan report payload is empty")
+	}
+
+	q := url.Values{}
+	if meta.Format != "" {
+		q.Set("format", meta.Format)
+	}
+	if meta.Scanner != "" {
+		q.Set("scanner", meta.Scanner)
+	}
+	if meta.Repo != "" {
+		q.Set("repo", meta.Repo)
+	}
+	if meta.Branch != "" {
+		q.Set("branch", meta.Branch)
+	}
+	if meta.CommitSHA != "" {
+		q.Set("commit", meta.CommitSHA)
+	}
+	if meta.PipelineID != "" {
+		q.Set("pipeline_id", meta.PipelineID)
+	}
+	if meta.Service != "" {
+		q.Set("service", meta.Service)
+	}
+	if meta.Environment != "" {
+		q.Set("env", meta.Environment)
+	}
+	if meta.Target != "" {
+		q.Set("target", meta.Target)
+	}
+	if meta.ImageDigest != "" {
+		q.Set("image_digest", meta.ImageDigest)
+	}
+	if meta.Reconcile != nil {
+		q.Set("reconcile", strconv.FormatBool(*meta.Reconcile))
+	}
+	if meta.GateFailed != nil {
+		q.Set("gate_failed", strconv.FormatBool(*meta.GateFailed))
+	}
+
+	path := "/api/v1/ingest/scan"
+	if encQ := q.Encode(); encQ != "" {
+		path += "?" + encQ
+	}
+
+	bodyBytes := rawReport
+	var encoding string
+	if c.useGzip {
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		if _, err := gz.Write(rawReport); err != nil {
+			return nil, err
+		}
+		if err := gz.Close(); err != nil {
+			return nil, err
+		}
+		bodyBytes = buf.Bytes()
+		encoding = "gzip"
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if encoding != "" {
+		req.Header.Set("Content-Encoding", encoding)
+	}
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, parseAPIError(resp.StatusCode, respBytes)
+	}
+
+	var out ScanUploadResponse
+	if err := json.Unmarshal(respBytes, &out); err != nil {
+		return nil, fmt.Errorf("sdk: decode scan response: %w", err)
+	}
+	return &out, nil
+}
+
+// ListFindings queries deduplicated security scan findings via GET /api/v1/scans/findings.
+func (c *Client) ListFindings(ctx context.Context, filter model.FindingFilter) ([]model.ScanFinding, error) {
+	if strings.TrimSpace(c.baseURL) == "" {
+		return nil, errors.New("sdk: baseURL is required")
+	}
+	q := url.Values{}
+	if filter.Status != "" {
+		q.Set("status", filter.Status)
+	}
+	if filter.Severity != "" {
+		q.Set("severity", filter.Severity)
+	}
+	if filter.Scanner != "" {
+		q.Set("scanner", filter.Scanner)
+	}
+	if filter.Category != "" {
+		q.Set("category", filter.Category)
+	}
+	if filter.Repo != "" {
+		q.Set("repo", filter.Repo)
+	}
+	if filter.Branch != "" {
+		q.Set("branch", filter.Branch)
+	}
+	if filter.Service != "" {
+		q.Set("service", filter.Service)
+	}
+	if filter.Search != "" {
+		q.Set("search", filter.Search)
+	}
+	if filter.Limit > 0 {
+		q.Set("limit", strconv.Itoa(filter.Limit))
+	}
+
+	path := "/api/v1/scans/findings"
+	if encQ := q.Encode(); encQ != "" {
+		path += "?" + encQ
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, parseAPIError(resp.StatusCode, respBytes)
+	}
+
+	var env struct {
+		Findings []model.ScanFinding `json:"findings"`
+	}
+	if err := json.Unmarshal(respBytes, &env); err != nil {
+		return nil, fmt.Errorf("sdk: decode findings response: %w", err)
+	}
+	return env.Findings, nil
 }
 
 // Query executes a SiQL query via POST /api/v1/query.

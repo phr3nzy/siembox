@@ -82,6 +82,12 @@ describe('SiQL Highlighting & Context-Aware Autocomplete Engine', () => {
     const aliasQuery = 'logs | stats count() as total_hits by service | sort by tot';
     const sortComp = getSiqlCompletions(aliasQuery, aliasQuery.length, { mode: 'query' });
     expect(sortComp.items[0]?.label).toBe('total_hits');
+
+    // 7. Findings source & vulnerability/secret fields
+    const findSrc = getSiqlCompletions('fi', 2, { mode: 'query' });
+    expect(findSrc.items[0]?.label).toBe('findings');
+    const findFields = getSiqlCompletions('findings | where fixed_', 23, { mode: 'query' });
+    expect(findFields.items[0]?.label).toBe('fixed_version');
   });
 
   it('supports Tab completion, ArrowDown+Enter selection, plain Enter submit, Ctrl+Space snap, and Escape dismiss', () => {

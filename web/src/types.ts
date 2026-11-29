@@ -1,4 +1,4 @@
-export type SignalType = 'logs' | 'spans' | 'metrics' | 'signals';
+export type SignalType = 'logs' | 'spans' | 'metrics' | 'signals' | 'findings';
 
 export type KeyScope = 'ingest' | 'query' | 'admin' | 'readonly_demo';
 
@@ -8,6 +8,7 @@ export type ConsoleViewId =
   | 'traces'
   | 'metrics'
   | 'siem'
+  | 'scans'
   | 'onboarding';
 
 export type SiemTabId = 'signals' | 'mitre' | 'entities' | 'rules' | 'cases';
@@ -308,4 +309,95 @@ export interface APIKeyRecord {
 export interface CreateKeyResponse {
   plain_key: string;
   record: APIKeyRecord;
+}
+
+export type FindingStatus =
+  | 'open'
+  | 'triaging'
+  | 'resolved'
+  | 'accepted_risk'
+  | 'false_positive';
+
+export type ScansTabId = 'findings' | 'runs' | 'ci';
+
+export interface ScanRun {
+  id: string;
+  tenant_id: string;
+  timestamp: number;
+  scanner: string;
+  format: string;
+  repo?: string;
+  branch?: string;
+  commit_sha?: string;
+  pipeline_id?: string;
+  service?: string;
+  environment?: string;
+  target?: string;
+  image_digest?: string;
+  total_findings: number;
+  new_findings: number;
+  resolved_findings: number;
+  critical_count: number;
+  high_count: number;
+  medium_count: number;
+  low_count: number;
+  secret_count: number;
+  gate_failed: boolean;
+  attrs?: Record<string, string>;
+}
+
+export interface ScanFinding {
+  id: string;
+  tenant_id: string;
+  fingerprint: string;
+  last_scan_id?: string;
+  scanner: string;
+  category: string;
+  rule_id: string;
+  title: string;
+  description?: string;
+  severity: string;
+  status: FindingStatus | string;
+  cve?: string;
+  cwe?: string;
+  owasp?: string;
+  cvss_score?: number;
+  package?: string;
+  installed_version?: string;
+  fixed_version?: string;
+  purl?: string;
+  file_path?: string;
+  start_line?: number;
+  end_line?: number;
+  repo?: string;
+  branch?: string;
+  commit_sha?: string;
+  service?: string;
+  environment?: string;
+  target?: string;
+  image_digest?: string;
+  occurrences: number;
+  first_seen_ts: number;
+  last_seen_ts: number;
+  resolved_at?: number;
+  runtime_exposed?: boolean;
+  runtime_signal_count?: number;
+  attrs?: Record<string, string>;
+}
+
+export interface ScanSummaryResponse {
+  tenant_id: string;
+  open_findings: number;
+  critical_open: number;
+  high_open: number;
+  medium_open: number;
+  low_open: number;
+  secrets_open: number;
+  fixable_open: number;
+  resolved_total: number;
+  repos_monitored: number;
+  runtime_exposed_count: number;
+  by_scanner: Record<string, number>;
+  by_category: Record<string, number>;
+  recent_runs: ScanRun[];
 }

@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"github.com/phr3nzy/siembox/internal/hotring"
 	"github.com/phr3nzy/siembox/internal/metrics"
 	"github.com/phr3nzy/siembox/internal/model"
+	"github.com/phr3nzy/siembox/internal/scans"
 	"github.com/phr3nzy/siembox/internal/siem"
 	"github.com/phr3nzy/siembox/internal/siql"
 	"github.com/phr3nzy/siembox/internal/storage"
@@ -274,6 +277,116 @@ func (c *Coordinator) SIQL() *siql.Engine                { return c.siql }
 func (c *Coordinator) SIEM() *siem.Engine                { return c.siem }
 func (c *Coordinator) Metrics() *metrics.Aggregator      { return c.metrics }
 func (c *Coordinator) BootstrapResult() *tenant.BootstrapResult { return c.bootstrap }
+
+// IngestScan parses a SARIF, Trivy, Semgrep, or Gitleaks report, reconciles open/resolved findings
+// in SQLite, fans out findings to HotRing live-tail subscribers, and emits a structured
+// ci_security_scan log event so streaming SIEM detections and Entity Risk evaluate the scan run.
+func (c *Coordinator) IngestScan(
+	ctx context.Context,
+	tenantID string,
+	ingestMeta model.ScanIngestMetadata,
+	rawPayload []byte,
+) (*model.ScanIngestResult, error) {
+	if strings.TrimSpace(tenantID) == "" {
+		return nil, errors.New("engine: tenant_id is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	now := time.Now().UTC()
+	parsed, err := scans.Parse(ingestMeta, rawPayload, now)
+	if err != nil {
+		return nil, err
+	}
+
+	res, err := c.meta.RecordScanRun(ctx, tenantID, parsed.Run, parsed.Findings, parsed.Reconcile)
+	if err != nil {
+		return nil, err
+	}
+
+	if c.ring != nil && len(res.Findings) > 0 {
+		c.ring.PushFindings(tenantID, res.Findings)
+	}
+
+	// Emit normalized ci_security_scan telemetry event into the unified log + SIEM stream.
+	svc := res.Run.Service
+	if svc == "" {
+		svc = "ci-scanner"
+	}
+	sev := "INFO"
+	sevNum := int32(9)
+	if res.Run.CriticalCount > 0 || res.Run.SecretCount > 0 {
+		sev = "ERROR"
+		sevNum = 17
+	} else if res.Run.HighCount > 0 || res.Run.GateFailed {
+		sev = "WARN"
+		sevNum = 13
+	}
+
+	var topIDs []string
+	seenTop := make(map[string]bool)
+	for _, f := range res.Findings {
+		if len(topIDs) >= 8 {
+			break
+		}
+		if f.RuleID != "" && !seenTop[f.RuleID] {
+			seenTop[f.RuleID] = true
+			topIDs = append(topIDs, f.RuleID)
+		}
+	}
+
+	scanLog := model.LogRecord{
+		TenantID:    tenantID,
+		Timestamp:   res.Run.Timestamp,
+		IngestTS:    now.UnixNano(),
+		Severity:    sev,
+		SeverityNum: sevNum,
+		Service:     svc,
+		Body: fmt.Sprintf(
+			"CI security scan (%s) on %s@%s: %d total (%d critical, %d high, %d secrets, %d new, %d resolved)",
+			res.Run.Scanner,
+			firstNonEmptyStr(res.Run.Repo, res.Run.Target),
+			firstNonEmptyStr(res.Run.Branch, "HEAD"),
+			res.Run.TotalFindings,
+			res.Run.CriticalCount,
+			res.Run.HighCount,
+			res.Run.SecretCount,
+			res.Run.NewFindings,
+			res.Run.ResolvedFindings,
+		),
+		Attrs: map[string]string{
+			"activity_name":     "ci_security_scan",
+			"scanner":           res.Run.Scanner,
+			"scan_id":           res.Run.ID,
+			"repo":              res.Run.Repo,
+			"git_ref":           res.Run.Branch,
+			"commit_sha":        res.Run.CommitSHA,
+			"pipeline_id":       res.Run.PipelineID,
+			"target":            res.Run.Target,
+			"image_digest":      res.Run.ImageDigest,
+			"critical_count":    strconv.Itoa(res.Run.CriticalCount),
+			"high_count":        strconv.Itoa(res.Run.HighCount),
+			"medium_count":      strconv.Itoa(res.Run.MediumCount),
+			"low_count":         strconv.Itoa(res.Run.LowCount),
+			"secret_count":      strconv.Itoa(res.Run.SecretCount),
+			"new_findings":      strconv.Itoa(res.Run.NewFindings),
+			"resolved_findings": strconv.Itoa(res.Run.ResolvedFindings),
+			"gate_failed":       strconv.FormatBool(res.Run.GateFailed),
+			"top_finding_ids":   strings.Join(topIDs, ", "),
+		},
+	}
+	_ = c.IngestLogs(ctx, tenantID, []model.LogRecord{scanLog})
+
+	return res, nil
+}
+
+func firstNonEmptyStr(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}
 
 func (c *Coordinator) lockTenant(tenantID string) *sync.Mutex {
 	if v, ok := c.tenantLocks.Load(tenantID); ok {

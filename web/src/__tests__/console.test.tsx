@@ -484,6 +484,113 @@ function createApiMock() {
       });
     }
 
+    if (path === '/api/v1/scans/summary' && method === 'GET') {
+      return json({
+        tenant_id: 'demo',
+        open_findings: 3,
+        critical_open: 2,
+        high_open: 1,
+        medium_open: 0,
+        low_open: 0,
+        secrets_open: 1,
+        fixable_open: 2,
+        resolved_total: 1,
+        repos_monitored: 1,
+        runtime_exposed_count: 2,
+        by_scanner: { trivy: 1, semgrep: 1, gitleaks: 1 },
+        by_category: { sca: 1, sast: 1, secret: 1 },
+        recent_runs: [],
+      });
+    }
+
+    if (path === '/api/v1/scans/runs' && method === 'GET') {
+      return json({
+        runs: [
+          {
+            id: 'scan-run-1',
+            tenant_id: 'demo',
+            timestamp: 1764350040000000000,
+            scanner: 'semgrep',
+            format: 'semgrep',
+            repo: 'increo/b2b-mono',
+            branch: 'main',
+            commit_sha: '9f31d88a22b1',
+            service: 'api-gateway',
+            total_findings: 1,
+            new_findings: 0,
+            resolved_findings: 1,
+            critical_count: 0,
+            high_count: 1,
+            medium_count: 0,
+            low_count: 0,
+            secret_count: 0,
+            gate_failed: false,
+          },
+        ],
+      });
+    }
+
+    if (path === '/api/v1/scans/findings' && method === 'GET') {
+      return json({
+        findings: [
+          {
+            id: 'fnd-trivy-1',
+            tenant_id: 'demo',
+            fingerprint: 'fp-1',
+            scanner: 'trivy',
+            category: 'sca',
+            rule_id: 'CVE-2025-29927',
+            cve: 'CVE-2025-29927',
+            cwe: 'CWE-285',
+            cvss_score: 9.1,
+            title: 'Next.js Middleware Authorization Bypass via x-middleware-subrequest',
+            description: 'Upgrade next from 15.1.0 to 15.2.3.',
+            severity: 'critical',
+            status: 'open',
+            package: 'next',
+            installed_version: '15.1.0',
+            fixed_version: '15.2.3',
+            file_path: 'pnpm-lock.yaml',
+            repo: 'increo/b2b-mono',
+            branch: 'main',
+            commit_sha: '9f31d88a22b1',
+            service: 'api-gateway',
+            occurrences: 2,
+            first_seen_ts: 1764349900000000000,
+            last_seen_ts: 1764350040000000000,
+            runtime_exposed: true,
+            runtime_signal_count: 2,
+          },
+          {
+            id: 'fnd-gitleaks-1',
+            tenant_id: 'demo',
+            fingerprint: 'fp-2',
+            scanner: 'gitleaks',
+            category: 'secret',
+            rule_id: 'stripe-access-token',
+            cwe: 'CWE-798',
+            title: 'Detected Stripe Secret Token (secret redacted)',
+            severity: 'critical',
+            status: 'open',
+            file_path: 'scripts/seed.ts',
+            start_line: 14,
+            repo: 'increo/b2b-mono',
+            branch: 'main',
+            commit_sha: '9f31d88a22b1',
+            service: 'payments-db',
+            occurrences: 1,
+            first_seen_ts: 1764350040000000000,
+            last_seen_ts: 1764350040000000000,
+            runtime_exposed: false,
+          },
+        ],
+      });
+    }
+
+    if (path.startsWith('/api/v1/scans/findings/') && method === 'PATCH') {
+      return json({ ok: true });
+    }
+
     return json({ error: `Unhandled mock route ${method} ${path}` }, 404);
   });
 
@@ -721,5 +828,60 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     const nodeBtn = await screen.findByRole('button', { name: 'Filter traces for payments-db' });
     fireEvent.keyDown(nodeBtn, { key: 'Enter' });
     expect((await screen.findAllByText('POST /checkout')).length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('renders Scans posture, filters findings with inline SiQL, triages findings optimistically, and pivots to live Traces or Explorer', async () => {
+    render(<App />);
+    await screen.findByText(/READ-ONLY DEMO/i);
+
+    // Navigate to Scans via G -> C chord
+    fireEvent.keyDown(window, { key: 'g' });
+    fireEvent.keyDown(window, { key: 'c' });
+
+    const hero = await screen.findByTestId('scans-open-hero');
+    expect(hero).toHaveTextContent('3');
+    expect(
+      await screen.findByText(/Next\.js Middleware Authorization Bypass/i)
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Detected Stripe Secret Token/i)).toBeInTheDocument();
+
+    // Filter inline using the SiqlEditor filter box
+    const siqlFilter = screen.getByLabelText('Filter Findings SiQL');
+    fireEvent.change(siqlFilter, { target: { value: 'scanner == "trivy"' } });
+
+    expect(screen.getByText(/Next\.js Middleware Authorization Bypass/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Detected Stripe Secret Token/i)).not.toBeInTheDocument();
+
+    // Optimistic triage PATCH
+    const resolveBtn = screen.getByRole('button', { name: 'Resolve' });
+    fireEvent.click(resolveBtn);
+    await waitFor(() => {
+      expect(
+        apiMock.calls.some(
+          (c) => c.url === '/api/v1/scans/findings/fnd-trivy-1' && c.method === 'PATCH'
+        )
+      ).toBe(true);
+    });
+
+    // Switch to Scan runs and CI integration tabs
+    fireEvent.click(screen.getByRole('button', { name: /Scan runs/i }));
+    expect(await screen.findByText(/-1 fixed/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /CI integration/i }));
+    fireEvent.click(screen.getByRole('button', { name: /GitLab CI/i }));
+    expect(await screen.findByText(/\.gitlab-ci\.yml security posture gate/i)).toBeInTheDocument();
+
+    // Switch back to Findings and click LIVE runtime correlation badge -> jumps to Traces
+    fireEvent.click(screen.getByRole('button', { name: /^Findings/i }));
+    const liveBadge = await screen.findByRole('button', { name: /LIVE: api-gateway/i });
+    fireEvent.click(liveBadge);
+    expect(await screen.findByText('POST /checkout')).toBeInTheDocument();
+
+    // Jump back via key '6' and pivot to Explorer with findings query
+    fireEvent.keyDown(window, { key: '6' });
+    await screen.findByTestId('scans-open-hero');
+    fireEvent.click(screen.getByRole('button', { name: /Open in Explorer/i }));
+    const explorerInput = (await screen.findByLabelText(/SiQL Query/i)) as HTMLInputElement;
+    expect(explorerInput.value).toContain('findings | where');
   });
 });

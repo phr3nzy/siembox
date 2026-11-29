@@ -1,0 +1,626 @@
+package meta
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/phr3nzy/siembox/internal/model"
+)
+
+func severityRankVal(sev string) int {
+	switch strings.ToLower(strings.TrimSpace(sev)) {
+	case "critical":
+		return 4
+	case "high":
+		return 3
+	case "medium":
+		return 2
+	default:
+		return 1
+	}
+}
+
+// RecordScanRun atomically persists a CI scan run, deduplicates incoming findings by fingerprint,
+// reopens regressed findings, preserves operator risk acceptances, and optionally auto-resolves
+// findings absent from the scoped (repo, branch, scanner, target) scan.
+func (s *Store) RecordScanRun(
+	ctx context.Context,
+	tenantID string,
+	run model.ScanRun,
+	incoming []model.ScanFinding,
+	reconcile bool,
+) (*model.ScanIngestResult, error) {
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" {
+		return nil, errors.New("meta: tenant_id is required")
+	}
+	if strings.TrimSpace(run.Scanner) == "" {
+		return nil, errors.New("meta: scanner is required")
+	}
+	nowNS := run.Timestamp
+	if nowNS <= 0 {
+		nowNS = time.Now().UTC().UnixNano()
+	}
+	if run.ID == "" {
+		run.ID = uuid.NewString()
+	}
+	run.TenantID = tenantID
+	run.Timestamp = nowNS
+
+	// Deduplicate incoming findings within the single report batch by Fingerprint.
+	byFP := make(map[string]model.ScanFinding, len(incoming))
+	var order []string
+	for _, f := range incoming {
+		fp := strings.TrimSpace(f.Fingerprint)
+		if fp == "" {
+			continue
+		}
+		f.TenantID = tenantID
+		f.Fingerprint = fp
+		if prev, dup := byFP[fp]; dup {
+			if severityRankVal(f.Severity) > severityRankVal(prev.Severity) {
+				prev.Severity = f.Severity
+			}
+			prev.Occurrences++
+			byFP[fp] = prev
+			continue
+		}
+		if f.Occurrences <= 0 {
+			f.Occurrences = 1
+		}
+		byFP[fp] = f
+		order = append(order, fp)
+	}
+
+	var result model.ScanIngestResult
+
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var (
+			newCount      int
+			resolvedCount int
+			critCount     int
+			highCount     int
+			medCount      int
+			lowCount      int
+			secretCount   int
+			persisted     = make([]model.ScanFinding, 0, len(order))
+		)
+
+		for _, fp := range order {
+			inc := byFP[fp]
+			inc.LastScanID = run.ID
+			inc.LastSeenTS = nowNS
+			if inc.Repo == "" {
+				inc.Repo = run.Repo
+			}
+			if inc.Branch == "" {
+				inc.Branch = run.Branch
+			}
+			if inc.CommitSHA == "" {
+				inc.CommitSHA = run.CommitSHA
+			}
+			if inc.Service == "" {
+				inc.Service = run.Service
+			}
+			if inc.Environment == "" {
+				inc.Environment = run.Environment
+			}
+			if inc.Target == "" {
+				inc.Target = run.Target
+			}
+			if inc.ImageDigest == "" {
+				inc.ImageDigest = run.ImageDigest
+			}
+			inc.Severity = normalizeScanSeverity(inc.Severity)
+
+			var (
+				existingID     string
+				existingStatus string
+				existingOcc    int64
+				firstSeen      int64
+				existingSvc    string
+				existingFixed  string
+			)
+			rowErr := tx.QueryRowContext(ctx, `
+				SELECT id, status, occurrences, first_seen_ts, service, fixed_version
+				FROM scan_findings
+				WHERE tenant_id = ? AND fingerprint = ?
+			`, tenantID, fp).Scan(&existingID, &existingStatus, &existingOcc, &firstSeen, &existingSvc, &existingFixed)
+
+			attrsJSON := "{}"
+			if len(inc.Attrs) > 0 {
+				if b, mErr := json.Marshal(inc.Attrs); mErr == nil {
+					attrsJSON = string(b)
+				}
+			}
+
+			if errors.Is(rowErr, sql.ErrNoRows) {
+				if inc.ID == "" {
+					inc.ID = uuid.NewString()
+				}
+				inc.Status = model.FindingStatusOpen
+				inc.FirstSeenTS = nowNS
+				inc.ResolvedAt = 0
+
+				if _, execErr := tx.ExecContext(ctx, `
+					INSERT INTO scan_findings (
+						id, tenant_id, fingerprint, last_scan_id, scanner, category, rule_id,
+						title, description, severity, status, cve, cwe, owasp, cvss_score,
+						package, installed_version, fixed_version, purl, file_path, start_line, end_line,
+						repo, branch, commit_sha, service, environment, target, image_digest,
+						occurrences, first_seen_ts, last_seen_ts, resolved_at, attrs
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				`,
+					inc.ID, tenantID, inc.Fingerprint, inc.LastScanID, inc.Scanner, inc.Category, inc.RuleID,
+					inc.Title, inc.Description, inc.Severity, inc.Status, inc.CVE, inc.CWE, inc.OWASP, inc.CVSSScore,
+					inc.Package, inc.InstalledVersion, inc.FixedVersion, inc.PURL, inc.FilePath, inc.StartLine, inc.EndLine,
+					inc.Repo, inc.Branch, inc.CommitSHA, inc.Service, inc.Environment, inc.Target, inc.ImageDigest,
+					inc.Occurrences, inc.FirstSeenTS, inc.LastSeenTS, 0, attrsJSON,
+				); execErr != nil {
+					return execErr
+				}
+				newCount++
+			} else if rowErr != nil {
+				return rowErr
+			} else {
+				inc.ID = existingID
+				inc.FirstSeenTS = firstSeen
+				inc.Occurrences = existingOcc + inc.Occurrences
+				if inc.Service == "" && existingSvc != "" {
+					inc.Service = existingSvc
+				}
+				if inc.FixedVersion == "" && existingFixed != "" {
+					inc.FixedVersion = existingFixed
+				}
+				switch existingStatus {
+				case model.FindingStatusResolved:
+					// Regression: finding reappeared on a later scan -> reopen
+					inc.Status = model.FindingStatusOpen
+					inc.ResolvedAt = 0
+					newCount++
+				case model.FindingStatusAcceptedRisk, model.FindingStatusFalsePositive:
+					inc.Status = existingStatus
+				case model.FindingStatusTriaging:
+					inc.Status = model.FindingStatusTriaging
+				default:
+					inc.Status = model.FindingStatusOpen
+				}
+
+				if _, execErr := tx.ExecContext(ctx, `
+					UPDATE scan_findings SET
+						last_scan_id = ?, title = ?, description = ?, severity = ?, status = ?,
+						cve = ?, cwe = ?, owasp = ?, cvss_score = ?,
+						package = ?, installed_version = ?, fixed_version = ?, purl = ?,
+						file_path = ?, start_line = ?, end_line = ?,
+						repo = ?, branch = ?, commit_sha = ?, service = ?, environment = ?,
+						target = ?, image_digest = ?, occurrences = ?, last_seen_ts = ?, resolved_at = ?, attrs = ?
+					WHERE tenant_id = ? AND id = ?
+				`,
+					inc.LastScanID, inc.Title, inc.Description, inc.Severity, inc.Status,
+					inc.CVE, inc.CWE, inc.OWASP, inc.CVSSScore,
+					inc.Package, inc.InstalledVersion, inc.FixedVersion, inc.PURL,
+					inc.FilePath, inc.StartLine, inc.EndLine,
+					inc.Repo, inc.Branch, inc.CommitSHA, inc.Service, inc.Environment,
+					inc.Target, inc.ImageDigest, inc.Occurrences, inc.LastSeenTS, inc.ResolvedAt, attrsJSON,
+					tenantID, inc.ID,
+				); execErr != nil {
+					return execErr
+				}
+			}
+
+			// Suppressed findings (accepted_risk / false_positive) do not trip active severity counts.
+			if inc.Status == model.FindingStatusOpen || inc.Status == model.FindingStatusTriaging {
+				switch inc.Severity {
+				case "critical":
+					critCount++
+				case "high":
+					highCount++
+				case "medium":
+					medCount++
+				default:
+					lowCount++
+				}
+				if inc.Category == model.FindingCategorySecret {
+					secretCount++
+				}
+			}
+			persisted = append(persisted, inc)
+		}
+
+		// Reconcile absent findings for the exact (tenant_id, repo, branch, scanner, target) scope.
+		if reconcile && run.Repo != "" && run.Scanner != "" {
+			rows, qErr := tx.QueryContext(ctx, `
+				SELECT id, fingerprint FROM scan_findings
+				WHERE tenant_id = ? AND repo = ? AND branch = ? AND scanner = ? AND target = ?
+				  AND status IN ('open', 'triaging')
+			`, tenantID, run.Repo, run.Branch, run.Scanner, run.Target)
+			if qErr != nil {
+				return qErr
+			}
+			var toResolveIDs []string
+			for rows.Next() {
+				var fid, ffp string
+				if sErr := rows.Scan(&fid, &ffp); sErr != nil {
+					_ = rows.Close()
+					return sErr
+				}
+				if _, seenInBatch := byFP[ffp]; !seenInBatch {
+					toResolveIDs = append(toResolveIDs, fid)
+				}
+			}
+			_ = rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+
+			for _, fid := range toResolveIDs {
+				if _, uErr := tx.ExecContext(ctx, `
+					UPDATE scan_findings
+					SET status = ?, resolved_at = ?, last_scan_id = ?
+					WHERE tenant_id = ? AND id = ?
+				`, model.FindingStatusResolved, nowNS, run.ID, tenantID, fid); uErr != nil {
+					return uErr
+				}
+				resolvedCount++
+			}
+		}
+
+		run.TotalFindings = len(persisted)
+		run.NewFindings = newCount
+		run.ResolvedFindings = resolvedCount
+		run.CriticalCount = critCount
+		run.HighCount = highCount
+		run.MediumCount = medCount
+		run.LowCount = lowCount
+		run.SecretCount = secretCount
+		if !run.GateFailed && (critCount > 0 || secretCount > 0) {
+			// Preserve explicit caller gate_failed=false if provided? Caller sets run.GateFailed beforehand;
+			// only auto-compute in coordinator when caller did not specify gate_failed.
+		}
+
+		runAttrsJSON := "{}"
+		if len(run.Attrs) > 0 {
+			if b, mErr := json.Marshal(run.Attrs); mErr == nil {
+				runAttrsJSON = string(b)
+			}
+		}
+
+		if _, insErr := tx.ExecContext(ctx, `
+			INSERT INTO scan_runs (
+				id, tenant_id, timestamp, scanner, format, repo, branch, commit_sha,
+				pipeline_id, service, environment, target, image_digest,
+				total_findings, new_findings, resolved_findings,
+				critical_count, high_count, medium_count, low_count, secret_count,
+				gate_failed, attrs
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			run.ID, tenantID, run.Timestamp, run.Scanner, run.Format, run.Repo, run.Branch, run.CommitSHA,
+			run.PipelineID, run.Service, run.Environment, run.Target, run.ImageDigest,
+			run.TotalFindings, run.NewFindings, run.ResolvedFindings,
+			run.CriticalCount, run.HighCount, run.MediumCount, run.LowCount, run.SecretCount,
+			boolToInt(run.GateFailed), runAttrsJSON,
+		); insErr != nil {
+			return insErr
+		}
+
+		result = model.ScanIngestResult{
+			Run:      run,
+			Findings: persisted,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+func normalizeScanSeverity(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "critical", "crit", "fatal":
+		return "critical"
+	case "high", "error", "err":
+		return "high"
+	case "medium", "med", "warning", "warn":
+		return "medium"
+	default:
+		return "low"
+	}
+}
+
+// ListScanRuns lists recent scan executions for tenantID ordered newest-first.
+func (s *Store) ListScanRuns(ctx context.Context, tenantID, repo, scanner string, limit int) ([]model.ScanRun, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	var (
+		clauses = []string{"tenant_id = ?"}
+		args    = []any{tenantID}
+	)
+	if r := strings.TrimSpace(repo); r != "" && r != "all" {
+		clauses = append(clauses, "repo = ?")
+		args = append(args, r)
+	}
+	if sc := strings.TrimSpace(scanner); sc != "" && sc != "all" {
+		clauses = append(clauses, "scanner = ?")
+		args = append(args, strings.ToLower(sc))
+	}
+	args = append(args, limit)
+
+	q := `
+		SELECT id, tenant_id, timestamp, scanner, format, repo, branch, commit_sha,
+		       pipeline_id, service, environment, target, image_digest,
+		       total_findings, new_findings, resolved_findings,
+		       critical_count, high_count, medium_count, low_count, secret_count,
+		       gate_failed, attrs
+		FROM scan_runs
+		WHERE ` + strings.Join(clauses, " AND ") + `
+		ORDER BY timestamp DESC
+		LIMIT ?
+	`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []model.ScanRun
+	for rows.Next() {
+		var (
+			r         model.ScanRun
+			gateInt   int
+			attrsJSON string
+		)
+		if err := rows.Scan(
+			&r.ID, &r.TenantID, &r.Timestamp, &r.Scanner, &r.Format, &r.Repo, &r.Branch, &r.CommitSHA,
+			&r.PipelineID, &r.Service, &r.Environment, &r.Target, &r.ImageDigest,
+			&r.TotalFindings, &r.NewFindings, &r.ResolvedFindings,
+			&r.CriticalCount, &r.HighCount, &r.MediumCount, &r.LowCount, &r.SecretCount,
+			&gateInt, &attrsJSON,
+		); err != nil {
+			return nil, err
+		}
+		r.GateFailed = gateInt != 0
+		if attrsJSON != "" && attrsJSON != "{}" {
+			_ = json.Unmarshal([]byte(attrsJSON), &r.Attrs)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListScanFindings queries deduplicated ScanFindings matching filter.
+func (s *Store) ListScanFindings(ctx context.Context, tenantID string, f model.FindingFilter) ([]model.ScanFinding, error) {
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 50000 {
+		limit = 50000
+	}
+	var (
+		clauses = []string{"tenant_id = ?"}
+		args    = []any{tenantID}
+	)
+	if st := strings.TrimSpace(f.Status); st != "" && st != "all" {
+		clauses = append(clauses, "status = ?")
+		args = append(args, strings.ToLower(st))
+	}
+	if sev := strings.TrimSpace(f.Severity); sev != "" && sev != "all" {
+		clauses = append(clauses, "severity = ?")
+		args = append(args, strings.ToLower(sev))
+	}
+	if sc := strings.TrimSpace(f.Scanner); sc != "" && sc != "all" {
+		clauses = append(clauses, "scanner = ?")
+		args = append(args, strings.ToLower(sc))
+	}
+	if cat := strings.TrimSpace(f.Category); cat != "" && cat != "all" {
+		clauses = append(clauses, "category = ?")
+		args = append(args, strings.ToLower(cat))
+	}
+	if rp := strings.TrimSpace(f.Repo); rp != "" && rp != "all" {
+		clauses = append(clauses, "repo = ?")
+		args = append(args, rp)
+	}
+	if br := strings.TrimSpace(f.Branch); br != "" && br != "all" {
+		clauses = append(clauses, "branch = ?")
+		args = append(args, br)
+	}
+	if svc := strings.TrimSpace(f.Service); svc != "" && svc != "all" {
+		clauses = append(clauses, "service = ?")
+		args = append(args, svc)
+	}
+	if f.MinTS > 0 {
+		clauses = append(clauses, "last_seen_ts >= ?")
+		args = append(args, f.MinTS)
+	}
+	if f.MaxTS > 0 {
+		clauses = append(clauses, "last_seen_ts <= ?")
+		args = append(args, f.MaxTS)
+	}
+	if srch := strings.TrimSpace(f.Search); srch != "" {
+		like := "%" + strings.ToLower(srch) + "%"
+		clauses = append(clauses, "(LOWER(title) LIKE ? OR LOWER(rule_id) LIKE ? OR LOWER(cve) LIKE ? OR LOWER(package) LIKE ? OR LOWER(file_path) LIKE ?)")
+		args = append(args, like, like, like, like, like)
+	}
+	args = append(args, limit)
+
+	q := `
+		SELECT id, tenant_id, fingerprint, last_scan_id, scanner, category, rule_id,
+		       title, description, severity, status, cve, cwe, owasp, cvss_score,
+		       package, installed_version, fixed_version, purl, file_path, start_line, end_line,
+		       repo, branch, commit_sha, service, environment, target, image_digest,
+		       occurrences, first_seen_ts, last_seen_ts, resolved_at, attrs
+		FROM scan_findings
+		WHERE ` + strings.Join(clauses, " AND ") + `
+		ORDER BY
+			CASE severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END DESC,
+			last_seen_ts DESC
+		LIMIT ?
+	`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []model.ScanFinding
+	for rows.Next() {
+		var (
+			rec       model.ScanFinding
+			attrsJSON string
+		)
+		if err := rows.Scan(
+			&rec.ID, &rec.TenantID, &rec.Fingerprint, &rec.LastScanID, &rec.Scanner, &rec.Category, &rec.RuleID,
+			&rec.Title, &rec.Description, &rec.Severity, &rec.Status, &rec.CVE, &rec.CWE, &rec.OWASP, &rec.CVSSScore,
+			&rec.Package, &rec.InstalledVersion, &rec.FixedVersion, &rec.PURL, &rec.FilePath, &rec.StartLine, &rec.EndLine,
+			&rec.Repo, &rec.Branch, &rec.CommitSHA, &rec.Service, &rec.Environment, &rec.Target, &rec.ImageDigest,
+			&rec.Occurrences, &rec.FirstSeenTS, &rec.LastSeenTS, &rec.ResolvedAt, &attrsJSON,
+		); err != nil {
+			return nil, err
+		}
+		if attrsJSON != "" && attrsJSON != "{}" {
+			_ = json.Unmarshal([]byte(attrsJSON), &rec.Attrs)
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// GetScanFinding fetches a single ScanFinding by (tenantID, id).
+func (s *Store) GetScanFinding(ctx context.Context, tenantID, id string) (*model.ScanFinding, error) {
+	var (
+		rec       model.ScanFinding
+		attrsJSON string
+	)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, tenant_id, fingerprint, last_scan_id, scanner, category, rule_id,
+		       title, description, severity, status, cve, cwe, owasp, cvss_score,
+		       package, installed_version, fixed_version, purl, file_path, start_line, end_line,
+		       repo, branch, commit_sha, service, environment, target, image_digest,
+		       occurrences, first_seen_ts, last_seen_ts, resolved_at, attrs
+		FROM scan_findings
+		WHERE tenant_id = ? AND id = ?
+	`, tenantID, id).Scan(
+		&rec.ID, &rec.TenantID, &rec.Fingerprint, &rec.LastScanID, &rec.Scanner, &rec.Category, &rec.RuleID,
+		&rec.Title, &rec.Description, &rec.Severity, &rec.Status, &rec.CVE, &rec.CWE, &rec.OWASP, &rec.CVSSScore,
+		&rec.Package, &rec.InstalledVersion, &rec.FixedVersion, &rec.PURL, &rec.FilePath, &rec.StartLine, &rec.EndLine,
+		&rec.Repo, &rec.Branch, &rec.CommitSHA, &rec.Service, &rec.Environment, &rec.Target, &rec.ImageDigest,
+		&rec.Occurrences, &rec.FirstSeenTS, &rec.LastSeenTS, &rec.ResolvedAt, &attrsJSON,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if attrsJSON != "" && attrsJSON != "{}" {
+		_ = json.Unmarshal([]byte(attrsJSON), &rec.Attrs)
+	}
+	return &rec, nil
+}
+
+// UpdateFindingStatus transitions a finding's triage status (open, triaging, resolved, accepted_risk, false_positive).
+func (s *Store) UpdateFindingStatus(ctx context.Context, tenantID, id, status string) error {
+	status = strings.ToLower(strings.TrimSpace(status))
+	if !model.ValidFindingStatus(status) {
+		return errors.New("meta: invalid finding status")
+	}
+	resolvedAt := int64(0)
+	if status == model.FindingStatusResolved {
+		resolvedAt = time.Now().UTC().UnixNano()
+	}
+	res, err := s.execWrite(ctx, `
+		UPDATE scan_findings SET status = ?, resolved_at = ?
+		WHERE tenant_id = ? AND id = ?
+	`, status, resolvedAt, tenantID, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// GetScanSummary computes aggregated posture KPIs and recent scan runs for tenantID.
+func (s *Store) GetScanSummary(ctx context.Context, tenantID string) (*model.ScanSummary, error) {
+	sum := &model.ScanSummary{
+		TenantID:   tenantID,
+		ByScanner:  make(map[string]int),
+		ByCategory: make(map[string]int),
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT status, severity, scanner, category, fixed_version, repo
+		FROM scan_findings
+		WHERE tenant_id = ?
+	`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	repos := make(map[string]bool)
+	for rows.Next() {
+		var status, sev, scanner, cat, fixed, repo string
+		if err := rows.Scan(&status, &sev, &scanner, &cat, &fixed, &repo); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if repo != "" {
+			repos[repo] = true
+		}
+		if status == model.FindingStatusResolved {
+			sum.ResolvedTotal++
+			continue
+		}
+		if status == model.FindingStatusAcceptedRisk || status == model.FindingStatusFalsePositive {
+			continue
+		}
+		sum.OpenFindings++
+		sum.ByScanner[scanner]++
+		sum.ByCategory[cat]++
+		if cat == model.FindingCategorySecret {
+			sum.SecretsOpen++
+		}
+		if fixed != "" {
+			sum.FixableOpen++
+		}
+		switch sev {
+		case "critical":
+			sum.CriticalOpen++
+		case "high":
+			sum.HighOpen++
+		case "medium":
+			sum.MediumOpen++
+		default:
+			sum.LowOpen++
+		}
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sum.ReposMonitored = len(repos)
+
+	runs, err := s.ListScanRuns(ctx, tenantID, "", "", 10)
+	if err != nil {
+		return nil, err
+	}
+	if runs == nil {
+		runs = []model.ScanRun{}
+	}
+	sum.RecentRuns = runs
+	return sum, nil
+}
