@@ -3,6 +3,7 @@ package storage_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"fmt"
 	"io"
 	"math"
@@ -664,5 +665,137 @@ func TestScanAndLookupTolerateMissingBlob(t *testing.T) {
 	}
 	if _, _, err := eng.LookupTrace(ctx, "tenant-race", "tr-missing"); err != nil {
 		t.Fatalf("LookupTrace missing blob expected nil error, got %v", err)
+	}
+}
+
+func TestRawBytesCompressionMigrationAndLegacyBackfill(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Verify schema upgrade on a pre-v1.5.0 SQLite database lacking segments.raw_bytes.
+	legacyDBPath := filepath.Join(t.TempDir(), "legacy-meta.db")
+	rawDB, err := sql.Open("sqlite", legacyDBPath)
+	if err != nil {
+		t.Fatalf("sql.Open legacy: %v", err)
+	}
+	_, err = rawDB.Exec(`
+		CREATE TABLE segments (
+			id         TEXT PRIMARY KEY,
+			tenant_id  TEXT NOT NULL,
+			signal     TEXT NOT NULL,
+			level      INTEGER NOT NULL,
+			min_ts     INTEGER NOT NULL,
+			max_ts     INTEGER NOT NULL,
+			min_seq    INTEGER NOT NULL,
+			max_seq    INTEGER NOT NULL,
+			row_count  INTEGER NOT NULL,
+			size_bytes INTEGER NOT NULL,
+			object_key TEXT NOT NULL,
+			index_key  TEXT NOT NULL,
+			created_at INTEGER NOT NULL
+		);
+	`)
+	_ = rawDB.Close()
+	if err != nil {
+		t.Fatalf("create legacy segments table: %v", err)
+	}
+
+	ms, err := meta.Open(legacyDBPath)
+	if err != nil {
+		t.Fatalf("meta.Open on legacy schema: %v", err)
+	}
+	defer ms.Close()
+
+	blobStore, err := storage.NewLocalFSStore(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatalf("NewLocalFSStore: %v", err)
+	}
+	eng := storage.NewEngine(blobStore, ms, config.Default())
+
+	nowNS := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC).UnixNano()
+	var logs []model.LogRecord
+	for i := 0; i < 150; i++ {
+		logs = append(logs, model.LogRecord{
+			Seq:       uint64(i + 1),
+			Timestamp: nowNS + int64(i)*1000,
+			IngestTS:  nowNS + int64(i)*1000,
+			Severity:  "WARN",
+			Service:   "api-gateway",
+			Host:      "prod-gw-01",
+			Body:      fmt.Sprintf("Failed password for deploy from 198.51.100.42 port %d ssh2", 49000+i),
+			Attrs: map[string]string{
+				"src_ip":         "198.51.100.42",
+				"event.category": "authentication",
+				"event.outcome":  "failure",
+			},
+		})
+	}
+	seg1, err := eng.WriteLogSegment(ctx, "tenant-comp", 0, logs[:75])
+	if err != nil {
+		t.Fatalf("WriteLogSegment 1: %v", err)
+	}
+	seg2, err := eng.WriteLogSegment(ctx, "tenant-comp", 0, logs[75:])
+	if err != nil {
+		t.Fatalf("WriteLogSegment 2: %v", err)
+	}
+	if seg1.RawBytes <= seg1.SizeBytes || seg2.RawBytes <= seg2.SizeBytes {
+		t.Fatalf("expected RawBytes > SizeBytes on 75-row Zstd Parquet segment, got seg1=(%d vs %d), seg2=(%d vs %d)",
+			seg1.RawBytes, seg1.SizeBytes, seg2.RawBytes, seg2.SizeBytes)
+	}
+	origRawTotal := seg1.RawBytes + seg2.RawBytes
+
+	// Compact L0 -> L1 and verify total RawBytes is preserved identically!
+	if _, err := eng.CompactOnce(ctx, "tenant-comp"); err != nil {
+		t.Fatalf("CompactOnce: %v", err)
+	}
+	sumAfterCompact, err := ms.GetTenantStorageSummary(ctx, "tenant-comp")
+	if err != nil {
+		t.Fatalf("GetTenantStorageSummary: %v", err)
+	}
+	if sumAfterCompact.L1Segments != 1 || sumAfterCompact.L0Segments != 0 || sumAfterCompact.RowCount != 150 {
+		t.Fatalf("unexpected L1 summary: %+v", sumAfterCompact)
+	}
+	if sumAfterCompact.RawBytes != origRawTotal {
+		t.Fatalf("expected RawBytes=%d preserved across compaction, got %d", origRawTotal, sumAfterCompact.RawBytes)
+	}
+
+	// 2. Simulate pre-existing legacy segments with raw_bytes = 0 (including one missing blob) and run BackfillLegacySegmentRawBytes.
+	segs, _ := ms.ListSegments(ctx, "tenant-comp", model.SignalLogs, 0, math.MaxInt64)
+	reopenSQL, err := sql.Open("sqlite", legacyDBPath)
+	if err != nil {
+		t.Fatalf("reopen raw sql: %v", err)
+	}
+	_, err = reopenSQL.Exec(`UPDATE segments SET raw_bytes = 0`)
+	_ = reopenSQL.Close()
+	if err != nil {
+		t.Fatalf("zero raw_bytes: %v", err)
+	}
+
+	// Register a synthetic legacy segment whose blob does not exist to verify missing-blob fallback terminates cleanly.
+	_ = ms.RegisterSegment(ctx, model.SegmentMeta{
+		ID:        "missing-legacy-seg",
+		TenantID:  "tenant-comp",
+		Signal:    model.SignalSpans,
+		Level:     1,
+		MinTS:     nowNS,
+		MaxTS:     nowNS + 100,
+		RowCount:  20,
+		SizeBytes: 2048,
+		RawBytes:  0,
+		ObjectKey: "segments/tenant-comp/spans/missing.parquet",
+		IndexKey:  "segments/tenant-comp/spans/missing.sbidx",
+	})
+
+	if err := eng.BackfillLegacySegmentRawBytes(ctx); err != nil {
+		t.Fatalf("BackfillLegacySegmentRawBytes: %v", err)
+	}
+	sumBackfilled, err := ms.GetTenantStorageSummary(ctx, "tenant-comp")
+	if err != nil {
+		t.Fatalf("GetTenantStorageSummary after backfill: %v", err)
+	}
+	if sumBackfilled.BySignal[model.SignalLogs].RawBytes != origRawTotal || len(segs) != 1 {
+		t.Fatalf("expected backfilled log RawBytes=%d, got %+v", origRawTotal, sumBackfilled.BySignal[model.SignalLogs])
+	}
+	if sumBackfilled.BySignal[model.SignalSpans].RawBytes < 2048 {
+		t.Fatalf("expected fallback RawBytes >= SizeBytes on missing blob segment, got %+v", sumBackfilled.BySignal[model.SignalSpans])
 	}
 }

@@ -284,6 +284,35 @@ func (e *Engine) ActiveGroupKeys(tenantID, ruleID string) int {
 	return 0
 }
 
+// TenantRuntimeStats returns enabled/total rule counts and active stateful correlation group keys for tenantID.
+func (e *Engine) TenantRuntimeStats(ctx context.Context, tenantID string) (enabledRules int, totalRules int, correlationKeys int, err error) {
+	if e == nil || strings.TrimSpace(tenantID) == "" {
+		return 0, 0, 0, nil
+	}
+	rules, err := e.ListRules(ctx, tenantID)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	totalRules = len(rules)
+	for _, r := range rules {
+		if r.Enabled {
+			enabledRules++
+		}
+	}
+
+	e.mu.RLock()
+	rt := e.runtimes[tenantID]
+	e.mu.RUnlock()
+	if rt != nil {
+		rt.mu.Lock()
+		for _, rc := range rt.correlators {
+			correlationKeys += rc.activeKeyCount()
+		}
+		rt.mu.Unlock()
+	}
+	return enabledRules, totalRules, correlationKeys, nil
+}
+
 // RestoreCheckpoints reloads persisted SQLite correlation windows for tenantID (or all tenants when tenantID == "").
 func (e *Engine) RestoreCheckpoints(ctx context.Context, tenantID string) error {
 	if strings.TrimSpace(tenantID) == "" {

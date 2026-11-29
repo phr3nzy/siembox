@@ -515,3 +515,140 @@ func toReaderAt(rc io.ReadCloser, size int64) (io.ReaderAt, int64, func(), error
 	}
 	return bytes.NewReader(raw), int64(len(raw)), func() {}, nil
 }
+
+func digitsUint64(v uint64) int64 {
+	var n int64 = 1
+	for v >= 10 {
+		v /= 10
+		n++
+	}
+	return n
+}
+
+func digitsInt64(v int64) int64 {
+	if v < 0 {
+		if v == -9223372036854775808 {
+			return 20
+		}
+		return 1 + digitsUint64(uint64(-v))
+	}
+	return digitsUint64(uint64(v))
+}
+
+func rawMapJSONBytes(m map[string]string, fieldKeyLen int64) int64 {
+	if len(m) == 0 {
+		return 0
+	}
+	// ,"attrs":{...}
+	n := fieldKeyLen + 5
+	first := true
+	for k, v := range m {
+		if !first {
+			n++
+		}
+		first = false
+		n += int64(len(k)+len(v)) + 5 // "k":"v"
+	}
+	return n
+}
+
+// EstimateRawLogBytes computes the uncompressed NDJSON byte footprint of a LogRecord without heap allocations.
+func EstimateRawLogBytes(r *model.LogRecord) int64 {
+	if r == nil {
+		return 0
+	}
+	// {"tenant_id":"","seq":0,"timestamp":0,"ingest_ts":0,"severity":"","severity_num":0,"service":"","body":""}\n
+	n := int64(99) +
+		int64(len(r.TenantID)+len(r.Severity)+len(r.Service)+len(r.Body)) +
+		digitsUint64(r.Seq) +
+		digitsInt64(r.Timestamp) +
+		digitsInt64(r.IngestTS) +
+		digitsInt64(int64(r.SeverityNum))
+	if r.TraceID != "" {
+		n += int64(14 + len(r.TraceID))
+	}
+	if r.SpanID != "" {
+		n += int64(13 + len(r.SpanID))
+	}
+	if r.Host != "" {
+		n += int64(10 + len(r.Host))
+	}
+	n += rawMapJSONBytes(r.Attrs, 8)
+	return n
+}
+
+// EstimateRawSpanBytes computes the uncompressed NDJSON byte footprint of a SpanRecord without heap allocations.
+func EstimateRawSpanBytes(r *model.SpanRecord) int64 {
+	if r == nil {
+		return 0
+	}
+	// {"tenant_id":"","seq":0,"timestamp":0,"end_timestamp":0,"duration_ns":0,"trace_id":"","span_id":"","service":"","operation":"","kind":"","status_code":""}\n
+	n := int64(148) +
+		int64(len(r.TenantID)+len(r.TraceID)+len(r.SpanID)+len(r.Service)+len(r.Operation)+len(r.Kind)+len(r.StatusCode)) +
+		digitsUint64(r.Seq) +
+		digitsInt64(r.Timestamp) +
+		digitsInt64(r.EndTimestamp) +
+		digitsInt64(r.DurationNS)
+	if r.ParentSpanID != "" {
+		n += int64(20 + len(r.ParentSpanID))
+	}
+	if r.StatusMsg != "" {
+		n += int64(16 + len(r.StatusMsg))
+	}
+	if r.Host != "" {
+		n += int64(10 + len(r.Host))
+	}
+	n += rawMapJSONBytes(r.Attrs, 8)
+	if len(r.Events) > 0 {
+		n += 12 // ,"events":[]
+		for i := range r.Events {
+			ev := &r.Events[i]
+			if i > 0 {
+				n++
+			}
+			n += int64(26+len(ev.Name)) + digitsInt64(ev.Timestamp) + rawMapJSONBytes(ev.Attrs, 8)
+		}
+	}
+	return n
+}
+
+// EstimateRawMetricBytes computes the uncompressed NDJSON byte footprint of a MetricPoint without heap allocations.
+func EstimateRawMetricBytes(r *model.MetricPoint) int64 {
+	if r == nil {
+		return 0
+	}
+	// {"tenant_id":"","seq":0,"timestamp":0,"name":"","kind":"","value":0.00,"service":""}\n
+	n := int64(82) +
+		int64(len(r.TenantID)+len(r.Name)+len(r.Kind)+len(r.Service)) +
+		digitsUint64(r.Seq) +
+		digitsInt64(r.Timestamp) + 6
+	if r.Count > 0 {
+		n += 9 + digitsUint64(r.Count)
+	}
+	if r.Sum != 0 {
+		n += 13
+	}
+	if len(r.Buckets) > 0 {
+		n += 13 + int64(len(r.Buckets)*6)
+	}
+	if len(r.BucketCounts) > 0 {
+		n += 19
+		for i, c := range r.BucketCounts {
+			if i > 0 {
+				n++
+			}
+			n += digitsUint64(c)
+		}
+	}
+	if r.Host != "" {
+		n += int64(10 + len(r.Host))
+	}
+	if r.ExemplarTraceID != "" {
+		n += int64(23 + len(r.ExemplarTraceID))
+	}
+	if r.ExemplarSpanID != "" {
+		n += int64(22 + len(r.ExemplarSpanID))
+	}
+	n += rawMapJSONBytes(r.Attrs, 8)
+	return n
+}

@@ -801,6 +801,14 @@ textarea {
   border-right: none;
 }
 
+.sbx-kpi-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 18px;
+}
+
 .sbx-kpi-label {
   font-size: 11.5px;
   font-weight: 500;

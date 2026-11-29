@@ -5,6 +5,7 @@ import type {
   ConsoleViewId,
   LoginRequest,
   Principal,
+  ScansTabId,
   SiemTabId,
 } from './types';
 import {
@@ -295,7 +296,14 @@ export function App() {
 
   const jumpToSiem = useCallback(
     (
-      opts: { tab: SiemTabId; severity?: string; technique?: string; caseId?: string },
+      opts: {
+        tab: SiemTabId;
+        severity?: string;
+        status?: string;
+        technique?: string;
+        filter?: string;
+        caseId?: string;
+      },
       instant = false
     ) => {
       commitRoute(
@@ -303,8 +311,49 @@ export function App() {
           view: 'siem',
           siemTab: opts.tab,
           siemSeverity: opts.severity,
+          siemStatus: opts.status,
           siemTechnique: opts.technique,
+          siemFilter: opts.filter,
           siemCaseId: opts.caseId,
+        },
+        { replace: false, instant }
+      );
+    },
+    [commitRoute]
+  );
+
+  const jumpToMetrics = useCallback(
+    (metricName?: string, instant = false) => {
+      commitRoute(
+        {
+          view: 'metrics',
+          metricName,
+        },
+        { replace: false, instant }
+      );
+    },
+    [commitRoute]
+  );
+
+  const jumpToScans = useCallback(
+    (
+      opts?: {
+        tab?: ScansTabId;
+        severity?: string;
+        category?: string;
+        scanner?: string;
+        runtime?: boolean;
+      },
+      instant = false
+    ) => {
+      commitRoute(
+        {
+          view: 'scans',
+          scansTab: opts?.tab ?? 'findings',
+          scansSeverity: opts?.severity,
+          scansCategory: opts?.category,
+          scansScanner: opts?.scanner,
+          scansRuntime: opts?.runtime,
         },
         { replace: false, instant }
       );
@@ -466,7 +515,7 @@ export function App() {
           <span className="sbx-brand-mark">SB</span>
           <span>Siembox</span>
         </div>
-        <span className="sbx-version-tag">v1.4.2</span>
+        <span className="sbx-version-tag">v1.5.0</span>
       </div>
 
       <nav className="sbx-nav">
@@ -601,6 +650,8 @@ export function App() {
                   onJumpToSiem={(opts) => jumpToSiem(opts, false)}
                   onJumpToTraces={jumpToTracesByService}
                   onPivotExplorer={(q) => pivotToExplorer(q, false)}
+                  onJumpToMetrics={(name) => jumpToMetrics(name, false)}
+                  onJumpToScans={(opts) => jumpToScans(opts, false)}
                 />
               )}
               {activeView === 'explorer' && (

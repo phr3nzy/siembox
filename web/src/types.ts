@@ -53,21 +53,72 @@ export interface ServiceRED {
   requests: number;
   errors: number;
   error_rate: number;
+  p50_ms?: number;
   p95_ms: number;
+  p99_ms?: number;
+}
+
+export interface OverviewStreamStats {
+  signal: 'logs' | 'spans' | 'metrics' | SignalType;
+  total_rows: number;
+  cold_rows: number;
+  l0_rows: number;
+  hot_rows: number;
+  raw_bytes: number;
+  storage_bytes: number;
+  saved_bytes: number;
+  compression_ratio: number;
+  compression_pct: number;
+  segment_count: number;
+  l0_segments: number;
+  l1_segments: number;
+  retention_days: number;
+  min_ts?: number;
+  max_ts?: number;
 }
 
 export interface OverviewResponse {
   tenant_id: string;
   ingest_eps: number;
   ingest_bytes_per_sec: number;
+  ingest_logs_eps?: number;
+  ingest_spans_eps?: number;
+  ingest_metrics_eps?: number;
   storage_bytes: number;
+  storage_raw_bytes?: number;
+  storage_saved_bytes?: number;
+  compression_ratio?: number;
+  compression_pct?: number;
   quota_bytes: number;
   hot_ring_bytes: number;
+  hot_ring_cap_bytes?: number;
+  hot_events?: number;
+  live_subscribers?: number;
+  wal_bytes?: number;
+  l0_buffered_rows?: number;
+  l0_buffered_bytes?: number;
   segment_count: number;
+  l0_segments?: number;
+  l1_segments?: number;
+  cold_rows?: number;
   signals_by_severity: Record<string, number>;
+  signals_by_status?: Record<string, number>;
+  enabled_rules?: number;
+  total_rules?: number;
+  correlation_keys?: number;
+  tracked_entities?: number;
   open_cases: number;
+  cases_by_status?: Record<string, number>;
+  active_services?: number;
+  active_hosts?: number;
+  metric_series?: number;
+  metric_names?: number;
+  retention_logs_days?: number;
+  retention_metrics_days?: number;
+  streams?: OverviewStreamStats[];
   top_entities: EntityRisk[];
   services: ServiceRED[];
+  service_edges?: number;
 }
 
 export interface QueryRequest {

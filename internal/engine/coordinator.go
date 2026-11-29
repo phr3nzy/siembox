@@ -47,16 +47,43 @@ type l0Buffer struct {
 	spans     []model.SpanRecord
 	metrics   []model.MetricPoint
 	bytes     int64
+	rawBytes  int64
+	walBytes  int64
 	minWalSeq uint64
 	maxWalSeq uint64
+}
+
+// IngestRateStats reports trailing 10-second per-tenant total and per-signal ingestion rates.
+type IngestRateStats struct {
+	EPS         float64 `json:"eps"`
+	BytesPerSec float64 `json:"bytes_per_sec"`
+	LogsEPS     float64 `json:"logs_eps"`
+	SpansEPS    float64 `json:"spans_eps"`
+	MetricsEPS  float64 `json:"metrics_eps"`
+}
+
+// L0BufferStats reports strictly tenant-isolated unflushed L0 buffer and WAL frame state.
+type L0BufferStats struct {
+	BufferedRows   int64 `json:"buffered_rows"`
+	BufferedBytes  int64 `json:"buffered_bytes"`
+	WALBytes       int64 `json:"wal_bytes"`
+	LogsRows       int64 `json:"logs_rows"`
+	SpansRows      int64 `json:"spans_rows"`
+	MetricsRows    int64 `json:"metrics_rows"`
+	LogsRawBytes   int64 `json:"logs_raw_bytes"`
+	SpansRawBytes  int64 `json:"spans_raw_bytes"`
+	MetricsRawBytes int64 `json:"metrics_raw_bytes"`
 }
 
 const rateWindowBuckets = 10
 
 type rateBucket struct {
-	sec    int64
-	events int64
-	bytes  int64
+	sec          int64
+	events       int64
+	bytes        int64
+	logEvents    int64
+	spanEvents   int64
+	metricEvents int64
 }
 
 type tenantRateRing struct {
@@ -196,6 +223,8 @@ func (c *Coordinator) Start(ctx context.Context) error {
 			return err
 		}
 	}
+
+	_ = c.storage.BackfillLegacySegmentRawBytes(ctx)
 
 	if err := c.replayWAL(ctx); err != nil {
 		return err
@@ -458,10 +487,10 @@ func (c *Coordinator) IngestLogs(ctx context.Context, tenantID string, rows []mo
 		return err
 	}
 	c.ring.PushLogs(tenantID, batch)
-	shouldFlush := c.appendLogsL0(tenantID, batch, approxBytes, walSeq)
+	shouldFlush := c.appendLogsL0(tenantID, batch, approxBytes, payloadLen, walSeq)
 	tmu.Unlock()
 
-	c.observeIngest(tenantID, int64(len(batch)), payloadLen)
+	c.observeIngestSignal(tenantID, model.SignalLogs, int64(len(batch)), payloadLen)
 
 	if sigs, err := c.siem.ProcessLogs(ctx, tenantID, batch); err == nil && len(sigs) > 0 {
 		c.ring.PushSignals(tenantID, sigs)
@@ -523,10 +552,10 @@ func (c *Coordinator) IngestSpans(ctx context.Context, tenantID string, rows []m
 		return err
 	}
 	c.ring.PushSpans(tenantID, batch)
-	shouldFlush := c.appendSpansL0(tenantID, batch, approxBytes, walSeq)
+	shouldFlush := c.appendSpansL0(tenantID, batch, approxBytes, payloadLen, walSeq)
 	tmu.Unlock()
 
-	c.observeIngest(tenantID, int64(len(batch)), payloadLen)
+	c.observeIngestSignal(tenantID, model.SignalSpans, int64(len(batch)), payloadLen)
 
 	if redPts := traces.DeriveREDMetrics(batch); len(redPts) > 0 {
 		c.metrics.Record(tenantID, redPts)
@@ -584,10 +613,10 @@ func (c *Coordinator) IngestMetrics(ctx context.Context, tenantID string, rows [
 		return err
 	}
 	c.ring.PushMetrics(tenantID, batch)
-	shouldFlush := c.appendMetricsL0(tenantID, batch, approxBytes, walSeq)
+	shouldFlush := c.appendMetricsL0(tenantID, batch, approxBytes, payloadLen, walSeq)
 	tmu.Unlock()
 
-	c.observeIngest(tenantID, int64(len(batch)), payloadLen)
+	c.observeIngestSignal(tenantID, model.SignalMetrics, int64(len(batch)), payloadLen)
 	c.metrics.Record(tenantID, batch)
 
 	if shouldFlush {
@@ -814,6 +843,12 @@ func (c *Coordinator) LookupTrace(ctx context.Context, tenantID, traceID string)
 
 // IngestRates returns the trailing 10-second average events/sec and bytes/sec for tenantID.
 func (c *Coordinator) IngestRates(tenantID string) (eps float64, bytesPerSec float64) {
+	st := c.IngestRateBreakdown(tenantID)
+	return st.EPS, st.BytesPerSec
+}
+
+// IngestRateBreakdown returns the trailing 10-second total and per-signal events/sec and bytes/sec for tenantID.
+func (c *Coordinator) IngestRateBreakdown(tenantID string) IngestRateStats {
 	nowSec := time.Now().Unix()
 	cutoff := nowSec - rateWindowBuckets + 1
 
@@ -821,21 +856,91 @@ func (c *Coordinator) IngestRates(tenantID string) (eps float64, bytesPerSec flo
 	ring := c.rates[tenantID]
 	if ring == nil {
 		c.rateMu.Unlock()
-		return 0, 0
+		return IngestRateStats{}
 	}
-	var totalEvents, totalBytes int64
+	var totalEvents, totalBytes, logEvs, spanEvs, metricEvs int64
 	for _, b := range ring.buckets {
 		if b.sec >= cutoff && b.sec <= nowSec {
 			totalEvents += b.events
 			totalBytes += b.bytes
+			logEvs += b.logEvents
+			spanEvs += b.spanEvents
+			metricEvs += b.metricEvents
 		}
 	}
 	c.rateMu.Unlock()
 
-	return float64(totalEvents) / float64(rateWindowBuckets), float64(totalBytes) / float64(rateWindowBuckets)
+	win := float64(rateWindowBuckets)
+	return IngestRateStats{
+		EPS:         float64(totalEvents) / win,
+		BytesPerSec: float64(totalBytes) / win,
+		LogsEPS:     float64(logEvs) / win,
+		SpansEPS:    float64(spanEvs) / win,
+		MetricsEPS:  float64(metricEvs) / win,
+	}
 }
 
-func (c *Coordinator) observeIngest(tenantID string, events, bytes int64) {
+// TenantL0Stats returns a strictly tenant-isolated snapshot of unflushed L0 buffer rows, raw bytes, and WAL bytes.
+func (c *Coordinator) TenantL0Stats(tenantID string) L0BufferStats {
+	if c == nil || tenantID == "" {
+		return L0BufferStats{}
+	}
+	var st L0BufferStats
+	c.l0Mu.Lock()
+	if b := c.l0[tenantSignalKey{tenantID: tenantID, signal: model.SignalLogs}]; b != nil {
+		st.LogsRows = int64(len(b.logs))
+		st.LogsRawBytes = b.rawBytes
+		st.BufferedBytes += b.bytes
+		st.WALBytes += b.walBytes
+	}
+	if b := c.l0[tenantSignalKey{tenantID: tenantID, signal: model.SignalSpans}]; b != nil {
+		st.SpansRows = int64(len(b.spans))
+		st.SpansRawBytes = b.rawBytes
+		st.BufferedBytes += b.bytes
+		st.WALBytes += b.walBytes
+	}
+	if b := c.l0[tenantSignalKey{tenantID: tenantID, signal: model.SignalMetrics}]; b != nil {
+		st.MetricsRows = int64(len(b.metrics))
+		st.MetricsRawBytes = b.rawBytes
+		st.BufferedBytes += b.bytes
+		st.WALBytes += b.walBytes
+	}
+	c.l0Mu.Unlock()
+	st.BufferedRows = st.LogsRows + st.SpansRows + st.MetricsRows
+	return st
+}
+
+// TenantActiveInventory returns distinct active services and hosts unioned across HotRing and Metrics rollups for tenantID.
+func (c *Coordinator) TenantActiveInventory(tenantID string) (services int, hosts int, metricSeries int, metricNames int, ringStats hotring.TenantRingStats) {
+	if c == nil || tenantID == "" {
+		return 0, 0, 0, 0, hotring.TenantRingStats{}
+	}
+	if c.ring != nil {
+		ringStats = c.ring.TenantStats(tenantID)
+	}
+	svcSet := make(map[string]struct{}, len(ringStats.Services))
+	for s := range ringStats.Services {
+		svcSet[s] = struct{}{}
+	}
+	hostSet := make(map[string]struct{}, len(ringStats.Hosts))
+	for h := range ringStats.Hosts {
+		hostSet[h] = struct{}{}
+	}
+	if c.metrics != nil {
+		ms := c.metrics.TenantStats(tenantID)
+		metricSeries = ms.ActiveSeries
+		metricNames = ms.MetricNames
+		for s := range ms.Services {
+			svcSet[s] = struct{}{}
+		}
+		for h := range ms.Hosts {
+			hostSet[h] = struct{}{}
+		}
+	}
+	return len(svcSet), len(hostSet), metricSeries, metricNames, ringStats
+}
+
+func (c *Coordinator) observeIngestSignal(tenantID string, sig model.SignalType, events, bytes int64) {
 	nowSec := time.Now().Unix()
 	idx := int(nowSec % rateWindowBuckets)
 
@@ -850,6 +955,14 @@ func (c *Coordinator) observeIngest(tenantID string, events, bytes int64) {
 	}
 	ring.buckets[idx].events += events
 	ring.buckets[idx].bytes += bytes
+	switch sig {
+	case model.SignalLogs:
+		ring.buckets[idx].logEvents += events
+	case model.SignalSpans:
+		ring.buckets[idx].spanEvents += events
+	case model.SignalMetrics:
+		ring.buckets[idx].metricEvents += events
+	}
 	c.rateMu.Unlock()
 }
 
@@ -883,6 +996,7 @@ func (c *Coordinator) replayWAL(ctx context.Context) error {
 			return nil
 		}
 		flushedSeq := maxFlushed[tenantSignalKey{tenantID: tenantID, signal: signal}]
+		payloadLen := int64(len(payload))
 
 		switch signal {
 		case model.SignalLogs:
@@ -900,7 +1014,7 @@ func (c *Coordinator) replayWAL(ctx context.Context) error {
 			}
 			if len(kept) > 0 {
 				c.ring.PushLogs(tenantID, kept)
-				c.appendLogsL0(tenantID, kept, approx, walSeq)
+				c.appendLogsL0(tenantID, kept, approx, payloadLen, walSeq)
 			}
 
 		case model.SignalSpans:
@@ -918,7 +1032,7 @@ func (c *Coordinator) replayWAL(ctx context.Context) error {
 			}
 			if len(kept) > 0 {
 				c.ring.PushSpans(tenantID, kept)
-				c.appendSpansL0(tenantID, kept, approx, walSeq)
+				c.appendSpansL0(tenantID, kept, approx, payloadLen, walSeq)
 				if redPts := traces.DeriveREDMetrics(kept); len(redPts) > 0 {
 					c.metrics.Record(tenantID, redPts)
 				}
@@ -939,7 +1053,7 @@ func (c *Coordinator) replayWAL(ctx context.Context) error {
 			}
 			if len(kept) > 0 {
 				c.ring.PushMetrics(tenantID, kept)
-				c.appendMetricsL0(tenantID, kept, approx, walSeq)
+				c.appendMetricsL0(tenantID, kept, approx, payloadLen, walSeq)
 				c.metrics.Record(tenantID, kept)
 			}
 		}
@@ -953,30 +1067,56 @@ func (c *Coordinator) replayWAL(ctx context.Context) error {
 	return nil
 }
 
-func (c *Coordinator) appendLogsL0(tenantID string, rows []model.LogRecord, approxBytes int64, walSeq uint64) bool {
+const walFrameEnvelopeBytes = 31
+
+func (c *Coordinator) appendLogsL0(tenantID string, rows []model.LogRecord, approxBytes, walPayloadBytes int64, walSeq uint64) bool {
+	var raw int64
+	for i := range rows {
+		raw += storage.EstimateRawLogBytes(&rows[i])
+	}
 	c.l0Mu.Lock()
 	defer c.l0Mu.Unlock()
 	b := c.getOrCreateL0Locked(tenantID, model.SignalLogs, walSeq)
 	b.logs = append(b.logs, rows...)
 	b.bytes += approxBytes
+	b.rawBytes += raw
+	if walPayloadBytes > 0 {
+		b.walBytes += walFrameEnvelopeBytes + int64(len(tenantID)) + walPayloadBytes
+	}
 	return b.bytes >= c.cfg.FlushMaxBytes
 }
 
-func (c *Coordinator) appendSpansL0(tenantID string, rows []model.SpanRecord, approxBytes int64, walSeq uint64) bool {
+func (c *Coordinator) appendSpansL0(tenantID string, rows []model.SpanRecord, approxBytes, walPayloadBytes int64, walSeq uint64) bool {
+	var raw int64
+	for i := range rows {
+		raw += storage.EstimateRawSpanBytes(&rows[i])
+	}
 	c.l0Mu.Lock()
 	defer c.l0Mu.Unlock()
 	b := c.getOrCreateL0Locked(tenantID, model.SignalSpans, walSeq)
 	b.spans = append(b.spans, rows...)
 	b.bytes += approxBytes
+	b.rawBytes += raw
+	if walPayloadBytes > 0 {
+		b.walBytes += walFrameEnvelopeBytes + int64(len(tenantID)) + walPayloadBytes
+	}
 	return b.bytes >= c.cfg.FlushMaxBytes
 }
 
-func (c *Coordinator) appendMetricsL0(tenantID string, rows []model.MetricPoint, approxBytes int64, walSeq uint64) bool {
+func (c *Coordinator) appendMetricsL0(tenantID string, rows []model.MetricPoint, approxBytes, walPayloadBytes int64, walSeq uint64) bool {
+	var raw int64
+	for i := range rows {
+		raw += storage.EstimateRawMetricBytes(&rows[i])
+	}
 	c.l0Mu.Lock()
 	defer c.l0Mu.Unlock()
 	b := c.getOrCreateL0Locked(tenantID, model.SignalMetrics, walSeq)
 	b.metrics = append(b.metrics, rows...)
 	b.bytes += approxBytes
+	b.rawBytes += raw
+	if walPayloadBytes > 0 {
+		b.walBytes += walFrameEnvelopeBytes + int64(len(tenantID)) + walPayloadBytes
+	}
 	return b.bytes >= c.cfg.FlushMaxBytes
 }
 
@@ -1017,6 +1157,8 @@ func (c *Coordinator) requeueL0(keys []tenantSignalKey, snapshot map[tenantSigna
 			spans:     append(old.spans, cur.spans...),
 			metrics:   append(old.metrics, cur.metrics...),
 			bytes:     old.bytes + cur.bytes,
+			rawBytes:  old.rawBytes + cur.rawBytes,
+			walBytes:  old.walBytes + cur.walBytes,
 			minWalSeq: minNonZero(old.minWalSeq, cur.minWalSeq),
 			maxWalSeq: maxUint64(old.maxWalSeq, cur.maxWalSeq),
 		}
