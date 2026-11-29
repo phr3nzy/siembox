@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SiemboxApiClient } from '../api/client';
 import type {
   CaseComment,
@@ -136,19 +136,25 @@ export function SiemView({
   const [techniqueFilter, setTechniqueFilter] = useState<string | null>(initialTechnique ?? null);
   const [signalSiqlFilter, setSignalSiqlFilter] = useState(initialFilter);
 
-  // 5 independent progressive section states
+  // 5 independent progressive section states (heavy matrix & rule YAML lazy-loaded on tab visit)
   const [signals, setSignals] = useState<SecuritySignal[] | null>(null);
   const [signalsLoading, setSignalsLoading] = useState(true);
+  const signalsGenRef = useRef(0);
+  const signalsAbortRef = useRef<AbortController | null>(null);
 
   const [mitre, setMitre] = useState<MITREResponse | null>(null);
-  const [mitreLoading, setMitreLoading] = useState(true);
+  const [mitreLoading, setMitreLoading] = useState(initialTab === 'mitre');
+  const mitreFetchedRef = useRef(false);
+  const mitreViewportRef = useRef<HTMLDivElement>(null);
   const [selectedMitreCell, setSelectedMitreCell] = useState<MITRETechniqueCell | null>(null);
 
   const [entities, setEntities] = useState<EntityRisk[] | null>(null);
   const [entitiesLoading, setEntitiesLoading] = useState(true);
 
   const [rules, setRules] = useState<SiemRule[] | null>(null);
-  const [rulesLoading, setRulesLoading] = useState(true);
+  const [rulesLoading, setRulesLoading] = useState(initialTab === 'rules');
+  const rulesFetchedRef = useRef(false);
+  const userEditedYamlRef = useRef(false);
   const [selectedRuleId, setSelectedRuleId] = useState<string | null>(initialRuleId ?? null);
 
   const [cases, setCases] = useState<CaseRecord[] | null>(null);
@@ -158,7 +164,7 @@ export function SiemView({
     case: CaseRecord;
     comments: CaseComment[];
   } | null>(null);
-  const [caseDetailLoading, setCaseDetailLoading] = useState(false);
+  const [caseDetailLoading, setCaseDetailLoading] = useState(Boolean(initialCaseId));
 
   // Rule Studio & Replay state
   const [ruleYaml, setRuleYaml] = useState(SAMPLE_SEQUENCE_RULE_YAML);
@@ -199,44 +205,75 @@ export function SiemView({
   }, [initialFilter]);
 
   useEffect(() => {
-    if (initialCaseId) setSelectedCaseId(initialCaseId);
+    if (initialCaseId) {
+      setSelectedCaseId(initialCaseId);
+    } else if (cases) {
+      setSelectedCaseId(cases[0]?.id ?? null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialCaseId]);
 
   useEffect(() => {
-    if (initialRuleId) setSelectedRuleId(initialRuleId);
+    if (initialRuleId) {
+      userEditedYamlRef.current = false;
+      setSelectedRuleId(initialRuleId);
+    } else if (rules && rules.length > 0 && !userEditedYamlRef.current) {
+      setSelectedRuleId(rules[0].id);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialRuleId]);
 
-  // Section 1: Signals Queue (re-runs ONLY when severity/status filter changes or Sync SIEM clicked)
+  // Section 1: Signals Queue (re-runs ONLY when severity/status filter changes, with AbortController guard)
   const loadSignals = useCallback(async () => {
+    signalsAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    signalsAbortRef.current = ctrl;
+    const gen = ++signalsGenRef.current;
+
     setSignalsLoading(true);
     try {
       const sigRes = await api.listSignals({
         severity: severityFilter,
         status: statusFilter,
         limit: 100,
+        signal: ctrl.signal,
       });
+      if (ctrl.signal.aborted || signalsGenRef.current !== gen) return;
       setSignals(sigRes.signals ?? []);
     } catch (err) {
+      if (ctrl.signal.aborted || signalsGenRef.current !== gen) return;
       setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load signals.'));
       setSignals((prev) => prev ?? []);
     } finally {
-      setSignalsLoading(false);
+      if (!ctrl.signal.aborted && signalsGenRef.current === gen) {
+        setSignalsLoading(false);
+      }
     }
   }, [api, severityFilter, statusFilter]);
 
-  // Section 2: MITRE ATT&CK Coverage Matrix
+  // Section 2: MITRE ATT&CK Coverage Matrix (lazy-loaded when MITRE tab is viewed)
   const loadMitre = useCallback(async () => {
+    mitreFetchedRef.current = true;
     setMitreLoading(true);
     try {
       const mitreRes = await api.getMitre();
       setMitre(mitreRes);
+      if (initialTechnique) {
+        for (const tac of mitreRes.tactics ?? []) {
+          const found = tac.techniques.find((t) => t.id === initialTechnique);
+          if (found) {
+            setSelectedMitreCell(found);
+            break;
+          }
+        }
+      }
     } catch (err) {
       setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load MITRE matrix.'));
       setMitre((prev) => prev ?? { tactics: [] });
     } finally {
       setMitreLoading(false);
     }
-  }, [api]);
+  }, [api, initialTechnique]);
 
   // Section 3: Entity Risk Leaderboard
   const loadEntities = useCallback(async () => {
@@ -252,8 +289,9 @@ export function SiemView({
     }
   }, [api]);
 
-  // Section 4: Detection Rules
+  // Section 4: Detection Rules (lazy-loaded when Rule Studio tab is viewed)
   const loadRules = useCallback(async () => {
+    rulesFetchedRef.current = true;
     setRulesLoading(true);
     try {
       const rulesRes = await api.listRules();
@@ -261,11 +299,9 @@ export function SiemView({
       setRules(list);
       const preferred =
         (initialRuleId && list.find((r) => r.id === initialRuleId)) || list[0];
-      if (preferred?.yaml_body) {
+      if (preferred?.yaml_body && !userEditedYamlRef.current) {
         setSelectedRuleId((prev) => prev ?? preferred.id);
-        setRuleYaml((prev) =>
-          prev === SAMPLE_SEQUENCE_RULE_YAML ? preferred.yaml_body : prev
-        );
+        setRuleYaml(preferred.yaml_body);
       }
     } catch (err) {
       setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load rules.'));
@@ -295,35 +331,76 @@ export function SiemView({
     }
   }, [api, initialCaseId]);
 
-  // Fire independent section loaders on mount (never blocking behind Promise.all)
+  // Fire lightweight badge-count sections independently; lazy-load heavy MITRE & Rules tabs on demand
   useEffect(() => {
-    void loadMitre();
     void loadEntities();
-    void loadRules();
     void loadCases();
+    return () => {
+      signalsAbortRef.current?.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api]);
+
+  useEffect(() => {
+    if (tab === 'mitre' && !mitreFetchedRef.current) {
+      void loadMitre();
+    } else if (tab === 'rules' && !rulesFetchedRef.current) {
+      void loadRules();
+    }
+  }, [tab, loadMitre, loadRules]);
 
   // Signals loader reacts only to signal filters
   useEffect(() => {
     void loadSignals();
   }, [loadSignals]);
 
-  // Auto-focus MITRE cell when deep-linked with ?technique=T1190 on mitre tab
+  // Sync MITRE cell selection from URL (?technique=...) & scroll matrix container horizontally/vertically into view
   useEffect(() => {
-    if (!mitre || !initialTechnique) return;
+    if (!initialTechnique) {
+      if (tab === 'mitre') {
+        setSelectedMitreCell(null);
+      }
+      return;
+    }
+    if (!mitre) return;
+    let matched: MITRETechniqueCell | null = null;
     for (const tac of mitre.tactics ?? []) {
       const found = tac.techniques.find((t) => t.id === initialTechnique);
       if (found) {
-        setSelectedMitreCell(found);
-        return;
+        matched = found;
+        break;
       }
     }
-  }, [mitre, initialTechnique]);
+    setSelectedMitreCell(matched);
+    if (!matched || tab !== 'mitre') return;
+
+    const rafId = window.requestAnimationFrame(() => {
+      const vp = mitreViewportRef.current;
+      const cell = vp?.querySelector<HTMLElement>(`[data-testid="mitre-cell-${matched!.id}"]`);
+      if (!vp || !cell) return;
+      const vpRect = vp.getBoundingClientRect();
+      const cellRect = cell.getBoundingClientRect();
+      if (vpRect.width > 0) {
+        if (cellRect.right > vpRect.right - 12) {
+          vp.scrollLeft += cellRect.right - vpRect.right + 24;
+        } else if (cellRect.left < vpRect.left + 12) {
+          vp.scrollLeft -= vpRect.left - cellRect.left + 24;
+        }
+      }
+      if (vpRect.height > 0) {
+        if (cellRect.bottom > vpRect.bottom - 12) {
+          vp.scrollTop += cellRect.bottom - vpRect.bottom + 24;
+        } else if (cellRect.top < vpRect.top + 44) {
+          vp.scrollTop -= vpRect.top + 44 - cellRect.top + 12;
+        }
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [mitre, initialTechnique, tab]);
 
   // Sync selected rule YAML when deep-linked with ?rule=...
   useEffect(() => {
-    if (!rules || !selectedRuleId) return;
+    if (!rules || !selectedRuleId || userEditedYamlRef.current) return;
     const found = rules.find((r) => r.id === selectedRuleId);
     if (found?.yaml_body) {
       setRuleYaml(found.yaml_body);
@@ -333,10 +410,10 @@ export function SiemView({
   const syncAllSections = () => {
     setError(null);
     void loadSignals();
-    void loadMitre();
     void loadEntities();
-    void loadRules();
     void loadCases();
+    if (tab === 'mitre' || mitreFetchedRef.current) void loadMitre();
+    if (tab === 'rules' || rulesFetchedRef.current) void loadRules();
   };
 
   useEffect(() => {
@@ -444,6 +521,7 @@ export function SiemView({
   };
 
   const handleLoadSampleAttack = () => {
+    userEditedYamlRef.current = true;
     setRuleYaml(SAMPLE_SEQUENCE_RULE_YAML);
     setSpansJson(JSON.stringify(SAMPLE_REPLAY_SPANS, null, 2));
     setLogsJson(JSON.stringify(SAMPLE_REPLAY_LOGS, null, 2));
@@ -758,7 +836,7 @@ export function SiemView({
                                 key={tid}
                                 type="button"
                                 className="sbx-btn sbx-btn-xs mono"
-                                onClick={() => onJumpToTrace(tid)}
+                                onClick={() => onJumpToTrace(tid, sig.attrs?.span_id)}
                               >
                                 Trace {tid.slice(0, 10)}…
                               </button>
@@ -869,7 +947,12 @@ export function SiemView({
               </div>
             </div>
             <div className="sbx-panel-body">
-              <div className="sbx-mitre-viewport" data-testid="mitre-matrix-scroll">
+              <div
+                ref={mitreViewportRef}
+                className="sbx-mitre-viewport"
+                data-testid="mitre-matrix-scroll"
+                data-has-inspector={selectedMitreCell ? 'true' : 'false'}
+              >
                 {mitre === null && mitreLoading ? (
                   <div className="sbx-mitre-grid" aria-busy="true">
                     {Array.from({ length: 8 }, (_, colIdx) => (
@@ -915,11 +998,12 @@ export function SiemView({
                               data-testid={`mitre-cell-${tech.id}`}
                               className={`sbx-mitre-cell ${cls} ${isSel ? 'selected' : ''}`}
                               onClick={() => {
-                                setSelectedMitreCell(tech);
+                                const nextCell = isSel ? null : tech;
+                                setSelectedMitreCell(nextCell);
                                 onSyncRoute?.({
                                   tab: 'mitre',
-                                  technique: tech.id,
-                                  replace: true,
+                                  technique: nextCell ? nextCell.id : null,
+                                  replace: false,
                                 });
                               }}
                             >
@@ -1168,13 +1252,15 @@ export function SiemView({
                     type="button"
                     className={`sbx-list-item ${ruleYaml === r.yaml_body ? 'active' : ''}`}
                     onClick={() => {
+                      userEditedYamlRef.current = false;
                       setSelectedRuleId(r.id);
                       setRuleYaml(r.yaml_body);
-                      onSyncRoute?.({ tab: 'rules', ruleId: r.id, replace: true });
+                      onSyncRoute?.({ tab: 'rules', ruleId: r.id, replace: false });
                     }}
                     onKeyDown={(e) => {
                       if (e.key === 'ArrowDown' && rIdx + 1 < ruleList.length) {
                         e.preventDefault();
+                        userEditedYamlRef.current = false;
                         const nxt = ruleList[rIdx + 1];
                         setSelectedRuleId(nxt.id);
                         setRuleYaml(nxt.yaml_body);
@@ -1182,6 +1268,7 @@ export function SiemView({
                         (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
                       } else if (e.key === 'ArrowUp' && rIdx > 0) {
                         e.preventDefault();
+                        userEditedYamlRef.current = false;
                         const prv = ruleList[rIdx - 1];
                         setSelectedRuleId(prv.id);
                         setRuleYaml(prv.yaml_body);
@@ -1244,7 +1331,10 @@ export function SiemView({
                     className="sbx-textarea mono"
                     rows={11}
                     value={ruleYaml}
-                    onChange={(e) => setRuleYaml(e.target.value)}
+                    onChange={(e) => {
+                      userEditedYamlRef.current = true;
+                      setRuleYaml(e.target.value);
+                    }}
                   />
                 </label>
 
@@ -1378,7 +1468,7 @@ export function SiemView({
                     className={`sbx-list-item ${selectedCaseId === c.id ? 'active' : ''}`}
                     onClick={() => {
                       setSelectedCaseId(c.id);
-                      onSyncRoute?.({ tab: 'cases', caseId: c.id, replace: true });
+                      onSyncRoute?.({ tab: 'cases', caseId: c.id, replace: false });
                     }}
                     onKeyDown={(e) => {
                       if (e.key === 'ArrowDown' && cIdx + 1 < caseList.length) {
@@ -1413,7 +1503,7 @@ export function SiemView({
             className="sbx-panel sbx-section-dim"
             data-refreshing={caseDetailLoading && caseDetail !== null ? 'true' : 'false'}
           >
-            {caseDetailLoading && !caseDetail ? (
+            {(caseDetailLoading || casesLoading) && !caseDetail ? (
               <div className="sbx-panel-body" style={{ display: 'grid', gap: 12 }}>
                 <SkeletonBar width="55%" height={18} />
                 <SkeletonBar width="80%" height={13} />

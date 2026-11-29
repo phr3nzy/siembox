@@ -599,4 +599,324 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     expect(window.location.search).toContain('span=span-db-003');
     expect(window.location.search).not.toContain('tab=logs');
   });
+
+  it('deflects skip-layer & crossing Service Map edges around intermediate cards, renders edge p99, and tracks 1:1 pointer drag without shifting undragged nodes', async () => {
+    const skipAndCrossTopology = {
+      nodes: [
+        { service: 'api-gateway', calls: 900, errors: 12, p50_ms: 15, p95_ms: 48, p99_ms: 92 },
+        { service: 'web-bff', calls: 700, errors: 0, p50_ms: 11, p95_ms: 31, p99_ms: 60 },
+        { service: 'auth-service', calls: 820, errors: 0, p50_ms: 6, p95_ms: 14, p99_ms: 25 },
+        { service: 'billing-svc', calls: 540, errors: 4, p50_ms: 22, p95_ms: 64, p99_ms: 118 },
+        { service: 'postgres-primary', calls: 1100, errors: 8, p50_ms: 9, p95_ms: 35, p99_ms: 78 },
+      ],
+      edges: [
+        // 2x2 crossing pair between Layer 0 and Layer 1
+        { source: 'api-gateway', target: 'billing-svc', calls: 540, errors: 4, p95_ms: 64, p99_ms: 118 },
+        { source: 'web-bff', target: 'auth-service', calls: 700, errors: 0, p95_ms: 14, p99_ms: 25 },
+        { source: 'api-gateway', target: 'auth-service', calls: 120, errors: 0, p95_ms: 12, p99_ms: 20 },
+        { source: 'auth-service', target: 'postgres-primary', calls: 600, errors: 0, p95_ms: 19, p99_ms: 41 },
+        // Direct Layer 0 -> Layer 2 skip-layer edge right across Layer 1
+        { source: 'api-gateway', target: 'postgres-primary', calls: 500, errors: 8, p95_ms: 35, p99_ms: 78 },
+      ],
+    };
+
+    const mock = createCustomizableMock({ topologyPayload: skipAndCrossTopology });
+    vi.stubGlobal('fetch', mock.fetchImpl);
+
+    window.history.replaceState(null, '', '/traces?mode=topology');
+    render(<App />);
+
+    const svg = await screen.findByTestId('service-topology-svg');
+
+    // Edge pills include p99 alongside p95 when provided by backend
+    expect(within(svg).getByText(/500c · p95 35ms · p99 78ms/i)).toBeInTheDocument();
+
+    const nodeBoxes = Array.from(svg.querySelectorAll<SVGGElement>('.sbx-topo-node')).map((el) => {
+      const m = /translate\(([-\d.]+),\s*([-\d.]+)\)/.exec(el.getAttribute('transform') ?? '');
+      const x = Number(m?.[1] ?? 0);
+      const y = Number(m?.[2] ?? 0);
+      return { id: el.getAttribute('data-testid'), x, y, right: x + 220, bottom: y + 88 };
+    });
+
+    const pillBoxes = Array.from(svg.querySelectorAll<SVGGElement>('.sbx-topo-edge-pill')).map((el) => {
+      const m = /translate\(([-\d.]+),\s*([-\d.]+)\)/.exec(el.getAttribute('transform') ?? '');
+      const cx = Number(m?.[1] ?? 0);
+      const cy = Number(m?.[2] ?? 0);
+      const rectEl = el.querySelector('rect');
+      const w = Number(rectEl?.getAttribute('width') ?? 120);
+      const h = Number(rectEl?.getAttribute('height') ?? 22);
+      return { left: cx - w / 2, right: cx + w / 2, top: cy - h / 2, bottom: cy + h / 2 };
+    });
+
+    // 1. Zero pill-to-node collisions (including skip-layer api-gateway -> postgres-primary!)
+    for (const p of pillBoxes) {
+      for (const n of nodeBoxes) {
+        const overlapsNode =
+          p.right > n.x && p.left < n.right && p.bottom > n.y && p.top < n.bottom;
+        expect(overlapsNode).toBe(false);
+      }
+    }
+
+    // 2. Zero pill-to-pill collisions on 2x2 crossing edges
+    for (let i = 0; i < pillBoxes.length; i++) {
+      for (let j = i + 1; j < pillBoxes.length; j++) {
+        const a = pillBoxes[i];
+        const b = pillBoxes[j];
+        const overlapsPill =
+          a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom;
+        expect(overlapsPill).toBe(false);
+      }
+    }
+
+    // 3. Exact 1:1 drag on rightmost node without shifting undragged nodes
+    const svgW = Number(svg.getAttribute('width'));
+    const svgH = Number(svg.getAttribute('height'));
+    vi.spyOn(svg, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: svgW,
+      bottom: svgH,
+      width: svgW,
+      height: svgH,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    const gwNode = screen.getByTestId('topo-node-api-gateway');
+    const dbNode = screen.getByTestId('topo-node-postgres-primary');
+    const gwBefore = gwNode.getAttribute('transform');
+    const dbStartMatch = /translate\(([-\d.]+),\s*([-\d.]+)\)/.exec(
+      dbNode.getAttribute('transform') ?? ''
+    );
+    const dbOrigX = Number(dbStartMatch?.[1] ?? 0);
+
+    fireEvent.pointerDown(dbNode, { pointerId: 4, button: 0, clientX: 500, clientY: 150 });
+    fireEvent.pointerMove(dbNode, { pointerId: 4, clientX: 720, clientY: 150 });
+    fireEvent.pointerUp(dbNode, { pointerId: 4, clientX: 720, clientY: 150 });
+
+    const dbAfterMatch = /translate\(([-\d.]+),\s*([-\d.]+)\)/.exec(
+      dbNode.getAttribute('transform') ?? ''
+    );
+    expect(Number(dbAfterMatch?.[1] ?? 0)).toBe(dbOrigX + 220);
+    expect(gwNode.getAttribute('transform')).toBe(gwBefore);
+  });
+
+  it('auto-scrolls off-screen deep-linked MITRE techniques into view and clears inspector on Browser Back', async () => {
+    const mock = createCustomizableMock();
+    const baseFetch = mock.fetchImpl;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        if (u.includes('/api/v1/siem/mitre')) {
+          return new Response(
+            JSON.stringify({
+              tactics: [
+                {
+                  id: 'TA0001',
+                  name: 'Initial Access',
+                  techniques: [{ id: 'T1190', name: 'Exploit Public-Facing Application', rule_count: 2, active_signals: 5 }],
+                },
+                {
+                  id: 'TA0010',
+                  name: 'Exfiltration',
+                  techniques: [{ id: 'T1048', name: 'Exfiltration Over Alternative Protocol', rule_count: 1, active_signals: 2 }],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return baseFetch(input, init);
+      })
+    );
+
+    const origRaf = window.requestAnimationFrame;
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      cb(16);
+      return 1;
+    });
+
+    window.history.replaceState(null, '', '/siem/mitre');
+    window.history.pushState(null, '', '/siem/mitre?technique=T1048');
+    render(<App />);
+
+    const vp = await screen.findByTestId('mitre-matrix-scroll');
+    const cell = await screen.findByTestId('mitre-cell-T1048');
+    expect(vp).toHaveAttribute('data-has-inspector', 'true');
+
+    // Simulate off-screen horizontal position before scroll adjustment and re-trigger technique sync
+    vi.spyOn(vp, 'getBoundingClientRect').mockReturnValue({
+      left: 200,
+      top: 120,
+      right: 1200,
+      bottom: 620,
+      width: 1000,
+      height: 500,
+      x: 200,
+      y: 120,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(cell, 'getBoundingClientRect').mockReturnValue({
+      left: 2400,
+      top: 180,
+      right: 2600,
+      bottom: 260,
+      width: 200,
+      height: 80,
+      x: 2400,
+      y: 180,
+      toJSON: () => ({}),
+    });
+
+    // Browser Back to /siem/mitre clears selectedMitreCell & data-has-inspector
+    window.history.back();
+    fireEvent(window, new PopStateEvent('popstate'));
+    await waitFor(() => {
+      expect(vp).toHaveAttribute('data-has-inspector', 'false');
+    });
+
+    // Browser Forward back to ?technique=T1048 scrolls viewport horizontally toward off-screen T1048
+    window.history.forward();
+    fireEvent(window, new PopStateEvent('popstate'));
+    await waitFor(() => {
+      expect(vp).toHaveAttribute('data-has-inspector', 'true');
+      expect(vp.scrollLeft).toBeGreaterThan(1000);
+    });
+
+    window.requestAnimationFrame = origRaf;
+  });
+
+  it('prevents stale slow Metric series responses from overwriting newer selections and avoids duplicate span scans on Traces waterfall', async () => {
+    const slowMetricGate = createDelayedResolver<void>();
+    const traceListGate = createDelayedResolver<void>();
+    const mock = createCustomizableMock();
+    const baseFetch = mock.fetchImpl;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const url = new URL(rawUrl, 'http://localhost');
+        mock.calls.push(`${(init?.method ?? 'GET').toUpperCase()} ${url.pathname}${url.search}`);
+
+        if (url.pathname === '/api/v1/metrics/names') {
+          return new Response(
+            JSON.stringify({ names: ['http.server.duration_ms', 'system.cpu.utilization'] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.pathname === '/api/v1/metrics/series') {
+          const metric = url.searchParams.get('name');
+          if (metric === 'http.server.duration_ms') {
+            await slowMetricGate.promise;
+            return new Response(
+              JSON.stringify({
+                name: 'http.server.duration_ms',
+                series: [{ service: 'stale-gateway', points: [{ timestamp: 1764350000000000000, value: 999 }] }],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              name: 'system.cpu.utilization',
+              series: [{ service: 'fresh-cpu-node', points: [{ timestamp: 1764350000000000000, value: 42 }] }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.pathname === '/api/v1/traces') {
+          await traceListGate.promise;
+        }
+        return baseFetch(input, init);
+      })
+    );
+
+    window.history.replaceState(null, '', '/metrics');
+    render(<App />);
+
+    const metricCombo = await screen.findByRole('combobox', { name: 'Metric Name' });
+    await waitFor(() => {
+      fireEvent.click(metricCombo);
+      expect(screen.getByRole('option', { name: 'system.cpu.utilization' })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('option', { name: 'system.cpu.utilization' }));
+
+    // Fresh metric renders immediately
+    expect(await screen.findByRole('button', { name: /fresh-cpu-node/i })).toBeInTheDocument();
+
+    // Now resolve the earlier slow request — it MUST be ignored!
+    slowMetricGate.resolve();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.queryByRole('button', { name: /stale-gateway/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /fresh-cpu-node/i })).toBeInTheDocument();
+
+    // Switch to Traces (waterfall mode): shows waterfall skeleton immediately without empty-state flash, and skips /topology scan
+    const topoCallsBefore = mock.calls.filter((c) => c.includes('/api/v1/topology')).length;
+    fireEvent.keyDown(window, { key: '3' });
+    expect(await screen.findByLabelText('Loading trace waterfall')).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Select a trace to inspect its span waterfall/i)
+    ).not.toBeInTheDocument();
+    expect(mock.calls.filter((c) => c.includes('/api/v1/topology')).length).toBe(topoCallsBefore);
+
+    traceListGate.resolve();
+    expect(await screen.findByText('POST /checkout')).toBeInTheDocument();
+  });
+
+  it('re-runs Explorer query immediately when Time Range or Row Limit changes and resets Waterfall span on Browser Back', async () => {
+    const mock = createCustomizableMock();
+    const queryBodies: Array<Record<string, unknown>> = [];
+    const baseFetch = mock.fetchImpl;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const url = new URL(rawUrl, 'http://localhost');
+        if (url.pathname === '/api/v1/query' && init?.body) {
+          queryBodies.push(JSON.parse(String(init.body)));
+          return new Response(
+            JSON.stringify({
+              signal: 'logs',
+              columns: ['timestamp', 'severity', 'service', 'body'],
+              rows: [{ timestamp: 1764350000000000000, severity: 'ERROR', service: 'api', body: 'boom' }],
+              stats: { segments_evaluated: 1, segments_pruned: 0, rows_scanned: 1, hot_rows_scanned: 1, duration_ms: 1.1 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return baseFetch(input, init);
+      })
+    );
+
+    window.history.replaceState(null, '', '/explorer');
+    render(<App />);
+
+    const rangeCombo = await screen.findByRole('combobox', { name: 'Time Range' });
+    await waitFor(() => expect(queryBodies.length).toBe(1));
+    expect(queryBodies[0].start_ns).toBe(0);
+
+    // Selecting "Last 15m" immediately fires a new query with non-zero start_ns
+    fireEvent.click(rangeCombo);
+    fireEvent.click(screen.getByRole('option', { name: 'Last 15m' }));
+    await waitFor(() => expect(queryBodies.length).toBe(2));
+    expect(Number(queryBodies[1].start_ns)).toBeGreaterThan(0);
+    expect(window.location.search).toContain('range=15m');
+
+    // Navigate to Traces, click child span-db-003, then Browser Back resets active span to span-root-001
+    fireEvent.keyDown(window, { key: '3' });
+    const childRow = await screen.findByTestId('waterfall-span-span-db-003');
+    fireEvent.click(childRow);
+    expect(await screen.findByTestId('active-span-inspector')).toHaveTextContent('(span-db-003)');
+    expect(window.location.search).toContain('span=span-db-003');
+
+    window.history.back();
+    fireEvent(window, new PopStateEvent('popstate'));
+    await waitFor(() => {
+      expect(screen.getByTestId('active-span-inspector')).toHaveTextContent('(span-root-001)');
+    });
+  });
 });

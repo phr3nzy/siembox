@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SiemboxApiClient } from '../api/client';
 import type {
   FindingStatus,
@@ -8,6 +8,7 @@ import type {
   ScanSummaryResponse,
   SiemTabId,
 } from '../types';
+import type { ScansCiSnippetTab } from '../utils/router';
 import { formatNsTimestamp, formatNumber, severityRank } from '../utils/format';
 import { highlightCode } from '../utils/highlight';
 import { collectObservedSchema, evaluateSiqlFilter } from '../utils/siql';
@@ -28,6 +29,7 @@ export interface ScansRouteSync {
   runtime?: boolean;
   filter?: string;
   findingId?: string | null;
+  snippet?: ScansCiSnippetTab;
   replace?: boolean;
 }
 
@@ -41,13 +43,14 @@ interface ScansViewProps {
   initialRuntime?: boolean;
   initialFilter?: string;
   initialFindingId?: string;
+  initialSnippet?: ScansCiSnippetTab;
   onSyncRoute?: (next: ScansRouteSync) => void;
   onPivotExplorer: (query: string) => void;
   onJumpToTraces: (service?: string, mode?: 'waterfall' | 'topology') => void;
   onJumpToSiem: (opts: { tab: SiemTabId; severity?: string; caseId?: string }) => void;
 }
 
-type CiSnippetTab = 'cli' | 'gitlab' | 'github' | 'curl';
+type CiSnippetTab = ScansCiSnippetTab;
 
 const STATUS_BADGE_CLASS: Record<string, string> = {
   open: 'sbx-badge-critical',
@@ -67,6 +70,7 @@ export function ScansView({
   initialRuntime = false,
   initialFilter = '',
   initialFindingId,
+  initialSnippet = 'cli',
   onSyncRoute,
   onPivotExplorer,
   onJumpToTraces,
@@ -75,15 +79,20 @@ export function ScansView({
   const [tab, setTab] = useState<ScansTabId>(initialTab);
   const [tabInstant, setTabInstant] = useState(false);
 
-  // 3 independent progressive section states
+  // 3 independent progressive section states (runs lazy-loaded when Scan runs tab is visited)
   const [summary, setSummary] = useState<ScanSummaryResponse | null>(null);
   const [summaryLoading, setSummaryLoading] = useState(true);
 
   const [findings, setFindings] = useState<ScanFinding[] | null>(null);
-  const [findingsLoading, setFindingsLoading] = useState(true);
+  const [findingsLoading, setFindingsLoading] = useState(initialTab !== 'ci');
+  const findingsGenRef = useRef(0);
+  const findingsAbortRef = useRef<AbortController | null>(null);
 
   const [runs, setRuns] = useState<ScanRun[] | null>(null);
-  const [runsLoading, setRunsLoading] = useState(true);
+  const [runsLoading, setRunsLoading] = useState(initialTab === 'runs');
+  const runsFetchedRef = useRef(false);
+  const runsGenRef = useRef(0);
+  const runsAbortRef = useRef<AbortController | null>(null);
 
   const [error, setError] = useState<string | null>(null);
 
@@ -105,7 +114,7 @@ export function ScansView({
   const [caseAssignee, setCaseAssignee] = useState('appsec@siembox.com');
 
   // CI snippet tab & clipboard state
-  const [ciTab, setCiTab] = useState<CiSnippetTab>('cli');
+  const [ciTab, setCiTab] = useState<CiSnippetTab>(initialSnippet);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   // Sync external URL route changes (Back/Forward or deep-link)
@@ -138,10 +147,12 @@ export function ScansView({
   }, [initialFilter]);
 
   useEffect(() => {
-    if (initialFindingId !== undefined) {
-      setSelectedFindingId(initialFindingId ?? null);
-    }
+    setSelectedFindingId(initialFindingId ?? null);
   }, [initialFindingId]);
+
+  useEffect(() => {
+    setCiTab(initialSnippet || 'cli');
+  }, [initialSnippet]);
 
   // Section 1: Scan Posture Summary (independent)
   const loadSummary = useCallback(async () => {
@@ -156,8 +167,13 @@ export function ScansView({
     }
   }, [api]);
 
-  // Section 2: Deduplicated Findings (re-runs only when finding filters change)
+  // Section 2: Deduplicated Findings (re-runs only when finding filters change, with AbortController)
   const loadFindings = useCallback(async () => {
+    findingsAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    findingsAbortRef.current = ctrl;
+    const gen = ++findingsGenRef.current;
+
     setFindingsLoading(true);
     try {
       const findRes = await api.listScanFindings({
@@ -166,50 +182,80 @@ export function ScansView({
         scanner: scannerFilter,
         category: categoryFilter,
         limit: 250,
+        signal: ctrl.signal,
       });
+      if (ctrl.signal.aborted || findingsGenRef.current !== gen) return;
       setFindings(findRes.findings ?? []);
     } catch (err) {
+      if (ctrl.signal.aborted || findingsGenRef.current !== gen) return;
       setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load findings.'));
       setFindings((prev) => prev ?? []);
     } finally {
-      setFindingsLoading(false);
+      if (!ctrl.signal.aborted && findingsGenRef.current === gen) {
+        setFindingsLoading(false);
+      }
     }
   }, [api, statusFilter, severityFilter, scannerFilter, categoryFilter]);
 
-  // Section 3: CI Scan Runs (re-runs only when scanner filter changes)
+  // Section 3: CI Scan Runs (lazy-loaded when Scan runs tab is viewed)
   const loadRuns = useCallback(async () => {
+    runsAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    runsAbortRef.current = ctrl;
+    const gen = ++runsGenRef.current;
+    runsFetchedRef.current = true;
+
     setRunsLoading(true);
     try {
       const runRes = await api.listScanRuns({
         scanner: scannerFilter,
         limit: 50,
+        signal: ctrl.signal,
       });
+      if (ctrl.signal.aborted || runsGenRef.current !== gen) return;
       setRuns(runRes.runs ?? []);
     } catch (err) {
+      if (ctrl.signal.aborted || runsGenRef.current !== gen) return;
       setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load scan runs.'));
       setRuns((prev) => prev ?? []);
     } finally {
-      setRunsLoading(false);
+      if (!ctrl.signal.aborted && runsGenRef.current === gen) {
+        setRunsLoading(false);
+      }
     }
   }, [api, scannerFilter]);
 
   useEffect(() => {
     void loadSummary();
+    return () => {
+      findingsAbortRef.current?.abort();
+      runsAbortRef.current?.abort();
+    };
   }, [loadSummary]);
 
   useEffect(() => {
-    void loadFindings();
-  }, [loadFindings]);
+    if (tab !== 'ci' || findings !== null) {
+      void loadFindings();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadFindings, tab === 'ci']);
 
   useEffect(() => {
-    void loadRuns();
-  }, [loadRuns]);
+    if (tab === 'runs') {
+      void loadRuns();
+    } else if (runsFetchedRef.current) {
+      void loadRuns();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadRuns, tab]);
 
   const refreshAll = () => {
     setError(null);
     void loadSummary();
     void loadFindings();
-    void loadRuns();
+    if (tab === 'runs' || runsFetchedRef.current) {
+      void loadRuns();
+    }
   };
 
   const findingList = findings ?? [];
@@ -647,7 +693,7 @@ siembox --url https://ingest.siembox.com scan upload \\
               },
               {
                 id: 'runs',
-                label: `Scan runs (${runs === null && runsLoading ? '…' : runList.length})`,
+                label: `Scan runs${runs !== null ? ` (${runList.length})` : runsLoading ? ' (…)' : ''}`,
               },
               { id: 'ci', label: 'CI integration' },
             ] as Array<{ id: ScansTabId; label: string }>
@@ -855,7 +901,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                       const toggleSelect = () => {
                         const nextId = isSelected ? null : f.id;
                         setSelectedFindingId(nextId);
-                        onSyncRoute?.({ findingId: nextId, replace: true });
+                        onSyncRoute?.({ findingId: nextId, replace: false });
                       };
 
                       return (
@@ -1296,17 +1342,22 @@ siembox --url https://ingest.siembox.com scan upload \\
                   type="button"
                   className={`sbx-tab ${ciTab === t.id ? 'active' : ''}`}
                   aria-pressed={ciTab === t.id}
-                  onClick={() => setCiTab(t.id)}
+                  onClick={() => {
+                    setCiTab(t.id);
+                    onSyncRoute?.({ tab: 'ci', snippet: t.id, replace: true });
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === 'ArrowRight') {
                       e.preventDefault();
                       const next = arr[(idx + 1) % arr.length];
                       setCiTab(next.id);
+                      onSyncRoute?.({ tab: 'ci', snippet: next.id, replace: true });
                       (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
                     } else if (e.key === 'ArrowLeft') {
                       e.preventDefault();
                       const prev = arr[(idx - 1 + arr.length) % arr.length];
                       setCiTab(prev.id);
+                      onSyncRoute?.({ tab: 'ci', snippet: prev.id, replace: true });
                       (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
                     }
                   }}

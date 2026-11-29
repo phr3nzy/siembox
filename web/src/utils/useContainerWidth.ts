@@ -16,8 +16,15 @@ export function useContainerWidth(
 
     const measure = () => {
       const rect = el.getBoundingClientRect();
-      if (rect.width >= 240) {
-        setWidth(Math.round(rect.width));
+      let padX = 0;
+      if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+        const st = window.getComputedStyle(el);
+        padX = (parseFloat(st.paddingLeft) || 0) + (parseFloat(st.paddingRight) || 0);
+      }
+      const rawW = el instanceof HTMLElement && el.clientWidth > 0 ? el.clientWidth : rect.width;
+      const contentW = rawW - padX;
+      if (contentW >= 240) {
+        setWidth(Math.round(contentW));
       }
     };
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { SiemboxApiClient } from '../api/client';
 import type {
   EntityRisk,
@@ -38,50 +38,83 @@ export function OverviewView({
   const [servicesLoading, setServicesLoading] = useState(true);
 
   const [error, setError] = useState<string | null>(null);
+  const reqGenRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const loadSections = useCallback(() => {
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    const gen = ++reqGenRef.current;
+
     setError(null);
     setPostureLoading(true);
     setMitreLoading(true);
     setEntitiesLoading(true);
     setServicesLoading(true);
 
+    const isStale = () => ctrl.signal.aborted || reqGenRef.current !== gen;
+
     // Fire all 4 sections independently (never blocking each other behind Promise.all)
     void api
-      .getOverview({ section: 'entities', limit: 10 })
-      .then((res) => setEntities(res.top_entities ?? []))
+      .getOverview({ section: 'entities', limit: 10, signal: ctrl.signal })
+      .then((res) => {
+        if (!isStale()) setEntities(res.top_entities ?? []);
+      })
       .catch((err) => {
+        if (isStale()) return;
         setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load entities.'));
         setEntities((prev) => prev ?? []);
       })
-      .finally(() => setEntitiesLoading(false));
+      .finally(() => {
+        if (!isStale()) setEntitiesLoading(false);
+      });
 
     void api
-      .getOverview({ section: 'services' })
-      .then((res) => setServices(res.services ?? []))
+      .getOverview({ section: 'services', signal: ctrl.signal })
+      .then((res) => {
+        if (!isStale()) setServices(res.services ?? []);
+      })
       .catch((err) => {
+        if (isStale()) return;
         setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load services.'));
         setServices((prev) => prev ?? []);
       })
-      .finally(() => setServicesLoading(false));
+      .finally(() => {
+        if (!isStale()) setServicesLoading(false);
+      });
 
     void api
       .getMitre()
-      .then((res) => setMitre(res))
-      .catch(() => setMitre((prev) => prev ?? { tactics: [] }))
-      .finally(() => setMitreLoading(false));
+      .then((res) => {
+        if (!isStale()) setMitre(res);
+      })
+      .catch(() => {
+        if (!isStale()) setMitre((prev) => prev ?? { tactics: [] });
+      })
+      .finally(() => {
+        if (!isStale()) setMitreLoading(false);
+      });
 
     void api
-      .getOverview({ section: 'posture' })
-      .then((res) => setPosture(res))
+      .getOverview({ section: 'posture', signal: ctrl.signal })
+      .then((res) => {
+        if (!isStale()) setPosture(res);
+      })
       .catch((err) => {
+        if (isStale()) return;
         setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load overview.'));
       })
-      .finally(() => setPostureLoading(false));
+      .finally(() => {
+        if (!isStale()) setPostureLoading(false);
+      });
   }, [api]);
 
   useEffect(() => {
     loadSections();
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [loadSections]);
 
   const anyLoading = postureLoading || mitreLoading || entitiesLoading || servicesLoading;
@@ -269,14 +302,14 @@ export function OverviewView({
           className="sbx-panel-body"
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(148px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(172px, 1fr))',
             gap: 8,
             minHeight: 96,
           }}
         >
           {mitre === null && mitreLoading ? (
-            Array.from({ length: 12 }, (_, idx) => (
-              <SkeletonBar key={idx} width="100%" height={74} radius={5} />
+            Array.from({ length: 14 }, (_, idx) => (
+              <SkeletonBar key={idx} width="100%" height={67} radius={5} />
             ))
           ) : (mitre?.tactics ?? []).length === 0 ? (
             <div style={{ color: 'var(--text-muted)', fontSize: 12 }}>
@@ -299,6 +332,7 @@ export function OverviewView({
                   }
                   style={{
                     margin: 0,
+                    minWidth: 0,
                     background: active > 0 ? 'rgba(244, 63, 94, 0.1)' : 'var(--bg-canvas)',
                     borderColor:
                       active > 0 ? 'rgba(244, 63, 94, 0.42)' : 'var(--border-hairline)',
@@ -307,10 +341,20 @@ export function OverviewView({
                   <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
                     {tactic.id}
                   </div>
-                  <div style={{ fontWeight: 600, fontSize: 12, margin: '2px 0 6px' }}>
+                  <div
+                    style={{
+                      fontWeight: 600,
+                      fontSize: 12,
+                      margin: '2px 0 6px',
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                    title={tactic.name}
+                  >
                     {tactic.name}
                   </div>
-                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                     <span className="sbx-badge sbx-badge-low">{rules} rules</span>
                     {active > 0 && (
                       <span className="sbx-badge sbx-badge-critical">{active} active</span>
@@ -342,7 +386,7 @@ export function OverviewView({
               Entity risk
             </button>
           </div>
-          <div className="sbx-table-wrap" style={{ minHeight: 176 }}>
+          <div className="sbx-table-wrap" style={{ minHeight: 248 }}>
             <table className="sbx-table">
               <thead>
                 <tr>
@@ -355,7 +399,7 @@ export function OverviewView({
               </thead>
               <tbody>
                 {entities === null && entitiesLoading ? (
-                  <TableSkeleton columns={5} rows={4} />
+                  <TableSkeleton columns={5} rows={6} />
                 ) : (entities ?? []).length === 0 ? (
                   <tr>
                     <td
@@ -461,7 +505,7 @@ export function OverviewView({
               Service map
             </button>
           </div>
-          <div className="sbx-table-wrap" style={{ minHeight: 176 }}>
+          <div className="sbx-table-wrap" style={{ minHeight: 248 }}>
             <table className="sbx-table">
               <thead>
                 <tr>
@@ -475,7 +519,7 @@ export function OverviewView({
               </thead>
               <tbody>
                 {services === null && servicesLoading ? (
-                  <TableSkeleton columns={6} rows={4} />
+                  <TableSkeleton columns={6} rows={6} />
                 ) : (services ?? []).length === 0 ? (
                   <tr>
                     <td
