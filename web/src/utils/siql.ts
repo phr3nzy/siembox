@@ -190,6 +190,8 @@ export const SIGNAL_FIELDS: Record<string, Array<{ name: string; detail: string 
     { name: 'branch', detail: 'Git branch ref' },
     { name: 'commit_sha', detail: 'Git commit SHA' },
     { name: 'service', detail: 'Mapped runtime service' },
+    { name: 'runtime_exposed', detail: 'true | false (live active service)' },
+    { name: 'runtime_signal_count', detail: 'Active SIEM signals on service' },
     { name: 'title', detail: 'Finding title' },
     { name: 'timestamp', detail: 'Last seen timestamp (ns)' },
   ],
@@ -200,6 +202,7 @@ const ALL_KNOWN_FIELDS = new Set<string>(
     .flat()
     .map((f) => f.name)
     .concat([
+      'ts',
       'seq',
       'ingest_ts',
       'severity_num',
@@ -207,11 +210,16 @@ const ALL_KNOWN_FIELDS = new Set<string>(
       'exemplar_span_id',
       'first_seen_ts',
       'last_seen_ts',
+      'resolved_at',
       'fingerprint',
       'target',
       'image_digest',
+      'runtime_exposed',
+      'runtime_signal_count',
     ])
 );
+
+const BOOLEAN_FIELDS = new Set(['runtime_exposed']);
 
 const ENUM_VALUES_BY_FIELD: Record<string, string[]> = {
   severity: ['ERROR', 'WARN', 'INFO', 'FATAL', 'DEBUG', 'critical', 'high', 'medium', 'low'],
@@ -221,11 +229,12 @@ const ENUM_VALUES_BY_FIELD: Record<string, string[]> = {
   entity_type: ['ip', 'user', 'host', 'service'],
   scanner: ['trivy', 'semgrep', 'gitleaks', 'sarif'],
   category: ['sca', 'sast', 'secret', 'iac', 'container', 'license'],
+  runtime_exposed: ['true', 'false'],
   'attrs.aws.waf.action': ['BLOCK', 'ALLOW', 'COUNT', 'CHALLENGE', 'CAPTCHA'],
   'attrs.cf.waf_action': ['block', 'managed_challenge', 'challenge', 'allow'],
 };
 
-const DURATION_UNITS = new Set(['ns', 'us', 'µs', 'ms', 's', 'm', 'h', 'd']);
+const DURATION_UNITS = new Set(['ns', 'us', 'µs', 'μs', 'ms', 's', 'm', 'h', 'd', 'w']);
 
 function isIdentStart(ch: string): boolean {
   return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === '@';
@@ -336,7 +345,7 @@ export function tokenizeSiql(input: string): SiqlToken[] {
 
     // Two-character comparison operators
     const two = input.slice(i, i + 2);
-    if (two === '==' || two === '!=' || two === '<=' || two === '>=' || two === '=~') {
+    if (two === '==' || two === '!=' || two === '<=' || two === '>=') {
       tokens.push({ cls: 'op', text: two, start: i, end: i + 2 });
       i += 2;
       seenNonTrivia = true;
@@ -379,7 +388,7 @@ export function tokenizeSiql(input: string): SiqlToken[] {
         while (i < n && isDigit(input[i])) i++;
       }
       const unitStart = i;
-      while (i < n && (isIdentChar(input[i]) || input[i] === 'µ')) i++;
+      while (i < n && (isIdentChar(input[i]) || input[i] === 'µ' || input[i] === 'μ')) i++;
       const unit = input.slice(unitStart, i).toLowerCase();
       const cls: SiqlTokenClass =
         unit.length > 0 && DURATION_UNITS.has(unit) ? 'duration' : 'number';
@@ -544,7 +553,16 @@ function buildValueSuggestionsForField(
     }
   }
 
+  const isBoolField = BOOLEAN_FIELDS.has(field);
   return values.map(({ val, source }) => {
+    if (isBoolField && (val === 'true' || val === 'false')) {
+      return {
+        label: val,
+        insertText: val,
+        kind: 'keyword',
+        detail: source,
+      };
+    }
     const wrapped = includeQuotes ? `${quoteChar}${val}${quoteChar}` : val;
     return {
       label: `${quoteChar}${val}${quoteChar}`,
@@ -677,7 +695,17 @@ export function getSiqlCompletions(
     if (norm) activeSignal = norm as SignalType | 'findings';
   }
 
-  const lastPipeIdx = mode === 'query' ? textBefore.lastIndexOf('|') : -1;
+  let lastPipeTok: SiqlToken | undefined;
+  if (mode === 'query') {
+    for (let idx = tokens.length - 1; idx >= 0; idx--) {
+      const t = tokens[idx];
+      if (t.cls === 'op' && t.text === '|' && t.end <= replaceStart) {
+        lastPipeTok = t;
+        break;
+      }
+    }
+  }
+  const lastPipeIdx = lastPipeTok ? lastPipeTok.start : -1;
   const aliases = lastPipeIdx > 0 ? extractStageAliases(textBefore.slice(0, lastPipeIdx)) : [];
 
   // 4. Before first '|' in full piped query mode
@@ -1083,9 +1111,88 @@ export function collectObservedSchema(
   return { fields: Array.from(fieldSet).sort(), values };
 }
 
+function parseDurationNs(raw: string): number | null {
+  const m = /^(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|s|m|h|d|w)$/i.exec(raw.trim());
+  if (!m) return null;
+  const num = Number(m[1]);
+  if (Number.isNaN(num)) return null;
+  const unit = m[2].toLowerCase();
+  switch (unit) {
+    case 'ns':
+      return num;
+    case 'us':
+    case 'µs':
+    case 'μs':
+      return num * 1_000;
+    case 'ms':
+      return num * 1_000_000;
+    case 's':
+      return num * 1_000_000_000;
+    case 'm':
+      return num * 60 * 1_000_000_000;
+    case 'h':
+      return num * 3600 * 1_000_000_000;
+    case 'd':
+      return num * 86400 * 1_000_000_000;
+    case 'w':
+      return num * 7 * 86400 * 1_000_000_000;
+    default:
+      return null;
+  }
+}
+
+function parseIpv4Int(ip: string): number | null {
+  const clean = ip.trim().replace(/^::ffff:/i, '');
+  const parts = clean.split('.');
+  if (parts.length !== 4) return null;
+  let acc = 0;
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return null;
+    const n = Number(p);
+    if (n < 0 || n > 255) return null;
+    acc = ((acc << 8) | n) >>> 0;
+  }
+  return acc;
+}
+
+function matchCidrOrThrow(ipRaw: string, cidrRaw: string): boolean {
+  const slash = cidrRaw.indexOf('/');
+  if (slash <= 0 || slash === cidrRaw.length - 1) {
+    throw new Error(`invalid CIDR ${cidrRaw}`);
+  }
+  const baseStr = cidrRaw.slice(0, slash).trim();
+  const bitsStr = cidrRaw.slice(slash + 1).trim();
+  if (!/^\d+$/.test(bitsStr)) {
+    throw new Error(`invalid CIDR prefix ${cidrRaw}`);
+  }
+  const bits = Number(bitsStr);
+  const baseV4 = parseIpv4Int(baseStr);
+  if (baseV4 !== null) {
+    if (bits < 0 || bits > 32) throw new Error(`invalid IPv4 CIDR mask ${cidrRaw}`);
+    const ipV4 = parseIpv4Int(ipRaw);
+    if (ipV4 === null) return false;
+    if (bits === 0) return true;
+    const mask = (0xffffffff << (32 - bits)) >>> 0;
+    return (ipV4 & mask) >>> 0 === (baseV4 & mask) >>> 0;
+  }
+  if (!baseStr.includes(':')) {
+    throw new Error(`invalid CIDR address ${cidrRaw}`);
+  }
+  if (bits < 0 || bits > 128) {
+    throw new Error(`invalid IPv6 CIDR mask ${cidrRaw}`);
+  }
+  const cleanIp = ipRaw.trim().toLowerCase();
+  const cleanBase = baseStr.toLowerCase();
+  if (!cleanIp.includes(':')) return false;
+  if (bits === 0) return true;
+  if (bits === 128) return cleanIp === cleanBase;
+  const prefixRoot = cleanBase.replace(/::$/, '');
+  return cleanIp.startsWith(prefixRoot);
+}
+
 /**
- * Lightweight client-side evaluator for standalone SiQL filter expressions
- * (used for instant <1ms filtering in SIEM Signals & Scans queues, with full SiQL parity for Explorer pivots).
+ * Client-side evaluator for standalone SiQL `where` filter expressions
+ * (used for instant <1ms filtering in SIEM Signals & Scans queues, with strict Go SiQL syntax parity).
  */
 export function evaluateSiqlFilter(
   expr: string,
@@ -1098,11 +1205,16 @@ export function evaluateSiqlFilter(
   if (toks.length === 0) return { ok: true, valid: true };
   if (toks.some((t) => t.unclosed)) return { ok: true, valid: false };
 
+  const nowNs = Date.now() * 1_000_000;
   let pos = 0;
   const peek = () => toks[pos];
   const next = () => toks[pos++];
 
   const lookupField = (path: string): unknown => {
+    if (path === 'ts' || path === 'timestamp') {
+      if ('timestamp' in row) return row.timestamp;
+      if ('ts' in row) return row.ts;
+    }
     if (path in row) return row[path];
     if (path.startsWith('attrs.')) {
       const sub = path.slice(6);
@@ -1119,6 +1231,88 @@ export function evaluateSiqlFilter(
       return t.text.slice(1, -1).replace(/\\(["'\\])/g, '$1');
     }
     return t.text;
+  };
+
+  const toScalarStr = (val: unknown): string => {
+    if (val === undefined || val === null) return '';
+    if (Array.isArray(val)) return val.join(',');
+    return String(val);
+  };
+
+  const parsePrimaryValue = (): unknown => {
+    const t = peek();
+    if (!t) throw new Error('unexpected EOF in value');
+    if (t.text === '-') {
+      next();
+      const inner = parsePrimaryValue();
+      const num = Number(inner);
+      if (Number.isNaN(num)) throw new Error('invalid unary minus');
+      return -num;
+    }
+    if (t.text === '(') {
+      next();
+      const inner = parseAdditiveValue();
+      if (peek()?.text !== ')') throw new Error('expected )');
+      next();
+      return inner;
+    }
+    if (t.cls === 'string') {
+      next();
+      return unquote(t);
+    }
+    if (t.cls === 'duration') {
+      next();
+      const ns = parseDurationNs(t.text);
+      if (ns === null) throw new Error(`invalid duration ${t.text}`);
+      return ns;
+    }
+    if (t.cls === 'number') {
+      next();
+      const n = Number(t.text);
+      if (Number.isNaN(n)) throw new Error(`invalid number ${t.text}`);
+      return n;
+    }
+    const low = t.text.toLowerCase();
+    if (low === 'now' && toks[pos + 1]?.text === '(') {
+      next();
+      next();
+      if (peek()?.text !== ')') throw new Error('expected ) after now(');
+      next();
+      return nowNs;
+    }
+    if (low === 'true') {
+      next();
+      return true;
+    }
+    if (low === 'false') {
+      next();
+      return false;
+    }
+    if (low === 'null') {
+      next();
+      return null;
+    }
+    if (/^[A-Za-z_@][\w.]*$/.test(t.text)) {
+      next();
+      return lookupField(t.text);
+    }
+    throw new Error(`unexpected token ${t.text}`);
+  };
+
+  const parseAdditiveValue = (): unknown => {
+    let left = parsePrimaryValue();
+    while (peek()?.text === '+' || peek()?.text === '-') {
+      const op = next().text;
+      const right = parsePrimaryValue();
+      const ln = Number(left);
+      const rn = Number(right);
+      if (Number.isNaN(ln) || Number.isNaN(rn)) {
+        left = NaN;
+      } else {
+        left = op === '+' ? ln + rn : ln - rn;
+      }
+    }
+    return left;
   };
 
   const parseOr = (): boolean => {
@@ -1161,14 +1355,22 @@ export function evaluateSiqlFilter(
       return val;
     }
 
-    const lhsTok = next();
-    const fieldVal = lookupField(lhsTok.text);
-    const actualStr =
-      fieldVal === undefined || fieldVal === null
-        ? ''
-        : Array.isArray(fieldVal)
-        ? fieldVal.join(',')
-        : String(fieldVal);
+    if (t.text.toLowerCase() === 'cidr' && toks[pos + 1]?.text === '(') {
+      next();
+      next();
+      const fieldVal = parseAdditiveValue();
+      if (peek()?.text !== ',') throw new Error('expected , in cidr()');
+      next();
+      const prefixTok = next();
+      if (!prefixTok || prefixTok.cls !== 'string') throw new Error('expected CIDR string');
+      if (peek()?.text !== ')') throw new Error('expected ) after cidr()');
+      next();
+      const prefixStr = unquote(prefixTok);
+      return matchCidrOrThrow(toScalarStr(fieldVal), prefixStr);
+    }
+
+    const lhsVal = parseAdditiveValue();
+    const actualStr = toScalarStr(lhsVal);
 
     let opTok = peek();
     if (!opTok) throw new Error('missing operator');
@@ -1181,13 +1383,20 @@ export function evaluateSiqlFilter(
     }
 
     const op = next().text.toLowerCase();
+    if (op === '=') {
+      throw new Error('single = is invalid in SiQL; use ==');
+    }
     if (op === 'in') {
       if (peek()?.text !== '(') throw new Error('expected ( after in');
       next();
       const setVals: string[] = [];
       while (peek() && peek()!.text !== ')') {
-        const vt = next();
-        if (vt.text !== ',') setVals.push(unquote(vt).toLowerCase());
+        if (peek()!.text === ',') {
+          next();
+          continue;
+        }
+        const sv = parseAdditiveValue();
+        setVals.push(toScalarStr(sv).toLowerCase());
       }
       if (peek()?.text !== ')') throw new Error('expected )');
       next();
@@ -1195,13 +1404,11 @@ export function evaluateSiqlFilter(
       return negateIn ? !hit : hit;
     }
 
-    const rhsTok = next();
-    if (!rhsTok) throw new Error('missing value');
-    const targetStr = unquote(rhsTok);
+    const rhsVal = parseAdditiveValue();
+    const targetStr = toScalarStr(rhsVal);
 
     switch (op) {
       case '==':
-      case '=':
         return actualStr.toLowerCase() === targetStr.toLowerCase();
       case '!=':
         return actualStr.toLowerCase() !== targetStr.toLowerCase();
@@ -1211,8 +1418,7 @@ export function evaluateSiqlFilter(
         return actualStr.toLowerCase().startsWith(targetStr.toLowerCase());
       case 'endswith':
         return actualStr.toLowerCase().endsWith(targetStr.toLowerCase());
-      case 'matches':
-      case '=~': {
+      case 'matches': {
         const re = new RegExp(targetStr, 'i');
         return re.test(actualStr);
       }
@@ -1220,9 +1426,9 @@ export function evaluateSiqlFilter(
       case '>=':
       case '<':
       case '<=': {
-        const a = Number(actualStr);
-        const b = Number(targetStr);
-        if (Number.isNaN(a) || Number.isNaN(b)) return false;
+        const a = typeof lhsVal === 'number' ? lhsVal : Number(actualStr);
+        const b = typeof rhsVal === 'number' ? rhsVal : Number(targetStr);
+        if (Number.isNaN(a) || Number.isNaN(b) || actualStr === '' || targetStr === '') return false;
         if (op === '>') return a > b;
         if (op === '>=') return a >= b;
         if (op === '<') return a < b;

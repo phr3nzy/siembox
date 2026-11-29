@@ -877,11 +877,19 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     fireEvent.click(liveBadge);
     expect(await screen.findByText('POST /checkout')).toBeInTheDocument();
 
-    // Jump back via key '6' and pivot to Explorer with findings query
+    // Jump back via key '6', test '/' focus on Scans SiQL input + runtimeOnly Explorer pivot
     fireEvent.keyDown(window, { key: '6' });
     await screen.findByTestId('scans-open-hero');
+    const scansSiqlInput = screen.getByLabelText('Filter Findings SiQL') as HTMLInputElement;
+    scansSiqlInput.blur();
+    fireEvent.keyDown(window, { key: '/' });
+    expect(document.activeElement).toBe(scansSiqlInput);
+    scansSiqlInput.blur();
+
+    fireEvent.click(screen.getByRole('button', { name: /Filter live services/i }));
     fireEvent.click(screen.getByRole('button', { name: /Open in Explorer/i }));
     const explorerInput = (await screen.findByLabelText(/SiQL Query/i)) as HTMLInputElement;
     expect(explorerInput.value).toContain('findings | where');
+    expect(explorerInput.value).toContain('runtime_exposed == true');
   });
 });

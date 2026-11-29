@@ -35,6 +35,19 @@ func (s *Store) RecordScanRun(
 	incoming []model.ScanFinding,
 	reconcile bool,
 ) (*model.ScanIngestResult, error) {
+	return s.RecordScanRunWithGate(ctx, tenantID, run, incoming, reconcile, nil)
+}
+
+// RecordScanRunWithGate behaves like RecordScanRun and computes GateFailed from post-reconciliation
+// active critical/secret counts unless gateFailedOverride explicitly forces true or false.
+func (s *Store) RecordScanRunWithGate(
+	ctx context.Context,
+	tenantID string,
+	run model.ScanRun,
+	incoming []model.ScanFinding,
+	reconcile bool,
+	gateFailedOverride *bool,
+) (*model.ScanIngestResult, error) {
 	tenantID = strings.TrimSpace(tenantID)
 	if tenantID == "" {
 		return nil, errors.New("meta: tenant_id is required")
@@ -80,6 +93,45 @@ func (s *Store) RecordScanRun(
 	var result model.ScanIngestResult
 
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		stmtSelect, err := tx.PrepareContext(ctx, `
+			SELECT id, status, occurrences, first_seen_ts, service, fixed_version
+			FROM scan_findings
+			WHERE tenant_id = ? AND fingerprint = ?
+		`)
+		if err != nil {
+			return err
+		}
+		defer stmtSelect.Close()
+
+		stmtInsert, err := tx.PrepareContext(ctx, `
+			INSERT INTO scan_findings (
+				id, tenant_id, fingerprint, last_scan_id, scanner, category, rule_id,
+				title, description, severity, status, cve, cwe, owasp, cvss_score,
+				package, installed_version, fixed_version, purl, file_path, start_line, end_line,
+				repo, branch, commit_sha, service, environment, target, image_digest,
+				occurrences, first_seen_ts, last_seen_ts, resolved_at, attrs
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`)
+		if err != nil {
+			return err
+		}
+		defer stmtInsert.Close()
+
+		stmtUpdate, err := tx.PrepareContext(ctx, `
+			UPDATE scan_findings SET
+				last_scan_id = ?, title = ?, description = ?, severity = ?, status = ?,
+				cve = ?, cwe = ?, owasp = ?, cvss_score = ?,
+				package = ?, installed_version = ?, fixed_version = ?, purl = ?,
+				file_path = ?, start_line = ?, end_line = ?,
+				repo = ?, branch = ?, commit_sha = ?, service = ?, environment = ?,
+				target = ?, image_digest = ?, occurrences = ?, last_seen_ts = ?, resolved_at = ?, attrs = ?
+			WHERE tenant_id = ? AND id = ?
+		`)
+		if err != nil {
+			return err
+		}
+		defer stmtUpdate.Close()
+
 		var (
 			newCount      int
 			resolvedCount int
@@ -126,11 +178,9 @@ func (s *Store) RecordScanRun(
 				existingSvc    string
 				existingFixed  string
 			)
-			rowErr := tx.QueryRowContext(ctx, `
-				SELECT id, status, occurrences, first_seen_ts, service, fixed_version
-				FROM scan_findings
-				WHERE tenant_id = ? AND fingerprint = ?
-			`, tenantID, fp).Scan(&existingID, &existingStatus, &existingOcc, &firstSeen, &existingSvc, &existingFixed)
+			rowErr := stmtSelect.QueryRowContext(ctx, tenantID, fp).Scan(
+				&existingID, &existingStatus, &existingOcc, &firstSeen, &existingSvc, &existingFixed,
+			)
 
 			attrsJSON := "{}"
 			if len(inc.Attrs) > 0 {
@@ -147,15 +197,8 @@ func (s *Store) RecordScanRun(
 				inc.FirstSeenTS = nowNS
 				inc.ResolvedAt = 0
 
-				if _, execErr := tx.ExecContext(ctx, `
-					INSERT INTO scan_findings (
-						id, tenant_id, fingerprint, last_scan_id, scanner, category, rule_id,
-						title, description, severity, status, cve, cwe, owasp, cvss_score,
-						package, installed_version, fixed_version, purl, file_path, start_line, end_line,
-						repo, branch, commit_sha, service, environment, target, image_digest,
-						occurrences, first_seen_ts, last_seen_ts, resolved_at, attrs
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-				`,
+				if _, execErr := stmtInsert.ExecContext(
+					ctx,
 					inc.ID, tenantID, inc.Fingerprint, inc.LastScanID, inc.Scanner, inc.Category, inc.RuleID,
 					inc.Title, inc.Description, inc.Severity, inc.Status, inc.CVE, inc.CWE, inc.OWASP, inc.CVSSScore,
 					inc.Package, inc.InstalledVersion, inc.FixedVersion, inc.PURL, inc.FilePath, inc.StartLine, inc.EndLine,
@@ -191,16 +234,8 @@ func (s *Store) RecordScanRun(
 					inc.Status = model.FindingStatusOpen
 				}
 
-				if _, execErr := tx.ExecContext(ctx, `
-					UPDATE scan_findings SET
-						last_scan_id = ?, title = ?, description = ?, severity = ?, status = ?,
-						cve = ?, cwe = ?, owasp = ?, cvss_score = ?,
-						package = ?, installed_version = ?, fixed_version = ?, purl = ?,
-						file_path = ?, start_line = ?, end_line = ?,
-						repo = ?, branch = ?, commit_sha = ?, service = ?, environment = ?,
-						target = ?, image_digest = ?, occurrences = ?, last_seen_ts = ?, resolved_at = ?, attrs = ?
-					WHERE tenant_id = ? AND id = ?
-				`,
+				if _, execErr := stmtUpdate.ExecContext(
+					ctx,
 					inc.LastScanID, inc.Title, inc.Description, inc.Severity, inc.Status,
 					inc.CVE, inc.CWE, inc.OWASP, inc.CVSSScore,
 					inc.Package, inc.InstalledVersion, inc.FixedVersion, inc.PURL,
@@ -278,9 +313,10 @@ func (s *Store) RecordScanRun(
 		run.MediumCount = medCount
 		run.LowCount = lowCount
 		run.SecretCount = secretCount
-		if !run.GateFailed && (critCount > 0 || secretCount > 0) {
-			// Preserve explicit caller gate_failed=false if provided? Caller sets run.GateFailed beforehand;
-			// only auto-compute in coordinator when caller did not specify gate_failed.
+		if gateFailedOverride != nil {
+			run.GateFailed = *gateFailedOverride
+		} else {
+			run.GateFailed = critCount > 0 || secretCount > 0
 		}
 
 		runAttrsJSON := "{}"
@@ -438,13 +474,24 @@ func (s *Store) ListScanFindings(ctx context.Context, tenantID string, f model.F
 		clauses = append(clauses, "service = ?")
 		args = append(args, svc)
 	}
-	if f.MinTS > 0 {
-		clauses = append(clauses, "last_seen_ts >= ?")
-		args = append(args, f.MinTS)
-	}
-	if f.MaxTS > 0 {
-		clauses = append(clauses, "last_seen_ts <= ?")
-		args = append(args, f.MaxTS)
+	if f.ActiveOverlap {
+		if f.MaxTS > 0 {
+			clauses = append(clauses, "first_seen_ts <= ?")
+			args = append(args, f.MaxTS)
+		}
+		if f.MinTS > 0 {
+			clauses = append(clauses, "(status IN ('open', 'triaging') OR last_seen_ts >= ? OR resolved_at >= ?)")
+			args = append(args, f.MinTS, f.MinTS)
+		}
+	} else {
+		if f.MinTS > 0 {
+			clauses = append(clauses, "last_seen_ts >= ?")
+			args = append(args, f.MinTS)
+		}
+		if f.MaxTS > 0 {
+			clauses = append(clauses, "last_seen_ts <= ?")
+			args = append(args, f.MaxTS)
+		}
 	}
 	if srch := strings.TrimSpace(f.Search); srch != "" {
 		like := "%" + strings.ToLower(srch) + "%"
@@ -558,13 +605,14 @@ func (s *Store) UpdateFindingStatus(ctx context.Context, tenantID, id, status st
 // GetScanSummary computes aggregated posture KPIs and recent scan runs for tenantID.
 func (s *Store) GetScanSummary(ctx context.Context, tenantID string) (*model.ScanSummary, error) {
 	sum := &model.ScanSummary{
-		TenantID:   tenantID,
-		ByScanner:  make(map[string]int),
-		ByCategory: make(map[string]int),
+		TenantID:      tenantID,
+		ByScanner:     make(map[string]int),
+		ByCategory:    make(map[string]int),
+		OpenByService: make(map[string]int),
 	}
 
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT status, severity, scanner, category, fixed_version, repo
+		SELECT status, severity, scanner, category, fixed_version, repo, service
 		FROM scan_findings
 		WHERE tenant_id = ?
 	`, tenantID)
@@ -573,8 +621,8 @@ func (s *Store) GetScanSummary(ctx context.Context, tenantID string) (*model.Sca
 	}
 	repos := make(map[string]bool)
 	for rows.Next() {
-		var status, sev, scanner, cat, fixed, repo string
-		if err := rows.Scan(&status, &sev, &scanner, &cat, &fixed, &repo); err != nil {
+		var status, sev, scanner, cat, fixed, repo, svc string
+		if err := rows.Scan(&status, &sev, &scanner, &cat, &fixed, &repo, &svc); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -591,6 +639,9 @@ func (s *Store) GetScanSummary(ctx context.Context, tenantID string) (*model.Sca
 		sum.OpenFindings++
 		sum.ByScanner[scanner]++
 		sum.ByCategory[cat]++
+		if cleanSvc := strings.ToLower(strings.TrimSpace(svc)); cleanSvc != "" {
+			sum.OpenByService[cleanSvc]++
+		}
 		if cat == model.FindingCategorySecret {
 			sum.SecretsOpen++
 		}

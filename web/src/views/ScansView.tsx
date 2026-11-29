@@ -292,10 +292,11 @@ siembox --url https://ingest.siembox.com scan upload \\
     if (severityFilter !== 'all') clauses.push(`severity == "${severityFilter}"`);
     if (scannerFilter !== 'all') clauses.push(`scanner == "${scannerFilter}"`);
     if (categoryFilter !== 'all') clauses.push(`category == "${categoryFilter}"`);
+    if (runtimeOnly) clauses.push('runtime_exposed == true');
     if (findingSiqlFilter.trim()) clauses.push(`(${findingSiqlFilter.trim()})`);
     const whereClause = clauses.length > 0 ? ` | where ${clauses.join(' and ')}` : '';
     return `findings${whereClause} | sort by timestamp desc | limit 200`;
-  }, [statusFilter, severityFilter, scannerFilter, categoryFilter, findingSiqlFilter]);
+  }, [statusFilter, severityFilter, scannerFilter, categoryFilter, runtimeOnly, findingSiqlFilter]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>

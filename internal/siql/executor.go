@@ -440,24 +440,98 @@ func (e *Engine) scanFindings(
 		return nil
 	}
 	rows, err := e.meta.ListScanFindings(ctx, tenantID, model.FindingFilter{
-		MinTS: plan.MinTS,
-		MaxTS: plan.MaxTS,
-		Limit: 50000,
+		MinTS:         plan.MinTS,
+		MaxTS:         plan.MaxTS,
+		ActiveOverlap: true,
+		Limit:         50000,
 	})
 	if err != nil {
 		return err
 	}
 	stats.RowsScanned += int64(len(rows))
+	if len(rows) == 0 {
+		return nil
+	}
+
+	activeServices, signalsBySvc := e.runtimeExposureForTenant(ctx, tenantID)
 	for i := range rows {
 		f := &rows[i]
 		if f.TenantID != tenantID {
 			continue
+		}
+		if svcKey := strings.ToLower(strings.TrimSpace(f.Service)); svcKey != "" && activeServices[svcKey] {
+			f.RuntimeExposed = true
+			f.RuntimeSignalCount = signalsBySvc[svcKey]
 		}
 		if !emit(findingToEvalRow(f)) {
 			return nil
 		}
 	}
 	return nil
+}
+
+func (e *Engine) runtimeExposureForTenant(ctx context.Context, tenantID string) (map[string]bool, map[string]int) {
+	active := make(map[string]bool)
+	sigCount := make(map[string]int)
+	now := time.Now().UTC()
+	minTS := now.Add(-1 * time.Hour).UnixNano()
+	maxTS := now.Add(1 * time.Minute).UnixNano()
+
+	if e.ring != nil {
+		for _, sp := range e.ring.SnapshotSpans(tenantID, minTS, maxTS, 0) {
+			if svc := strings.ToLower(strings.TrimSpace(sp.Service)); svc != "" {
+				active[svc] = true
+			}
+		}
+		for _, lg := range e.ring.SnapshotLogs(tenantID, minTS, maxTS, 0) {
+			if lg.Attrs["activity_name"] == "ci_security_scan" {
+				continue
+			}
+			if svc := strings.ToLower(strings.TrimSpace(lg.Service)); svc != "" && svc != "ci-scanner" {
+				active[svc] = true
+			}
+		}
+	}
+
+	if e.meta != nil && e.storage != nil {
+		if segs, err := e.meta.ListSegments(ctx, tenantID, model.SignalSpans, minTS, maxTS); err == nil {
+			scanned := 0
+			for _, seg := range segs {
+				if scanned >= 2000 {
+					break
+				}
+				_, _, _ = e.storage.ScanSpans(ctx, seg, storage.ScanOptions{MinTS: minTS, MaxTS: maxTS, Limit: 2000 - scanned}, func(sp model.SpanRecord) bool {
+					scanned++
+					if svc := strings.ToLower(strings.TrimSpace(sp.Service)); svc != "" {
+						active[svc] = true
+					}
+					return scanned < 2000
+				})
+			}
+		}
+	}
+
+	if e.meta != nil {
+		if sigs, err := e.meta.ListSignals(ctx, tenantID, model.SignalFilter{Limit: 500}); err == nil {
+			for _, sig := range sigs {
+				if sig.Status == model.SignalStatusBenign || sig.Attrs["activity_name"] == "ci_security_scan" {
+					continue
+				}
+				if svc := strings.ToLower(strings.TrimSpace(sig.Attrs["service"])); svc != "" && svc != "ci-scanner" {
+					active[svc] = true
+					sigCount[svc]++
+				}
+				if sig.EntityType == "service" && sig.EntityID != "" {
+					key := strings.ToLower(strings.TrimSpace(sig.EntityID))
+					if key != "ci-scanner" {
+						active[key] = true
+						sigCount[key]++
+					}
+				}
+			}
+		}
+	}
+	return active, sigCount
 }
 
 // --- Row Representation & Lookup ---
@@ -646,40 +720,43 @@ func findingToEvalRow(r *model.ScanFinding) *evalRow {
 		primaryText: strings.TrimSpace(r.Title + " " + r.RuleID + " " + r.Package + " " + r.FilePath),
 		attrs:       attrs,
 		fields: map[string]any{
-			"id":                r.ID,
-			"tenant_id":         r.TenantID,
-			"timestamp":         ts,
-			"first_seen_ts":     r.FirstSeenTS,
-			"last_seen_ts":      r.LastSeenTS,
-			"resolved_at":       r.ResolvedAt,
-			"fingerprint":       r.Fingerprint,
-			"scanner":           r.Scanner,
-			"category":          r.Category,
-			"rule_id":           r.RuleID,
-			"title":             r.Title,
-			"description":       r.Description,
-			"severity":          r.Severity,
-			"status":            r.Status,
-			"cve":               r.CVE,
-			"cwe":               r.CWE,
-			"owasp":             r.OWASP,
-			"cvss_score":        r.CVSSScore,
-			"package":           r.Package,
-			"installed_version": r.InstalledVersion,
-			"fixed_version":     r.FixedVersion,
-			"purl":              r.PURL,
-			"file_path":         r.FilePath,
-			"start_line":        r.StartLine,
-			"end_line":          r.EndLine,
-			"repo":              r.Repo,
-			"branch":            r.Branch,
-			"commit_sha":        r.CommitSHA,
-			"service":           r.Service,
-			"environment":       r.Environment,
-			"target":            r.Target,
-			"image_digest":      r.ImageDigest,
-			"occurrences":       r.Occurrences,
-			"attrs":             attrs,
+			"id":                   r.ID,
+			"tenant_id":            r.TenantID,
+			"last_scan_id":         r.LastScanID,
+			"timestamp":            ts,
+			"first_seen_ts":        r.FirstSeenTS,
+			"last_seen_ts":         r.LastSeenTS,
+			"resolved_at":          r.ResolvedAt,
+			"fingerprint":          r.Fingerprint,
+			"scanner":              r.Scanner,
+			"category":             r.Category,
+			"rule_id":              r.RuleID,
+			"title":                r.Title,
+			"description":          r.Description,
+			"severity":             r.Severity,
+			"status":               r.Status,
+			"cve":                  r.CVE,
+			"cwe":                  r.CWE,
+			"owasp":                r.OWASP,
+			"cvss_score":           r.CVSSScore,
+			"package":              r.Package,
+			"installed_version":    r.InstalledVersion,
+			"fixed_version":        r.FixedVersion,
+			"purl":                 r.PURL,
+			"file_path":            r.FilePath,
+			"start_line":           r.StartLine,
+			"end_line":             r.EndLine,
+			"repo":                 r.Repo,
+			"branch":               r.Branch,
+			"commit_sha":           r.CommitSHA,
+			"service":              r.Service,
+			"environment":          r.Environment,
+			"target":               r.Target,
+			"image_digest":         r.ImageDigest,
+			"occurrences":          r.Occurrences,
+			"runtime_exposed":      r.RuntimeExposed,
+			"runtime_signal_count": r.RuntimeSignalCount,
+			"attrs":                attrs,
 		},
 	}
 }
@@ -1613,7 +1690,7 @@ func defaultColumns(source model.SignalType, extra map[string]struct{}) []string
 	case model.SignalSecurity:
 		base = []string{"timestamp", "id", "rule_id", "rule_title", "severity", "status", "entity_type", "entity_id", "summary", "attrs"}
 	case model.SignalFindings:
-		base = []string{"timestamp", "severity", "status", "scanner", "category", "rule_id", "title", "package", "fixed_version", "file_path", "repo", "branch", "service", "attrs"}
+		base = []string{"timestamp", "severity", "status", "scanner", "category", "rule_id", "title", "package", "fixed_version", "file_path", "repo", "branch", "service", "runtime_exposed", "attrs"}
 	}
 	if len(extra) > 0 {
 		extras := make([]string, 0, len(extra))

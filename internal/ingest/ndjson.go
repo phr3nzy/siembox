@@ -318,17 +318,41 @@ func enrichStructuredLogAttrs(
 		*host = firstAttr(attrs, "host", "host.name", "hostname")
 	}
 
-	// NestJS Pino & application security audit fields
+	// NestJS Pino (pino-http) & application security audit fields
 	setIfMissing("activity_name", attrs["activityName"])
 	setIfMissing("event.category", attrs["eventCategory"])
 	setIfMissing("actor_id", attrs["actorId"])
 	setIfMissing("merchant_id", attrs["merchantId"])
-	setIfMissing("correlation_id", attrs["correlationId"])
+	setIfMissing("correlation_id", firstAttr(attrs, "correlationId", "req.id"))
 	setIfMissing("security_audit", attrs["securityAudit"])
 	setIfMissing("nestjs.context", attrs["context"])
 	setIfMissing("previous_role", attrs["previousRole"])
 	setIfMissing("failure_type", attrs["failureType"])
 	setIfMissing("failure_reason", attrs["failureReason"])
+	setIfMissing("http.method", attrs["req.method"])
+	setIfMissing("http.target", attrs["req.url"])
+	setIfMissing("http.host", attrs["req.headers.host"])
+	setIfMissing("http.user_agent", attrs["req.headers.user-agent"])
+	setIfMissing("http.status_code", attrs["res.statusCode"])
+	setIfMissing("http.request.header.x_middleware_subrequest", attrs["req.headers.x-middleware-subrequest"])
+	if xff := strings.TrimSpace(attrs["req.headers.x-forwarded-for"]); xff != "" {
+		if comma := strings.IndexByte(xff, ','); comma >= 0 {
+			xff = strings.TrimSpace(xff[:comma])
+		}
+		setIfMissing("src_ip", strings.TrimPrefix(xff, "::ffff:"))
+	}
+	if raddr := strings.TrimSpace(attrs["req.remoteAddress"]); raddr != "" {
+		setIfMissing("src_ip", strings.TrimPrefix(raddr, "::ffff:"))
+	}
+	setIfMissing("error.type", firstAttr(attrs, "err.type", "err.name"))
+	setIfMissing("error.message", attrs["err.message"])
+	if errMsg := strings.TrimSpace(attrs["err.message"]); errMsg != "" {
+		if *body == "" {
+			*body = errMsg
+		} else if !strings.Contains(*body, errMsg) {
+			*body = *body + ": " + errMsg
+		}
+	}
 	if attrs["user.name"] == "" && attrs["actor_id"] != "" {
 		attrs["user.name"] = attrs["actor_id"]
 	}

@@ -1013,6 +1013,10 @@ textarea {
   overflow: hidden;
 }
 
+.sbx-palette-modal {
+  overflow: visible;
+}
+
 /* Centered Modal & Vaul Drawer Transitions (Interruptible CSS transition, never @keyframes) */
 .sbx-modal-backdrop,
 .sbx-drawer-backdrop {
@@ -1268,9 +1272,22 @@ textarea {
   height: 28px;
 }
 
-.sbx-siql-editor:focus-within {
+.sbx-siql-editor-bare {
+  height: 30px;
+  background: transparent;
+  border-color: transparent;
+}
+
+.sbx-siql-editor:focus-within:not(.sbx-siql-editor-bare) {
   border-color: var(--accent-cyan);
   box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.28);
+}
+
+.sbx-siql-editor-bare .sbx-siql-mirror,
+.sbx-siql-editor-bare .sbx-siql-input {
+  padding: 6px 2px;
+  font-size: 13px;
+  line-height: 18px;
 }
 
 .sbx-siql-editor-invalid {
@@ -1623,7 +1640,7 @@ textarea {
     background: var(--bg-elevated);
     border-color: var(--border-strong);
   }
-  .sbx-siql-editor:hover:not(:focus-within) {
+  .sbx-siql-editor:hover:not(:focus-within):not(.sbx-siql-editor-bare) {
     border-color: var(--border-strong);
   }
   .sbx-siql-option:hover:not(.active) {

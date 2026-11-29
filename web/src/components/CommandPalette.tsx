@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { ConsoleViewId, SiemTabId } from '../types';
 import { highlightSiql, normalizeSignalSource } from '../utils/siql';
 import { IconClose, IconSearch } from './Icons';
+import { SiqlEditor } from './SiqlEditor';
 
 export interface PaletteCommand {
   id: string;
@@ -31,7 +32,6 @@ export function CommandPalette({
 }: CommandPaletteProps) {
   const [search, setSearch] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
-  const inputRef = useRef<HTMLInputElement>(null);
   const optionRefs = useRef<Array<HTMLDivElement | null>>([]);
 
   const commands: PaletteCommand[] = useMemo(
@@ -175,11 +175,20 @@ export function CommandPalette({
     return matches;
   }, [commands, search, onRunSiqlPreset]);
 
+  const isSiqlMode = useMemo(() => {
+    const trimmed = search.trimStart();
+    if (!trimmed) return false;
+    const firstWord = trimmed.split(/[\s|]/)[0] ?? '';
+    return (
+      trimmed.includes('|') ||
+      (normalizeSignalSource(firstWord) !== null && /[\s|]/.test(trimmed))
+    );
+  }, [search]);
+
   useEffect(() => {
     if (open) {
       setSearch('');
       setActiveIdx(0);
-      inputRef.current?.focus();
     }
   }, [open]);
 
@@ -217,7 +226,7 @@ export function CommandPalette({
   return (
     <div className="sbx-backdrop" onClick={onClose} role="presentation">
       <div
-        className="sbx-modal"
+        className="sbx-modal sbx-palette-modal"
         role="dialog"
         aria-modal="true"
         aria-label="Command Palette"
@@ -229,30 +238,26 @@ export function CommandPalette({
             display: 'flex',
             alignItems: 'center',
             gap: 10,
-            padding: '10px 14px',
+            padding: '8px 14px',
             borderBottom: '1px solid var(--border-hairline)',
           }}
         >
           <IconSearch size={15} />
-          <input
-            ref={inputRef}
-            autoFocus
-            type="text"
+          <SiqlEditor
+            bare
+            autoFocus={open}
+            mode="query"
+            enableCompletions={isSiqlMode}
             value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
+            onChange={(val) => {
+              setSearch(val);
               setActiveIdx(0);
             }}
             placeholder="Type a command, view, or SiQL preset..."
-            aria-label="Command Palette Search"
-            aria-activedescendant={filtered[activeIdx] ? `sbx-cmd-${filtered[activeIdx].id}` : undefined}
-            style={{
-              flex: 1,
-              background: 'transparent',
-              border: 'none',
-              outline: 'none',
-              fontSize: 13,
-            }}
+            ariaLabel="Command Palette Search"
+            externalActiveDescendant={
+              filtered[activeIdx] ? `sbx-cmd-${filtered[activeIdx].id}` : undefined
+            }
           />
           <button
             type="button"
@@ -267,7 +272,7 @@ export function CommandPalette({
         <div
           role="listbox"
           aria-label="Available Commands"
-          style={{ maxHeight: 352, overflowY: 'auto' }}
+          style={{ maxHeight: 352, overflowY: 'auto', borderRadius: '0 0 8px 8px' }}
         >
           {filtered.length === 0 ? (
             <div style={{ padding: 16, color: 'var(--text-muted)', textAlign: 'center' }}>

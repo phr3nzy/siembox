@@ -18,12 +18,10 @@ detection:
     http.target|contains:
       - "${jndi:"
       - "%24%7bjndi:"
-  sel_proto_pollution:
-    body|contains:
-      - '"__proto__"'
-      - '"constructor":{"prototype"'
-      - "constructor.prototype."
-    body|re: "(?i)(__proto__|constructor\"?\\s*:\\s*\\{\\s*\"?prototype)"
+  sel_proto_pollution_log:
+    body|re: "(?i)(\"__proto__\"|__proto__\\[|constructor\\.prototype\\.|\"?constructor\"?\\s*:\\s*\\{\\s*\"?prototype)"
+  sel_proto_pollution_target:
+    http.target|re: "(?i)(__proto__|constructor(\\.|%5b|\\[)prototype)"
   sel_unsafe_deser:
     body|contains:
       - "rO0ABXNy"

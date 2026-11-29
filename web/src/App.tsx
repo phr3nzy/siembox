@@ -176,8 +176,8 @@ export function App() {
         return;
       }
 
-      if (e.key === '/' && activeView === 'explorer') {
-        const input = document.querySelector<HTMLInputElement>('input[aria-label="SiQL Query"]');
+      if (e.key === '/') {
+        const input = document.querySelector<HTMLInputElement>('.sbx-siql-input');
         if (input) {
           e.preventDefault();
           input.focus();
@@ -251,7 +251,7 @@ export function App() {
           <span className="sbx-brand-mark">SB</span>
           <span>Siembox</span>
         </div>
-        <span className="sbx-version-tag">v1.3</span>
+        <span className="sbx-version-tag">v1.3.1</span>
       </div>
 
       <nav className="sbx-nav">

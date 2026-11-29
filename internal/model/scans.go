@@ -117,17 +117,18 @@ type ScanFinding struct {
 
 // FindingFilter scopes deduplicated ScanFinding queries.
 type FindingFilter struct {
-	Status   string `json:"status,omitempty"`
-	Severity string `json:"severity,omitempty"`
-	Scanner  string `json:"scanner,omitempty"`
-	Category string `json:"category,omitempty"`
-	Repo     string `json:"repo,omitempty"`
-	Branch   string `json:"branch,omitempty"`
-	Service  string `json:"service,omitempty"`
-	Search   string `json:"search,omitempty"`
-	MinTS    int64  `json:"min_ts,omitempty"`
-	MaxTS    int64  `json:"max_ts,omitempty"`
-	Limit    int    `json:"limit,omitempty"`
+	Status        string `json:"status,omitempty"`
+	Severity      string `json:"severity,omitempty"`
+	Scanner       string `json:"scanner,omitempty"`
+	Category      string `json:"category,omitempty"`
+	Repo          string `json:"repo,omitempty"`
+	Branch        string `json:"branch,omitempty"`
+	Service       string `json:"service,omitempty"`
+	Search        string `json:"search,omitempty"`
+	MinTS         int64  `json:"min_ts,omitempty"`
+	MaxTS         int64  `json:"max_ts,omitempty"`
+	ActiveOverlap bool   `json:"-"`
+	Limit         int    `json:"limit,omitempty"`
 }
 
 // ScanSummary aggregates workspace vulnerability & secret posture across scanners and repositories.
@@ -145,6 +146,7 @@ type ScanSummary struct {
 	RuntimeExposedCount int            `json:"runtime_exposed_count"`
 	ByScanner           map[string]int `json:"by_scanner"`
 	ByCategory          map[string]int `json:"by_category"`
+	OpenByService       map[string]int `json:"open_by_service,omitempty"`
 	RecentRuns          []ScanRun      `json:"recent_runs"`
 }
 

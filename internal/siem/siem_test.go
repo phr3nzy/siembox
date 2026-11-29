@@ -997,3 +997,71 @@ func TestConcurrentMultiTenantProcessingAndSignalDedup(t *testing.T) {
 	}
 }
 
+func TestBuiltinProtoPollutionSpanAndCryptominerVariants(t *testing.T) {
+	ctx := context.Background()
+	eng, _, _ := openTestEngine(t, true, 50000)
+	if err := eng.LoadBuiltinRules(); err != nil {
+		t.Fatalf("LoadBuiltinRules: %v", err)
+	}
+	baseTS := time.Date(2026, 11, 29, 9, 0, 0, 0, time.UTC).UnixNano()
+
+	// 1. Rule 022 must fire on constructor.prototype.* log AND __proto__ HTTP query span
+	sigsLog22, err := eng.ProcessLogs(ctx, "t-reg", []model.LogRecord{{
+		Seq: 1, Timestamp: baseTS, Service: "b2b-platform-api",
+		Body: "Unhandled payload assignment constructor.prototype.isAdmin = true",
+	}})
+	if err != nil {
+		t.Fatalf("ProcessLogs rule 022: %v", err)
+	}
+	found22Log := false
+	for _, s := range sigsLog22 {
+		if s.RuleID == "siembox-builtin-022-rce-deser-proto-pollution" {
+			found22Log = true
+		}
+	}
+	if !found22Log {
+		t.Fatalf("expected rule 022 to fire on constructor.prototype.isAdmin log, got %+v", sigsLog22)
+	}
+
+	sigsSpan22, err := eng.ProcessSpans(ctx, "t-reg-span", []model.SpanRecord{{
+		Seq: 2, Timestamp: baseTS, TraceID: "tr-proto", SpanID: "sp-proto", Service: "b2b-platform-web",
+		Operation: "POST /api/settings", StatusCode: "ERROR",
+		Attrs: map[string]string{"http.target": "/api/settings?__proto__[isAdmin]=true"},
+	}})
+	if err != nil {
+		t.Fatalf("ProcessSpans rule 022: %v", err)
+	}
+	found22Span := false
+	for _, s := range sigsSpan22 {
+		if s.RuleID == "siembox-builtin-022-rce-deser-proto-pollution" {
+			found22Span = true
+		}
+	}
+	if !found22Span {
+		t.Fatalf("expected rule 022 to fire on __proto__ HTTP target span, got %+v", sigsSpan22)
+	}
+
+	// 2. Rule 036 must fire independently on --coin=monero / rx/0 AND mining pool domain without stratum+tcp
+	for idx, cmd := range []string{
+		"/var/tmp/sysupdate --coin=monero -a rx/0",
+		"/dev/shm/worker --url=pool.minexmr.com:4444 -u wallet",
+	} {
+		tid := fmt.Sprintf("t-miner-%d", idx)
+		sigs36, err := eng.ProcessLogs(ctx, tid, []model.LogRecord{{
+			Seq: uint64(10 + idx), Timestamp: baseTS, Service: "auditd", Body: cmd,
+		}})
+		if err != nil {
+			t.Fatalf("ProcessLogs rule 036 (%s): %v", cmd, err)
+		}
+		found36 := false
+		for _, s := range sigs36 {
+			if s.RuleID == "siembox-builtin-036-cryptominer-stratum" {
+				found36 = true
+			}
+		}
+		if !found36 {
+			t.Fatalf("expected rule 036 to fire on %q, got %+v", cmd, sigs36)
+		}
+	}
+}
+

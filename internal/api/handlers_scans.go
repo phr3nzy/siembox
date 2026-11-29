@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/phr3nzy/siembox/internal/model"
@@ -25,19 +26,34 @@ func (s *Server) buildRuntimeExposureIndex(ctx context.Context, tenantID string)
 		}
 	}
 
-	if sigs, err := s.coord.SIEM().ListSignals(ctx, tenantID, model.SignalFilter{Limit: 500}); err == nil {
-		for _, sig := range sigs {
-			if sig.Status == model.SignalStatusBenign {
+	if ring := s.coord.Ring(); ring != nil {
+		now := time.Now().UTC()
+		hotLogs := ring.SnapshotLogs(tenantID, now.Add(-1*time.Hour).UnixNano(), now.Add(1*time.Minute).UnixNano(), 0)
+		for i := range hotLogs {
+			if hotLogs[i].Attrs["activity_name"] == "ci_security_scan" {
 				continue
 			}
-			if svc := strings.ToLower(strings.TrimSpace(sig.Attrs["service"])); svc != "" {
+			if svc := strings.ToLower(strings.TrimSpace(hotLogs[i].Service)); svc != "" && svc != "ci-scanner" {
+				activeServices[svc] = true
+			}
+		}
+	}
+
+	if sigs, err := s.coord.SIEM().ListSignals(ctx, tenantID, model.SignalFilter{Limit: 500}); err == nil {
+		for _, sig := range sigs {
+			if sig.Status == model.SignalStatusBenign || sig.Attrs["activity_name"] == "ci_security_scan" {
+				continue
+			}
+			if svc := strings.ToLower(strings.TrimSpace(sig.Attrs["service"])); svc != "" && svc != "ci-scanner" {
 				activeServices[svc] = true
 				signalsByEntity[svc]++
 			}
 			if sig.EntityType == "service" && sig.EntityID != "" {
 				key := strings.ToLower(strings.TrimSpace(sig.EntityID))
-				activeServices[key] = true
-				signalsByEntity[key]++
+				if key != "ci-scanner" {
+					activeServices[key] = true
+					signalsByEntity[key]++
+				}
 			}
 		}
 	}
@@ -74,14 +90,15 @@ func (s *Server) handleGetScanSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	activeServices, signalsBySvc := s.buildRuntimeExposureIndex(ctx, p.TenantID)
-	if len(activeServices) > 0 {
-		openFindings, fErr := s.coord.Meta().ListScanFindings(ctx, p.TenantID, model.FindingFilter{
-			Limit: 5000,
-		})
-		if fErr == nil {
-			sum.RuntimeExposedCount = enrichFindingRuntimeCorrelation(openFindings, activeServices, signalsBySvc)
+	activeServices, _ := s.buildRuntimeExposureIndex(ctx, p.TenantID)
+	if len(activeServices) > 0 && len(sum.OpenByService) > 0 {
+		exposed := 0
+		for svc, cnt := range sum.OpenByService {
+			if activeServices[svc] {
+				exposed += cnt
+			}
 		}
+		sum.RuntimeExposedCount = exposed
 	}
 
 	writeJSON(w, http.StatusOK, sum)

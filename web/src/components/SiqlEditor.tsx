@@ -16,9 +16,13 @@ export interface SiqlEditorProps {
   mode?: 'query' | 'filter';
   defaultSignal?: SignalType | 'findings';
   enableFindingsSource?: boolean;
+  enableCompletions?: boolean;
   observedFields?: string[];
   observedValues?: Record<string, string[]>;
   compact?: boolean;
+  bare?: boolean;
+  autoFocus?: boolean;
+  externalActiveDescendant?: string;
   invalid?: boolean;
   style?: React.CSSProperties;
 }
@@ -42,9 +46,13 @@ export function SiqlEditor({
   mode = 'query',
   defaultSignal = 'logs',
   enableFindingsSource = true,
+  enableCompletions = true,
   observedFields,
   observedValues,
   compact = false,
+  bare = false,
+  autoFocus = false,
+  externalActiveDescendant,
   invalid = false,
   style,
 }: SiqlEditorProps) {
@@ -78,7 +86,7 @@ export function SiqlEditor({
     [value, cursor, mode, defaultSignal, enableFindingsSource, observedFields, observedValues, forcedOpen]
   );
 
-  const visibleItems = popupOpen ? completions.items : [];
+  const visibleItems = popupOpen && (enableCompletions || forcedOpen) ? completions.items : [];
 
   const syncScroll = useCallback(() => {
     if (inputRef.current && mirrorRef.current) {
@@ -141,6 +149,12 @@ export function SiqlEditor({
     [completions, onChange, value]
   );
 
+  useEffect(() => {
+    if (autoFocus) {
+      inputRef.current?.focus();
+    }
+  }, [autoFocus]);
+
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const next = e.target.value;
     const nextPos = e.target.selectionStart ?? next.length;
@@ -168,7 +182,7 @@ export function SiqlEditor({
       return;
     }
 
-    if (e.key === 'Escape' && popupOpen && visibleItems.length > 0) {
+    if (e.key === 'Escape' && visibleItems.length > 0) {
       e.preventDefault();
       e.stopPropagation();
       setPopupOpen(false);
@@ -177,9 +191,10 @@ export function SiqlEditor({
       return;
     }
 
-    if (popupOpen && visibleItems.length > 0) {
+    if (visibleItems.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
+        e.stopPropagation();
         setInstantOpen(true);
         setNavigatedByArrow(true);
         setActiveIdx((prev) => (prev + 1) % visibleItems.length);
@@ -187,6 +202,7 @@ export function SiqlEditor({
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
+        e.stopPropagation();
         setInstantOpen(true);
         setNavigatedByArrow(true);
         setActiveIdx((prev) => (prev - 1 + visibleItems.length) % visibleItems.length);
@@ -194,12 +210,14 @@ export function SiqlEditor({
       }
       if (e.key === 'Tab' && !e.shiftKey) {
         e.preventDefault();
+        e.stopPropagation();
         const chosen = visibleItems[activeIdx] ?? visibleItems[0];
         if (chosen) applySuggestion(chosen);
         return;
       }
       if (e.key === 'Enter' && !(e.ctrlKey || e.metaKey) && (navigatedByArrow || forcedOpen)) {
         e.preventDefault();
+        e.stopPropagation();
         const chosen = visibleItems[activeIdx] ?? visibleItems[0];
         if (chosen) applySuggestion(chosen);
         return;
@@ -219,18 +237,18 @@ export function SiqlEditor({
     }
   };
 
-  const isMenuVisible = popupOpen && visibleItems.length > 0;
+  const isMenuVisible = visibleItems.length > 0;
   const activeOptionId =
     isMenuVisible && visibleItems[activeIdx]
       ? `${listboxId}-opt-${activeIdx}`
-      : undefined;
+      : externalActiveDescendant;
 
   return (
     <div
       ref={rootRef}
       className={`sbx-siql-editor ${compact ? 'sbx-siql-editor-compact' : ''} ${
-        invalid ? 'sbx-siql-editor-invalid' : ''
-      }`}
+        bare ? 'sbx-siql-editor-bare' : ''
+      } ${invalid ? 'sbx-siql-editor-invalid' : ''}`}
       style={style}
     >
       <pre
@@ -258,6 +276,10 @@ export function SiqlEditor({
         onChange={handleInputChange}
         onKeyDown={handleKeyDown}
         onScroll={syncScroll}
+        onSelect={(e) => {
+          setCursor(e.currentTarget.selectionStart ?? value.length);
+          syncScroll();
+        }}
         onClick={(e) => {
           setCursor(e.currentTarget.selectionStart ?? value.length);
           syncScroll();

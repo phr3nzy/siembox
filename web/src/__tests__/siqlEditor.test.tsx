@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { SiqlEditor } from '../components/SiqlEditor';
+import { CommandPalette } from '../components/CommandPalette';
 import {
   collectObservedSchema,
   evaluateSiqlFilter,
@@ -88,6 +89,17 @@ describe('SiQL Highlighting & Context-Aware Autocomplete Engine', () => {
     expect(findSrc.items[0]?.label).toBe('findings');
     const findFields = getSiqlCompletions('findings | where fixed_', 23, { mode: 'query' });
     expect(findFields.items[0]?.label).toBe('fixed_version');
+
+    // 8. Pipe inside string/regex literal must NOT confuse downstream stage completions
+    const regexPipe = 'logs | where body matches "(sql|xss)" and sev';
+    const afterRegexPipe = getSiqlCompletions(regexPipe, regexPipe.length, { mode: 'query' });
+    expect(afterRegexPipe.items[0]?.label).toBe('severity');
+
+    // 9. Boolean field value completion (unquoted true/false for runtime_exposed)
+    const boolVals = getSiqlCompletions('findings | where runtime_exposed == ', 36, {
+      mode: 'query',
+    });
+    expect(boolVals.items[0]?.insertText).toBe('true');
   });
 
   it('supports Tab completion, ArrowDown+Enter selection, plain Enter submit, Ctrl+Space snap, and Escape dismiss', () => {
@@ -157,5 +169,81 @@ describe('SiQL Highlighting & Context-Aware Autocomplete Engine', () => {
     const schema = collectObservedSchema([row]);
     expect(schema.fields).toContain('attrs.src_ip');
     expect(schema.values['attrs.src_ip']).toContain('198.51.100.77');
+  });
+
+  it('supports cidr(), now() duration math, ts alias, boolean fields, and rejects single = in evaluateSiqlFilter', () => {
+    const nowNs = Date.now() * 1_000_000;
+    const row = {
+      timestamp: nowNs - 2 * 60 * 1_000_000_000, // 2 minutes ago
+      runtime_exposed: true,
+      cvss_score: 9.1,
+      scanner: 'trivy',
+      attrs: { src_ip: '::ffff:198.51.100.42' },
+    };
+
+    expect(evaluateSiqlFilter('cidr(attrs.src_ip, "198.51.100.0/24")', row)).toEqual({
+      ok: true,
+      valid: true,
+    });
+    expect(evaluateSiqlFilter('cidr(attrs.src_ip, "10.0.0.0/8")', row)).toEqual({
+      ok: false,
+      valid: true,
+    });
+    expect(evaluateSiqlFilter('cidr(attrs.src_ip, "198.51.100.0/99")', row)).toEqual({
+      ok: true,
+      valid: false,
+    });
+    expect(evaluateSiqlFilter('timestamp > now() - 15m and ts > now() - 1w', row)).toEqual({
+      ok: true,
+      valid: true,
+    });
+    expect(evaluateSiqlFilter('timestamp > now() - 30s', row)).toEqual({
+      ok: false,
+      valid: true,
+    });
+    expect(evaluateSiqlFilter('runtime_exposed == true and cvss_score > -1', row)).toEqual({
+      ok: true,
+      valid: true,
+    });
+    // Single '=' is invalid in server-side Go SiQL and must be flagged invalid inline
+    expect(evaluateSiqlFilter('scanner = "trivy"', row)).toEqual({
+      ok: true,
+      valid: false,
+    });
+  });
+
+  it('highlights and autocompletes ad-hoc SiQL directly inside CommandPalette input', () => {
+    const onRunSiql = vi.fn();
+    const onClose = vi.fn();
+    render(
+      <CommandPalette
+        open
+        onClose={onClose}
+        onNavigate={() => undefined}
+        onNavigateSiem={() => undefined}
+        onRunSiqlPreset={onRunSiql}
+        onOpenAuthModal={() => undefined}
+      />
+    );
+
+    const input = screen.getByLabelText('Command Palette Search') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'findings | where sev', selectionStart: 20 } });
+
+    const mirror = screen.getByTestId('siql-highlight-mirror');
+    expect(mirror.innerHTML).toContain('tok-source');
+    expect(mirror.innerHTML).toContain('findings');
+
+    // Tab completes 'sev' -> 'severity' inside CommandPalette without closing the dialog
+    fireEvent.keyDown(input, { key: 'Tab' });
+    expect(input.value).toBe('findings | where severity');
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Plain Enter executes the ad-hoc SiQL query via onRunSiqlPreset
+    fireEvent.change(input, {
+      target: { value: 'findings | where severity == "critical"', selectionStart: 39 },
+    });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onRunSiql).toHaveBeenCalledWith('findings | where severity == "critical"');
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

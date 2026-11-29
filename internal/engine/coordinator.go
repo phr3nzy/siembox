@@ -205,7 +205,8 @@ func (c *Coordinator) Start(ctx context.Context) error {
 	c.bgCancel = cancel
 
 	if c.cfg.DemoWorkspace {
-		c.demo = demo.NewGenerator(c, "demo")
+		existingRuns, _ := c.meta.ListScanRuns(ctx, "demo", "", "", 1)
+		c.demo = demo.NewGeneratorWithScanState(c, "demo", len(existingRuns) > 0)
 		if err := c.demo.EmitCycle(ctx, time.Now().UTC()); err != nil {
 			cancel()
 			return err
@@ -300,7 +301,14 @@ func (c *Coordinator) IngestScan(
 		return nil, err
 	}
 
-	res, err := c.meta.RecordScanRun(ctx, tenantID, parsed.Run, parsed.Findings, parsed.Reconcile)
+	res, err := c.meta.RecordScanRunWithGate(
+		ctx,
+		tenantID,
+		parsed.Run,
+		parsed.Findings,
+		parsed.Reconcile,
+		parsed.GateFailedOverride,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -326,13 +334,19 @@ func (c *Coordinator) IngestScan(
 
 	var topIDs []string
 	seenTop := make(map[string]bool)
-	for _, f := range res.Findings {
-		if len(topIDs) >= 8 {
-			break
-		}
-		if f.RuleID != "" && !seenTop[f.RuleID] {
-			seenTop[f.RuleID] = true
-			topIDs = append(topIDs, f.RuleID)
+	for _, activeOnly := range []bool{true, false} {
+		for _, f := range res.Findings {
+			if len(topIDs) >= 8 {
+				break
+			}
+			isActive := f.Status == model.FindingStatusOpen || f.Status == model.FindingStatusTriaging
+			if isActive != activeOnly {
+				continue
+			}
+			if f.RuleID != "" && !seenTop[f.RuleID] {
+				seenTop[f.RuleID] = true
+				topIDs = append(topIDs, f.RuleID)
+			}
 		}
 	}
 
