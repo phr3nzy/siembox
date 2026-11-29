@@ -3,6 +3,7 @@ package tenant_test
 import (
 	"context"
 	"errors"
+	"math"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -230,3 +231,70 @@ func TestRateLimitAndDiskQuotaEnforcement(t *testing.T) {
 		t.Fatalf("tenant B should have isolated token bucket, got %v", err)
 	}
 }
+
+func TestBootstrapSingleOrgTokenRotation(t *testing.T) {
+	ctx := context.Background()
+	st, err := meta.Open(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatalf("meta.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	oldToken := "sbx_adm_bootstraprotatedold00001"
+	newToken := "sbx_adm_bootstraprotatednew00002"
+
+	cfg1 := config.Default()
+	cfg1.SingleOrg = true
+	cfg1.AdminBootstrapToken = oldToken
+	svc1 := tenant.NewService(st, cfg1)
+
+	if _, err := svc1.BootstrapSingleOrg(ctx); err != nil {
+		t.Fatalf("initial BootstrapSingleOrg: %v", err)
+	}
+	if _, err := svc1.VerifyAPIKey(ctx, oldToken); err != nil {
+		t.Fatalf("VerifyAPIKey(oldToken) before rotation: %v", err)
+	}
+
+	// Simulate daemon restart with rotated AdminBootstrapToken against the same SQLite DB.
+	cfg2 := config.Default()
+	cfg2.SingleOrg = true
+	cfg2.AdminBootstrapToken = newToken
+	svc2 := tenant.NewService(st, cfg2)
+
+	if _, err := svc2.BootstrapSingleOrg(ctx); err != nil {
+		t.Fatalf("rotated BootstrapSingleOrg failed: %v", err)
+	}
+	pNew, err := svc2.VerifyAPIKey(ctx, newToken)
+	if err != nil || pNew.Scope != tenant.ScopeAdmin {
+		t.Fatalf("VerifyAPIKey(newToken) after rotation: %+v, %v", pNew, err)
+	}
+	if _, err := svc2.VerifyAPIKey(ctx, oldToken); !errors.Is(err, tenant.ErrUnauthorized) {
+		t.Fatalf("expected old rotated bootstrap token to be revoked, got %v", err)
+	}
+}
+
+func TestAllowIngestOverflowAndNegativeBytes(t *testing.T) {
+	svc, _ := newTestTenantService(t, func(cfg *config.Config) {
+		cfg.TenantDiskQuotaBytes = 10_000
+		cfg.TenantIngestBytesPerSec = 1 << 30
+		cfg.TenantIngestBurstBytes = 1 << 30
+	})
+
+	// Large int64 bytes that would wrap currentDiskBytes + bytes negative must still trigger ErrQuotaExceeded.
+	if err := svc.AllowIngest("ten-overflow", math.MaxInt64, 9_000); !errors.Is(err, tenant.ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded on int64 overflow input, got %v", err)
+	}
+	if err := svc.AllowIngest("ten-overflow", math.MaxInt64-5_000, 9_000); !errors.Is(err, tenant.ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded on near-MaxInt64 input, got %v", err)
+	}
+	if err := svc.AllowIngest("ten-overflow", 0, 10_001); !errors.Is(err, tenant.ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded when currentDiskBytes already exceeds quota, got %v", err)
+	}
+	if err := svc.AllowIngest("ten-overflow", -1, 100); err == nil {
+		t.Fatalf("expected error on negative bytes, got nil")
+	}
+	if err := svc.AllowIngest("ten-overflow", 100, -1); err == nil {
+		t.Fatalf("expected error on negative currentDiskBytes, got nil")
+	}
+}
+

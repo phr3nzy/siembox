@@ -412,23 +412,37 @@ func (s *Service) BootstrapSingleOrg(ctx context.Context) (*BootstrapResult, err
 	}, nil
 }
 
+const adminBootstrapKeyName = "admin-bootstrap-token"
+
 func (s *Service) ensureAdminBootstrapKey(ctx context.Context, tenantID string) error {
 	tok := strings.TrimSpace(s.cfg.AdminBootstrapToken)
 	if tok == "" {
 		return nil
 	}
-	prefix := keyLookupPrefix(tok)
-	existing, err := s.store.ListAPIKeyRecordsByPrefix(ctx, prefix)
+	existing, err := s.store.ListAPIKeysForTenant(ctx, tenantID)
 	if err != nil {
 		return err
 	}
 	wantHash := sha256Hex(tok)
+	hasActiveMatch := false
 	for _, k := range existing {
-		if k.TenantID == tenantID && k.KeyHash == wantHash && k.RevokedAt == 0 {
-			return nil
+		if k.RevokedAt != 0 {
+			continue
+		}
+		if subtle.ConstantTimeCompare([]byte(k.KeyHash), []byte(wantHash)) == 1 {
+			hasActiveMatch = true
+			continue
+		}
+		if k.Name == adminBootstrapKeyName {
+			if err := s.store.RevokeAPIKey(ctx, tenantID, k.ID); err != nil && !errors.Is(err, meta.ErrNotFound) {
+				return err
+			}
 		}
 	}
-	_, _, err = s.registerPlainAPIKey(ctx, "key_admin_bootstrap", tenantID, "admin-bootstrap-token", ScopeAdmin, tok)
+	if hasActiveMatch {
+		return nil
+	}
+	_, _, err = s.registerPlainAPIKey(ctx, uuid.NewString(), tenantID, adminBootstrapKeyName, ScopeAdmin, tok)
 	return err
 }
 
@@ -470,7 +484,7 @@ func (s *Service) BootstrapDemoWorkspace(ctx context.Context) (*Tenant, error) {
 		}
 	}
 	if !hasDemoKey {
-		if _, _, err := s.registerPlainAPIKey(ctx, "key_demo_readonly", demoTen.ID, "demo-readonly", ScopeReadOnlyDemo, DemoPublicAPIKey); err != nil {
+		if _, _, err := s.registerPlainAPIKey(ctx, uuid.NewString(), demoTen.ID, "demo-readonly", ScopeReadOnlyDemo, DemoPublicAPIKey); err != nil {
 			return nil, err
 		}
 	}
@@ -482,15 +496,15 @@ func (s *Service) AllowIngest(tenantID string, bytes int64, currentDiskBytes int
 	if tenantID == "" {
 		return ErrUnauthorized
 	}
-	if bytes < 0 {
-		return errors.New("tenant: ingest bytes must not be negative")
+	if bytes < 0 || currentDiskBytes < 0 {
+		return errors.New("tenant: ingest and disk byte counts must not be negative")
 	}
 
 	quota := s.cfg.TenantDiskQuotaBytes
 	if quota <= 0 {
 		quota = 10 << 30
 	}
-	if currentDiskBytes+bytes > quota {
+	if currentDiskBytes >= quota || bytes > quota-currentDiskBytes {
 		return ErrQuotaExceeded
 	}
 	if !s.limiter.Allow(tenantID, bytes, time.Now()) {
