@@ -22,13 +22,35 @@ import { IconClose, IconPlay, IconRefresh } from '../components/Icons';
 import { Select } from '../components/Select';
 import { SiqlEditor } from '../components/SiqlEditor';
 import { Modal } from '../components/Dialog';
+import {
+  ListSkeleton,
+  SectionSpinner,
+  SkeletonBar,
+  TableSkeleton,
+} from '../components/Skeleton';
+
+export interface SiemRouteSync {
+  tab?: SiemTabId;
+  severity?: string;
+  status?: string;
+  technique?: string | null;
+  filter?: string;
+  caseId?: string | null;
+  ruleId?: string | null;
+  replace?: boolean;
+}
 
 interface SiemViewProps {
   api: SiemboxApiClient;
   initialTab?: SiemTabId;
   initialSeverity?: string;
+  initialStatus?: string;
   initialTechnique?: string;
-  onJumpToTrace: (traceId: string) => void;
+  initialFilter?: string;
+  initialCaseId?: string;
+  initialRuleId?: string;
+  onSyncRoute?: (next: SiemRouteSync) => void;
+  onJumpToTrace: (traceId: string, spanId?: string) => void;
   onPivotExplorer: (query: string) => void;
 }
 
@@ -97,27 +119,46 @@ export function SiemView({
   api,
   initialTab = 'signals',
   initialSeverity = 'all',
+  initialStatus = 'all',
   initialTechnique,
+  initialFilter = '',
+  initialCaseId,
+  initialRuleId,
+  onSyncRoute,
   onJumpToTrace,
   onPivotExplorer,
 }: SiemViewProps) {
   const [tab, setTab] = useState<SiemTabId>(initialTab);
-  const [severityFilter, setSeverityFilter] = useState(initialSeverity);
-  const [statusFilter, setStatusFilter] = useState('all');
-  const [techniqueFilter, setTechniqueFilter] = useState<string | null>(initialTechnique ?? null);
-  const [signalSiqlFilter, setSignalSiqlFilter] = useState('');
+  const [tabInstant, setTabInstant] = useState(false);
 
-  const [signals, setSignals] = useState<SecuritySignal[]>([]);
+  const [severityFilter, setSeverityFilter] = useState(initialSeverity);
+  const [statusFilter, setStatusFilter] = useState(initialStatus);
+  const [techniqueFilter, setTechniqueFilter] = useState<string | null>(initialTechnique ?? null);
+  const [signalSiqlFilter, setSignalSiqlFilter] = useState(initialFilter);
+
+  // 5 independent progressive section states
+  const [signals, setSignals] = useState<SecuritySignal[] | null>(null);
+  const [signalsLoading, setSignalsLoading] = useState(true);
+
   const [mitre, setMitre] = useState<MITREResponse | null>(null);
+  const [mitreLoading, setMitreLoading] = useState(true);
   const [selectedMitreCell, setSelectedMitreCell] = useState<MITRETechniqueCell | null>(null);
-  const [entities, setEntities] = useState<EntityRisk[]>([]);
-  const [rules, setRules] = useState<SiemRule[]>([]);
-  const [cases, setCases] = useState<CaseRecord[]>([]);
-  const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null);
+
+  const [entities, setEntities] = useState<EntityRisk[] | null>(null);
+  const [entitiesLoading, setEntitiesLoading] = useState(true);
+
+  const [rules, setRules] = useState<SiemRule[] | null>(null);
+  const [rulesLoading, setRulesLoading] = useState(true);
+  const [selectedRuleId, setSelectedRuleId] = useState<string | null>(initialRuleId ?? null);
+
+  const [cases, setCases] = useState<CaseRecord[] | null>(null);
+  const [casesLoading, setCasesLoading] = useState(true);
+  const [selectedCaseId, setSelectedCaseId] = useState<string | null>(initialCaseId ?? null);
   const [caseDetail, setCaseDetail] = useState<{
     case: CaseRecord;
     comments: CaseComment[];
   } | null>(null);
+  const [caseDetailLoading, setCaseDetailLoading] = useState(false);
 
   // Rule Studio & Replay state
   const [ruleYaml, setRuleYaml] = useState(SAMPLE_SEQUENCE_RULE_YAML);
@@ -136,71 +177,203 @@ export function SiemView({
   const [error, setError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
+  // Sync external URL route changes (Back/Forward or cross-view deep-links)
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
 
   useEffect(() => {
-    if (initialSeverity) setSeverityFilter(initialSeverity);
+    setSeverityFilter(initialSeverity || 'all');
   }, [initialSeverity]);
 
   useEffect(() => {
-    if (initialTechnique !== undefined) {
-      setTechniqueFilter(initialTechnique ?? null);
-    }
-  }, [initialTechnique]);
-
-  const loadAll = useCallback(async () => {
-    setError(null);
-    try {
-      const [sigRes, mitreRes, entRes, rulesRes, casesRes] = await Promise.all([
-        api.listSignals({ severity: severityFilter, status: statusFilter, limit: 100 }),
-        api.getMitre(),
-        api.listEntities(50),
-        api.listRules(),
-        api.listCases(),
-      ]);
-      setSignals(sigRes.signals ?? []);
-      setMitre(mitreRes);
-      setEntities(entRes.entities ?? []);
-      setRules(rulesRes.rules ?? []);
-      setCases(casesRes.cases ?? []);
-      if (rulesRes.rules?.[0]?.yaml_body && ruleYaml === SAMPLE_SEQUENCE_RULE_YAML) {
-        setRuleYaml(rulesRes.rules[0].yaml_body);
-      }
-      if (!selectedCaseId && casesRes.cases?.[0]?.id) {
-        setSelectedCaseId(casesRes.cases[0].id);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load SIEM telemetry');
-    }
-  }, [api, severityFilter, statusFilter, ruleYaml, selectedCaseId]);
+    setStatusFilter(initialStatus || 'all');
+  }, [initialStatus]);
 
   useEffect(() => {
-    void loadAll();
+    setTechniqueFilter(initialTechnique ?? null);
+  }, [initialTechnique]);
+
+  useEffect(() => {
+    setSignalSiqlFilter(initialFilter ?? '');
+  }, [initialFilter]);
+
+  useEffect(() => {
+    if (initialCaseId) setSelectedCaseId(initialCaseId);
+  }, [initialCaseId]);
+
+  useEffect(() => {
+    if (initialRuleId) setSelectedRuleId(initialRuleId);
+  }, [initialRuleId]);
+
+  // Section 1: Signals Queue (re-runs ONLY when severity/status filter changes or Sync SIEM clicked)
+  const loadSignals = useCallback(async () => {
+    setSignalsLoading(true);
+    try {
+      const sigRes = await api.listSignals({
+        severity: severityFilter,
+        status: statusFilter,
+        limit: 100,
+      });
+      setSignals(sigRes.signals ?? []);
+    } catch (err) {
+      setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load signals.'));
+      setSignals((prev) => prev ?? []);
+    } finally {
+      setSignalsLoading(false);
+    }
+  }, [api, severityFilter, statusFilter]);
+
+  // Section 2: MITRE ATT&CK Coverage Matrix
+  const loadMitre = useCallback(async () => {
+    setMitreLoading(true);
+    try {
+      const mitreRes = await api.getMitre();
+      setMitre(mitreRes);
+    } catch (err) {
+      setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load MITRE matrix.'));
+      setMitre((prev) => prev ?? { tactics: [] });
+    } finally {
+      setMitreLoading(false);
+    }
+  }, [api]);
+
+  // Section 3: Entity Risk Leaderboard
+  const loadEntities = useCallback(async () => {
+    setEntitiesLoading(true);
+    try {
+      const entRes = await api.listEntities(50);
+      setEntities(entRes.entities ?? []);
+    } catch (err) {
+      setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load entities.'));
+      setEntities((prev) => prev ?? []);
+    } finally {
+      setEntitiesLoading(false);
+    }
+  }, [api]);
+
+  // Section 4: Detection Rules
+  const loadRules = useCallback(async () => {
+    setRulesLoading(true);
+    try {
+      const rulesRes = await api.listRules();
+      const list = rulesRes.rules ?? [];
+      setRules(list);
+      const preferred =
+        (initialRuleId && list.find((r) => r.id === initialRuleId)) || list[0];
+      if (preferred?.yaml_body) {
+        setSelectedRuleId((prev) => prev ?? preferred.id);
+        setRuleYaml((prev) =>
+          prev === SAMPLE_SEQUENCE_RULE_YAML ? preferred.yaml_body : prev
+        );
+      }
+    } catch (err) {
+      setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load rules.'));
+      setRules((prev) => prev ?? []);
+    } finally {
+      setRulesLoading(false);
+    }
+  }, [api, initialRuleId]);
+
+  // Section 5: Incident Cases
+  const loadCases = useCallback(async () => {
+    setCasesLoading(true);
+    try {
+      const casesRes = await api.listCases();
+      const list = casesRes.cases ?? [];
+      setCases(list);
+      setSelectedCaseId((prev) => {
+        if (initialCaseId && list.some((c) => c.id === initialCaseId)) return initialCaseId;
+        if (prev && list.some((c) => c.id === prev)) return prev;
+        return list[0]?.id ?? null;
+      });
+    } catch (err) {
+      setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load cases.'));
+      setCases((prev) => prev ?? []);
+    } finally {
+      setCasesLoading(false);
+    }
+  }, [api, initialCaseId]);
+
+  // Fire independent section loaders on mount (never blocking behind Promise.all)
+  useEffect(() => {
+    void loadMitre();
+    void loadEntities();
+    void loadRules();
+    void loadCases();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [severityFilter, statusFilter]);
+  }, [api]);
+
+  // Signals loader reacts only to signal filters
+  useEffect(() => {
+    void loadSignals();
+  }, [loadSignals]);
+
+  // Auto-focus MITRE cell when deep-linked with ?technique=T1190 on mitre tab
+  useEffect(() => {
+    if (!mitre || !initialTechnique) return;
+    for (const tac of mitre.tactics ?? []) {
+      const found = tac.techniques.find((t) => t.id === initialTechnique);
+      if (found) {
+        setSelectedMitreCell(found);
+        return;
+      }
+    }
+  }, [mitre, initialTechnique]);
+
+  // Sync selected rule YAML when deep-linked with ?rule=...
+  useEffect(() => {
+    if (!rules || !selectedRuleId) return;
+    const found = rules.find((r) => r.id === selectedRuleId);
+    if (found?.yaml_body) {
+      setRuleYaml(found.yaml_body);
+    }
+  }, [rules, selectedRuleId]);
+
+  const syncAllSections = () => {
+    setError(null);
+    void loadSignals();
+    void loadMitre();
+    void loadEntities();
+    void loadRules();
+    void loadCases();
+  };
 
   useEffect(() => {
     if (!selectedCaseId) {
       setCaseDetail(null);
       return;
     }
+    let cancelled = false;
+    setCaseDetailLoading(true);
     api
       .getCase(selectedCaseId)
-      .then((res) => setCaseDetail(res))
-      .catch(() => undefined);
+      .then((res) => {
+        if (!cancelled) setCaseDetail(res);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setCaseDetailLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [api, selectedCaseId]);
 
+  const signalList = signals ?? [];
+  const entityList = entities ?? [];
+  const ruleList = rules ?? [];
+  const caseList = cases ?? [];
+
   const signalObservedSchema = useMemo(
-    () => collectObservedSchema(signals as unknown as Array<Record<string, unknown>>),
-    [signals]
+    () => collectObservedSchema(signalList as unknown as Array<Record<string, unknown>>),
+    [signalList]
   );
 
   const signalFilterState = useMemo(() => {
     const base = techniqueFilter
-      ? signals.filter((s) => (s.mitre_techniques ?? []).includes(techniqueFilter))
-      : signals;
+      ? signalList.filter((s) => (s.mitre_techniques ?? []).includes(techniqueFilter))
+      : signalList;
     if (!signalSiqlFilter.trim()) {
       return { rows: base, valid: true };
     }
@@ -211,16 +384,26 @@ export function SiemView({
       return res.ok;
     });
     return { rows, valid };
-  }, [signals, techniqueFilter, signalSiqlFilter]);
+  }, [signalList, techniqueFilter, signalSiqlFilter]);
 
   const visibleSignals = signalFilterState.rows;
+
+  const switchTab = (nextTab: SiemTabId, instant = false, extra?: Partial<SiemRouteSync>) => {
+    setTabInstant(instant);
+    setTab(nextTab);
+    onSyncRoute?.({
+      tab: nextTab,
+      ...extra,
+      replace: false,
+    });
+  };
 
   // Optimistic <50ms triage update with rollback on error (Saarinen L3)
   const handleTriage = async (sigId: string, nextStatus: SignalStatus) => {
     setError(null);
     const snapshot = signals;
     setSignals((prev) =>
-      prev.map((s) => (s.id === sigId ? { ...s, status: nextStatus } : s))
+      (prev ?? []).map((s) => (s.id === sigId ? { ...s, status: nextStatus } : s))
     );
     try {
       await api.updateSignalStatus(sigId, nextStatus);
@@ -252,11 +435,11 @@ export function SiemView({
         ioc_tags: iocs,
       });
       setPromoteSignal(null);
-      setCases((prev) => [created.case, ...prev]);
+      setCases((prev) => [created.case, ...(prev ?? [])]);
       setSelectedCaseId(created.case.id);
-      setTab('cases');
+      switchTab('cases', false, { caseId: created.case.id });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to create investigation case');
+      setError(err instanceof Error ? err.message : 'Unable to create investigation case.');
     }
   };
 
@@ -280,7 +463,7 @@ export function SiemView({
       });
       setReplayResult(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Replay failed');
+      setError(err instanceof Error ? err.message : 'Replay failed.');
     } finally {
       setReplaying(false);
     }
@@ -290,7 +473,8 @@ export function SiemView({
     setError(null);
     try {
       const res = await api.saveRule(ruleYaml, true);
-      setRules((prev) => [res.rule, ...prev.filter((r) => r.id !== res.rule.id)]);
+      setRules((prev) => [res.rule, ...(prev ?? []).filter((r) => r.id !== res.rule.id)]);
+      setSelectedRuleId(res.rule.id);
       const msg = `Saved rule ${res.rule.title || res.rule.id}`;
       setStatusNotice(msg);
       toast.success(msg);
@@ -305,7 +489,7 @@ export function SiemView({
     setError(null);
     const prevCases = cases;
     const prevDetail = caseDetail;
-    setCases((prev) => prev.map((c) => (c.id === id ? { ...c, status } : c)));
+    setCases((prev) => (prev ?? []).map((c) => (c.id === id ? { ...c, status } : c)));
     setCaseDetail((prev) =>
       prev && prev.case.id === id ? { ...prev, case: { ...prev.case, status } } : prev
     );
@@ -336,23 +520,35 @@ export function SiemView({
         prev ? { ...prev, comments: [...prev.comments, res.comment] } : prev
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to post analyst comment');
+      setError(err instanceof Error ? err.message : 'Failed to post analyst comment.');
     }
   };
 
+  const anyLoading =
+    signalsLoading || mitreLoading || entitiesLoading || rulesLoading || casesLoading;
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
       {/* Sub-navigation Header */}
       <div className="sbx-panel">
         <div className="sbx-panel-header">
           <div className="sbx-tabs">
             {(
               [
-                { id: 'signals', label: `Signals Queue (${visibleSignals.length})` },
+                {
+                  id: 'signals',
+                  label: `Signals Queue (${signals === null && signalsLoading ? '…' : visibleSignals.length})`,
+                },
                 { id: 'mitre', label: 'MITRE ATT&CK' },
-                { id: 'entities', label: `Entity Risk (${entities.length})` },
+                {
+                  id: 'entities',
+                  label: `Entity Risk (${entities === null && entitiesLoading ? '…' : entityList.length})`,
+                },
                 { id: 'rules', label: 'Rule Studio & Replay' },
-                { id: 'cases', label: `Caseboard (${cases.length})` },
+                {
+                  id: 'cases',
+                  label: `Caseboard (${cases === null && casesLoading ? '…' : caseList.length})`,
+                },
               ] as Array<{ id: SiemTabId; label: string }>
             ).map((t, idx, arr) => (
               <button
@@ -360,17 +556,17 @@ export function SiemView({
                 type="button"
                 className={`sbx-tab ${tab === t.id ? 'active' : ''}`}
                 aria-pressed={tab === t.id}
-                onClick={() => setTab(t.id)}
+                onClick={() => switchTab(t.id, false)}
                 onKeyDown={(e) => {
                   if (e.key === 'ArrowRight') {
                     e.preventDefault();
                     const next = arr[(idx + 1) % arr.length];
-                    setTab(next.id);
+                    switchTab(next.id, true);
                     (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
                   } else if (e.key === 'ArrowLeft') {
                     e.preventDefault();
                     const prev = arr[(idx - 1 + arr.length) % arr.length];
-                    setTab(prev.id);
+                    switchTab(prev.id, true);
                     (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
                   }
                 }}
@@ -380,7 +576,12 @@ export function SiemView({
             ))}
           </div>
 
-          <button type="button" className="sbx-btn" onClick={() => void loadAll()}>
+          <button
+            type="button"
+            className="sbx-btn"
+            onClick={syncAllSections}
+            disabled={anyLoading}
+          >
             <IconRefresh size={13} /> Sync SIEM
           </button>
         </div>
@@ -413,10 +614,15 @@ export function SiemView({
 
       {/* 1. SIGNALS QUEUE */}
       {tab === 'signals' && (
-        <div className="sbx-panel">
+        <div
+          key="signals"
+          className="sbx-panel sbx-tab-stage sbx-section-dim"
+          data-instant={tabInstant ? 'true' : 'false'}
+          data-refreshing={signalsLoading && signals !== null ? 'true' : 'false'}
+        >
           <div className="sbx-panel-header">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <span className="sbx-panel-title">Streaming Detection Signals</span>
+              <span className="sbx-panel-title">Streaming detection signals</span>
               <Select
                 ariaLabel="Signal Severity Filter"
                 value={severityFilter}
@@ -427,7 +633,10 @@ export function SiemView({
                   { value: 'medium', label: 'Medium' },
                   { value: 'low', label: 'Low' },
                 ]}
-                onChange={(val) => setSeverityFilter(val)}
+                onChange={(val) => {
+                  setSeverityFilter(val);
+                  onSyncRoute?.({ severity: val, replace: true });
+                }}
               />
               <Select
                 ariaLabel="Signal Status Filter"
@@ -439,7 +648,10 @@ export function SiemView({
                   { value: 'escalated', label: 'Escalated' },
                   { value: 'benign', label: 'Benign' },
                 ]}
-                onChange={(val) => setStatusFilter(val)}
+                onChange={(val) => {
+                  setStatusFilter(val);
+                  onSyncRoute?.({ status: val, replace: true });
+                }}
               />
               {techniqueFilter && (
                 <span className="sbx-badge sbx-badge-critical" style={{ gap: 6 }}>
@@ -448,12 +660,16 @@ export function SiemView({
                     type="button"
                     className="sbx-inline-dismiss"
                     aria-label="Clear MITRE filter"
-                    onClick={() => setTechniqueFilter(null)}
+                    onClick={() => {
+                      setTechniqueFilter(null);
+                      onSyncRoute?.({ technique: null, replace: true });
+                    }}
                   >
                     <IconClose size={10} />
                   </button>
                 </span>
               )}
+              {signalsLoading && signals !== null && <SectionSpinner label="Loading" />}
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, maxWidth: 460 }}>
               <SiqlEditor
@@ -466,7 +682,10 @@ export function SiemView({
                 observedValues={signalObservedSchema.values}
                 placeholder='Filter signals, e.g. entity_type == "ip" or summary contains "SSH"'
                 value={signalSiqlFilter}
-                onChange={setSignalSiqlFilter}
+                onChange={(val) => {
+                  setSignalSiqlFilter(val);
+                  onSyncRoute?.({ filter: val, replace: true });
+                }}
                 onSubmit={() => {
                   if (signalSiqlFilter.trim()) {
                     onPivotExplorer(
@@ -491,13 +710,13 @@ export function SiemView({
             </div>
           </div>
 
-          <div className="sbx-table-wrap">
+          <div className="sbx-table-wrap" style={{ minHeight: 200 }}>
             <table className="sbx-table">
               <thead>
                 <tr>
                   <th>Time</th>
                   <th>Severity</th>
-                  <th>Rule & Summary</th>
+                  <th>Rule &amp; Summary</th>
                   <th>Entity</th>
                   <th>MITRE</th>
                   <th>Status</th>
@@ -505,15 +724,20 @@ export function SiemView({
                 </tr>
               </thead>
               <tbody>
-                {visibleSignals.length === 0 ? (
+                {signals === null && signalsLoading ? (
+                  <TableSkeleton columns={7} rows={5} />
+                ) : visibleSignals.length === 0 ? (
                   <tr>
-                    <td colSpan={7} style={{ textAlign: 'center', padding: 22, color: 'var(--text-muted)' }}>
-                      No signals match active filters
+                    <td
+                      colSpan={7}
+                      style={{ textAlign: 'center', padding: 24, color: 'var(--text-muted)' }}
+                    >
+                      No signals match active filters.
                     </td>
                   </tr>
                 ) : (
                   visibleSignals.map((sig) => (
-                    <tr key={sig.id}>
+                    <tr key={sig.id} className="sbx-fade-in">
                       <td className="mono" style={{ whiteSpace: 'nowrap', fontSize: 11.5 }}>
                         {formatNsTimestamp(sig.timestamp)}
                       </td>
@@ -528,7 +752,7 @@ export function SiemView({
                           {sig.summary}
                         </div>
                         {(sig.matched_trace_ids ?? []).length > 0 && (
-                          <div style={{ marginTop: 4 }}>
+                          <div style={{ marginTop: 4, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                             {sig.matched_trace_ids!.map((tid) => (
                               <button
                                 key={tid}
@@ -543,14 +767,34 @@ export function SiemView({
                         )}
                       </td>
                       <td className="mono">
-                        {sig.entity_id ? `${sig.entity_type ?? 'entity'}:${sig.entity_id}` : '—'}
+                        {sig.entity_id ? (
+                          <button
+                            type="button"
+                            className="sbx-link-btn"
+                            onClick={() =>
+                              onPivotExplorer(
+                                `logs | search "${sig.entity_id}" | sort by timestamp desc | limit 200`
+                              )
+                            }
+                          >
+                            {`${sig.entity_type ?? 'entity'}:${sig.entity_id}`}
+                          </button>
+                        ) : (
+                          '—'
+                        )}
                       </td>
                       <td>
                         <div className="sbx-pill-row">
                           {(sig.mitre_techniques ?? []).map((t) => (
-                            <span key={t} className="sbx-badge sbx-badge-low">
+                            <button
+                              key={t}
+                              type="button"
+                              className="sbx-badge sbx-badge-low"
+                              style={{ cursor: 'pointer' }}
+                              onClick={() => switchTab('mitre', false, { technique: t })}
+                            >
                               {t}
-                            </span>
+                            </button>
                           ))}
                         </div>
                       </td>
@@ -602,75 +846,120 @@ export function SiemView({
         </div>
       )}
 
-      {/* 2. MITRE ATT&CK COVERAGE MATRIX */}
+      {/* 2. MITRE ATT&CK COVERAGE MATRIX (Self-Contained 2D Scrollable Viewport) */}
       {tab === 'mitre' && (
-        <div style={{ display: 'grid', gap: 12 }}>
-          <div className="sbx-panel">
+        <div
+          key="mitre"
+          className="sbx-tab-stage"
+          data-instant={tabInstant ? 'true' : 'false'}
+          style={{ display: 'grid', gap: 12, minWidth: 0 }}
+        >
+          <div
+            className="sbx-panel sbx-section-dim"
+            data-refreshing={mitreLoading && mitre !== null ? 'true' : 'false'}
+          >
             <div className="sbx-panel-header">
-              <span className="sbx-panel-title">MITRE ATT&amp;CK matrix</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span className="sbx-panel-title">MITRE ATT&amp;CK matrix</span>
+                {mitreLoading && <SectionSpinner label="Loading" />}
+              </div>
               <div style={{ display: 'flex', gap: 8 }}>
                 <span className="sbx-badge sbx-badge-critical">Active Signal</span>
                 <span className="sbx-badge sbx-badge-ok">Covered by Rule</span>
               </div>
             </div>
             <div className="sbx-panel-body">
-              <div className="sbx-mitre-grid">
-                {(mitre?.tactics ?? []).map((tactic) => (
-                  <div key={tactic.id} className="sbx-mitre-col">
-                    <div className="sbx-mitre-col-head">
-                      <div className="mono" style={{ fontSize: 10, color: 'var(--text-muted)' }}>
-                        {tactic.id}
+              <div className="sbx-mitre-viewport" data-testid="mitre-matrix-scroll">
+                {mitre === null && mitreLoading ? (
+                  <div className="sbx-mitre-grid" aria-busy="true">
+                    {Array.from({ length: 8 }, (_, colIdx) => (
+                      <div key={colIdx} className="sbx-mitre-col" style={{ paddingBottom: 6 }}>
+                        <div className="sbx-mitre-col-head">
+                          <SkeletonBar width={54} height={10} />
+                          <SkeletonBar width={110} height={13} style={{ marginTop: 4 }} />
+                        </div>
+                        {Array.from({ length: 4 + (colIdx % 3) }, (__, rowIdx) => (
+                          <div key={rowIdx} style={{ margin: 6 }}>
+                            <SkeletonBar width="100%" height={68} radius={5} />
+                          </div>
+                        ))}
                       </div>
-                      <div>{tactic.name}</div>
-                    </div>
-                    {tactic.techniques.map((tech) => {
-                      const cls =
-                        tech.active_signals > 0
-                          ? 'active-alert'
-                          : tech.rule_count > 0
-                          ? 'covered'
-                          : '';
-                      const isSel = selectedMitreCell?.id === tech.id;
-                      return (
-                        <button
-                          key={tech.id}
-                          type="button"
-                          data-testid={`mitre-cell-${tech.id}`}
-                          className={`sbx-mitre-cell ${cls} ${isSel ? 'selected' : ''}`}
-                          onClick={() => setSelectedMitreCell(tech)}
-                        >
-                          <div
-                            style={{
-                              display: 'flex',
-                              justifyContent: 'space-between',
-                              alignItems: 'center',
-                              marginBottom: 4,
-                            }}
-                          >
-                            <span className="mono" style={{ fontWeight: 600, fontSize: 11.5 }}>
-                              {tech.id}
-                            </span>
-                            {tech.active_signals > 0 && (
-                              <span className="sbx-badge sbx-badge-critical">
-                                {tech.active_signals} sig
-                              </span>
-                            )}
-                          </div>
-                          <div style={{ fontSize: 11.5, marginBottom: 5 }}>{tech.name}</div>
-                          <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                            {tech.rule_count} active rules
-                          </div>
-                        </button>
-                      );
-                    })}
+                    ))}
                   </div>
-                ))}
+                ) : (mitre?.tactics ?? []).length === 0 ? (
+                  <div style={{ padding: 24, color: 'var(--text-muted)', textAlign: 'center' }}>
+                    No MITRE tactics loaded.
+                  </div>
+                ) : (
+                  <div className="sbx-mitre-grid">
+                    {mitre!.tactics.map((tactic) => (
+                      <div key={tactic.id} className="sbx-mitre-col">
+                        <div className="sbx-mitre-col-head">
+                          <div className="mono" style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+                            {tactic.id}
+                          </div>
+                          <div>{tactic.name}</div>
+                        </div>
+                        {tactic.techniques.map((tech) => {
+                          const cls =
+                            tech.active_signals > 0
+                              ? 'active-alert'
+                              : tech.rule_count > 0
+                              ? 'covered'
+                              : '';
+                          const isSel = selectedMitreCell?.id === tech.id;
+                          return (
+                            <button
+                              key={tech.id}
+                              type="button"
+                              data-testid={`mitre-cell-${tech.id}`}
+                              className={`sbx-mitre-cell ${cls} ${isSel ? 'selected' : ''}`}
+                              onClick={() => {
+                                setSelectedMitreCell(tech);
+                                onSyncRoute?.({
+                                  tab: 'mitre',
+                                  technique: tech.id,
+                                  replace: true,
+                                });
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  justifyContent: 'space-between',
+                                  alignItems: 'center',
+                                  marginBottom: 4,
+                                }}
+                              >
+                                <span className="mono" style={{ fontWeight: 600, fontSize: 11.5 }}>
+                                  {tech.id}
+                                </span>
+                                {tech.active_signals > 0 && (
+                                  <span className="sbx-badge sbx-badge-critical">
+                                    {tech.active_signals} sig
+                                  </span>
+                                )}
+                              </div>
+                              <div style={{ fontSize: 11.5, marginBottom: 5 }}>{tech.name}</div>
+                              <div
+                                className="mono"
+                                style={{ fontSize: 10.5, color: 'var(--text-muted)' }}
+                              >
+                                {tech.rule_count} active rules
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           </div>
 
           {selectedMitreCell && (
-            <div className="sbx-panel">
+            <div key={selectedMitreCell.id} className="sbx-panel sbx-inspector-enter">
               <div className="sbx-panel-header">
                 <span className="sbx-panel-title">
                   {selectedMitreCell.id}: {selectedMitreCell.name}
@@ -681,7 +970,7 @@ export function SiemView({
                     className="sbx-btn sbx-btn-primary sbx-btn-xs"
                     onClick={() => {
                       setTechniqueFilter(selectedMitreCell.id);
-                      setTab('signals');
+                      switchTab('signals', false, { technique: selectedMitreCell.id });
                     }}
                   >
                     Filter Signals Queue by {selectedMitreCell.id}
@@ -690,7 +979,10 @@ export function SiemView({
                     type="button"
                     className="sbx-btn sbx-btn-xs"
                     aria-label="Close technique focus"
-                    onClick={() => setSelectedMitreCell(null)}
+                    onClick={() => {
+                      setSelectedMitreCell(null);
+                      onSyncRoute?.({ tab: 'mitre', technique: null, replace: true });
+                    }}
                   >
                     <IconClose size={12} />
                   </button>
@@ -707,9 +999,15 @@ export function SiemView({
 
       {/* 3. ENTITY RISK LEADERBOARD */}
       {tab === 'entities' && (
-        <div className="sbx-panel">
+        <div
+          key="entities"
+          className="sbx-panel sbx-tab-stage sbx-section-dim"
+          data-instant={tabInstant ? 'true' : 'false'}
+          data-refreshing={entitiesLoading && entities !== null ? 'true' : 'false'}
+        >
           <div className="sbx-panel-header">
             <span className="sbx-panel-title">Entity risk</span>
+            {entitiesLoading && entities !== null && <SectionSpinner label="Loading" />}
           </div>
           <div
             className="sbx-panel-body"
@@ -717,152 +1015,200 @@ export function SiemView({
               display: 'grid',
               gridTemplateColumns: 'repeat(auto-fill, minmax(310px, 1fr))',
               gap: 12,
+              minHeight: 160,
             }}
           >
-            {entities.map((ent) => {
-              const clamped = Math.max(0, Math.min(100, ent.score));
-              const angle = (clamped / 100) * Math.PI;
-              const endX = 60 - 44 * Math.cos(angle);
-              const endY = 58 - 44 * Math.sin(angle);
-              const gaugeColor =
-                clamped >= 75
-                  ? 'var(--sev-critical)'
-                  : clamped >= 45
-                  ? 'var(--sev-high)'
-                  : 'var(--accent-cyan)';
+            {entities === null && entitiesLoading ? (
+              Array.from({ length: 4 }, (_, idx) => (
+                <SkeletonBar key={idx} width="100%" height={134} radius={7} />
+              ))
+            ) : entityList.length === 0 ? (
+              <div style={{ color: 'var(--text-muted)', fontSize: 12 }}>
+                No elevated-risk entities.
+              </div>
+            ) : (
+              entityList.map((ent) => {
+                const clamped = Math.max(0, Math.min(100, ent.score));
+                const angle = (clamped / 100) * Math.PI;
+                const endX = 60 - 44 * Math.cos(angle);
+                const endY = 58 - 44 * Math.sin(angle);
+                const gaugeColor =
+                  clamped >= 75
+                    ? 'var(--sev-critical)'
+                    : clamped >= 45
+                    ? 'var(--sev-high)'
+                    : 'var(--accent-cyan)';
 
-              return (
-                <div
-                  key={`${ent.entity_type}:${ent.entity_id}`}
-                  style={{
-                    background: 'var(--bg-canvas)',
-                    border: '1px solid var(--border-hairline)',
-                    borderRadius: 7,
-                    padding: 12,
-                    display: 'grid',
-                    gap: 8,
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <div>
-                      <span className="sbx-badge sbx-badge-low">{ent.entity_type}</span>
-                      <div className="mono" style={{ fontWeight: 600, fontSize: 13.5, marginTop: 4 }}>
-                        {ent.entity_id}
+                return (
+                  <div
+                    key={`${ent.entity_type}:${ent.entity_id}`}
+                    className="sbx-fade-in"
+                    style={{
+                      background: 'var(--bg-canvas)',
+                      border: '1px solid var(--border-hairline)',
+                      borderRadius: 7,
+                      padding: 12,
+                      display: 'grid',
+                      gap: 8,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                      }}
+                    >
+                      <div>
+                        <span className="sbx-badge sbx-badge-low">{ent.entity_type}</span>
+                        <div
+                          className="mono"
+                          style={{ fontWeight: 600, fontSize: 13.5, marginTop: 4 }}
+                        >
+                          {ent.entity_id}
+                        </div>
+                        <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                          {ent.signal_count} correlated signals
+                        </div>
                       </div>
-                      <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                        {ent.signal_count} correlated signals
-                      </div>
-                    </div>
 
-                    {/* SVG 0-100 Semicircular Risk Gauge */}
-                    <svg viewBox="0 0 120 68" style={{ width: 112, height: 64 }}>
-                      <path
-                        d="M 16 58 A 44 44 0 0 1 104 58"
-                        fill="none"
-                        stroke="var(--bg-elevated)"
-                        strokeWidth={9}
-                        strokeLinecap="round"
-                      />
-                      {clamped > 0 && (
+                      {/* SVG 0-100 Semicircular Risk Gauge */}
+                      <svg viewBox="0 0 120 68" style={{ width: 112, height: 64 }}>
                         <path
-                          d={`M 16 58 A 44 44 0 0 1 ${endX.toFixed(1)} ${endY.toFixed(1)}`}
+                          d="M 16 58 A 44 44 0 0 1 104 58"
                           fill="none"
-                          stroke={gaugeColor}
+                          stroke="var(--bg-elevated)"
                           strokeWidth={9}
                           strokeLinecap="round"
                         />
-                      )}
-                      <text
-                        x={60}
-                        y={54}
-                        textAnchor="middle"
-                        fill={gaugeColor}
-                        fontWeight={600}
-                        fontSize={16}
-                        fontFamily="var(--font-mono)"
-                      >
-                        {clamped.toFixed(1)}
-                      </text>
-                    </svg>
-                  </div>
+                        {clamped > 0 && (
+                          <path
+                            d={`M 16 58 A 44 44 0 0 1 ${endX.toFixed(1)} ${endY.toFixed(1)}`}
+                            fill="none"
+                            stroke={gaugeColor}
+                            strokeWidth={9}
+                            strokeLinecap="round"
+                          />
+                        )}
+                        <text
+                          x={60}
+                          y={54}
+                          textAnchor="middle"
+                          fill={gaugeColor}
+                          fontWeight={600}
+                          fontSize={16}
+                          fontFamily="var(--font-mono)"
+                        >
+                          {clamped.toFixed(1)}
+                        </text>
+                      </svg>
+                    </div>
 
-                  <div className="sbx-pill-row">
-                    {(ent.recent_rules ?? []).map((r) => (
-                      <span key={r} className="sbx-badge sbx-badge-high">
-                        {r}
-                      </span>
-                    ))}
-                  </div>
+                    <div className="sbx-pill-row">
+                      {(ent.recent_rules ?? []).map((r) => (
+                        <span key={r} className="sbx-badge sbx-badge-high">
+                          {r}
+                        </span>
+                      ))}
+                    </div>
 
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                      Last seen: {formatNsTimestamp(ent.last_seen_ts)}
-                    </span>
-                    <button
-                      type="button"
-                      className="sbx-btn sbx-btn-xs"
-                      onClick={() =>
-                        onPivotExplorer(
-                          `logs | search "${ent.entity_id}" | sort by timestamp desc | limit 200`
-                        )
-                      }
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                      }}
                     >
-                      Investigate
-                    </button>
+                      <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                        Last seen: {formatNsTimestamp(ent.last_seen_ts)}
+                      </span>
+                      <button
+                        type="button"
+                        className="sbx-btn sbx-btn-xs"
+                        onClick={() =>
+                          onPivotExplorer(
+                            `logs | search "${ent.entity_id}" | sort by timestamp desc | limit 200`
+                          )
+                        }
+                      >
+                        Investigate
+                      </button>
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })
+            )}
           </div>
         </div>
       )}
 
       {/* 4. RULE STUDIO & LIVE REPLAY SANDBOX */}
       {tab === 'rules' && (
-        <div className="sbx-rules-split">
-          <div className="sbx-panel">
+        <div
+          key="rules"
+          className="sbx-rules-split sbx-tab-stage"
+          data-instant={tabInstant ? 'true' : 'false'}
+        >
+          <div
+            className="sbx-panel sbx-section-dim"
+            data-refreshing={rulesLoading && rules !== null ? 'true' : 'false'}
+          >
             <div className="sbx-panel-header">
-              <span className="sbx-panel-title">Detection Rules ({rules.length})</span>
+              <span className="sbx-panel-title">
+                Detection rules ({rules === null && rulesLoading ? '…' : ruleList.length})
+              </span>
             </div>
-            <div style={{ maxHeight: 560, overflowY: 'auto' }}>
-              {rules.map((r, rIdx) => (
-                <button
-                  key={r.id}
-                  type="button"
-                  className={`sbx-list-item ${ruleYaml === r.yaml_body ? 'active' : ''}`}
-                  onClick={() => setRuleYaml(r.yaml_body)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'ArrowDown' && rIdx + 1 < rules.length) {
-                      e.preventDefault();
-                      setRuleYaml(rules[rIdx + 1].yaml_body);
-                      (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
-                    } else if (e.key === 'ArrowUp' && rIdx > 0) {
-                      e.preventDefault();
-                      setRuleYaml(rules[rIdx - 1].yaml_body);
-                      (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
-                    }
-                  }}
-                >
-                  <div style={{ fontWeight: 600, fontSize: 12 }}>{r.title}</div>
-                  <div style={{ display: 'flex', gap: 5, marginTop: 5, flexWrap: 'wrap' }}>
-                    <span className={`sbx-badge sbx-badge-${severityRank(r.level)}`}>
-                      {r.level}
-                    </span>
-                    <span className="sbx-badge sbx-badge-low">{r.type}</span>
-                    {r.builtin && <span className="sbx-badge sbx-badge-ok">builtin</span>}
-                  </div>
-                </button>
-              ))}
+            <div style={{ maxHeight: 560, overflowY: 'auto', minHeight: 200 }}>
+              {rules === null && rulesLoading ? (
+                <ListSkeleton rows={4} />
+              ) : (
+                ruleList.map((r, rIdx) => (
+                  <button
+                    key={r.id}
+                    type="button"
+                    className={`sbx-list-item ${ruleYaml === r.yaml_body ? 'active' : ''}`}
+                    onClick={() => {
+                      setSelectedRuleId(r.id);
+                      setRuleYaml(r.yaml_body);
+                      onSyncRoute?.({ tab: 'rules', ruleId: r.id, replace: true });
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'ArrowDown' && rIdx + 1 < ruleList.length) {
+                        e.preventDefault();
+                        const nxt = ruleList[rIdx + 1];
+                        setSelectedRuleId(nxt.id);
+                        setRuleYaml(nxt.yaml_body);
+                        onSyncRoute?.({ tab: 'rules', ruleId: nxt.id, replace: true });
+                        (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
+                      } else if (e.key === 'ArrowUp' && rIdx > 0) {
+                        e.preventDefault();
+                        const prv = ruleList[rIdx - 1];
+                        setSelectedRuleId(prv.id);
+                        setRuleYaml(prv.yaml_body);
+                        onSyncRoute?.({ tab: 'rules', ruleId: prv.id, replace: true });
+                        (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
+                      }
+                    }}
+                  >
+                    <div style={{ fontWeight: 600, fontSize: 12 }}>{r.title}</div>
+                    <div style={{ display: 'flex', gap: 5, marginTop: 5, flexWrap: 'wrap' }}>
+                      <span className={`sbx-badge sbx-badge-${severityRank(r.level)}`}>
+                        {r.level}
+                      </span>
+                      <span className="sbx-badge sbx-badge-low">{r.type}</span>
+                      {r.builtin && <span className="sbx-badge sbx-badge-ok">builtin</span>}
+                    </div>
+                  </button>
+                ))
+              )}
             </div>
           </div>
 
-          <div style={{ display: 'grid', gap: 12 }}>
+          <div style={{ display: 'grid', gap: 12, minWidth: 0 }}>
             <div className="sbx-panel">
               <div className="sbx-panel-header">
-                <span className="sbx-panel-title">
-                  Sigma rule &amp; replay sandbox
-                </span>
-                <div style={{ display: 'flex', gap: 8 }}>
+                <span className="sbx-panel-title">Sigma rule &amp; replay sandbox</span>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <button
                     type="button"
                     className="sbx-btn sbx-btn-xs"
@@ -883,7 +1229,7 @@ export function SiemView({
                     onClick={() => void handleRunReplay()}
                     disabled={replaying}
                   >
-                    <IconPlay size={12} /> {replaying ? 'Replaying...' : 'Run Replay'}
+                    <IconPlay size={12} /> {replaying ? 'Replaying…' : 'Run Replay'}
                   </button>
                 </div>
               </div>
@@ -904,7 +1250,9 @@ export function SiemView({
 
                 <div className="sbx-two-col">
                   <label style={{ display: 'grid', gap: 4 }}>
-                    <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)' }}>
+                    <span
+                      style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)' }}
+                    >
                       Sample spans (JSON)
                     </span>
                     <textarea
@@ -916,7 +1264,9 @@ export function SiemView({
                     />
                   </label>
                   <label style={{ display: 'grid', gap: 4 }}>
-                    <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)' }}>
+                    <span
+                      style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)' }}
+                    >
                       Sample logs (JSON)
                     </span>
                     <textarea
@@ -931,6 +1281,7 @@ export function SiemView({
 
                 {replayResult && (
                   <div
+                    className="sbx-inspector-enter"
                     style={{
                       padding: 12,
                       borderRadius: 6,
@@ -998,50 +1349,94 @@ export function SiemView({
 
       {/* 5. INVESTIGATION CASEBOARD */}
       {tab === 'cases' && (
-        <div className="sbx-traces-split">
-          <div className="sbx-panel">
+        <div
+          key="cases"
+          className="sbx-traces-split sbx-tab-stage"
+          data-instant={tabInstant ? 'true' : 'false'}
+        >
+          <div
+            className="sbx-panel sbx-section-dim"
+            data-refreshing={casesLoading && cases !== null ? 'true' : 'false'}
+          >
             <div className="sbx-panel-header">
-              <span className="sbx-panel-title">Incident Cases ({cases.length})</span>
+              <span className="sbx-panel-title">
+                Incident cases ({cases === null && casesLoading ? '…' : caseList.length})
+              </span>
             </div>
-            <div>
-              {cases.map((c, cIdx) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  className={`sbx-list-item ${selectedCaseId === c.id ? 'active' : ''}`}
-                  onClick={() => setSelectedCaseId(c.id)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'ArrowDown' && cIdx + 1 < cases.length) {
-                      e.preventDefault();
-                      setSelectedCaseId(cases[cIdx + 1].id);
-                      (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
-                    } else if (e.key === 'ArrowUp' && cIdx > 0) {
-                      e.preventDefault();
-                      setSelectedCaseId(cases[cIdx - 1].id);
-                      (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
-                    }
-                  }}
-                >
-                  <div style={{ fontWeight: 600 }}>{c.title}</div>
-                  <div style={{ display: 'flex', gap: 6, marginTop: 5 }}>
-                    <span className={`sbx-badge sbx-badge-${severityRank(c.severity)}`}>
-                      {c.severity}
-                    </span>
-                    <span className="sbx-badge sbx-badge-low">{c.status}</span>
-                  </div>
-                </button>
-              ))}
+            <div style={{ minHeight: 180 }}>
+              {cases === null && casesLoading ? (
+                <ListSkeleton rows={4} />
+              ) : caseList.length === 0 ? (
+                <div style={{ padding: 24, textAlign: 'center', color: 'var(--text-muted)' }}>
+                  No incident cases open.
+                </div>
+              ) : (
+                caseList.map((c, cIdx) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    className={`sbx-list-item ${selectedCaseId === c.id ? 'active' : ''}`}
+                    onClick={() => {
+                      setSelectedCaseId(c.id);
+                      onSyncRoute?.({ tab: 'cases', caseId: c.id, replace: true });
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'ArrowDown' && cIdx + 1 < caseList.length) {
+                        e.preventDefault();
+                        const nxt = caseList[cIdx + 1].id;
+                        setSelectedCaseId(nxt);
+                        onSyncRoute?.({ tab: 'cases', caseId: nxt, replace: true });
+                        (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
+                      } else if (e.key === 'ArrowUp' && cIdx > 0) {
+                        e.preventDefault();
+                        const prv = caseList[cIdx - 1].id;
+                        setSelectedCaseId(prv);
+                        onSyncRoute?.({ tab: 'cases', caseId: prv, replace: true });
+                        (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
+                      }
+                    }}
+                  >
+                    <div style={{ fontWeight: 600 }}>{c.title}</div>
+                    <div style={{ display: 'flex', gap: 6, marginTop: 5 }}>
+                      <span className={`sbx-badge sbx-badge-${severityRank(c.severity)}`}>
+                        {c.severity}
+                      </span>
+                      <span className="sbx-badge sbx-badge-low">{c.status}</span>
+                    </div>
+                  </button>
+                ))
+              )}
             </div>
           </div>
 
-          <div className="sbx-panel">
-            {!caseDetail ? (
+          <div
+            className="sbx-panel sbx-section-dim"
+            data-refreshing={caseDetailLoading && caseDetail !== null ? 'true' : 'false'}
+          >
+            {caseDetailLoading && !caseDetail ? (
+              <div className="sbx-panel-body" style={{ display: 'grid', gap: 12 }}>
+                <SkeletonBar width="55%" height={18} />
+                <SkeletonBar width="80%" height={13} />
+                <SkeletonBar width="100%" height={72} radius={6} />
+              </div>
+            ) : !caseDetail ? (
               <div style={{ padding: 26, color: 'var(--text-muted)', textAlign: 'center' }}>
-                Select an investigation case to inspect linked signals, traces, IOCs, and analyst timeline
+                Select an investigation case to inspect linked signals, traces, IOCs, and analyst timeline.
               </div>
             ) : (
-              <div className="sbx-panel-body" style={{ display: 'grid', gap: 12 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+              <div
+                key={caseDetail.case.id}
+                className="sbx-panel-body sbx-fade-in"
+                style={{ display: 'grid', gap: 12 }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                  }}
+                >
                   <div>
                     <h3 style={{ margin: 0, fontSize: 15 }}>{caseDetail.case.title}</h3>
                     <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 3 }}>
@@ -1097,7 +1492,7 @@ export function SiemView({
                     gap: 8,
                   }}
                 >
-                  <div className="sbx-panel-title">Analyst Investigation Timeline</div>
+                  <div className="sbx-panel-title">Analyst timeline</div>
                   {caseDetail.comments.map((cmt) => (
                     <div
                       key={cmt.id}
@@ -1152,9 +1547,13 @@ export function SiemView({
             <IconClose size={12} />
           </button>
         </div>
-        <form onSubmit={handlePromoteSubmit} className="sbx-panel-body" style={{ display: 'grid', gap: 10 }}>
+        <form
+          onSubmit={handlePromoteSubmit}
+          className="sbx-panel-body"
+          style={{ display: 'grid', gap: 10 }}
+        >
           <label style={{ display: 'grid', gap: 4 }}>
-            <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>Case Title</span>
+            <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>Case title</span>
             <input
               className="sbx-input"
               required

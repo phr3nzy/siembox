@@ -1,13 +1,20 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { SiemboxApiClient } from '../api/client';
-import type { MITREResponse, OverviewResponse, SiemTabId } from '../types';
+import type {
+  EntityRisk,
+  MITREResponse,
+  OverviewResponse,
+  ServiceRED,
+  SiemTabId,
+} from '../types';
 import { formatBytes, formatDurationMs, formatNumber, severityRank } from '../utils/format';
 import { IconRefresh } from '../components/Icons';
+import { SectionSpinner, SkeletonBar, TableSkeleton } from '../components/Skeleton';
 
 interface OverviewViewProps {
   api: SiemboxApiClient;
   onJumpToSiem: (opts: { tab: SiemTabId; severity?: string; technique?: string }) => void;
-  onJumpToTraces: (service?: string) => void;
+  onJumpToTraces: (service?: string, mode?: 'waterfall' | 'topology') => void;
   onPivotExplorer: (query: string) => void;
 }
 
@@ -17,33 +24,69 @@ export function OverviewView({
   onJumpToTraces,
   onPivotExplorer,
 }: OverviewViewProps) {
-  const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  // Independent per-section state so fast sections render immediately without waiting on slower ones
+  const [posture, setPosture] = useState<OverviewResponse | null>(null);
+  const [postureLoading, setPostureLoading] = useState(true);
+
   const [mitre, setMitre] = useState<MITREResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [mitreLoading, setMitreLoading] = useState(true);
+
+  const [entities, setEntities] = useState<EntityRisk[] | null>(null);
+  const [entitiesLoading, setEntitiesLoading] = useState(true);
+
+  const [services, setServices] = useState<ServiceRED[] | null>(null);
+  const [servicesLoading, setServicesLoading] = useState(true);
+
   const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const loadSections = useCallback(() => {
     setError(null);
-    try {
-      const [ov, mt] = await Promise.all([
-        api.getOverview(),
-        api.getMitre().catch(() => ({ tactics: [] })),
-      ]);
-      setOverview(ov);
-      setMitre(mt);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load overview.');
-    } finally {
-      setLoading(false);
-    }
+    setPostureLoading(true);
+    setMitreLoading(true);
+    setEntitiesLoading(true);
+    setServicesLoading(true);
+
+    // Fire all 4 sections independently (never blocking each other behind Promise.all)
+    void api
+      .getOverview({ section: 'entities', limit: 10 })
+      .then((res) => setEntities(res.top_entities ?? []))
+      .catch((err) => {
+        setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load entities.'));
+        setEntities((prev) => prev ?? []);
+      })
+      .finally(() => setEntitiesLoading(false));
+
+    void api
+      .getOverview({ section: 'services' })
+      .then((res) => setServices(res.services ?? []))
+      .catch((err) => {
+        setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load services.'));
+        setServices((prev) => prev ?? []);
+      })
+      .finally(() => setServicesLoading(false));
+
+    void api
+      .getMitre()
+      .then((res) => setMitre(res))
+      .catch(() => setMitre((prev) => prev ?? { tactics: [] }))
+      .finally(() => setMitreLoading(false));
+
+    void api
+      .getOverview({ section: 'posture' })
+      .then((res) => setPosture(res))
+      .catch((err) => {
+        setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load overview.'));
+      })
+      .finally(() => setPostureLoading(false));
   }, [api]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    loadSections();
+  }, [loadSections]);
 
-  const sevCounts = overview?.signals_by_severity ?? {};
+  const anyLoading = postureLoading || mitreLoading || entitiesLoading || servicesLoading;
+
+  const sevCounts = posture?.signals_by_severity ?? {};
   const totalOpenSignals =
     (sevCounts.critical ?? 0) +
     (sevCounts.high ?? 0) +
@@ -51,102 +94,169 @@ export function OverviewView({
     (sevCounts.low ?? 0);
 
   const quotaPct =
-    overview && overview.quota_bytes > 0
-      ? Math.min(100, (overview.storage_bytes / overview.quota_bytes) * 100)
+    posture && posture.quota_bytes > 0
+      ? Math.min(100, (posture.storage_bytes / posture.quota_bytes) * 100)
       : 0;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16, minWidth: 0 }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-        <h1 style={{ margin: 0, fontSize: 16, fontWeight: 600, letterSpacing: '-0.015em' }}>
-          Overview
-        </h1>
-        <button type="button" className="sbx-btn" onClick={() => void load()} disabled={loading}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <h1 style={{ margin: 0, fontSize: 16, fontWeight: 600, letterSpacing: '-0.015em' }}>
+            Overview
+          </h1>
+          {anyLoading && posture !== null && <SectionSpinner label="Refreshing" />}
+        </div>
+        <button
+          type="button"
+          className="sbx-btn"
+          onClick={loadSections}
+          disabled={anyLoading}
+        >
           <IconRefresh size={12} /> Refresh
         </button>
       </div>
 
-      {error && <div className="sbx-toast" role="alert">{error}</div>}
+      {error && (
+        <div className="sbx-toast" role="alert">
+          {error}
+        </div>
+      )}
 
-      {/* Asymmetric Focal Posture Strip (Saarinen L5 + Unslop U23) */}
-      <div className="sbx-posture-strip">
-        <div className="sbx-posture-primary">
+      {/* Section 1: Asymmetric Focal Posture Strip */}
+      <div
+        className="sbx-posture-strip sbx-section-dim"
+        data-refreshing={postureLoading && posture !== null ? 'true' : 'false'}
+      >
+        <div className="sbx-posture-primary" style={{ minHeight: 112 }}>
           <span className="sbx-kpi-label">Open signals</span>
-          <div
-            className="sbx-kpi-hero-value"
-            style={{
-              color:
-                (sevCounts.critical ?? 0) > 0
-                  ? 'var(--sev-critical)'
-                  : totalOpenSignals > 0
-                  ? 'var(--sev-high)'
-                  : 'var(--sev-ok)',
-            }}
-          >
-            {formatNumber(totalOpenSignals, 0)}
-          </div>
-          <div className="sbx-pill-row">
-            {(['critical', 'high', 'medium', 'low'] as const).map((sev) => (
-              <button
-                key={sev}
-                type="button"
-                className={`sbx-badge sbx-badge-${severityRank(sev)}`}
-                style={{ cursor: 'pointer' }}
-                onClick={() => onJumpToSiem({ tab: 'signals', severity: sev })}
+          {posture === null && postureLoading ? (
+            <>
+              <SkeletonBar width={68} height={30} radius={5} />
+              <div className="sbx-pill-row">
+                <SkeletonBar width={38} height={18} radius={4} />
+                <SkeletonBar width={38} height={18} radius={4} />
+                <SkeletonBar width={38} height={18} radius={4} />
+                <SkeletonBar width={38} height={18} radius={4} />
+              </div>
+            </>
+          ) : (
+            <>
+              <div
+                className="sbx-kpi-hero-value sbx-fade-in"
+                style={{
+                  color:
+                    (sevCounts.critical ?? 0) > 0
+                      ? 'var(--sev-critical)'
+                      : totalOpenSignals > 0
+                      ? 'var(--sev-high)'
+                      : 'var(--sev-ok)',
+                }}
               >
-                {sev[0].toUpperCase()} {sevCounts[sev] ?? 0}
-              </button>
-            ))}
-          </div>
+                {formatNumber(totalOpenSignals, 0)}
+              </div>
+              <div className="sbx-pill-row">
+                {(['critical', 'high', 'medium', 'low'] as const).map((sev) => (
+                  <button
+                    key={sev}
+                    type="button"
+                    className={`sbx-badge sbx-badge-${severityRank(sev)}`}
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => onJumpToSiem({ tab: 'signals', severity: sev })}
+                  >
+                    {sev[0].toUpperCase()} {sevCounts[sev] ?? 0}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
         </div>
 
-        <div className="sbx-posture-cell">
+        <div className="sbx-posture-cell" style={{ minHeight: 112 }}>
           <span className="sbx-kpi-label">Ingest rate</span>
-          <div className="sbx-kpi-value">
-            {overview ? formatNumber(overview.ingest_eps, 1) : '—'}{' '}
-            <span style={{ fontSize: 11.5, fontWeight: 400, color: 'var(--text-muted)' }}>EPS</span>
-          </div>
-          <div className="sbx-kpi-sub mono">
-            <span>{overview ? `${formatBytes(overview.ingest_bytes_per_sec)}/s` : '—'}</span>
-          </div>
+          {posture === null && postureLoading ? (
+            <>
+              <SkeletonBar width={94} height={22} radius={5} />
+              <SkeletonBar width={70} height={12} />
+            </>
+          ) : (
+            <>
+              <div className="sbx-kpi-value sbx-fade-in">
+                {posture ? formatNumber(posture.ingest_eps, 1) : '—'}{' '}
+                <span style={{ fontSize: 11.5, fontWeight: 400, color: 'var(--text-muted)' }}>
+                  EPS
+                </span>
+              </div>
+              <div className="sbx-kpi-sub mono">
+                <span>{posture ? `${formatBytes(posture.ingest_bytes_per_sec)}/s` : '—'}</span>
+              </div>
+            </>
+          )}
         </div>
 
-        <div className="sbx-posture-cell">
+        <div className="sbx-posture-cell" style={{ minHeight: 112 }}>
           <span className="sbx-kpi-label">Storage</span>
-          <div className="sbx-kpi-value">
-            {overview ? formatBytes(overview.storage_bytes) : '—'}{' '}
-            <span style={{ fontSize: 11.5, fontWeight: 400, color: 'var(--text-muted)' }}>
-              / {overview ? formatBytes(overview.quota_bytes) : '—'}
-            </span>
-          </div>
-          <div className="sbx-progress-track">
-            <div className="sbx-progress-fill" style={{ width: `${quotaPct.toFixed(1)}%` }} />
-          </div>
-          <div className="sbx-kpi-sub mono" style={{ fontSize: 11 }}>
-            <span>HotRing {overview ? formatBytes(overview.hot_ring_bytes) : '—'}</span>
-            <span>{overview?.segment_count ?? 0} segments</span>
-          </div>
+          {posture === null && postureLoading ? (
+            <>
+              <SkeletonBar width={118} height={22} radius={5} />
+              <SkeletonBar width="100%" height={4} radius={99} />
+              <SkeletonBar width="80%" height={12} />
+            </>
+          ) : (
+            <>
+              <div className="sbx-kpi-value sbx-fade-in">
+                {posture ? formatBytes(posture.storage_bytes) : '—'}{' '}
+                <span style={{ fontSize: 11.5, fontWeight: 400, color: 'var(--text-muted)' }}>
+                  / {posture ? formatBytes(posture.quota_bytes) : '—'}
+                </span>
+              </div>
+              <div className="sbx-progress-track">
+                <div className="sbx-progress-fill" style={{ width: `${quotaPct.toFixed(1)}%` }} />
+              </div>
+              <div className="sbx-kpi-sub mono" style={{ fontSize: 11 }}>
+                <span>HotRing {posture ? formatBytes(posture.hot_ring_bytes) : '—'}</span>
+                <span>{posture?.segment_count ?? 0} segments</span>
+              </div>
+            </>
+          )}
         </div>
 
-        <div className="sbx-posture-cell">
+        <div className="sbx-posture-cell" style={{ minHeight: 112 }}>
           <span className="sbx-kpi-label">Open cases</span>
-          <div className="sbx-kpi-value">{overview ? formatNumber(overview.open_cases, 0) : '—'}</div>
-          <div className="sbx-kpi-sub">
-            <button
-              type="button"
-              className="sbx-btn sbx-btn-xs"
-              onClick={() => onJumpToSiem({ tab: 'cases' })}
-            >
-              Caseboard
-            </button>
-          </div>
+          {posture === null && postureLoading ? (
+            <>
+              <SkeletonBar width={42} height={22} radius={5} />
+              <SkeletonBar width={74} height={24} radius={5} />
+            </>
+          ) : (
+            <>
+              <div className="sbx-kpi-value sbx-fade-in">
+                {posture ? formatNumber(posture.open_cases, 0) : '—'}
+              </div>
+              <div className="sbx-kpi-sub">
+                <button
+                  type="button"
+                  className="sbx-btn sbx-btn-xs"
+                  onClick={() => onJumpToSiem({ tab: 'cases' })}
+                >
+                  Caseboard
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </div>
 
-      {/* MITRE Tactic Strip */}
-      <div className="sbx-panel">
+      {/* Section 2: MITRE Tactic Strip (loads independently, reserves stable height) */}
+      <div
+        className="sbx-panel sbx-section-dim"
+        data-refreshing={mitreLoading && mitre !== null ? 'true' : 'false'}
+      >
         <div className="sbx-panel-header">
-          <h2 className="sbx-panel-title">MITRE ATT&amp;CK tactics</h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <h2 className="sbx-panel-title">MITRE ATT&amp;CK tactics</h2>
+            {mitreLoading && <SectionSpinner label="Loading" />}
+          </div>
           <button
             type="button"
             className="sbx-btn sbx-btn-xs"
@@ -161,9 +271,14 @@ export function OverviewView({
             display: 'grid',
             gridTemplateColumns: 'repeat(auto-fit, minmax(148px, 1fr))',
             gap: 8,
+            minHeight: 96,
           }}
         >
-          {(mitre?.tactics ?? []).length === 0 ? (
+          {mitre === null && mitreLoading ? (
+            Array.from({ length: 12 }, (_, idx) => (
+              <SkeletonBar key={idx} width="100%" height={74} radius={5} />
+            ))
+          ) : (mitre?.tactics ?? []).length === 0 ? (
             <div style={{ color: 'var(--text-muted)', fontSize: 12 }}>
               No MITRE tactics loaded.
             </div>
@@ -175,7 +290,7 @@ export function OverviewView({
                 <button
                   key={tactic.id}
                   type="button"
-                  className="sbx-mitre-cell"
+                  className="sbx-mitre-cell sbx-fade-in"
                   onClick={() =>
                     onJumpToSiem({
                       tab: 'mitre',
@@ -208,11 +323,17 @@ export function OverviewView({
         </div>
       </div>
 
-      {/* Risky Entities & Service Health */}
+      {/* Section 3 & 4: Risky Entities & Service Health (independent section queries) */}
       <div className="sbx-two-col">
-        <div className="sbx-panel">
+        <div
+          className="sbx-panel sbx-section-dim"
+          data-refreshing={entitiesLoading && entities !== null ? 'true' : 'false'}
+        >
           <div className="sbx-panel-header">
-            <h2 className="sbx-panel-title">Risky entities</h2>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <h2 className="sbx-panel-title">Risky entities</h2>
+              {entitiesLoading && <SectionSpinner label="Loading" />}
+            </div>
             <button
               type="button"
               className="sbx-btn sbx-btn-xs"
@@ -221,7 +342,7 @@ export function OverviewView({
               Entity risk
             </button>
           </div>
-          <div className="sbx-table-wrap">
+          <div className="sbx-table-wrap" style={{ minHeight: 176 }}>
             <table className="sbx-table">
               <thead>
                 <tr>
@@ -233,15 +354,20 @@ export function OverviewView({
                 </tr>
               </thead>
               <tbody>
-                {(overview?.top_entities ?? []).length === 0 ? (
+                {entities === null && entitiesLoading ? (
+                  <TableSkeleton columns={5} rows={4} />
+                ) : (entities ?? []).length === 0 ? (
                   <tr>
-                    <td colSpan={5} style={{ color: 'var(--text-muted)', textAlign: 'center', padding: 16 }}>
+                    <td
+                      colSpan={5}
+                      style={{ color: 'var(--text-muted)', textAlign: 'center', padding: 24 }}
+                    >
                       No elevated-risk entities.
                     </td>
                   </tr>
                 ) : (
-                  overview!.top_entities.map((ent) => (
-                    <tr key={`${ent.entity_type}:${ent.entity_id}`}>
+                  entities!.map((ent) => (
+                    <tr key={`${ent.entity_type}:${ent.entity_id}`} className="sbx-fade-in">
                       <td>
                         <span className="sbx-badge sbx-badge-low" style={{ marginRight: 6 }}>
                           {ent.entity_type}
@@ -267,8 +393,8 @@ export function OverviewView({
                           </span>
                           <div className="sbx-progress-track" style={{ width: 52 }}>
                             <div
+                              className="sbx-progress-fill"
                               style={{
-                                height: '100%',
                                 width: `${Math.min(100, ent.score)}%`,
                                 background:
                                   ent.score >= 75 ? 'var(--sev-critical)' : 'var(--sev-high)',
@@ -281,7 +407,17 @@ export function OverviewView({
                       <td>
                         <div className="sbx-pill-row">
                           {(ent.recent_rules ?? []).slice(0, 2).map((r) => (
-                            <span key={r} className="sbx-badge sbx-badge-high">
+                            <span
+                              key={r}
+                              title={r}
+                              className="sbx-badge sbx-badge-high"
+                              style={{
+                                maxWidth: 210,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                display: 'inline-block',
+                              }}
+                            >
                               {r}
                             </span>
                           ))}
@@ -308,18 +444,24 @@ export function OverviewView({
           </div>
         </div>
 
-        <div className="sbx-panel">
+        <div
+          className="sbx-panel sbx-section-dim"
+          data-refreshing={servicesLoading && services !== null ? 'true' : 'false'}
+        >
           <div className="sbx-panel-header">
-            <h2 className="sbx-panel-title">Services</h2>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <h2 className="sbx-panel-title">Services</h2>
+              {servicesLoading && <SectionSpinner label="Loading" />}
+            </div>
             <button
               type="button"
               className="sbx-btn sbx-btn-xs"
-              onClick={() => onJumpToTraces()}
+              onClick={() => onJumpToTraces(undefined, 'topology')}
             >
               Service map
             </button>
           </div>
-          <div className="sbx-table-wrap">
+          <div className="sbx-table-wrap" style={{ minHeight: 176 }}>
             <table className="sbx-table">
               <thead>
                 <tr>
@@ -332,17 +474,22 @@ export function OverviewView({
                 </tr>
               </thead>
               <tbody>
-                {(overview?.services ?? []).length === 0 ? (
+                {services === null && servicesLoading ? (
+                  <TableSkeleton columns={6} rows={4} />
+                ) : (services ?? []).length === 0 ? (
                   <tr>
-                    <td colSpan={6} style={{ color: 'var(--text-muted)', textAlign: 'center', padding: 16 }}>
+                    <td
+                      colSpan={6}
+                      style={{ color: 'var(--text-muted)', textAlign: 'center', padding: 24 }}
+                    >
                       No span telemetry ingested yet.
                     </td>
                   </tr>
                 ) : (
-                  overview!.services.map((svc) => {
+                  services!.map((svc) => {
                     const errPct = svc.error_rate * 100;
                     return (
-                      <tr key={svc.service}>
+                      <tr key={svc.service} className="sbx-fade-in">
                         <td className="mono" style={{ fontWeight: 500 }}>
                           {svc.service}
                         </td>
@@ -366,7 +513,7 @@ export function OverviewView({
                           <button
                             type="button"
                             className="sbx-btn sbx-btn-xs"
-                            onClick={() => onJumpToTraces(svc.service)}
+                            onClick={() => onJumpToTraces(svc.service, 'waterfall')}
                           >
                             Traces
                           </button>

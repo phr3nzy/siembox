@@ -1,42 +1,55 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import type { SiemboxApiClient } from '../api/client';
 import type { APIKeyRecord, KeyScope, Principal } from '../types';
+import type { OnboardingSnippetTab } from '../utils/router';
 import { formatNsTimestamp } from '../utils/format';
 import { highlightCode } from '../utils/highlight';
 import { toast } from '../components/ToastHost';
 import { IconCheck, IconCopy } from '../components/Icons';
 import { Select } from '../components/Select';
 import { Tooltip } from '../components/Tooltip';
+import { SectionSpinner, TableSkeleton } from '../components/Skeleton';
 
 interface OnboardingViewProps {
   api: SiemboxApiClient;
   principal: Principal | null;
   isDemo: boolean;
+  initialSnippet?: OnboardingSnippetTab;
+  onSyncRoute?: (snippet: OnboardingSnippetTab) => void;
   onOpenAuthModal: () => void;
 }
-
-type SnippetTab = 'otel' | 'sdk' | 'ci_scans' | 'curl' | 'vector' | 'rsyslog';
 
 export function OnboardingView({
   api,
   principal,
   isDemo,
+  initialSnippet = 'otel',
+  onSyncRoute,
   onOpenAuthModal,
 }: OnboardingViewProps) {
-  const [keys, setKeys] = useState<APIKeyRecord[]>([]);
+  const [keys, setKeys] = useState<APIKeyRecord[] | null>(null);
+  const [keysLoading, setKeysLoading] = useState(true);
   const [keyName, setKeyName] = useState('prod-otel-collector');
   const [keyScope, setKeyScope] = useState<KeyScope>('ingest');
   const [mintedPlainKey, setMintedPlainKey] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [snippetTab, setSnippetTab] = useState<SnippetTab>('otel');
+  const [snippetTab, setSnippetTab] = useState<OnboardingSnippetTab>(initialSnippet);
+  const [tabInstant, setTabInstant] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    setSnippetTab(initialSnippet);
+  }, [initialSnippet]);
+
   const loadKeys = useCallback(async () => {
+    setKeysLoading(true);
     try {
       const res = await api.listKeys();
       setKeys(res.keys ?? []);
     } catch {
       setKeys([]);
+    } finally {
+      setKeysLoading(false);
     }
   }, [api]);
 
@@ -50,9 +63,9 @@ export function OnboardingView({
     try {
       const res = await api.createKey(keyName.trim() || 'ingest-agent', keyScope);
       setMintedPlainKey(res.plain_key);
-      setKeys((prev) => [res.record, ...prev]);
+      setKeys((prev) => [res.record, ...(prev ?? [])]);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to create API key');
+      setError(err instanceof Error ? err.message : 'Unable to create API key.');
     }
   };
 
@@ -60,9 +73,9 @@ export function OnboardingView({
     setError(null);
     try {
       await api.revokeKey(id);
-      setKeys((prev) => prev.filter((k) => k.id !== id));
+      setKeys((prev) => (prev ?? []).filter((k) => k.id !== id));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to revoke API key');
+      setError(err instanceof Error ? err.message : 'Unable to revoke API key.');
     }
   };
 
@@ -77,12 +90,13 @@ export function OnboardingView({
 
   const tokenPlaceholder = mintedPlainKey ?? 'sbx_ing_YOUR_SCOPED_INGEST_KEY';
 
-  const snippets: Record<SnippetTab, { title: string; lang: string; code: string }> = useMemo(
-    () => ({
-      otel: {
-        title: 'otel-collector-config.yaml',
-        lang: 'yaml',
-        code: `exporters:
+  const snippets: Record<OnboardingSnippetTab, { title: string; lang: string; code: string }> =
+    useMemo(
+      () => ({
+        otel: {
+          title: 'otel-collector-config.yaml',
+          lang: 'yaml',
+          code: `exporters:
   otlphttp/siembox:
     endpoint: https://ingest.siembox.com
     compression: gzip
@@ -103,11 +117,11 @@ service:
       receivers: [otlp, hostmetrics]
       processors: [batch]
       exporters: [otlphttp/siembox]`,
-      },
-      sdk: {
-        title: 'OpenTelemetry SDK environment',
-        lang: 'bash',
-        code: `# Standard OpenTelemetry SDK environment variables (Go, Node.js, Python, Rust)
+        },
+        sdk: {
+          title: 'OpenTelemetry SDK environment',
+          lang: 'bash',
+          code: `# Standard OpenTelemetry SDK environment variables (Go, Node.js, Python, Rust)
 export OTEL_SERVICE_NAME="checkout-api"
 export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
 export OTEL_EXPORTER_OTLP_ENDPOINT="https://ingest.siembox.com"
@@ -116,11 +130,11 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${tokenPlaceholder}"
 # Go Siembox SDK quick client
 # import "github.com/phr3nzy/siembox/pkg/sdk"
 # cli := sdk.New("https://ingest.siembox.com", "${tokenPlaceholder}")`,
-      },
-      ci_scans: {
-        title: 'CI security scan upload (Trivy, Semgrep, Gitleaks, SARIF)',
-        lang: 'bash',
-        code: `# CLI upload (auto-detects GitHub Actions & GitLab CI repo/branch/commit)
+        },
+        ci_scans: {
+          title: 'CI security scan upload (Trivy, Semgrep, Gitleaks, SARIF)',
+          lang: 'bash',
+          code: `# CLI upload (auto-detects GitHub Actions & GitLab CI repo/branch/commit)
 export SIEMBOX_TOKEN="${tokenPlaceholder}"
 siembox --url https://ingest.siembox.com scan upload \\
   --service checkout-api \\
@@ -135,19 +149,19 @@ curl -fsSL -X POST "https://ingest.siembox.com/api/v1/ingest/scan?service=checko
   -H "X-Siembox-Commit: $(git rev-parse HEAD)" \\
   -H "Content-Type: application/json" \\
   --data-binary @trivy.json`,
-      },
-      curl: {
-        title: 'NDJSON HTTP ingest',
-        lang: 'bash',
-        code: `curl -fsSL -X POST "https://ingest.siembox.com/api/v1/ingest/ndjson" \\
+        },
+        curl: {
+          title: 'NDJSON HTTP ingest',
+          lang: 'bash',
+          code: `curl -fsSL -X POST "https://ingest.siembox.com/api/v1/ingest/ndjson" \\
   -H "Authorization: Bearer ${tokenPlaceholder}" \\
   -H "Content-Type: application/x-ndjson" \\
   --data-binary $'{"service":"edge-waf","severity":"WARN","body":"Blocked SQLi probe","src_ip":"198.51.100.7"}\\n'`,
-      },
-      vector: {
-        title: 'vector.toml',
-        lang: 'toml',
-        code: `[sinks.siembox]
+        },
+        vector: {
+          title: 'vector.toml',
+          lang: 'toml',
+          code: `[sinks.siembox]
 type = "http"
 inputs = ["host_logs", "kubernetes_logs"]
 uri = "https://ingest.siembox.com/api/v1/ingest/ndjson"
@@ -155,11 +169,11 @@ encoding.codec = "json"
 framing.method = "newline_delimited"
 compression = "gzip"
 request.headers.Authorization = "Bearer ${tokenPlaceholder}"`,
-      },
-      rsyslog: {
-        title: '/etc/rsyslog.d/60-siembox.conf',
-        lang: 'bash',
-        code: `module(load="omhttp")
+        },
+        rsyslog: {
+          title: '/etc/rsyslog.d/60-siembox.conf',
+          lang: 'bash',
+          code: `module(load="omhttp")
 
 action(
   type="omhttp"
@@ -170,14 +184,16 @@ action(
   httpheaders=["Authorization: Bearer ${tokenPlaceholder}"]
   template="RSYSLOG_SyslogProtocol23Format"
 )`,
-      },
-    }),
-    [tokenPlaceholder]
-  );
+        },
+      }),
+      [tokenPlaceholder]
+    );
+
+  const keyList = keys ?? [];
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-      {/* Workspace Identity Card */}
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
+      {/* Workspace Identity Card (renders at 0ms without blocking on keys API) */}
       <div className="sbx-panel">
         <div className="sbx-panel-header">
           <span className="sbx-panel-title">Workspace &amp; endpoints</span>
@@ -224,10 +240,14 @@ action(
 
       {error && <div className="sbx-toast">{error}</div>}
 
-      {/* Scoped API Keys */}
-      <div className="sbx-panel">
+      {/* Section 2: Scoped API Keys (independent loader + skeleton rows) */}
+      <div
+        className="sbx-panel sbx-section-dim"
+        data-refreshing={keysLoading && keys !== null ? 'true' : 'false'}
+      >
         <div className="sbx-panel-header">
           <span className="sbx-panel-title">API keys</span>
+          {keysLoading && <SectionSpinner label="Loading" />}
         </div>
         <div className="sbx-panel-body" style={{ display: 'grid', gap: 12 }}>
           <form
@@ -261,6 +281,7 @@ action(
 
           {mintedPlainKey && (
             <div
+              className="sbx-inspector-enter"
               style={{
                 padding: '10px 12px',
                 borderRadius: 6,
@@ -288,7 +309,7 @@ action(
             </div>
           )}
 
-          <div className="sbx-table-wrap">
+          <div className="sbx-table-wrap" style={{ minHeight: 96 }}>
             <table className="sbx-table">
               <thead>
                 <tr>
@@ -300,15 +321,20 @@ action(
                 </tr>
               </thead>
               <tbody>
-                {keys.length === 0 ? (
+                {keys === null && keysLoading ? (
+                  <TableSkeleton columns={5} rows={2} />
+                ) : keyList.length === 0 ? (
                   <tr>
-                    <td colSpan={5} style={{ textAlign: 'center', color: 'var(--text-muted)' }}>
-                      No scoped API keys visible in current session
+                    <td
+                      colSpan={5}
+                      style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 16 }}
+                    >
+                      No scoped API keys visible in current session.
                     </td>
                   </tr>
                 ) : (
-                  keys.map((k) => (
-                    <tr key={k.id}>
+                  keyList.map((k) => (
+                    <tr key={k.id} className="sbx-fade-in">
                       <td className="mono" style={{ fontWeight: 600 }}>
                         {k.name}
                       </td>
@@ -317,7 +343,7 @@ action(
                         <span className="sbx-badge sbx-badge-low">{k.scope}</span>
                       </td>
                       <td className="mono">{formatNsTimestamp(k.created_at)}</td>
-                      <td>
+                      <td style={{ textAlign: 'right' }}>
                         <button
                           type="button"
                           className="sbx-btn sbx-btn-danger sbx-btn-xs"
@@ -335,7 +361,7 @@ action(
         </div>
       </div>
 
-      {/* Ready-to-Paste Ingestion Snippets */}
+      {/* Section 3: Ready-to-Paste Ingestion Snippets */}
       <div className="sbx-panel">
         <div className="sbx-panel-header">
           <div className="sbx-tabs">
@@ -347,24 +373,32 @@ action(
                 { id: 'curl', label: 'cURL NDJSON' },
                 { id: 'vector', label: 'Vector' },
                 { id: 'rsyslog', label: 'Syslog (rsyslog)' },
-              ] as Array<{ id: SnippetTab; label: string }>
+              ] as Array<{ id: OnboardingSnippetTab; label: string }>
             ).map((t, idx, arr) => (
               <button
                 key={t.id}
                 type="button"
                 className={`sbx-tab ${snippetTab === t.id ? 'active' : ''}`}
                 aria-pressed={snippetTab === t.id}
-                onClick={() => setSnippetTab(t.id)}
+                onClick={() => {
+                  setTabInstant(false);
+                  setSnippetTab(t.id);
+                  onSyncRoute?.(t.id);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'ArrowRight') {
                     e.preventDefault();
                     const next = arr[(idx + 1) % arr.length];
+                    setTabInstant(true);
                     setSnippetTab(next.id);
+                    onSyncRoute?.(next.id);
                     (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
                   } else if (e.key === 'ArrowLeft') {
                     e.preventDefault();
                     const prev = arr[(idx - 1 + arr.length) % arr.length];
+                    setTabInstant(true);
                     setSnippetTab(prev.id);
+                    onSyncRoute?.(prev.id);
                     (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
                   }
                 }}
@@ -385,8 +419,15 @@ action(
           </Tooltip>
         </div>
 
-        <div className="sbx-panel-body">
-          <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginBottom: 8 }}>
+        <div
+          key={snippetTab}
+          className="sbx-panel-body sbx-tab-stage"
+          data-instant={tabInstant ? 'true' : 'false'}
+        >
+          <div
+            className="mono"
+            style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginBottom: 8 }}
+          >
             {snippets[snippetTab].title}
           </div>
           <pre

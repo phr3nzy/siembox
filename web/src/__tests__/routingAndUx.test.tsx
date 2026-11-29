@@ -1,0 +1,602 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { App } from '../App';
+import { buildConsoleUrl, parseConsoleUrl } from '../utils/router';
+
+function createDelayedResolver<T>() {
+  let resolve!: (val: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+function createCustomizableMock(overrides?: {
+  postureGate?: Promise<void>;
+  servicesGate?: Promise<void>;
+  topologyPayload?: unknown;
+}) {
+  const calls: string[] = [];
+
+  const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const rawUrl =
+      typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const url = new URL(rawUrl, 'http://localhost');
+    const path = url.pathname;
+    const method = (init?.method ?? 'GET').toUpperCase();
+    calls.push(`${method} ${path}${url.search}`);
+
+    const json = (payload: unknown, status = 200) =>
+      new Response(JSON.stringify(payload), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    if (path === '/api/v1/auth/status') {
+      return json({
+        demo_enabled: true,
+        demo_api_key: 'sbx_dem_key',
+        single_org: true,
+        principal: {
+          tenant_id: 'demo',
+          scope: 'readonly_demo',
+          is_demo: true,
+        },
+      });
+    }
+
+    if (path === '/api/v1/overview') {
+      const sec = url.searchParams.get('section');
+      if (sec === 'posture' && overrides?.postureGate) {
+        await overrides.postureGate;
+      }
+      if (sec === 'services' && overrides?.servicesGate) {
+        await overrides.servicesGate;
+      }
+      return json({
+        tenant_id: 'demo',
+        ingest_eps: 1420.5,
+        ingest_bytes_per_sec: 524288,
+        storage_bytes: 184549376,
+        quota_bytes: 10737418240,
+        hot_ring_bytes: 4194304,
+        segment_count: 14,
+        signals_by_severity: { critical: 4, high: 2, medium: 1, low: 0 },
+        open_cases: 1,
+        top_entities:
+          sec === 'posture' || sec === 'services'
+            ? []
+            : [
+                {
+                  tenant_id: 'demo',
+                  entity_type: 'ip',
+                  entity_id: '198.51.100.88',
+                  score: 96.0,
+                  signal_count: 12,
+                  last_seen_ts: 1764350000000000000,
+                  recent_rules: ['rule-sqli-shell'],
+                },
+              ],
+        services:
+          sec === 'posture' || sec === 'entities'
+            ? []
+            : [
+                {
+                  service: 'api-gateway',
+                  requests: 992,
+                  errors: 496,
+                  error_rate: 0.5,
+                  p95_ms: 390.0,
+                },
+              ],
+      });
+    }
+
+    if (path === '/api/v1/traces') {
+      return json({
+        traces: [
+          {
+            trace_id: '4bf92f3577b34da6a3ce929d0e0e4736',
+            root_service: 'api-gateway',
+            root_operation: 'POST /checkout',
+            start_ts: 1764350000000000000,
+            duration_ms: 142.6,
+            span_count: 3,
+            error_count: 1,
+            services: ['api-gateway', 'auth-service', 'payments-db'],
+          },
+        ],
+      });
+    }
+
+    if (path.startsWith('/api/v1/traces/')) {
+      const traceId = path.replace('/api/v1/traces/', '');
+      return json({
+        trace_id: traceId,
+        start_ts: 1764350000000000000,
+        duration_ns: 142600000,
+        critical_path_span_ids: ['span-root-001', 'span-db-003'],
+        spans: [
+          {
+            timestamp: 1764350000000000000,
+            end_timestamp: 1764350000142600000,
+            duration_ns: 142600000,
+            trace_id: traceId,
+            span_id: 'span-root-001',
+            service: 'api-gateway',
+            operation: 'POST /checkout',
+            kind: 'SERVER',
+            status_code: 'ERROR',
+            attrs: { 'http.method': 'POST' },
+          },
+          {
+            timestamp: 1764350000045000000,
+            end_timestamp: 1764350000140000000,
+            duration_ns: 95000000,
+            trace_id: traceId,
+            span_id: 'span-db-003',
+            parent_span_id: 'span-root-001',
+            service: 'payments-db',
+            operation: 'SELECT cards WHERE id = ?',
+            kind: 'CLIENT',
+            status_code: 'ERROR',
+            status_msg: 'pq: syntax error at UNION',
+            attrs: { 'db.system': 'postgresql' },
+          },
+        ],
+        logs: [
+          {
+            seq: 101,
+            timestamp: 1764350000090000000,
+            trace_id: traceId,
+            span_id: 'span-db-003',
+            severity: 'ERROR',
+            service: 'payments-db',
+            body: 'pq: syntax error at UNION SELECT',
+          },
+        ],
+      });
+    }
+
+    if (path === '/api/v1/topology') {
+      return json(
+        overrides?.topologyPayload ?? {
+          nodes: [
+            { service: 'api-gateway', calls: 1354, errors: 677, p50_ms: 216, p95_ms: 390, p99_ms: 412 },
+            { service: 'auth-service', calls: 677, errors: 0, p50_ms: 8, p95_ms: 8, p99_ms: 11 },
+            { service: 'payments-db', calls: 1354, errors: 677, p50_ms: 189, p95_ms: 360, p99_ms: 395 },
+            { service: 'worker', calls: 677, errors: 0, p50_ms: 9, p95_ms: 9, p99_ms: 14 },
+          ],
+          edges: [
+            { source: 'api-gateway', target: 'auth-service', calls: 677, errors: 0, p95_ms: 8 },
+            { source: 'api-gateway', target: 'payments-db', calls: 1354, errors: 677, p95_ms: 360 },
+            { source: 'payments-db', target: 'worker', calls: 677, errors: 0, p95_ms: 9 },
+          ],
+        }
+      );
+    }
+
+    if (path === '/api/v1/metrics/names') {
+      return json({ names: ['http.server.duration_ms'] });
+    }
+
+    if (path === '/api/v1/metrics/series') {
+      return json({
+        name: 'http.server.duration_ms',
+        series: [
+          {
+            service: 'api-gateway',
+            points: [
+              {
+                timestamp: 1764349940000000000,
+                value: 180.0,
+                p50: 150.0,
+                p95: 205.0,
+                p99: 216.0,
+              },
+              {
+                timestamp: 1764350000000000000,
+                value: 216.0,
+                p50: 190.0,
+                p95: 216.0,
+                p99: 216.0,
+                exemplar_trace_id: '4bf92f3577b34da6a3ce929d0e0e4736',
+                exemplar_span_id: 'span-db-003',
+              },
+            ],
+          },
+        ],
+      });
+    }
+
+    if (path === '/api/v1/siem/signals') {
+      return json({ signals: [] });
+    }
+
+    if (path === '/api/v1/siem/mitre') {
+      return json({
+        tactics: [
+          {
+            id: 'TA0001',
+            name: 'Initial Access',
+            techniques: [
+              {
+                id: 'T1190',
+                name: 'Exploit Public-Facing Application',
+                rule_count: 2,
+                active_signals: 5,
+              },
+            ],
+          },
+        ],
+      });
+    }
+
+    if (path === '/api/v1/siem/entities') return json({ entities: [] });
+    if (path === '/api/v1/siem/rules') return json({ rules: [] });
+    if (path === '/api/v1/siem/cases') return json({ cases: [] });
+
+    return json({});
+  });
+
+  return { calls, fetchImpl };
+}
+
+describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topology', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('round-trips URL routes cleanly across views, sub-tabs, and query parameters', () => {
+    const traceRoute = parseConsoleUrl(
+      '/traces',
+      '?trace=4bf92f3577b34da6a3ce929d0e0e4736&span=span-db-003&service=payments-db'
+    );
+    expect(traceRoute).toMatchObject({
+      view: 'traces',
+      tracesMode: 'waterfall',
+      traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
+      spanId: 'span-db-003',
+      traceService: 'payments-db',
+    });
+    expect(buildConsoleUrl(traceRoute)).toBe(
+      '/traces?trace=4bf92f3577b34da6a3ce929d0e0e4736&span=span-db-003&service=payments-db'
+    );
+
+    const mitreRoute = parseConsoleUrl('/siem/mitre', '?technique=T1190');
+    expect(mitreRoute).toMatchObject({
+      view: 'siem',
+      siemTab: 'mitre',
+      siemTechnique: 'T1190',
+    });
+    expect(buildConsoleUrl(mitreRoute)).toBe('/siem/mitre?technique=T1190');
+
+    // Unknown paths gracefully fall back to overview
+    expect(parseConsoleUrl('/non-existent-route', '')).toEqual({ view: 'overview' });
+  });
+
+  it('deep-links from Metrics exemplar to exact Trace + Span with URL query params and restores on Browser Back', async () => {
+    const mock = createCustomizableMock();
+    vi.stubGlobal('fetch', mock.fetchImpl);
+
+    window.history.replaceState(null, '', '/metrics?name=http.server.duration_ms&step=5m');
+    render(<App />);
+
+    // Boots straight into Metrics view with 5m step from URL
+    const stepCombo = await screen.findByRole('combobox', { name: 'Rollup Step' });
+    expect(stepCombo).toHaveTextContent('5m step');
+
+    // Click exemplar diamond -> navigates to /traces?trace=...&span=span-db-003 and selects span-db-003
+    const exemplar = await screen.findByTestId('exemplar-4bf92f3577b34da6a3ce929d0e0e4736');
+    fireEvent.click(exemplar);
+
+    const inspector = await screen.findByTestId('active-span-inspector');
+    expect(inspector).toHaveTextContent('payments-db :: SELECT cards WHERE id = ? (span-db-003)');
+    expect(window.location.pathname).toBe('/traces');
+    expect(window.location.search).toContain('trace=4bf92f3577b34da6a3ce929d0e0e4736');
+    expect(window.location.search).toContain('span=span-db-003');
+
+    // Browser Back (popstate) returns to Metrics view with 5m step preserved
+    window.history.back();
+    fireEvent(window, new PopStateEvent('popstate'));
+    expect(await screen.findByRole('combobox', { name: 'Rollup Step' })).toHaveTextContent(
+      '5m step'
+    );
+  });
+
+  it('boots directly into a deep-linked MITRE technique URL inside a self-contained scrollable matrix', async () => {
+    const mock = createCustomizableMock();
+    vi.stubGlobal('fetch', mock.fetchImpl);
+
+    window.history.replaceState(null, '', '/siem/mitre?technique=T1190');
+    render(<App />);
+
+    const matrixViewport = await screen.findByTestId('mitre-matrix-scroll');
+    expect(matrixViewport).toHaveClass('sbx-mitre-viewport');
+    expect(
+      await screen.findByRole('button', { name: /Filter Signals Queue by T1190/i })
+    ).toBeInTheDocument();
+  });
+
+  it('strictly rejects Metrics chart hover outside plot bounds (margins, axes, and wide-screen letterboxing)', async () => {
+    const mock = createCustomizableMock();
+    vi.stubGlobal('fetch', mock.fetchImpl);
+
+    window.history.replaceState(null, '', '/metrics');
+    render(<App />);
+
+    const chartSvg = await screen.findByRole('img', {
+      name: /Time-series chart for http\.server\.duration_ms/i,
+    });
+
+    // Case 1: Standard 760x250 bounding box
+    vi.spyOn(chartSvg, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 760,
+      bottom: 250,
+      width: 760,
+      height: 250,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // Inside plot area (padL=54..736, padT=18..220) -> activates scrub tooltip
+    fireEvent.pointerMove(chartSvg, { clientX: 320, clientY: 110 });
+    expect(screen.getByTestId('metrics-scrub-tooltip')).toBeInTheDocument();
+
+    // Left Y-axis label gutter (clientX=24 < 54) -> deactivates scrub tooltip
+    fireEvent.pointerMove(chartSvg, { clientX: 24, clientY: 110 });
+    expect(screen.queryByTestId('metrics-scrub-tooltip')).not.toBeInTheDocument();
+
+    // Re-enter plot, then move to bottom X-axis label gutter (clientY=238 > 220) -> deactivates
+    fireEvent.pointerMove(chartSvg, { clientX: 320, clientY: 110 });
+    expect(screen.getByTestId('metrics-scrub-tooltip')).toBeInTheDocument();
+    fireEvent.pointerMove(chartSvg, { clientX: 320, clientY: 238 });
+    expect(screen.queryByTestId('metrics-scrub-tooltip')).not.toBeInTheDocument();
+
+    // Top margin (clientY=6 < 18) & right margin (clientX=748 > 736) -> stays inactive
+    fireEvent.pointerMove(chartSvg, { clientX: 320, clientY: 6 });
+    expect(screen.queryByTestId('metrics-scrub-tooltip')).not.toBeInTheDocument();
+    fireEvent.pointerMove(chartSvg, { clientX: 748, clientY: 110 });
+    expect(screen.queryByTestId('metrics-scrub-tooltip')).not.toBeInTheDocument();
+
+    // Case 2: Ultra-wide 1600x250 container before ResizeObserver tick (420px letterbox on left/right)
+    vi.spyOn(chartSvg, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 1600,
+      bottom: 250,
+      width: 1600,
+      height: 250,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    // clientX=250 is inside the left empty letterbox (< 420) and must NOT activate!
+    fireEvent.pointerMove(chartSvg, { clientX: 250, clientY: 110 });
+    expect(screen.queryByTestId('metrics-scrub-tooltip')).not.toBeInTheDocument();
+  });
+
+  it('loads Overview sections progressively without fake-zero posture flashes or blocking on slow span topology', async () => {
+    const postureGate = createDelayedResolver<void>();
+    const servicesGate = createDelayedResolver<void>();
+    const mock = createCustomizableMock({
+      postureGate: postureGate.promise,
+      servicesGate: servicesGate.promise,
+    });
+    vi.stubGlobal('fetch', mock.fetchImpl);
+
+    render(<App />);
+    await screen.findByText(/READ-ONLY DEMO/i);
+
+    // Entities resolve immediately even while posture & services are still in-flight!
+    expect(await screen.findByText('198.51.100.88')).toBeInTheDocument();
+
+    // While posture is loading, Open signals must show skeletons rather than a fake "0"
+    expect(screen.queryByText('No span telemetry ingested yet.')).not.toBeInTheDocument();
+
+    // Resolve posture -> KPIs render immediately while services is STILL loading
+    postureGate.resolve();
+    expect(await screen.findByText(/1,420\.5/)).toBeInTheDocument();
+    expect(document.querySelectorAll('.sbx-skeleton').length).toBeGreaterThan(0);
+
+    // Resolve services -> Services table transitions from skeleton to real row
+    servicesGate.resolve();
+    expect(await screen.findByText('api-gateway')).toBeInTheDocument();
+  });
+
+  it('only re-fetches signals when SIEM signal filters change instead of re-querying all 5 SIEM sections', async () => {
+    const mock = createCustomizableMock();
+    vi.stubGlobal('fetch', mock.fetchImpl);
+
+    window.history.replaceState(null, '', '/siem');
+    render(<App />);
+
+    const sevCombo = await screen.findByRole('combobox', { name: 'Signal Severity Filter' });
+    const initialMitreCalls = mock.calls.filter((c) => c.includes('/api/v1/siem/mitre')).length;
+    const initialRuleCalls = mock.calls.filter((c) => c.includes('/api/v1/siem/rules')).length;
+
+    fireEvent.click(sevCombo);
+    const menu = screen.getByRole('listbox', { name: 'Signal Severity Filter' });
+    fireEvent.click(within(menu).getByRole('option', { name: 'Critical' }));
+
+    await waitFor(() => {
+      expect(
+        mock.calls.some((c) => c.includes('/api/v1/siem/signals') && c.includes('severity=critical'))
+      ).toBe(true);
+    });
+
+    // Unrelated SIEM sections must NOT be re-fetched on signal filter change
+    expect(mock.calls.filter((c) => c.includes('/api/v1/siem/mitre')).length).toBe(
+      initialMitreCalls
+    );
+    expect(mock.calls.filter((c) => c.includes('/api/v1/siem/rules')).length).toBe(
+      initialRuleCalls
+    );
+  });
+
+  it('positions Service Map nodes with collision-free p95/p99 metrics and supports pointer drag + Reset layout', async () => {
+    const mock = createCustomizableMock();
+    vi.stubGlobal('fetch', mock.fetchImpl);
+
+    render(<App />);
+    await screen.findByText(/READ-ONLY DEMO/i);
+
+    // Clicking "Service map" on Overview routes directly to /traces?mode=topology
+    fireEvent.click(await screen.findByRole('button', { name: 'Service map' }));
+    expect(window.location.pathname).toBe('/traces');
+    expect(window.location.search).toContain('mode=topology');
+
+    const svg = await screen.findByTestId('service-topology-svg');
+    expect(within(svg).getByText(/p99 412ms/i)).toBeInTheDocument();
+
+    // Parse node positions and verify edge pill centers do NOT collide with any service card [x..x+220, y..y+88]
+    const nodeEls = svg.querySelectorAll<SVGGElement>('.sbx-topo-node');
+    expect(nodeEls.length).toBe(4);
+    const boxes = Array.from(nodeEls).map((el) => {
+      const m = /translate\(([-\d.]+),\s*([-\d.]+)\)/.exec(el.getAttribute('transform') ?? '');
+      const x = Number(m?.[1] ?? 0);
+      const y = Number(m?.[2] ?? 0);
+      return { x, y, right: x + 220, bottom: y + 88 };
+    });
+
+    const pillEls = svg.querySelectorAll<SVGGElement>('.sbx-topo-edge-pill');
+    expect(pillEls.length).toBe(3);
+    for (const pill of Array.from(pillEls)) {
+      const m = /translate\(([-\d.]+),\s*([-\d.]+)\)/.exec(pill.getAttribute('transform') ?? '');
+      const px = Number(m?.[1] ?? 0);
+      const py = Number(m?.[2] ?? 0);
+      for (const box of boxes) {
+        const insideNode =
+          px >= box.x && px <= box.right && py >= box.y && py <= box.bottom;
+        expect(insideNode).toBe(false);
+      }
+    }
+
+    // Drag api-gateway by (+140, +90) -> moves node without navigating away and reveals Reset layout
+    const gwNode = screen.getByTestId('topo-node-api-gateway');
+    const origTransform = gwNode.getAttribute('transform');
+    fireEvent.pointerDown(gwNode, { pointerId: 1, button: 0, clientX: 100, clientY: 100 });
+    fireEvent.pointerMove(gwNode, { pointerId: 1, clientX: 240, clientY: 190 });
+    fireEvent.pointerUp(gwNode, { pointerId: 1, clientX: 240, clientY: 190 });
+
+    const movedTransform = gwNode.getAttribute('transform');
+    expect(movedTransform).not.toBe(origTransform);
+    expect(screen.getByTestId('service-topology-svg')).toBeInTheDocument();
+
+    const resetBtn = screen.getByRole('button', { name: 'Reset layout' });
+    fireEvent.click(resetBtn);
+    expect(gwNode.getAttribute('transform')).toBe(origTransform);
+  });
+
+  it('applies animated stage transitions on pointer clicks and instant 0ms snap on keyboard shortcuts', async () => {
+    const mock = createCustomizableMock();
+    vi.stubGlobal('fetch', mock.fetchImpl);
+
+    render(<App />);
+    await screen.findByText(/READ-ONLY DEMO/i);
+
+    // Pointer click on Explorer nav item -> animated stage (data-instant="false")
+    const nav = screen.getByLabelText(/Primary Navigation/i);
+    fireEvent.click(within(nav).getByRole('button', { name: /Explorer/i }));
+    expect(await screen.findByTestId('view-stage-explorer')).toHaveAttribute(
+      'data-instant',
+      'false'
+    );
+
+    // Keyboard shortcut '4' -> instant 0ms snap (data-instant="true")
+    fireEvent.keyDown(window, { key: '4' });
+    expect(await screen.findByTestId('view-stage-metrics')).toHaveAttribute(
+      'data-instant',
+      'true'
+    );
+  });
+
+  it('lays out cyclic and large disconnected service graphs without overlapping nodes and supports keyboard nudging + pointerCancel', async () => {
+    const cyclicAndLargeTopology = {
+      nodes: [
+        { service: 'svc-a', calls: 500, errors: 10, p50_ms: 10, p95_ms: 25, p99_ms: 40 },
+        { service: 'svc-b', calls: 450, errors: 0, p50_ms: 8, p95_ms: 18, p99_ms: 29 },
+        { service: 'svc-c', calls: 400, errors: 2, p50_ms: 12, p95_ms: 30, p99_ms: 55 },
+        { service: 'iso-1', calls: 90, errors: 0, p50_ms: 4, p95_ms: 9, p99_ms: 12 },
+        { service: 'iso-2', calls: 80, errors: 0, p50_ms: 4, p95_ms: 9, p99_ms: 12 },
+        { service: 'iso-3', calls: 70, errors: 0, p50_ms: 4, p95_ms: 9, p99_ms: 12 },
+        { service: 'iso-4', calls: 60, errors: 0, p50_ms: 4, p95_ms: 9, p99_ms: 12 },
+        { service: 'iso-5', calls: 50, errors: 0, p50_ms: 4, p95_ms: 9, p99_ms: 12 },
+      ],
+      edges: [
+        // 3-cycle + bidirectional edge
+        { source: 'svc-a', target: 'svc-b', calls: 450, errors: 0, p95_ms: 18 },
+        { source: 'svc-b', target: 'svc-a', calls: 120, errors: 1, p95_ms: 22 },
+        { source: 'svc-b', target: 'svc-c', calls: 400, errors: 2, p95_ms: 30 },
+        { source: 'svc-c', target: 'svc-a', calls: 95, errors: 0, p95_ms: 14 },
+      ],
+    };
+    const mock = createCustomizableMock({ topologyPayload: cyclicAndLargeTopology });
+    vi.stubGlobal('fetch', mock.fetchImpl);
+
+    window.history.replaceState(null, '', '/traces?mode=topology');
+    render(<App />);
+
+    const svg = await screen.findByTestId('service-topology-svg');
+    const nodes = Array.from(svg.querySelectorAll<SVGGElement>('.sbx-topo-node'));
+    expect(nodes.length).toBe(8);
+
+    const rects = nodes.map((el) => {
+      const m = /translate\(([-\d.]+),\s*([-\d.]+)\)/.exec(el.getAttribute('transform') ?? '');
+      const x = Number(m?.[1] ?? 0);
+      const y = Number(m?.[2] ?? 0);
+      return { id: el.getAttribute('data-testid'), x, y, r: x + 220, b: y + 88 };
+    });
+
+    // Every pair of nodes must have non-overlapping bounding boxes with >= 40px breathing room on X or Y
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        const a = rects[i];
+        const b = rects[j];
+        const sepX = Math.max(b.x - a.r, a.x - b.r);
+        const sepY = Math.max(b.y - a.b, a.y - b.b);
+        expect(Math.max(sepX, sepY)).toBeGreaterThanOrEqual(40);
+      }
+    }
+
+    // Alt+ArrowRight nudges focused node by +20px X; pointerCancel aborts cleanly
+    const nodeA = screen.getByTestId('topo-node-svc-a');
+    const before = nodeA.getAttribute('transform');
+    fireEvent.keyDown(nodeA, { key: 'ArrowRight', altKey: true });
+    expect(nodeA.getAttribute('transform')).not.toBe(before);
+
+    fireEvent.pointerDown(nodeA, { pointerId: 9, button: 0, clientX: 50, clientY: 50 });
+    fireEvent.pointerMove(nodeA, { pointerId: 9, clientX: 120, clientY: 120 });
+    fireEvent.pointerCancel(nodeA, { pointerId: 9 });
+    expect(screen.getByTestId('service-topology-svg')).toBeInTheDocument();
+  });
+
+  it('pivots from Correlated Logs span_id link directly to that span in the Waterfall with updated URL params', async () => {
+    const mock = createCustomizableMock();
+    vi.stubGlobal('fetch', mock.fetchImpl);
+
+    window.history.replaceState(
+      null,
+      '',
+      '/traces?trace=4bf92f3577b34da6a3ce929d0e0e4736&tab=logs'
+    );
+    render(<App />);
+
+    // Boots into Correlated Logs tab and clicks span-db-003 button
+    const spanLink = await screen.findByRole('button', { name: 'span-db-003' });
+    fireEvent.click(spanLink);
+
+    const inspector = await screen.findByTestId('active-span-inspector');
+    expect(inspector).toHaveTextContent('payments-db :: SELECT cards WHERE id = ? (span-db-003)');
+    expect(window.location.search).toContain('span=span-db-003');
+    expect(window.location.search).not.toContain('tab=logs');
+  });
+});

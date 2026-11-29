@@ -37,62 +37,91 @@ type overviewResponse struct {
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	ctx := r.Context()
+	section := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("section")))
 
-	storageBytes, _ := s.coord.Meta().TenantStorageBytes(ctx, p.TenantID)
-	quotaBytes := s.cfg.TenantDiskQuotaBytes
-	if ten, err := s.coord.Meta().GetTenant(ctx, p.TenantID); err == nil && ten.QuotaBytes > 0 {
-		quotaBytes = ten.QuotaBytes
+	wantPosture := section == "" || section == "posture"
+	wantEntities := section == "" || section == "entities"
+	wantServices := section == "" || section == "services"
+	if !wantPosture && !wantEntities && !wantServices {
+		writeJSONError(w, http.StatusBadRequest, "invalid overview section")
+		return
 	}
-	segs, _ := s.coord.Meta().ListSegments(ctx, p.TenantID, "", 0, math.MaxInt64)
-	hotStats := s.coord.Ring().Stats()
-	hotBytes := hotStats.TenantBytes[p.TenantID]
-	eps, bps := s.coord.IngestRates(p.TenantID)
 
+	var (
+		storageBytes int64
+		quotaBytes   int64
+		segCount     int
+		hotBytes     int64
+		eps, bps     float64
+		openCases    int
+	)
 	sevCounts := map[string]int{
 		"critical": 0,
 		"high":     0,
 		"medium":   0,
 		"low":      0,
 	}
-	if sigs, err := s.coord.SIEM().ListSignals(ctx, p.TenantID, model.SignalFilter{Limit: 1000}); err == nil {
-		for _, sig := range sigs {
-			if sig.Status == model.SignalStatusBenign {
-				continue
+
+	if wantPosture {
+		storageBytes, _ = s.coord.Meta().TenantStorageBytes(ctx, p.TenantID)
+		quotaBytes = s.cfg.TenantDiskQuotaBytes
+		if ten, err := s.coord.Meta().GetTenant(ctx, p.TenantID); err == nil && ten.QuotaBytes > 0 {
+			quotaBytes = ten.QuotaBytes
+		}
+		segs, _ := s.coord.Meta().ListSegments(ctx, p.TenantID, "", 0, math.MaxInt64)
+		segCount = len(segs)
+		hotStats := s.coord.Ring().Stats()
+		hotBytes = hotStats.TenantBytes[p.TenantID]
+		eps, bps = s.coord.IngestRates(p.TenantID)
+
+		if sigs, err := s.coord.SIEM().ListSignals(ctx, p.TenantID, model.SignalFilter{Limit: 1000}); err == nil {
+			for _, sig := range sigs {
+				if sig.Status == model.SignalStatusBenign {
+					continue
+				}
+				sev := strings.ToLower(strings.TrimSpace(sig.Severity))
+				sevCounts[sev]++
 			}
-			sev := strings.ToLower(strings.TrimSpace(sig.Severity))
-			sevCounts[sev]++
 		}
-	}
 
-	openCases := 0
-	if cases, err := s.coord.SIEM().ListCases(ctx, p.TenantID); err == nil {
-		for _, c := range cases {
-			if c.Status == model.CaseStatusOpen || c.Status == model.CaseStatusInvestigating {
-				openCases++
+		if cases, err := s.coord.SIEM().ListCases(ctx, p.TenantID); err == nil {
+			for _, c := range cases {
+				if c.Status == model.CaseStatusOpen || c.Status == model.CaseStatusInvestigating {
+					openCases++
+				}
 			}
 		}
 	}
 
-	topEntities, _ := s.coord.SIEM().TopRiskyEntities(ctx, p.TenantID, 10)
-	if topEntities == nil {
-		topEntities = []model.EntityRisk{}
+	topEntities := []model.EntityRisk{}
+	if wantEntities {
+		entLimit := int(parseInt64Param(r.URL.Query().Get("limit"), 10))
+		if entLimit <= 0 {
+			entLimit = 10
+		}
+		if loaded, err := s.coord.SIEM().TopRiskyEntities(ctx, p.TenantID, entLimit); err == nil && loaded != nil {
+			topEntities = loaded
+		}
 	}
 
-	spans, _ := s.coord.FetchTenantSpans(ctx, p.TenantID, 0, 0)
-	topo := traces.BuildServiceTopology(spans)
-	services := make([]serviceRED, 0, len(topo.Nodes))
-	for _, n := range topo.Nodes {
-		var errRate float64
-		if n.SpanCount > 0 {
-			errRate = float64(n.Errors) / float64(n.SpanCount)
+	services := []serviceRED{}
+	if wantServices {
+		spans, _ := s.coord.FetchTenantSpans(ctx, p.TenantID, 0, 0)
+		topo := traces.BuildServiceTopology(spans)
+		services = make([]serviceRED, 0, len(topo.Nodes))
+		for _, n := range topo.Nodes {
+			var errRate float64
+			if n.SpanCount > 0 {
+				errRate = float64(n.Errors) / float64(n.SpanCount)
+			}
+			services = append(services, serviceRED{
+				Service:   n.Service,
+				Requests:  n.SpanCount,
+				Errors:    n.Errors,
+				ErrorRate: errRate,
+				P95MS:     n.P95MS,
+			})
 		}
-		services = append(services, serviceRED{
-			Service:   n.Service,
-			Requests:  n.SpanCount,
-			Errors:    n.Errors,
-			ErrorRate: errRate,
-			P95MS:     n.P95MS,
-		})
 	}
 
 	writeJSON(w, http.StatusOK, overviewResponse{
@@ -102,7 +131,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		StorageBytes:      storageBytes,
 		QuotaBytes:        quotaBytes,
 		HotRingBytes:      hotBytes,
-		SegmentCount:      len(segs),
+		SegmentCount:      segCount,
 		SignalsBySeverity: sevCounts,
 		OpenCases:         openCases,
 		TopEntities:       topEntities,
