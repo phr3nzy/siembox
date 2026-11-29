@@ -9,7 +9,12 @@ import type {
   SiemTabId,
 } from '../types';
 import type { ScansCiSnippetTab } from '../utils/router';
-import { formatNsTimestamp, formatNumber, severityRank } from '../utils/format';
+import {
+  formatCompactCount,
+  formatNsTimestamp,
+  formatNumber,
+  severityRank,
+} from '../utils/format';
 import { highlightCode } from '../utils/highlight';
 import { collectObservedSchema, evaluateSiqlFilter } from '../utils/siql';
 import { toast } from '../components/ToastHost';
@@ -514,6 +519,7 @@ siembox --url https://ingest.siembox.com scan upload \\
               <div
                 className="sbx-kpi-hero-value sbx-fade-in"
                 data-testid="scans-open-hero"
+                title={`${formatNumber(openTotal, 0)} open findings`}
                 style={{
                   color:
                     critOpen > 0
@@ -523,7 +529,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                       : 'var(--sev-ok)',
                 }}
               >
-                {formatNumber(openTotal, 0)}
+                {formatCompactCount(openTotal)}
               </div>
               <div className="sbx-pill-row">
                 {(
@@ -538,6 +544,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                     key={s.id}
                     type="button"
                     className={`sbx-badge sbx-badge-${severityRank(s.id)}`}
+                    title={`${formatNumber(s.count, 0)} ${s.id} findings`}
                     style={{
                       cursor: 'pointer',
                       outline:
@@ -556,7 +563,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                       });
                     }}
                   >
-                    {s.id[0].toUpperCase()} {s.count}
+                    {s.id[0].toUpperCase()} {formatCompactCount(s.count)}
                   </button>
                 ))}
               </div>
@@ -1006,7 +1013,9 @@ siembox --url https://ingest.siembox.com scan upload \\
                                   onClick={() => onJumpToTraces(f.service, 'waterfall')}
                                 >
                                   LIVE: {f.service}
-                                  {f.runtime_signal_count ? ` (${f.runtime_signal_count})` : ''}
+                                  {f.runtime_signal_count
+                                    ? ` (${formatCompactCount(f.runtime_signal_count)})`
+                                    : ''}
                                 </button>
                               </Tooltip>
                             ) : f.service ? (

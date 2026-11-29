@@ -7,7 +7,13 @@ import type {
   ServiceRED,
   SiemTabId,
 } from '../types';
-import { formatBytes, formatDurationMs, formatNumber, severityRank } from '../utils/format';
+import {
+  formatBytes,
+  formatCompactCount,
+  formatDurationMs,
+  formatNumber,
+  severityRank,
+} from '../utils/format';
 import { IconRefresh } from '../components/Icons';
 import { SectionSpinner, SkeletonBar, TableSkeleton } from '../components/Skeleton';
 
@@ -177,6 +183,7 @@ export function OverviewView({
             <>
               <div
                 className="sbx-kpi-hero-value sbx-fade-in"
+                title={`${formatNumber(totalOpenSignals, 0)} open signals`}
                 style={{
                   color:
                     (sevCounts.critical ?? 0) > 0
@@ -186,20 +193,24 @@ export function OverviewView({
                       : 'var(--sev-ok)',
                 }}
               >
-                {formatNumber(totalOpenSignals, 0)}
+                {formatCompactCount(totalOpenSignals)}
               </div>
               <div className="sbx-pill-row">
-                {(['critical', 'high', 'medium', 'low'] as const).map((sev) => (
-                  <button
-                    key={sev}
-                    type="button"
-                    className={`sbx-badge sbx-badge-${severityRank(sev)}`}
-                    style={{ cursor: 'pointer' }}
-                    onClick={() => onJumpToSiem({ tab: 'signals', severity: sev })}
-                  >
-                    {sev[0].toUpperCase()} {sevCounts[sev] ?? 0}
-                  </button>
-                ))}
+                {(['critical', 'high', 'medium', 'low'] as const).map((sev) => {
+                  const count = sevCounts[sev] ?? 0;
+                  return (
+                    <button
+                      key={sev}
+                      type="button"
+                      className={`sbx-badge sbx-badge-${severityRank(sev)}`}
+                      style={{ cursor: 'pointer' }}
+                      title={`${formatNumber(count, 0)} ${sev} signals`}
+                      onClick={() => onJumpToSiem({ tab: 'signals', severity: sev })}
+                    >
+                      {sev[0].toUpperCase()} {formatCompactCount(count)}
+                    </button>
+                  );
+                })}
               </div>
             </>
           )}
@@ -248,7 +259,9 @@ export function OverviewView({
               </div>
               <div className="sbx-kpi-sub mono" style={{ fontSize: 11 }}>
                 <span>HotRing {posture ? formatBytes(posture.hot_ring_bytes) : '—'}</span>
-                <span>{posture?.segment_count ?? 0} segments</span>
+                <span title={`${formatNumber(posture?.segment_count ?? 0, 0)} segments`}>
+                  {formatCompactCount(posture?.segment_count ?? 0)} segments
+                </span>
               </div>
             </>
           )}
@@ -319,11 +332,15 @@ export function OverviewView({
             mitre!.tactics.map((tactic) => {
               const rules = tactic.techniques.reduce((acc, t) => acc + t.rule_count, 0);
               const active = tactic.techniques.reduce((acc, t) => acc + t.active_signals, 0);
+              const rulesLabel = `${formatNumber(rules, 0)} ${rules === 1 ? 'rule' : 'rules'}`;
+              const activeLabel = `${formatNumber(active, 0)} active ${active === 1 ? 'signal' : 'signals'}`;
               return (
                 <button
                   key={tactic.id}
                   type="button"
+                  data-testid={`overview-tactic-${tactic.id}`}
                   className="sbx-mitre-cell sbx-fade-in"
+                  title={`${tactic.id} ${tactic.name} — ${rulesLabel}, ${activeLabel}`}
                   onClick={() =>
                     onJumpToSiem({
                       tab: 'mitre',
@@ -338,27 +355,54 @@ export function OverviewView({
                       active > 0 ? 'rgba(244, 63, 94, 0.42)' : 'var(--border-hairline)',
                   }}
                 >
-                  <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                    {tactic.id}
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 6,
+                      minHeight: 18,
+                    }}
+                  >
+                    <span
+                      className="mono"
+                      style={{ fontSize: 10.5, color: 'var(--text-muted)', flexShrink: 0 }}
+                    >
+                      {tactic.id}
+                    </span>
+                    {active > 0 && (
+                      <span
+                        className="sbx-badge sbx-badge-critical"
+                        style={{ flexShrink: 0 }}
+                        title={activeLabel}
+                      >
+                        {formatCompactCount(active)} active
+                      </span>
+                    )}
                   </div>
                   <div
                     style={{
                       fontWeight: 600,
                       fontSize: 12,
-                      margin: '2px 0 6px',
+                      margin: '2px 0 4px',
                       whiteSpace: 'nowrap',
                       overflow: 'hidden',
                       textOverflow: 'ellipsis',
                     }}
-                    title={tactic.name}
                   >
                     {tactic.name}
                   </div>
-                  <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                    <span className="sbx-badge sbx-badge-low">{rules} rules</span>
-                    {active > 0 && (
-                      <span className="sbx-badge sbx-badge-critical">{active} active</span>
-                    )}
+                  <div
+                    className="mono"
+                    style={{
+                      fontSize: 10.5,
+                      color: 'var(--text-muted)',
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {formatCompactCount(rules)} {rules === 1 ? 'rule' : 'rules'}
                   </div>
                 </button>
               );
@@ -447,7 +491,9 @@ export function OverviewView({
                           </div>
                         </div>
                       </td>
-                      <td className="mono">{ent.signal_count}</td>
+                      <td className="mono" title={`${formatNumber(ent.signal_count, 0)} signals`}>
+                        {formatCompactCount(ent.signal_count)}
+                      </td>
                       <td>
                         <div className="sbx-pill-row">
                           {(ent.recent_rules ?? []).slice(0, 2).map((r) => (
@@ -537,8 +583,12 @@ export function OverviewView({
                         <td className="mono" style={{ fontWeight: 500 }}>
                           {svc.service}
                         </td>
-                        <td className="mono">{formatNumber(svc.requests, 0)}</td>
-                        <td className="mono">{formatNumber(svc.errors, 0)}</td>
+                        <td className="mono" title={`${formatNumber(svc.requests, 0)} requests`}>
+                          {formatCompactCount(svc.requests)}
+                        </td>
+                        <td className="mono" title={`${formatNumber(svc.errors, 0)} errors`}>
+                          {formatCompactCount(svc.errors)}
+                        </td>
                         <td>
                           <span
                             className={`sbx-badge ${

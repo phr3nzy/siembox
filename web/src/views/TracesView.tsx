@@ -9,10 +9,10 @@ import type {
   TraceSummary,
 } from '../types';
 import {
+  formatCompactCount,
   formatDurationMs,
   formatDurationNs,
   formatNsTimestamp,
-  formatNumber,
   severityRank,
 } from '../utils/format';
 import { highlightCode } from '../utils/highlight';
@@ -737,8 +737,8 @@ export function TracesView({
         const geom = computeSmartEdge(src, dst, obstacles, pairOffset);
         const label =
           edge.p99_ms !== undefined
-            ? `${formatNumber(edge.calls, 0)}c · p95 ${formatCompactMs(edge.p95_ms)} · p99 ${formatCompactMs(edge.p99_ms)}`
-            : `${formatNumber(edge.calls, 0)}c · p95 ${formatCompactMs(edge.p95_ms)}`;
+            ? `${formatCompactCount(edge.calls)}c · p95 ${formatCompactMs(edge.p95_ms)} · p99 ${formatCompactMs(edge.p99_ms)}`
+            : `${formatCompactCount(edge.calls)}c · p95 ${formatCompactMs(edge.p95_ms)}`;
         const pillW = Math.max(106, Math.ceil(label.length * 5.9 + 16));
         return {
           edge,
@@ -1270,7 +1270,7 @@ export function TracesView({
                             fontSize={11}
                             fontFamily="var(--font-mono)"
                           >
-                            {formatNumber(node.calls, 0)} req · {errRate.toFixed(1)}% err
+                            {formatCompactCount(node.calls)} req · {errRate.toFixed(1)}% err
                           </text>
 
                           <line

@@ -1412,6 +1412,8 @@ textarea {
 .sbx-mitre-cell {
   margin: 6px;
   padding: 8px 10px;
+  max-width: 100%;
+  overflow: hidden;
   border-radius: 5px;
   border: 1px solid var(--border-hairline);
   background: var(--bg-surface);
