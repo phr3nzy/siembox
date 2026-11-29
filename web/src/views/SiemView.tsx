@@ -18,6 +18,8 @@ import type {
 import { formatNsTimestamp, severityRank } from '../utils/format';
 import { toast } from '../components/ToastHost';
 import { IconClose, IconPlay, IconRefresh } from '../components/Icons';
+import { Select } from '../components/Select';
+import { Modal } from '../components/Dialog';
 
 interface SiemViewProps {
   api: SiemboxApiClient;
@@ -323,41 +325,38 @@ export function SiemView({
       <div className="sbx-panel">
         <div className="sbx-panel-header">
           <div className="sbx-tabs">
-            <button
-              type="button"
-              className={`sbx-tab ${tab === 'signals' ? 'active' : ''}`}
-              onClick={() => setTab('signals')}
-            >
-              Signals Queue ({visibleSignals.length})
-            </button>
-            <button
-              type="button"
-              className={`sbx-tab ${tab === 'mitre' ? 'active' : ''}`}
-              onClick={() => setTab('mitre')}
-            >
-              MITRE ATT&CK
-            </button>
-            <button
-              type="button"
-              className={`sbx-tab ${tab === 'entities' ? 'active' : ''}`}
-              onClick={() => setTab('entities')}
-            >
-              Entity Risk ({entities.length})
-            </button>
-            <button
-              type="button"
-              className={`sbx-tab ${tab === 'rules' ? 'active' : ''}`}
-              onClick={() => setTab('rules')}
-            >
-              Rule Studio & Replay
-            </button>
-            <button
-              type="button"
-              className={`sbx-tab ${tab === 'cases' ? 'active' : ''}`}
-              onClick={() => setTab('cases')}
-            >
-              Caseboard ({cases.length})
-            </button>
+            {(
+              [
+                { id: 'signals', label: `Signals Queue (${visibleSignals.length})` },
+                { id: 'mitre', label: 'MITRE ATT&CK' },
+                { id: 'entities', label: `Entity Risk (${entities.length})` },
+                { id: 'rules', label: 'Rule Studio & Replay' },
+                { id: 'cases', label: `Caseboard (${cases.length})` },
+              ] as Array<{ id: SiemTabId; label: string }>
+            ).map((t, idx, arr) => (
+              <button
+                key={t.id}
+                type="button"
+                className={`sbx-tab ${tab === t.id ? 'active' : ''}`}
+                aria-pressed={tab === t.id}
+                onClick={() => setTab(t.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowRight') {
+                    e.preventDefault();
+                    const next = arr[(idx + 1) % arr.length];
+                    setTab(next.id);
+                    (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
+                  } else if (e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    const prev = arr[(idx - 1 + arr.length) % arr.length];
+                    setTab(prev.id);
+                    (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
+                  }
+                }}
+              >
+                {t.label}
+              </button>
+            ))}
           </div>
 
           <button type="button" className="sbx-btn" onClick={() => void loadAll()}>
@@ -397,46 +396,40 @@ export function SiemView({
           <div className="sbx-panel-header">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <span className="sbx-panel-title">Streaming Detection Signals</span>
-              <select
-                aria-label="Signal Severity Filter"
-                className="sbx-select"
+              <Select
+                ariaLabel="Signal Severity Filter"
                 value={severityFilter}
-                onChange={(e) => setSeverityFilter(e.target.value)}
-              >
-                <option value="all">All Severities</option>
-                <option value="critical">Critical</option>
-                <option value="high">High</option>
-                <option value="medium">Medium</option>
-                <option value="low">Low</option>
-              </select>
-              <select
-                aria-label="Signal Status Filter"
-                className="sbx-select"
+                options={[
+                  { value: 'all', label: 'All Severities' },
+                  { value: 'critical', label: 'Critical' },
+                  { value: 'high', label: 'High' },
+                  { value: 'medium', label: 'Medium' },
+                  { value: 'low', label: 'Low' },
+                ]}
+                onChange={(val) => setSeverityFilter(val)}
+              />
+              <Select
+                ariaLabel="Signal Status Filter"
                 value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
-              >
-                <option value="all">All Statuses</option>
-                <option value="open">Open</option>
-                <option value="triaging">Triaging</option>
-                <option value="escalated">Escalated</option>
-                <option value="benign">Benign</option>
-              </select>
+                options={[
+                  { value: 'all', label: 'All Statuses' },
+                  { value: 'open', label: 'Open' },
+                  { value: 'triaging', label: 'Triaging' },
+                  { value: 'escalated', label: 'Escalated' },
+                  { value: 'benign', label: 'Benign' },
+                ]}
+                onChange={(val) => setStatusFilter(val)}
+              />
               {techniqueFilter && (
                 <span className="sbx-badge sbx-badge-critical" style={{ gap: 6 }}>
                   MITRE: {techniqueFilter}
                   <button
                     type="button"
-                    style={{
-                      background: 'none',
-                      border: 'none',
-                      color: 'inherit',
-                      cursor: 'pointer',
-                      padding: 0,
-                    }}
+                    className="sbx-inline-dismiss"
                     aria-label="Clear MITRE filter"
                     onClick={() => setTechniqueFilter(null)}
                   >
-                    ×
+                    <IconClose size={10} />
                   </button>
                 </span>
               )}
@@ -599,7 +592,7 @@ export function SiemView({
                               marginBottom: 4,
                             }}
                           >
-                            <span className="mono" style={{ fontWeight: 700, fontSize: 11.5 }}>
+                            <span className="mono" style={{ fontWeight: 600, fontSize: 11.5 }}>
                               {tech.id}
                             </span>
                             {tech.active_signals > 0 && (
@@ -625,7 +618,7 @@ export function SiemView({
             <div className="sbx-panel">
               <div className="sbx-panel-header">
                 <span className="sbx-panel-title">
-                  Technique Focus: {selectedMitreCell.id} — {selectedMitreCell.name}
+                  {selectedMitreCell.id}: {selectedMitreCell.name}
                 </span>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button
@@ -641,6 +634,7 @@ export function SiemView({
                   <button
                     type="button"
                     className="sbx-btn sbx-btn-xs"
+                    aria-label="Close technique focus"
                     onClick={() => setSelectedMitreCell(null)}
                   >
                     <IconClose size={12} />
@@ -648,8 +642,8 @@ export function SiemView({
                 </div>
               </div>
               <div className="sbx-panel-body mono" style={{ fontSize: 12 }}>
-                Rule Coverage: <strong>{selectedMitreCell.rule_count}</strong> rules · Active
-                Firing Signals: <strong>{selectedMitreCell.active_signals}</strong>
+                <strong>{selectedMitreCell.rule_count}</strong> rules covering technique,{' '}
+                <strong>{selectedMitreCell.active_signals}</strong> active signals
               </div>
             </div>
           )}
@@ -697,7 +691,7 @@ export function SiemView({
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                     <div>
                       <span className="sbx-badge sbx-badge-low">{ent.entity_type}</span>
-                      <div className="mono" style={{ fontWeight: 700, fontSize: 13.5, marginTop: 4 }}>
+                      <div className="mono" style={{ fontWeight: 600, fontSize: 13.5, marginTop: 4 }}>
                         {ent.entity_id}
                       </div>
                       <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
@@ -728,7 +722,7 @@ export function SiemView({
                         y={54}
                         textAnchor="middle"
                         fill={gaugeColor}
-                        fontWeight={700}
+                        fontWeight={600}
                         fontSize={16}
                         fontFamily="var(--font-mono)"
                       >
@@ -770,20 +764,28 @@ export function SiemView({
 
       {/* 4. RULE STUDIO & LIVE REPLAY SANDBOX */}
       {tab === 'rules' && (
-        <div style={{ display: 'grid', gridTemplateColumns: '290px minmax(0, 1fr)', gap: 12 }}>
+        <div className="sbx-rules-split">
           <div className="sbx-panel">
             <div className="sbx-panel-header">
               <span className="sbx-panel-title">Detection Rules ({rules.length})</span>
             </div>
             <div style={{ maxHeight: 560, overflowY: 'auto' }}>
-              {rules.map((r) => (
-                <div
+              {rules.map((r, rIdx) => (
+                <button
                   key={r.id}
+                  type="button"
+                  className={`sbx-list-item ${ruleYaml === r.yaml_body ? 'active' : ''}`}
                   onClick={() => setRuleYaml(r.yaml_body)}
-                  style={{
-                    padding: '9px 12px',
-                    borderBottom: '1px solid var(--border-hairline)',
-                    cursor: 'pointer',
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowDown' && rIdx + 1 < rules.length) {
+                      e.preventDefault();
+                      setRuleYaml(rules[rIdx + 1].yaml_body);
+                      (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
+                    } else if (e.key === 'ArrowUp' && rIdx > 0) {
+                      e.preventDefault();
+                      setRuleYaml(rules[rIdx - 1].yaml_body);
+                      (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
+                    }
                   }}
                 >
                   <div style={{ fontWeight: 600, fontSize: 12 }}>{r.title}</div>
@@ -794,7 +796,7 @@ export function SiemView({
                     <span className="sbx-badge sbx-badge-low">{r.type}</span>
                     {r.builtin && <span className="sbx-badge sbx-badge-ok">builtin</span>}
                   </div>
-                </div>
+                </button>
               ))}
             </div>
           </div>
@@ -803,7 +805,7 @@ export function SiemView({
             <div className="sbx-panel">
               <div className="sbx-panel-header">
                 <span className="sbx-panel-title">
-                  Sigma + Cross-Signal Correlation YAML & Live Replay Sandbox
+                  Sigma rule &amp; replay sandbox
                 </span>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button
@@ -833,8 +835,8 @@ export function SiemView({
 
               <div className="sbx-panel-body" style={{ display: 'grid', gap: 10 }}>
                 <label style={{ display: 'grid', gap: 4 }}>
-                  <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)' }}>
-                    SIGMA / SEQUENCE RULE YAML
+                  <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)' }}>
+                    Sigma rule YAML
                   </span>
                   <textarea
                     aria-label="Sigma Rule YAML"
@@ -847,8 +849,8 @@ export function SiemView({
 
                 <div className="sbx-two-col">
                   <label style={{ display: 'grid', gap: 4 }}>
-                    <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)' }}>
-                      SAMPLE SPANS FIXTURE (model.SpanRecord[])
+                    <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)' }}>
+                      Sample spans (JSON)
                     </span>
                     <textarea
                       aria-label="Sample Spans JSON"
@@ -859,8 +861,8 @@ export function SiemView({
                     />
                   </label>
                   <label style={{ display: 'grid', gap: 4 }}>
-                    <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)' }}>
-                      SAMPLE LOGS FIXTURE (model.LogRecord[])
+                    <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)' }}>
+                      Sample logs (JSON)
                     </span>
                     <textarea
                       aria-label="Sample Logs JSON"
@@ -883,25 +885,27 @@ export function SiemView({
                       gap: 8,
                     }}
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                       <span
                         className={`sbx-badge ${
-                          replayResult.matched_count > 0
-                            ? 'sbx-badge-critical'
-                            : replayResult.valid
-                            ? 'sbx-badge-ok'
-                            : 'sbx-badge-high'
+                          replayResult.valid ? 'sbx-badge-ok' : 'sbx-badge-high'
                         }`}
                       >
-                        {replayResult.valid ? 'VALID YAML' : 'INVALID RULE'} · MATCHED{' '}
-                        {replayResult.matched_count}
+                        {replayResult.valid ? 'Valid YAML' : 'Invalid rule'}
+                      </span>
+                      <span
+                        className={`sbx-badge ${
+                          replayResult.matched_count > 0 ? 'sbx-badge-critical' : 'sbx-badge-low'
+                        }`}
+                      >
+                        {replayResult.matched_count} matched
                       </span>
                     </div>
 
                     {(replayResult.diagnostics ?? []).length > 0 && (
                       <div>
-                        <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 4 }}>
-                          STEP-BY-STEP CORRELATION DIAGNOSTICS
+                        <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>
+                          Correlation diagnostics
                         </div>
                         <ul className="mono" style={{ margin: 0, paddingLeft: 18, fontSize: 11.5 }}>
                           {replayResult.diagnostics.map((d, idx) => (
@@ -923,7 +927,7 @@ export function SiemView({
                           border: '1px solid rgba(244, 63, 94, 0.4)',
                         }}
                       >
-                        <div style={{ fontWeight: 700 }}>{sig.rule_title}</div>
+                        <div style={{ fontWeight: 600 }}>{sig.rule_title}</div>
                         <div className="mono" style={{ fontSize: 11.5 }}>
                           {sig.summary}
                         </div>
@@ -939,22 +943,28 @@ export function SiemView({
 
       {/* 5. INVESTIGATION CASEBOARD */}
       {tab === 'cases' && (
-        <div style={{ display: 'grid', gridTemplateColumns: '320px minmax(0, 1fr)', gap: 12 }}>
+        <div className="sbx-traces-split">
           <div className="sbx-panel">
             <div className="sbx-panel-header">
               <span className="sbx-panel-title">Incident Cases ({cases.length})</span>
             </div>
             <div>
-              {cases.map((c) => (
-                <div
+              {cases.map((c, cIdx) => (
+                <button
                   key={c.id}
+                  type="button"
+                  className={`sbx-list-item ${selectedCaseId === c.id ? 'active' : ''}`}
                   onClick={() => setSelectedCaseId(c.id)}
-                  style={{
-                    padding: '10px 12px',
-                    borderBottom: '1px solid var(--border-hairline)',
-                    cursor: 'pointer',
-                    background:
-                      selectedCaseId === c.id ? 'rgba(56, 189, 248, 0.1)' : 'transparent',
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowDown' && cIdx + 1 < cases.length) {
+                      e.preventDefault();
+                      setSelectedCaseId(cases[cIdx + 1].id);
+                      (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
+                    } else if (e.key === 'ArrowUp' && cIdx > 0) {
+                      e.preventDefault();
+                      setSelectedCaseId(cases[cIdx - 1].id);
+                      (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
+                    }
                   }}
                 >
                   <div style={{ fontWeight: 600 }}>{c.title}</div>
@@ -964,7 +974,7 @@ export function SiemView({
                     </span>
                     <span className="sbx-badge sbx-badge-low">{c.status}</span>
                   </div>
-                </div>
+                </button>
               ))}
             </div>
           </div>
@@ -983,19 +993,24 @@ export function SiemView({
                       {caseDetail.case.description}
                     </div>
                   </div>
-                  <div style={{ display: 'flex', gap: 6 }}>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                     {(
-                      ['open', 'investigating', 'resolved', 'false_positive'] as CaseStatus[]
+                      [
+                        { id: 'open', label: 'Open' },
+                        { id: 'investigating', label: 'Investigating' },
+                        { id: 'resolved', label: 'Resolved' },
+                        { id: 'false_positive', label: 'False positive' },
+                      ] as Array<{ id: CaseStatus; label: string }>
                     ).map((st) => (
                       <button
-                        key={st}
+                        key={st.id}
                         type="button"
                         className={`sbx-btn sbx-btn-xs ${
-                          caseDetail.case.status === st ? 'sbx-btn-primary' : ''
+                          caseDetail.case.status === st.id ? 'sbx-btn-primary' : ''
                         }`}
-                        onClick={() => void handleCaseStatus(caseDetail.case.id, st)}
+                        onClick={() => void handleCaseStatus(caseDetail.case.id, st.id)}
                       >
-                        {st}
+                        {st.label}
                       </button>
                     ))}
                   </div>
@@ -1039,7 +1054,7 @@ export function SiemView({
                       }}
                     >
                       <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                        {cmt.author} · {formatNsTimestamp(cmt.created_at)}
+                        {cmt.author} ({formatNsTimestamp(cmt.created_at)})
                       </div>
                       <div style={{ marginTop: 3 }}>{cmt.body}</div>
                     </div>
@@ -1049,7 +1064,7 @@ export function SiemView({
                     <input
                       className="sbx-input"
                       style={{ flex: 1 }}
-                      placeholder="Append immutable analyst note or containment step..."
+                      placeholder="Add case note..."
                       value={commentText}
                       onChange={(e) => setCommentText(e.target.value)}
                     />
@@ -1065,68 +1080,64 @@ export function SiemView({
       )}
 
       {/* Promote-to-Case Modal */}
-      {promoteSignal && (
-        <div className="sbx-backdrop" onClick={() => setPromoteSignal(null)}>
-          <div
-            className="sbx-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Promote Signal to Case"
-            onClick={(e) => e.stopPropagation()}
+      <Modal
+        open={Boolean(promoteSignal)}
+        onClose={() => setPromoteSignal(null)}
+        ariaLabel="Promote Signal to Case"
+        width="min(520px, 94vw)"
+      >
+        <div className="sbx-panel-header">
+          <span className="sbx-panel-title">Promote signal to case</span>
+          <button
+            type="button"
+            className="sbx-btn sbx-btn-xs"
+            aria-label="Close dialog"
+            onClick={() => setPromoteSignal(null)}
           >
-            <div className="sbx-panel-header">
-              <span className="sbx-panel-title">Promote Detection Signal to Case</span>
-              <button
-                type="button"
-                className="sbx-btn sbx-btn-xs"
-                onClick={() => setPromoteSignal(null)}
-              >
-                <IconClose size={12} />
-              </button>
-            </div>
-            <form onSubmit={handlePromoteSubmit} className="sbx-panel-body" style={{ display: 'grid', gap: 10 }}>
-              <label style={{ display: 'grid', gap: 4 }}>
-                <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>Case Title</span>
-                <input
-                  className="sbx-input"
-                  required
-                  value={caseTitle}
-                  onChange={(e) => setCaseTitle(e.target.value)}
-                />
-              </label>
-              <label style={{ display: 'grid', gap: 4 }}>
-                <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>Assignee</span>
-                <input
-                  className="sbx-input mono"
-                  value={caseAssignee}
-                  onChange={(e) => setCaseAssignee(e.target.value)}
-                />
-              </label>
-              <label style={{ display: 'grid', gap: 4 }}>
-                <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>Description</span>
-                <textarea
-                  className="sbx-textarea"
-                  rows={3}
-                  value={caseDesc}
-                  onChange={(e) => setCaseDesc(e.target.value)}
-                />
-              </label>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button
-                  type="button"
-                  className="sbx-btn"
-                  onClick={() => setPromoteSignal(null)}
-                >
-                  Cancel
-                </button>
-                <button type="submit" className="sbx-btn sbx-btn-primary">
-                  Create Case
-                </button>
-              </div>
-            </form>
-          </div>
+            <IconClose size={12} />
+          </button>
         </div>
-      )}
+        <form onSubmit={handlePromoteSubmit} className="sbx-panel-body" style={{ display: 'grid', gap: 10 }}>
+          <label style={{ display: 'grid', gap: 4 }}>
+            <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>Case Title</span>
+            <input
+              className="sbx-input"
+              required
+              value={caseTitle}
+              onChange={(e) => setCaseTitle(e.target.value)}
+            />
+          </label>
+          <label style={{ display: 'grid', gap: 4 }}>
+            <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>Assignee</span>
+            <input
+              className="sbx-input mono"
+              value={caseAssignee}
+              onChange={(e) => setCaseAssignee(e.target.value)}
+            />
+          </label>
+          <label style={{ display: 'grid', gap: 4 }}>
+            <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>Description</span>
+            <textarea
+              className="sbx-textarea"
+              rows={3}
+              value={caseDesc}
+              onChange={(e) => setCaseDesc(e.target.value)}
+            />
+          </label>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <button
+              type="button"
+              className="sbx-btn"
+              onClick={() => setPromoteSignal(null)}
+            >
+              Cancel
+            </button>
+            <button type="submit" className="sbx-btn sbx-btn-primary">
+              Create Case
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }

@@ -30,6 +30,7 @@ export function CommandPalette({
   const [search, setSearch] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const optionRefs = useRef<Array<HTMLDivElement | null>>([]);
 
   const commands: PaletteCommand[] = useMemo(
     () => [
@@ -144,6 +145,11 @@ export function CommandPalette({
     }
   }, [open]);
 
+  useEffect(() => {
+    if (!open) return;
+    optionRefs.current[activeIdx]?.scrollIntoView?.({ block: 'nearest' });
+  }, [open, activeIdx]);
+
   if (!open) return null;
 
   const execute = (cmd: PaletteCommand | undefined) => {
@@ -201,6 +207,7 @@ export function CommandPalette({
             }}
             placeholder="Type a command, view, or SiQL preset..."
             aria-label="Command Palette Search"
+            aria-activedescendant={filtered[activeIdx] ? `sbx-cmd-${filtered[activeIdx].id}` : undefined}
             style={{
               flex: 1,
               background: 'transparent',
@@ -232,6 +239,10 @@ export function CommandPalette({
             filtered.map((cmd, idx) => (
               <div
                 key={cmd.id}
+                id={`sbx-cmd-${cmd.id}`}
+                ref={(el) => {
+                  optionRefs.current[idx] = el;
+                }}
                 role="option"
                 aria-selected={idx === activeIdx}
                 className={`sbx-palette-item ${idx === activeIdx ? 'active' : ''}`}

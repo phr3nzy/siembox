@@ -10,6 +10,7 @@ import type {
 import {
   IconExplorer,
   IconLock,
+  IconMenu,
   IconMetrics,
   IconOnboarding,
   IconOverview,
@@ -19,6 +20,8 @@ import {
 } from './components/Icons';
 import { CommandPalette } from './components/CommandPalette';
 import { AuthModal } from './components/AuthModal';
+import { Drawer } from './components/Dialog';
+import { Tooltip } from './components/Tooltip';
 import { ToastHost, toast } from './components/ToastHost';
 import { OverviewView } from './views/OverviewView';
 import { ExplorerView } from './views/ExplorerView';
@@ -36,6 +39,7 @@ export function App() {
   const [principal, setPrincipal] = useState<Principal | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [chordArmed, setChordArmed] = useState(false);
   const chordTimerRef = useRef<number | null>(null);
 
@@ -111,17 +115,19 @@ export function App() {
         }
       }
 
-      if (paletteOpen || authModalOpen || authRequiredGate) return;
+      if (paletteOpen || authModalOpen || authRequiredGate || mobileNavOpen) return;
 
-      const target = e.target as HTMLElement | null;
+      const target = e.target;
       if (
-        target &&
+        target instanceof HTMLElement &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
-          target.isContentEditable)
+          target.isContentEditable ||
+          target.getAttribute('role') === 'combobox' ||
+          Boolean(target.closest('[role="listbox"]')))
       ) {
-        if (e.key === 'Escape') target.blur();
+        if (e.key === 'Escape' && target.getAttribute('role') !== 'combobox') target.blur();
         return;
       }
 
@@ -180,7 +186,7 @@ export function App() {
       window.removeEventListener('keydown', onKeyDown);
       if (chordTimerRef.current !== null) window.clearTimeout(chordTimerRef.current);
     };
-  }, [paletteOpen, authModalOpen, authRequiredGate, chordArmed, activeView]);
+  }, [paletteOpen, authModalOpen, authRequiredGate, mobileNavOpen, chordArmed, activeView]);
 
   const handleLogin = async (req: LoginRequest) => {
     const res = await api.login(req);
@@ -233,53 +239,79 @@ export function App() {
     { id: 'onboarding', label: 'Onboarding', shortcut: '6', icon: <IconOnboarding /> },
   ];
 
+  const renderNavBody = (onSelect?: () => void) => (
+    <>
+      <div className="sbx-brand">
+        <div className="sbx-brand-logo">
+          <span className="sbx-brand-mark">SB</span>
+          <span>Siembox</span>
+        </div>
+        <span className="sbx-version-tag">v1.1</span>
+      </div>
+
+      <nav className="sbx-nav">
+        {navItems.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            className={`sbx-nav-btn ${activeView === item.id ? 'active' : ''}`}
+            onClick={() => {
+              setActiveView(item.id);
+              onSelect?.();
+            }}
+          >
+            <span className="sbx-nav-label">
+              {item.icon}
+              <span>{item.label}</span>
+            </span>
+            <span className="sbx-kbd">{item.shortcut}</span>
+          </button>
+        ))}
+      </nav>
+
+      <div className="sbx-rail-footer">
+        <div className="sbx-shortcut-row">
+          <span>Switch view</span>
+          <span className="sbx-kbd">1–6</span>
+        </div>
+        <div className="sbx-shortcut-row">
+          <span>Jump chord</span>
+          <span className="sbx-kbd">G + key</span>
+        </div>
+        <div className="sbx-shortcut-row">
+          <span>Commands</span>
+          <span className="sbx-kbd">Ctrl+K</span>
+        </div>
+      </div>
+    </>
+  );
+
   return (
     <div className="sbx-shell">
       <aside className="sbx-rail" aria-label="Primary Navigation">
-        <div className="sbx-brand">
-          <div className="sbx-brand-logo">
-            <span className="sbx-brand-mark">SB</span>
-            <span>Siembox</span>
-          </div>
-          <span className="sbx-version-tag">v1.1</span>
-        </div>
-
-        <nav className="sbx-nav">
-          {navItems.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className={`sbx-nav-btn ${activeView === item.id ? 'active' : ''}`}
-              onClick={() => setActiveView(item.id)}
-            >
-              <span className="sbx-nav-label">
-                {item.icon}
-                <span>{item.label}</span>
-              </span>
-              <span className="sbx-kbd">{item.shortcut}</span>
-            </button>
-          ))}
-        </nav>
-
-        <div className="sbx-rail-footer">
-          <div className="sbx-shortcut-row">
-            <span>Switch view</span>
-            <span className="sbx-kbd">1–6</span>
-          </div>
-          <div className="sbx-shortcut-row">
-            <span>Jump chord</span>
-            <span className="sbx-kbd">G + key</span>
-          </div>
-          <div className="sbx-shortcut-row">
-            <span>Commands</span>
-            <span className="sbx-kbd">Ctrl+K</span>
-          </div>
-        </div>
+        {renderNavBody()}
       </aside>
+
+      <Drawer
+        open={mobileNavOpen}
+        onClose={() => setMobileNavOpen(false)}
+        ariaLabel="Navigation Drawer"
+        side="left"
+      >
+        <div className="sbx-drawer-nav">{renderNavBody(() => setMobileNavOpen(false))}</div>
+      </Drawer>
 
       <div className="sbx-main">
         <header className="sbx-topbar">
           <div className="sbx-topbar-left">
+            <button
+              type="button"
+              className="sbx-btn sbx-btn-xs sbx-mobile-menu-btn"
+              aria-label="Open navigation menu"
+              onClick={() => setMobileNavOpen(true)}
+            >
+              <IconMenu size={14} />
+            </button>
             <span className="sbx-tenant-pill">
               <strong>{principal?.tenant_id ?? 'demo'}</strong>
             </span>
@@ -292,14 +324,16 @@ export function App() {
           </div>
 
           <div className="sbx-topbar-right">
-            <button
-              type="button"
-              className="sbx-btn"
-              onClick={() => setPaletteOpen(true)}
-              aria-label="Open Command Palette"
-            >
-              <IconSearch size={13} /> Commands <span className="sbx-kbd">Ctrl+K</span>
-            </button>
+            <Tooltip content="Search views, presets, and auth" shortcut="Ctrl+K" side="bottom" align="right">
+              <button
+                type="button"
+                className="sbx-btn"
+                onClick={() => setPaletteOpen(true)}
+                aria-label="Open Command Palette"
+              >
+                <IconSearch size={13} /> Commands <span className="sbx-kbd">Ctrl+K</span>
+              </button>
+            </Tooltip>
 
             {isDemoMode || !principal ? (
               <button
