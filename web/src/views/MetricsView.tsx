@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SiemboxApiClient } from '../api/client';
 import type { MetricSamplePoint, MetricSeriesResponse } from '../types';
 import { formatNsTimestamp, formatShortTime } from '../utils/format';
 import { IconRefresh } from '../components/Icons';
+import { Select } from '../components/Select';
+import { Switch } from '../components/Switch';
 
 interface MetricsViewProps {
   api: SiemboxApiClient;
@@ -18,6 +20,13 @@ export function MetricsView({ api, onJumpToTrace }: MetricsViewProps) {
   const [showQuantiles, setShowQuantiles] = useState(true);
   const [seriesRes, setSeriesRes] = useState<MetricSeriesResponse | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [scrubPoint, setScrubPoint] = useState<{
+    x: number;
+    timestamp: number;
+    rows: Array<{ service: string; color: string; pt: MetricSamplePoint }>;
+  } | null>(null);
+  const [hiddenServices, setHiddenServices] = useState<Set<string>>(() => new Set());
+  const svgRef = useRef<SVGSVGElement>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -165,14 +174,66 @@ export function MetricsView({ api, onJumpToTrace }: MetricsViewProps) {
       series: mappedSeries,
       minTs,
       maxTs,
+      spanTs,
       maxVal,
       exemplars,
       padL,
       padT,
       plotW,
       plotH,
+      toX,
     };
   }, [seriesRes, showQuantiles]);
+
+  const handleSvgPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    const svg = svgRef.current;
+    if (!svg || chart.series.length === 0) return;
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width) return;
+    const svgX = ((e.clientX - rect.left) / rect.width) * 760;
+    const padL = chart.padL ?? 54;
+    const plotW = chart.plotW ?? 682;
+    if (svgX < padL || svgX > padL + plotW) {
+      setScrubPoint(null);
+      return;
+    }
+    const frac = Math.max(0, Math.min(1, (svgX - padL) / plotW));
+    const targetTs = chart.minTs + frac * (chart.spanTs ?? 1);
+    const rows: Array<{ service: string; color: string; pt: MetricSamplePoint }> = [];
+    let snappedX = svgX;
+    let snappedTs = targetTs;
+    let bestOverallDist = Infinity;
+
+    for (const s of chart.series) {
+      if (hiddenServices.has(s.service) || s.points.length === 0) continue;
+      let best = s.points[0];
+      let bestDist = Math.abs(best.timestamp - targetTs);
+      for (const pt of s.points) {
+        const d = Math.abs(pt.timestamp - targetTs);
+        if (d < bestDist) {
+          best = pt;
+          bestDist = d;
+        }
+      }
+      rows.push({ service: s.service, color: s.color, pt: best });
+      if (bestDist < bestOverallDist) {
+        bestOverallDist = bestDist;
+        if (chart.toX) snappedX = chart.toX(best.timestamp);
+        snappedTs = best.timestamp;
+      }
+    }
+
+    setScrubPoint(rows.length > 0 ? { x: snappedX, timestamp: snappedTs, rows } : null);
+  };
+
+  const toggleServiceVisibility = (svc: string) => {
+    setHiddenServices((prev) => {
+      const next = new Set(prev);
+      if (next.has(svc)) next.delete(svc);
+      else next.add(svc);
+      return next;
+    });
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -180,46 +241,34 @@ export function MetricsView({ api, onJumpToTrace }: MetricsViewProps) {
         <div className="sbx-panel-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <span className="sbx-panel-title">Metrics</span>
-            <select
-              aria-label="Metric Name"
-              className="sbx-select mono"
+            <Select
+              ariaLabel="Metric Name"
+              mono
               value={selectedName}
-              onChange={(e) => setSelectedName(e.target.value)}
-            >
-              {(metricNames.length > 0 ? metricNames : [selectedName]).map((n) => (
-                <option key={n} value={n}>
-                  {n}
-                </option>
-              ))}
-            </select>
-            <select
-              aria-label="Rollup Step"
-              className="sbx-select mono"
+              options={(metricNames.length > 0 ? metricNames : [selectedName]).map((n) => ({
+                value: n,
+                label: n,
+              }))}
+              onChange={(val) => setSelectedName(val)}
+              minMenuWidth={220}
+            />
+            <Select
+              ariaLabel="Rollup Step"
+              mono
               value={step}
-              onChange={(e) => setStep(e.target.value)}
-            >
-              <option value="10s">10s step</option>
-              <option value="1m">1m step</option>
-              <option value="5m">5m step</option>
-              <option value="1h">1h step</option>
-            </select>
-            <label
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 6,
-                fontSize: 12,
-                color: 'var(--text-secondary)',
-                cursor: 'pointer',
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={showQuantiles}
-                onChange={(e) => setShowQuantiles(e.target.checked)}
-              />
-              Overlay p95 / p99 Quantiles
-            </label>
+              options={[
+                { value: '10s', label: '10s step' },
+                { value: '1m', label: '1m step' },
+                { value: '5m', label: '5m step' },
+                { value: '1h', label: '1h step' },
+              ]}
+              onChange={(val) => setStep(val)}
+            />
+            <Switch
+              checked={showQuantiles}
+              onChange={setShowQuantiles}
+              label="Overlay p95 / p99 Quantiles"
+            />
           </div>
 
           <button type="button" className="sbx-btn" onClick={() => void loadSeries()} disabled={loading}>
@@ -231,10 +280,13 @@ export function MetricsView({ api, onJumpToTrace }: MetricsViewProps) {
           {error && <div className="sbx-toast">{error}</div>}
 
           <svg
+            ref={svgRef}
             viewBox="0 0 760 250"
-            style={{ width: '100%', height: 250, display: 'block' }}
+            style={{ width: '100%', height: 250, display: 'block', cursor: 'crosshair' }}
             role="img"
             aria-label={`Time-series chart for ${selectedName}`}
+            onPointerMove={handleSvgPointerMove}
+            onPointerLeave={() => setScrubPoint(null)}
           >
             {/* Horizontal Y Gridlines */}
             {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
@@ -265,34 +317,92 @@ export function MetricsView({ api, onJumpToTrace }: MetricsViewProps) {
             })}
 
             {/* Multi-series Lines */}
-            {chart.series.map((s) => (
-              <g key={s.service}>
-                <path d={s.valPath} fill="none" stroke={s.color} strokeWidth={2.2} />
-                {showQuantiles && s.p95Path && (
-                  <path
-                    d={s.p95Path}
-                    fill="none"
-                    stroke="var(--sev-high)"
-                    strokeWidth={1.6}
-                    strokeDasharray="5 3"
+            {chart.series
+              .filter((s) => !hiddenServices.has(s.service))
+              .map((s) => (
+                <g key={s.service}>
+                  <path d={s.valPath} fill="none" stroke={s.color} strokeWidth={2.2} />
+                  {showQuantiles && s.p95Path && (
+                    <path
+                      d={s.p95Path}
+                      fill="none"
+                      stroke="var(--sev-high)"
+                      strokeWidth={1.6}
+                      strokeDasharray="5 3"
+                    />
+                  )}
+                  {showQuantiles && s.p99Path && (
+                    <path
+                      d={s.p99Path}
+                      fill="none"
+                      stroke="var(--sev-critical)"
+                      strokeWidth={1.6}
+                      strokeDasharray="2 3"
+                    />
+                  )}
+                </g>
+              ))}
+
+            {/* Interactive Crosshair Scrub Readout */}
+            {scrubPoint && (() => {
+              const rowLabels = scrubPoint.rows.map(
+                (r) =>
+                  `${r.service}: ${r.pt.value.toFixed(1)}${
+                    showQuantiles && r.pt.p95 !== undefined ? ` (p95 ${r.pt.p95.toFixed(1)})` : ''
+                  }`
+              );
+              const maxLen = Math.max(14, ...rowLabels.map((l) => l.length));
+              const cardW = Math.min(340, Math.max(194, Math.ceil(maxLen * 6.4 + 18)));
+              const cardX = Math.min(736 - cardW, Math.max(60, scrubPoint.x + 10));
+              return (
+                <g pointerEvents="none">
+                  <line
+                    x1={scrubPoint.x}
+                    y1={18}
+                    x2={scrubPoint.x}
+                    y2={220}
+                    stroke="var(--border-strong)"
+                    strokeDasharray="3 3"
                   />
-                )}
-                {showQuantiles && s.p99Path && (
-                  <path
-                    d={s.p99Path}
-                    fill="none"
-                    stroke="var(--sev-critical)"
-                    strokeWidth={1.6}
-                    strokeDasharray="2 3"
-                  />
-                )}
-              </g>
-            ))}
+                  <g transform={`translate(${cardX}, 22)`}>
+                    <rect
+                      width={cardW}
+                      height={24 + scrubPoint.rows.length * 16}
+                      rx={5}
+                      fill="var(--bg-elevated)"
+                      stroke="var(--border-strong)"
+                    />
+                    <text
+                      x={8}
+                      y={15}
+                      fill="var(--text-muted)"
+                      fontSize={10}
+                      fontFamily="var(--font-mono)"
+                    >
+                      {formatShortTime(scrubPoint.timestamp)}
+                    </text>
+                    {scrubPoint.rows.map((r, rIdx) => (
+                      <text
+                        key={r.service}
+                        x={8}
+                        y={31 + rIdx * 16}
+                        fill={r.color}
+                        fontSize={10}
+                        fontFamily="var(--font-mono)"
+                      >
+                        {rowLabels[rIdx]}
+                      </text>
+                    ))}
+                  </g>
+                </g>
+              );
+            })()}
 
             {/* Clickable Trace Exemplar Diamonds */}
             {chart.exemplars.map((ex, idx) => (
               <g
                 key={`${ex.pt.exemplar_trace_id}-${idx}`}
+                className="sbx-exemplar-node"
                 data-testid={
                   ex.isPrimaryForTrace
                     ? `exemplar-${ex.pt.exemplar_trace_id}`
@@ -304,6 +414,8 @@ export function MetricsView({ api, onJumpToTrace }: MetricsViewProps) {
                 style={{ cursor: 'pointer' }}
                 onMouseEnter={() => setHoverIdx(idx)}
                 onMouseLeave={() => setHoverIdx(null)}
+                onFocus={() => setHoverIdx(idx)}
+                onBlur={() => setHoverIdx(null)}
                 onClick={() => onJumpToTrace(ex.pt.exemplar_trace_id!)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
@@ -367,15 +479,28 @@ export function MetricsView({ api, onJumpToTrace }: MetricsViewProps) {
             )}
           </svg>
 
-          {/* Compact Series Strip */}
-          <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginTop: 8, fontSize: 11.5 }}>
+          {/* Compact Interactive Series Strip */}
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginTop: 8, fontSize: 11.5 }}>
             {chart.series.map((s) => {
               const latest = s.points[s.points.length - 1];
+              const isHidden = hiddenServices.has(s.service);
               return (
-                <span key={s.service} className="mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <button
+                  key={s.service}
+                  type="button"
+                  className="sbx-chip"
+                  aria-pressed={!isHidden}
+                  onClick={() => toggleServiceVisibility(s.service)}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    opacity: isHidden ? 0.45 : 1,
+                  }}
+                >
                   <span style={{ width: 8, height: 8, borderRadius: 2, background: s.color }} />
                   {s.service}{latest ? ` ${latest.value.toFixed(1)}` : ''}
-                </span>
+                </button>
               );
             })}
             {showQuantiles && (

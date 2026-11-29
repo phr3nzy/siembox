@@ -5,6 +5,8 @@ import { formatNsTimestamp } from '../utils/format';
 import { highlightCode } from '../utils/highlight';
 import { toast } from '../components/ToastHost';
 import { IconCheck, IconCopy } from '../components/Icons';
+import { Select } from '../components/Select';
+import { Tooltip } from '../components/Tooltip';
 
 interface OnboardingViewProps {
   api: SiemboxApiClient;
@@ -159,14 +161,14 @@ action(
       {/* Workspace Identity Card */}
       <div className="sbx-panel">
         <div className="sbx-panel-header">
-          <span className="sbx-panel-title">Workspace Identity & Ingestion Endpoints</span>
+          <span className="sbx-panel-title">Workspace &amp; endpoints</span>
           {isDemo && (
             <button
               type="button"
               className="sbx-btn sbx-btn-primary sbx-btn-xs"
               onClick={onOpenAuthModal}
             >
-              Sign In as Admin
+              Sign in as admin
             </button>
           )}
         </div>
@@ -179,13 +181,13 @@ action(
           }}
         >
           <div>
-            <div className="sbx-kpi-label">Active Tenant ID</div>
-            <div className="mono" style={{ fontWeight: 700, fontSize: 14, marginTop: 3 }}>
+            <div className="sbx-kpi-label">Tenant</div>
+            <div className="mono" style={{ fontWeight: 600, fontSize: 14, marginTop: 3 }}>
               {principal?.tenant_id ?? 'demo'}
             </div>
           </div>
           <div>
-            <div className="sbx-kpi-label">Session Scope</div>
+            <div className="sbx-kpi-label">Scope</div>
             <div style={{ marginTop: 3 }}>
               <span className={`sbx-badge ${isDemo ? 'sbx-badge-high' : 'sbx-badge-ok'}`}>
                 {principal?.scope ?? 'readonly_demo'}
@@ -193,7 +195,7 @@ action(
             </div>
           </div>
           <div>
-            <div className="sbx-kpi-label">Primary OTLP / HTTPS Ingest Host</div>
+            <div className="sbx-kpi-label">OTLP ingest host</div>
             <div className="mono" style={{ color: 'var(--accent-cyan)', marginTop: 3 }}>
               https://ingest.siembox.com
             </div>
@@ -206,7 +208,7 @@ action(
       {/* Scoped API Keys */}
       <div className="sbx-panel">
         <div className="sbx-panel-header">
-          <span className="sbx-panel-title">Scoped Tenant API Keys (SHA-256 Hashed at Rest)</span>
+          <span className="sbx-panel-title">API keys</span>
         </div>
         <div className="sbx-panel-body" style={{ display: 'grid', gap: 12 }}>
           <form
@@ -221,16 +223,18 @@ action(
               value={keyName}
               onChange={(e) => setKeyName(e.target.value)}
             />
-            <select
-              aria-label="Key Scope"
-              className="sbx-select mono"
+            <Select
+              ariaLabel="Key Scope"
+              mono
               value={keyScope}
-              onChange={(e) => setKeyScope(e.target.value as KeyScope)}
-            >
-              <option value="ingest">ingest (write-only telemetry)</option>
-              <option value="query">query (read SiQL/traces/SIEM)</option>
-              <option value="admin">admin (manage rules & keys)</option>
-            </select>
+              options={[
+                { value: 'ingest', label: 'ingest', hint: 'write-only' },
+                { value: 'query', label: 'query', hint: 'read & SiQL' },
+                { value: 'admin', label: 'admin', hint: 'rules & keys' },
+              ]}
+              onChange={(val) => setKeyScope(val)}
+              minMenuWidth={230}
+            />
             <button type="submit" className="sbx-btn sbx-btn-primary">
               Generate Scoped API Key
             </button>
@@ -252,14 +256,16 @@ action(
               <div className="mono" style={{ fontSize: 12 }}>
                 <strong>Copy secret key now (shown once):</strong> {mintedPlainKey}
               </div>
-              <button
-                type="button"
-                className="sbx-btn sbx-btn-xs"
-                onClick={() => copyText('minted-key', mintedPlainKey)}
-              >
-                {copiedId === 'minted-key' ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                {copiedId === 'minted-key' ? 'Copied' : 'Copy Key'}
-              </button>
+              <Tooltip content="Copy secret key">
+                <button
+                  type="button"
+                  className="sbx-btn sbx-btn-xs"
+                  onClick={() => copyText('minted-key', mintedPlainKey)}
+                >
+                  {copiedId === 'minted-key' ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                  {copiedId === 'minted-key' ? 'Copied' : 'Copy Key'}
+                </button>
+              </Tooltip>
             </div>
           )}
 
@@ -314,50 +320,49 @@ action(
       <div className="sbx-panel">
         <div className="sbx-panel-header">
           <div className="sbx-tabs">
-            <button
-              type="button"
-              className={`sbx-tab ${snippetTab === 'otel' ? 'active' : ''}`}
-              onClick={() => setSnippetTab('otel')}
-            >
-              OTel Collector
-            </button>
-            <button
-              type="button"
-              className={`sbx-tab ${snippetTab === 'sdk' ? 'active' : ''}`}
-              onClick={() => setSnippetTab('sdk')}
-            >
-              Go / Node OTLP
-            </button>
-            <button
-              type="button"
-              className={`sbx-tab ${snippetTab === 'curl' ? 'active' : ''}`}
-              onClick={() => setSnippetTab('curl')}
-            >
-              cURL NDJSON
-            </button>
-            <button
-              type="button"
-              className={`sbx-tab ${snippetTab === 'vector' ? 'active' : ''}`}
-              onClick={() => setSnippetTab('vector')}
-            >
-              Vector
-            </button>
-            <button
-              type="button"
-              className={`sbx-tab ${snippetTab === 'rsyslog' ? 'active' : ''}`}
-              onClick={() => setSnippetTab('rsyslog')}
-            >
-              Syslog (rsyslog)
-            </button>
+            {(
+              [
+                { id: 'otel', label: 'OTel Collector' },
+                { id: 'sdk', label: 'Go / Node OTLP' },
+                { id: 'curl', label: 'cURL NDJSON' },
+                { id: 'vector', label: 'Vector' },
+                { id: 'rsyslog', label: 'Syslog (rsyslog)' },
+              ] as Array<{ id: SnippetTab; label: string }>
+            ).map((t, idx, arr) => (
+              <button
+                key={t.id}
+                type="button"
+                className={`sbx-tab ${snippetTab === t.id ? 'active' : ''}`}
+                aria-pressed={snippetTab === t.id}
+                onClick={() => setSnippetTab(t.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowRight') {
+                    e.preventDefault();
+                    const next = arr[(idx + 1) % arr.length];
+                    setSnippetTab(next.id);
+                    (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
+                  } else if (e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    const prev = arr[(idx - 1 + arr.length) % arr.length];
+                    setSnippetTab(prev.id);
+                    (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
+                  }
+                }}
+              >
+                {t.label}
+              </button>
+            ))}
           </div>
-          <button
-            type="button"
-            className="sbx-btn sbx-btn-xs"
-            onClick={() => copyText(snippetTab, snippets[snippetTab].code)}
-          >
-            {copiedId === snippetTab ? <IconCheck size={12} /> : <IconCopy size={12} />}
-            {copiedId === snippetTab ? 'Copied Snippet' : 'Copy Config'}
-          </button>
+          <Tooltip content="Copy collector config">
+            <button
+              type="button"
+              className="sbx-btn sbx-btn-xs"
+              onClick={() => copyText(snippetTab, snippets[snippetTab].code)}
+            >
+              {copiedId === snippetTab ? <IconCheck size={12} /> : <IconCopy size={12} />}
+              {copiedId === snippetTab ? 'Copied Snippet' : 'Copy Config'}
+            </button>
+          </Tooltip>
         </div>
 
         <div className="sbx-panel-body">

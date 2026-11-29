@@ -11,6 +11,8 @@ import {
 import { highlightCode } from '../utils/highlight';
 import { toast } from '../components/ToastHost';
 import { IconClose, IconCopy, IconPause, IconPlay } from '../components/Icons';
+import { Select } from '../components/Select';
+import { Tooltip } from '../components/Tooltip';
 
 interface ExplorerViewProps {
   api: SiemboxApiClient;
@@ -71,10 +73,18 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
   const [error, setError] = useState<string | null>(null);
   const [selectedRowIdx, setSelectedRowIdx] = useState<number | null>(null);
 
-  // Histogram brush state
+  // Histogram brush & hover state
   const [brushStartBin, setBrushStartBin] = useState<number | null>(null);
   const [brushEndBin, setBrushEndBin] = useState<number | null>(null);
   const [isDraggingBrush, setIsDraggingBrush] = useState(false);
+  const [hoverBinIdx, setHoverBinIdx] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!isDraggingBrush) return;
+    const stop = () => setIsDraggingBrush(false);
+    window.addEventListener('pointerup', stop);
+    return () => window.removeEventListener('pointerup', stop);
+  }, [isDraggingBrush]);
 
   // Live WebSocket tail state
   const [tailActive, setTailActive] = useState(false);
@@ -292,28 +302,25 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <select
-              aria-label="Time Range"
-              className="sbx-select"
+            <Select
+              ariaLabel="Time Range"
               value={timeWindow}
-              onChange={(e) => setTimeWindow(e.target.value)}
-            >
-              {TIME_WINDOWS.map((w) => (
-                <option key={w.id} value={w.id}>
-                  {w.label}
-                </option>
-              ))}
-            </select>
-            <select
-              aria-label="Row Limit"
-              className="sbx-select mono"
+              align="right"
+              options={TIME_WINDOWS.map((w) => ({ value: w.id, label: w.label }))}
+              onChange={(val) => setTimeWindow(val)}
+            />
+            <Select
+              ariaLabel="Row Limit"
+              mono
+              align="right"
               value={limit}
-              onChange={(e) => setLimit(Number(e.target.value))}
-            >
-              <option value={100}>100 rows</option>
-              <option value={200}>200 rows</option>
-              <option value={500}>500 rows</option>
-            </select>
+              options={[
+                { value: 100, label: '100 rows' },
+                { value: 200, label: '200 rows' },
+                { value: 500, label: '500 rows' },
+              ]}
+              onChange={(val) => setLimit(val)}
+            />
             <button
               type="button"
               className={`sbx-btn ${tailActive ? 'sbx-btn-danger' : ''}`}
@@ -348,7 +355,7 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                   onClick={() => void runQuery()}
                   disabled={loading}
                 >
-                  <IconPlay size={13} /> {loading ? 'Executing...' : 'Run Query'}
+                  <IconPlay size={13} /> {loading ? 'Executing…' : 'Run Query'}
                 </button>
               </div>
 
@@ -373,16 +380,17 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
               <span className="sbx-badge sbx-badge-ok">
                 {tailConnected ? 'WS STREAMING' : 'CONNECTING / IDLE'}
               </span>
-              <select
-                aria-label="Live Tail Signal"
-                className="sbx-select mono"
+              <Select
+                ariaLabel="Live Tail Signal"
+                mono
                 value={tailSignal}
-                onChange={(e) => setTailSignal(e.target.value as SignalType)}
-              >
-                <option value="logs">logs</option>
-                <option value="spans">spans</option>
-                <option value="signals">signals</option>
-              </select>
+                options={[
+                  { value: 'logs', label: 'logs' },
+                  { value: 'spans', label: 'spans' },
+                  { value: 'signals', label: 'signals' },
+                ]}
+                onChange={(val) => setTailSignal(val)}
+              />
               <input
                 aria-label="Live Tail Filter"
                 className="sbx-input mono"
@@ -453,7 +461,20 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
       {histogram.bins.length > 0 && (
         <div className="sbx-panel">
           <div className="sbx-panel-header">
-            <span className="sbx-panel-title">Event volume</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <span className="sbx-panel-title">Event volume</span>
+              {hoverBinIdx !== null && histogram.bins[hoverBinIdx] && (
+                <span className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                  {formatShortTime(histogram.bins[hoverBinIdx].startTs)}{' '}
+                  <strong>{histogram.bins[hoverBinIdx].total}</strong> events
+                  {histogram.bins[hoverBinIdx].errors > 0 && (
+                    <span style={{ color: 'var(--sev-critical)' }}>
+                      {' '}({histogram.bins[hoverBinIdx].errors} err)
+                    </span>
+                  )}
+                </span>
+              )}
+            </div>
             {brushStartBin !== null && brushEndBin !== null && (
               <button
                 type="button"
@@ -463,14 +484,15 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                   setBrushEndBin(null);
                 }}
               >
-                Reset Time Brush
+                Reset time brush
               </button>
             )}
           </div>
           <div
             className="sbx-panel-body"
             style={{ padding: '10px 14px' }}
-            onMouseUp={() => setIsDraggingBrush(false)}
+            onPointerUp={() => setIsDraggingBrush(false)}
+            onMouseLeave={() => setHoverBinIdx(null)}
           >
             <svg
               viewBox="0 0 720 86"
@@ -488,17 +510,19 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                   brushEndBin !== null &&
                   b.idx >= Math.min(brushStartBin, brushEndBin) &&
                   b.idx <= Math.max(brushStartBin, brushEndBin);
+                const isHovered = hoverBinIdx === b.idx;
 
                 return (
                   <g
                     key={b.idx}
-                    style={{ cursor: 'pointer' }}
-                    onMouseDown={() => {
+                    style={{ cursor: 'crosshair' }}
+                    onPointerDown={() => {
                       setBrushStartBin(b.idx);
                       setBrushEndBin(b.idx);
                       setIsDraggingBrush(true);
                     }}
-                    onMouseEnter={() => {
+                    onPointerEnter={() => {
+                      setHoverBinIdx(b.idx);
                       if (isDraggingBrush) setBrushEndBin(b.idx);
                     }}
                   >
@@ -507,7 +531,13 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                       y={0}
                       width={barW}
                       height={66}
-                      fill={inBrush ? 'rgba(56, 189, 248, 0.14)' : 'transparent'}
+                      fill={
+                        inBrush
+                          ? 'rgba(56, 189, 248, 0.16)'
+                          : isHovered
+                          ? 'rgba(255, 255, 255, 0.04)'
+                          : 'transparent'
+                      }
                     />
                     <rect
                       x={x}
@@ -515,7 +545,7 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                       width={barW}
                       height={totalH}
                       rx={2}
-                      fill="rgba(56, 189, 248, 0.65)"
+                      fill={isHovered ? 'var(--accent-cyan)' : 'rgba(56, 189, 248, 0.65)'}
                     />
                     {errH > 0 && (
                       <rect
@@ -553,7 +583,7 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
       <div className="sbx-explorer-grid">
         <div className="sbx-panel">
           <div className="sbx-panel-header">
-            <span className="sbx-panel-title">Field Facets</span>
+            <span className="sbx-panel-title">Field facets</span>
           </div>
           <div className="sbx-panel-body" style={{ display: 'grid', gap: 12 }}>
             {facets.length === 0 ? (
@@ -573,18 +603,8 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                     <button
                       key={item.val}
                       type="button"
+                      className="sbx-facet-btn"
                       onClick={() => handleApplyFilter(grp.field, item.val)}
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        background: 'var(--bg-canvas)',
-                        border: '1px solid var(--border-hairline)',
-                        borderRadius: 4,
-                        padding: '4px 7px',
-                        cursor: 'pointer',
-                        fontSize: 11.5,
-                      }}
                     >
                       <span
                         className="mono"
@@ -633,10 +653,25 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                     displayedRows.map((row, rIdx) => (
                       <tr
                         key={rIdx}
+                        tabIndex={0}
                         className={`clickable ${selectedRowIdx === rIdx ? 'selected' : ''}`}
                         onClick={() =>
                           setSelectedRowIdx((prev) => (prev === rIdx ? null : rIdx))
                         }
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setSelectedRowIdx((prev) => (prev === rIdx ? null : rIdx));
+                          } else if (e.key === 'ArrowDown' && rIdx + 1 < displayedRows.length) {
+                            e.preventDefault();
+                            setSelectedRowIdx(rIdx + 1);
+                            (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
+                          } else if (e.key === 'ArrowUp' && rIdx > 0) {
+                            e.preventDefault();
+                            setSelectedRowIdx(rIdx - 1);
+                            (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
+                          }
+                        }}
                       >
                         {columns.map((col) => {
                           const val = row[col];
@@ -829,24 +864,26 @@ function AttributeChip({
         <span style={{ color: 'var(--text-primary)' }}>{value}</span>
       </div>
       <div style={{ display: 'flex', gap: 4 }}>
-        <button
-          type="button"
-          className="sbx-btn sbx-btn-xs"
-          aria-label={`Add ${field} to SiQL filter`}
-          title={`Filter ${field} == "${value}"`}
-          onClick={onInclude}
-        >
-          + Filter
-        </button>
-        <button
-          type="button"
-          className="sbx-btn sbx-btn-xs"
-          aria-label={`Exclude ${field} in SiQL filter`}
-          title={`Exclude ${field} != "${value}"`}
-          onClick={onExclude}
-        >
-          -
-        </button>
+        <Tooltip content={`Include ${field} == "${value}"`}>
+          <button
+            type="button"
+            className="sbx-btn sbx-btn-xs"
+            aria-label={`Add ${field} to SiQL filter`}
+            onClick={onInclude}
+          >
+            + Filter
+          </button>
+        </Tooltip>
+        <Tooltip content={`Exclude ${field} != "${value}"`}>
+          <button
+            type="button"
+            className="sbx-btn sbx-btn-xs"
+            aria-label={`Exclude ${field} in SiQL filter`}
+            onClick={onExclude}
+          >
+            -
+          </button>
+        </Tooltip>
       </div>
     </div>
   );

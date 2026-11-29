@@ -15,6 +15,7 @@ import {
 } from '../utils/format';
 import { highlightCode } from '../utils/highlight';
 import { IconRefresh } from '../components/Icons';
+import { Select } from '../components/Select';
 
 interface TracesViewProps {
   api: SiemboxApiClient;
@@ -271,14 +272,30 @@ export function TracesView({
             <button
               type="button"
               className={`sbx-tab ${mode === 'waterfall' ? 'active' : ''}`}
+              aria-pressed={mode === 'waterfall'}
               onClick={() => setMode('waterfall')}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                  e.preventDefault();
+                  setMode('topology');
+                  (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
+                }
+              }}
             >
               Trace Waterfall
             </button>
             <button
               type="button"
               className={`sbx-tab ${mode === 'topology' ? 'active' : ''}`}
+              aria-pressed={mode === 'topology'}
               onClick={() => setMode('topology')}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                  e.preventDefault();
+                  setMode('waterfall');
+                  (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
+                }
+              }}
             >
               Service Map ({topology?.nodes.length ?? 0})
             </button>
@@ -291,6 +308,12 @@ export function TracesView({
               placeholder="Service (e.g. api-gateway)"
               value={serviceFilter}
               onChange={(e) => setServiceFilter(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void loadListAndTopology();
+                }
+              }}
             />
             <input
               aria-label="Min Duration ms"
@@ -299,17 +322,24 @@ export function TracesView({
               placeholder="Min ms (e.g. 50)"
               value={minDurationMs}
               onChange={(e) => setMinDurationMs(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void loadListAndTopology();
+                }
+              }}
             />
-            <select
-              aria-label="Span Status"
-              className="sbx-select"
+            <Select
+              ariaLabel="Span Status"
+              align="right"
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-            >
-              <option value="all">All Statuses</option>
-              <option value="ERROR">Errors Only</option>
-              <option value="OK">OK Only</option>
-            </select>
+              options={[
+                { value: 'all', label: 'All Statuses' },
+                { value: 'ERROR', label: 'Errors Only' },
+                { value: 'OK', label: 'OK Only' },
+              ]}
+              onChange={(val) => setStatusFilter(val)}
+            />
             <button
               type="button"
               className="sbx-btn sbx-btn-primary"
@@ -397,7 +427,7 @@ export function TracesView({
                       fontSize={10}
                       fontFamily="var(--font-mono)"
                     >
-                      {edge.calls}c · p95 {edge.p95_ms.toFixed(0)}ms
+                      {edge.calls}c, p95 {edge.p95_ms.toFixed(0)}ms
                     </text>
                   </g>
                 );
@@ -405,15 +435,26 @@ export function TracesView({
 
               {graphLayout.positioned.map(({ x, y, node }) => {
                 const errRate = node.calls > 0 ? (node.errors / node.calls) * 100 : 0;
+                const openServiceTraces = () => {
+                  setServiceFilter(node.service);
+                  setMode('waterfall');
+                  void loadListAndTopology(node.service);
+                };
                 return (
                   <g
                     key={node.service}
+                    className="sbx-topo-node"
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`Filter traces for ${node.service}`}
                     transform={`translate(${x}, ${y})`}
                     style={{ cursor: 'pointer' }}
-                    onClick={() => {
-                      setServiceFilter(node.service);
-                      setMode('waterfall');
-                      void loadListAndTopology(node.service);
+                    onClick={openServiceTraces}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        openServiceTraces();
+                      }
                     }}
                   >
                     <rect
@@ -428,7 +469,7 @@ export function TracesView({
                       x={12}
                       y={22}
                       fill="var(--text-primary)"
-                      fontWeight={700}
+                      fontWeight={600}
                       fontSize={12.5}
                       fontFamily="var(--font-mono)"
                     >
@@ -441,7 +482,7 @@ export function TracesView({
                       fontSize={10.5}
                       fontFamily="var(--font-mono)"
                     >
-                      {formatNumber(node.calls, 0)} req · err {errRate.toFixed(1)}%
+                      {formatNumber(node.calls, 0)} req, {errRate.toFixed(1)}% err
                     </text>
                     <text
                       x={12}
@@ -450,7 +491,7 @@ export function TracesView({
                       fontSize={10}
                       fontFamily="var(--font-mono)"
                     >
-                      p50 {node.p50_ms.toFixed(0)}ms · p95 {node.p95_ms.toFixed(0)}ms
+                      p50 {node.p50_ms.toFixed(0)}ms / p95 {node.p95_ms.toFixed(0)}ms
                     </text>
                   </g>
                 );
@@ -459,28 +500,32 @@ export function TracesView({
           </div>
         </div>
       ) : (
-        <div style={{ display: 'grid', gridTemplateColumns: '320px minmax(0, 1fr)', gap: 12 }}>
+        <div className="sbx-traces-split">
           {/* Trace List */}
           <div className="sbx-panel">
             <div className="sbx-panel-header">
               <span className="sbx-panel-title">Recent Traces ({traces.length})</span>
             </div>
             <div style={{ maxHeight: 580, overflowY: 'auto' }}>
-              {traces.map((tr) => (
-                <div
+              {traces.map((tr, tIdx) => (
+                <button
                   key={tr.trace_id}
+                  type="button"
+                  className={`sbx-list-item ${selectedTraceId === tr.trace_id ? 'active' : ''}`}
                   onClick={() => setSelectedTraceId(tr.trace_id)}
-                  style={{
-                    padding: '9px 12px',
-                    borderBottom: '1px solid var(--border-hairline)',
-                    cursor: 'pointer',
-                    background:
-                      selectedTraceId === tr.trace_id
-                        ? 'rgba(56, 189, 248, 0.1)'
-                        : 'transparent',
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowDown' && tIdx + 1 < traces.length) {
+                      e.preventDefault();
+                      setSelectedTraceId(traces[tIdx + 1].trace_id);
+                      (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
+                    } else if (e.key === 'ArrowUp' && tIdx > 0) {
+                      e.preventDefault();
+                      setSelectedTraceId(traces[tIdx - 1].trace_id);
+                      (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
+                    }
                   }}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, width: '100%' }}>
                     <span className="mono" style={{ fontWeight: 600, fontSize: 12 }}>
                       {tr.root_service}
                     </span>
@@ -509,7 +554,7 @@ export function TracesView({
                       {tr.trace_id.slice(0, 10)}…
                     </span>
                   </div>
-                </div>
+                </button>
               ))}
             </div>
           </div>
@@ -518,33 +563,59 @@ export function TracesView({
           <div className="sbx-panel">
             {!traceDetail ? (
               <div style={{ padding: 28, color: 'var(--text-muted)', textAlign: 'center' }}>
-                Select a trace to inspect its span waterfall and critical path
+                Select a trace to inspect its span waterfall and critical path.
               </div>
             ) : (
               <>
                 <div className="sbx-panel-header">
                   <div>
-                    <div className="mono" style={{ fontWeight: 700, fontSize: 12.5 }}>
+                    <div className="mono" style={{ fontWeight: 600, fontSize: 12.5 }}>
                       Trace {traceDetail.trace_id}
                     </div>
-                    <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      Total Duration: {formatDurationNs(traceDetail.duration_ns)} ·{' '}
-                      {traceDetail.spans.length} Spans ·{' '}
-                      {traceDetail.critical_path_span_ids?.length ?? 0} Critical Path Spans
+                    <div
+                      className="mono"
+                      style={{
+                        fontSize: 11,
+                        color: 'var(--text-muted)',
+                        display: 'flex',
+                        gap: 12,
+                        flexWrap: 'wrap',
+                        marginTop: 2,
+                      }}
+                    >
+                      <span>Duration {formatDurationNs(traceDetail.duration_ns)}</span>
+                      <span>{traceDetail.spans.length} spans</span>
+                      <span>{traceDetail.critical_path_span_ids?.length ?? 0} critical path</span>
                     </div>
                   </div>
                   <div className="sbx-tabs">
                     <button
                       type="button"
                       className={`sbx-tab ${detailTab === 'spans' ? 'active' : ''}`}
+                      aria-pressed={detailTab === 'spans'}
                       onClick={() => setDetailTab('spans')}
+                      onKeyDown={(e) => {
+                        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                          e.preventDefault();
+                          setDetailTab('logs');
+                          (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
+                        }
+                      }}
                     >
                       Span Waterfall ({traceDetail.spans.length})
                     </button>
                     <button
                       type="button"
                       className={`sbx-tab ${detailTab === 'logs' ? 'active' : ''}`}
+                      aria-pressed={detailTab === 'logs'}
                       onClick={() => setDetailTab('logs')}
+                      onKeyDown={(e) => {
+                        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                          e.preventDefault();
+                          setDetailTab('spans');
+                          (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
+                        }
+                      }}
                     >
                       Correlated Logs ({traceDetail.logs?.length ?? 0})
                     </button>
@@ -560,24 +631,28 @@ export function TracesView({
                         overflow: 'hidden',
                       }}
                     >
-                      {waterfallRows.map(({ span, depth, isCritical, offsetPct, widthPct }) => {
+                      {waterfallRows.map(({ span, depth, isCritical, offsetPct, widthPct }, wIdx) => {
                         const isErr = span.status_code === 'ERROR';
                         return (
                           <div
                             key={span.span_id}
+                            tabIndex={0}
+                            role="button"
+                            className={`sbx-waterfall-row ${selectedSpanId === span.span_id ? 'selected' : ''}`}
                             onClick={() => setSelectedSpanId(span.span_id)}
-                            style={{
-                              display: 'grid',
-                              gridTemplateColumns: '320px minmax(0, 1fr) 82px',
-                              alignItems: 'center',
-                              gap: 10,
-                              padding: '7px 10px',
-                              borderBottom: '1px solid var(--border-hairline)',
-                              background:
-                                selectedSpanId === span.span_id
-                                  ? 'rgba(56, 189, 248, 0.1)'
-                                  : 'var(--bg-canvas)',
-                              cursor: 'pointer',
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                setSelectedSpanId(span.span_id);
+                              } else if (e.key === 'ArrowDown' && wIdx + 1 < waterfallRows.length) {
+                                e.preventDefault();
+                                setSelectedSpanId(waterfallRows[wIdx + 1].span.span_id);
+                                (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
+                              } else if (e.key === 'ArrowUp' && wIdx > 0) {
+                                e.preventDefault();
+                                setSelectedSpanId(waterfallRows[wIdx - 1].span.span_id);
+                                (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
+                              }
                             }}
                           >
                             <div
@@ -628,7 +703,7 @@ export function TracesView({
                                       ? 'var(--sev-critical)'
                                       : isCritical
                                       ? 'var(--accent-cyan)'
-                                      : '#6366f1'
+                                      : 'var(--text-muted)'
                                   }
                                 />
                               </svg>
@@ -661,8 +736,8 @@ export function TracesView({
                           gap: 8,
                         }}
                       >
-                        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                          <span className="mono" style={{ fontWeight: 700 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <span className="mono" style={{ fontWeight: 600 }}>
                             {activeSpan.service} :: {activeSpan.operation} ({activeSpan.span_id})
                           </span>
                           <button
