@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { ConsoleViewId, SiemTabId } from '../types';
+import { highlightSiql, normalizeSignalSource } from '../utils/siql';
 import { IconClose, IconSearch } from './Icons';
 
 export interface PaletteCommand {
@@ -7,6 +8,7 @@ export interface PaletteCommand {
   group: 'Views' | 'SIEM' | 'SiQL presets' | 'Session';
   label: string;
   hint: string;
+  siqlPreview?: string;
   action: () => void;
 }
 
@@ -126,16 +128,35 @@ export function CommandPalette({
     [onNavigate, onNavigateSiem, onRunSiqlPreset, onOpenAuthModal]
   );
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return commands;
-    return commands.filter(
+  const filtered: PaletteCommand[] = useMemo(() => {
+    const trimmed = search.trim();
+    if (!trimmed) return commands;
+    const q = trimmed.toLowerCase();
+    const matches = commands.filter(
       (c) =>
         c.label.toLowerCase().includes(q) ||
         c.group.toLowerCase().includes(q) ||
         c.hint.toLowerCase().includes(q)
     );
-  }, [commands, search]);
+    const firstWord = trimmed.split(/[\s|]/)[0] ?? '';
+    const looksLikeSiql =
+      trimmed.includes('|') ||
+      (normalizeSignalSource(firstWord) !== null && trimmed.includes(' '));
+    if (looksLikeSiql) {
+      return [
+        {
+          id: 'adhoc-siql-run',
+          group: 'SiQL presets',
+          label: `Run query: ${trimmed}`,
+          hint: 'Enter',
+          siqlPreview: trimmed,
+          action: () => onRunSiqlPreset(trimmed),
+        },
+        ...matches,
+      ];
+    }
+    return matches;
+  }, [commands, search, onRunSiqlPreset]);
 
   useEffect(() => {
     if (open) {
@@ -249,9 +270,19 @@ export function CommandPalette({
                 onMouseEnter={() => setActiveIdx(idx)}
                 onClick={() => execute(cmd)}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <span style={{ fontWeight: 500 }}>{cmd.label}</span>
-                  <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{cmd.group}</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                  {cmd.siqlPreview ? (
+                    <span
+                      className="mono"
+                      style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                      dangerouslySetInnerHTML={{ __html: highlightSiql(cmd.siqlPreview) }}
+                    />
+                  ) : (
+                    <span style={{ fontWeight: 500 }}>{cmd.label}</span>
+                  )}
+                  <span style={{ fontSize: 11, color: 'var(--text-muted)', flexShrink: 0 }}>
+                    {cmd.group}
+                  </span>
                 </div>
                 <span className="sbx-kbd">{cmd.hint}</span>
               </div>
