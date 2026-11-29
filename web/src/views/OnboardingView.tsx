@@ -1,0 +1,364 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import type { SiemboxApiClient } from '../api/client';
+import type { APIKeyRecord, KeyScope, Principal } from '../types';
+import { formatNsTimestamp } from '../utils/format';
+import { IconCheck, IconCopy } from '../components/Icons';
+
+interface OnboardingViewProps {
+  api: SiemboxApiClient;
+  principal: Principal | null;
+  isDemo: boolean;
+  onOpenAuthModal: () => void;
+}
+
+type SnippetTab = 'otel' | 'sdk' | 'curl' | 'vector' | 'rsyslog';
+
+export function OnboardingView({
+  api,
+  principal,
+  isDemo,
+  onOpenAuthModal,
+}: OnboardingViewProps) {
+  const [keys, setKeys] = useState<APIKeyRecord[]>([]);
+  const [keyName, setKeyName] = useState('prod-otel-collector');
+  const [keyScope, setKeyScope] = useState<KeyScope>('ingest');
+  const [mintedPlainKey, setMintedPlainKey] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [snippetTab, setSnippetTab] = useState<SnippetTab>('otel');
+  const [error, setError] = useState<string | null>(null);
+
+  const loadKeys = useCallback(async () => {
+    try {
+      const res = await api.listKeys();
+      setKeys(res.keys ?? []);
+    } catch {
+      setKeys([]);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    void loadKeys();
+  }, [loadKeys]);
+
+  const handleCreateKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    try {
+      const res = await api.createKey(keyName.trim() || 'ingest-agent', keyScope);
+      setMintedPlainKey(res.plain_key);
+      setKeys((prev) => [res.record, ...prev]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to create API key');
+    }
+  };
+
+  const handleRevoke = async (id: string) => {
+    setError(null);
+    try {
+      await api.revokeKey(id);
+      setKeys((prev) => prev.filter((k) => k.id !== id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to revoke API key');
+    }
+  };
+
+  const copyText = (id: string, text: string) => {
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text);
+    }
+    setCopiedId(id);
+    setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1800);
+  };
+
+  const tokenPlaceholder = mintedPlainKey ?? 'sbx_ing_YOUR_SCOPED_INGEST_KEY';
+
+  const snippets: Record<SnippetTab, { title: string; code: string }> = useMemo(
+    () => ({
+      otel: {
+        title: 'OpenTelemetry Collector (otel-collector-config.yaml)',
+        code: `exporters:
+  otlphttp/siembox:
+    endpoint: https://ingest.siembox.com
+    compression: gzip
+    headers:
+      Authorization: "Bearer ${tokenPlaceholder}"
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlphttp/siembox]
+    logs:
+      receivers: [otlp, filelog]
+      processors: [batch]
+      exporters: [otlphttp/siembox]
+    metrics:
+      receivers: [otlp, hostmetrics]
+      processors: [batch]
+      exporters: [otlphttp/siembox]`,
+      },
+      sdk: {
+        title: 'Go & Node.js Native OTLP Environment Configuration',
+        code: `# Standard OpenTelemetry SDK environment variables (Go, Node.js, Python, Rust)
+export OTEL_SERVICE_NAME="checkout-api"
+export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
+export OTEL_EXPORTER_OTLP_ENDPOINT="https://ingest.siembox.com"
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${tokenPlaceholder}"
+
+# Go Siembox SDK quick client
+# import "github.com/phr3nzy/siembox/pkg/sdk"
+# cli := sdk.New("https://ingest.siembox.com", "${tokenPlaceholder}")`,
+      },
+      curl: {
+        title: 'cURL NDJSON & Cloudflare Logpush Smoke Test',
+        code: `curl -fsSL -X POST "https://ingest.siembox.com/api/v1/ingest/ndjson" \\
+  -H "Authorization: Bearer ${tokenPlaceholder}" \\
+  -H "Content-Type: application/x-ndjson" \\
+  --data-binary $'{"service":"edge-waf","severity":"WARN","body":"Blocked SQLi probe","src_ip":"198.51.100.7"}\\n'`,
+      },
+      vector: {
+        title: 'Vector (vector.toml) High-Throughput HTTP Sink',
+        code: `[sinks.siembox]
+type = "http"
+inputs = ["host_logs", "kubernetes_logs"]
+uri = "https://ingest.siembox.com/api/v1/ingest/ndjson"
+encoding.codec = "json"
+framing.method = "newline_delimited"
+compression = "gzip"
+request.headers.Authorization = "Bearer ${tokenPlaceholder}"`,
+      },
+      rsyslog: {
+        title: 'Linux rsyslog RFC5424 / CEF Forwarding (/etc/rsyslog.d/60-siembox.conf)',
+        code: `module(load="omhttp")
+
+action(
+  type="omhttp"
+  server="ingest.siembox.com"
+  serverport="443"
+  usehttps="on"
+  restpath="api/v1/ingest/syslog"
+  httpheaders=["Authorization: Bearer ${tokenPlaceholder}"]
+  template="RSYSLOG_SyslogProtocol23Format"
+)`,
+      },
+    }),
+    [tokenPlaceholder]
+  );
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      {/* Workspace Identity Card */}
+      <div className="sbx-panel">
+        <div className="sbx-panel-header">
+          <span className="sbx-panel-title">Workspace Identity & Ingestion Endpoints</span>
+          {isDemo && (
+            <button
+              type="button"
+              className="sbx-btn sbx-btn-primary sbx-btn-xs"
+              onClick={onOpenAuthModal}
+            >
+              Sign In as Admin
+            </button>
+          )}
+        </div>
+        <div
+          className="sbx-panel-body"
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+            gap: 12,
+          }}
+        >
+          <div>
+            <div className="sbx-kpi-label">Active Tenant ID</div>
+            <div className="mono" style={{ fontWeight: 700, fontSize: 14, marginTop: 3 }}>
+              {principal?.tenant_id ?? 'demo'}
+            </div>
+          </div>
+          <div>
+            <div className="sbx-kpi-label">Session Scope</div>
+            <div style={{ marginTop: 3 }}>
+              <span className={`sbx-badge ${isDemo ? 'sbx-badge-high' : 'sbx-badge-ok'}`}>
+                {principal?.scope ?? 'readonly_demo'}
+              </span>
+            </div>
+          </div>
+          <div>
+            <div className="sbx-kpi-label">Primary OTLP / HTTPS Ingest Host</div>
+            <div className="mono" style={{ color: 'var(--accent-cyan)', marginTop: 3 }}>
+              https://ingest.siembox.com
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {error && <div className="sbx-toast">{error}</div>}
+
+      {/* Scoped API Keys */}
+      <div className="sbx-panel">
+        <div className="sbx-panel-header">
+          <span className="sbx-panel-title">Scoped Tenant API Keys (SHA-256 Hashed at Rest)</span>
+        </div>
+        <div className="sbx-panel-body" style={{ display: 'grid', gap: 12 }}>
+          <form
+            onSubmit={handleCreateKey}
+            style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}
+          >
+            <input
+              aria-label="Key Name"
+              className="sbx-input mono"
+              style={{ width: 240 }}
+              placeholder="Key name (e.g. prod-otel-collector)"
+              value={keyName}
+              onChange={(e) => setKeyName(e.target.value)}
+            />
+            <select
+              aria-label="Key Scope"
+              className="sbx-select mono"
+              value={keyScope}
+              onChange={(e) => setKeyScope(e.target.value as KeyScope)}
+            >
+              <option value="ingest">ingest (write-only telemetry)</option>
+              <option value="query">query (read SiQL/traces/SIEM)</option>
+              <option value="admin">admin (manage rules & keys)</option>
+            </select>
+            <button type="submit" className="sbx-btn sbx-btn-primary">
+              Generate Scoped API Key
+            </button>
+          </form>
+
+          {mintedPlainKey && (
+            <div
+              style={{
+                padding: '10px 12px',
+                borderRadius: 6,
+                background: 'var(--sev-ok-dim)',
+                border: '1px solid rgba(16, 185, 129, 0.45)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+              }}
+            >
+              <div className="mono" style={{ fontSize: 12 }}>
+                <strong>Copy secret key now (shown once):</strong> {mintedPlainKey}
+              </div>
+              <button
+                type="button"
+                className="sbx-btn sbx-btn-xs"
+                onClick={() => copyText('minted-key', mintedPlainKey)}
+              >
+                {copiedId === 'minted-key' ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                {copiedId === 'minted-key' ? 'Copied' : 'Copy Key'}
+              </button>
+            </div>
+          )}
+
+          <div className="sbx-table-wrap">
+            <table className="sbx-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Prefix</th>
+                  <th>Scope</th>
+                  <th>Created</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {keys.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} style={{ textAlign: 'center', color: 'var(--text-muted)' }}>
+                      No scoped API keys visible in current session
+                    </td>
+                  </tr>
+                ) : (
+                  keys.map((k) => (
+                    <tr key={k.id}>
+                      <td className="mono" style={{ fontWeight: 600 }}>
+                        {k.name}
+                      </td>
+                      <td className="mono">{k.prefix}…</td>
+                      <td>
+                        <span className="sbx-badge sbx-badge-low">{k.scope}</span>
+                      </td>
+                      <td className="mono">{formatNsTimestamp(k.created_at)}</td>
+                      <td>
+                        <button
+                          type="button"
+                          className="sbx-btn sbx-btn-danger sbx-btn-xs"
+                          onClick={() => void handleRevoke(k.id)}
+                        >
+                          Revoke
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Ready-to-Paste Ingestion Snippets */}
+      <div className="sbx-panel">
+        <div className="sbx-panel-header">
+          <div className="sbx-tabs">
+            <button
+              type="button"
+              className={`sbx-tab ${snippetTab === 'otel' ? 'active' : ''}`}
+              onClick={() => setSnippetTab('otel')}
+            >
+              OTel Collector
+            </button>
+            <button
+              type="button"
+              className={`sbx-tab ${snippetTab === 'sdk' ? 'active' : ''}`}
+              onClick={() => setSnippetTab('sdk')}
+            >
+              Go / Node OTLP
+            </button>
+            <button
+              type="button"
+              className={`sbx-tab ${snippetTab === 'curl' ? 'active' : ''}`}
+              onClick={() => setSnippetTab('curl')}
+            >
+              cURL NDJSON
+            </button>
+            <button
+              type="button"
+              className={`sbx-tab ${snippetTab === 'vector' ? 'active' : ''}`}
+              onClick={() => setSnippetTab('vector')}
+            >
+              Vector
+            </button>
+            <button
+              type="button"
+              className={`sbx-tab ${snippetTab === 'rsyslog' ? 'active' : ''}`}
+              onClick={() => setSnippetTab('rsyslog')}
+            >
+              Syslog (rsyslog)
+            </button>
+          </div>
+          <button
+            type="button"
+            className="sbx-btn sbx-btn-xs"
+            onClick={() => copyText(snippetTab, snippets[snippetTab].code)}
+          >
+            {copiedId === snippetTab ? <IconCheck size={12} /> : <IconCopy size={12} />}
+            {copiedId === snippetTab ? 'Copied Snippet' : 'Copy Config'}
+          </button>
+        </div>
+
+        <div className="sbx-panel-body">
+          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>
+            {snippets[snippetTab].title}
+          </div>
+          <pre className="sbx-pre">{snippets[snippetTab].code}</pre>
+        </div>
+      </div>
+    </div>
+  );
+}

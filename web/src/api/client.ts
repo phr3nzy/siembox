@@ -1,0 +1,349 @@
+import type {
+  APIKeyRecord,
+  AuthStatusResponse,
+  CaseComment,
+  CaseDetailResponse,
+  CaseRecord,
+  CaseStatus,
+  CreateKeyResponse,
+  EntityRisk,
+  KeyScope,
+  LoginRequest,
+  LoginResponse,
+  MITREResponse,
+  MetricSeriesResponse,
+  OverviewResponse,
+  QueryRequest,
+  QueryResult,
+  ReplayRequest,
+  ReplayResponse,
+  SecuritySignal,
+  SiemRule,
+  SignalStatus,
+  SignalType,
+  TailFrame,
+  TopologyResponse,
+  TraceDetailResponse,
+  TraceSummary,
+} from '../types';
+
+const TOKEN_STORAGE_KEY = 'siembox_session_token';
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+export class SiemboxApiClient {
+  private sessionToken: string | null;
+  private demoEnabled = false;
+  private demoApiKey: string | null = null;
+
+  constructor() {
+    try {
+      this.sessionToken = window.localStorage.getItem(TOKEN_STORAGE_KEY);
+    } catch {
+      this.sessionToken = null;
+    }
+  }
+
+  getSessionToken(): string | null {
+    return this.sessionToken;
+  }
+
+  setSessionToken(token: string | null): void {
+    this.sessionToken = token;
+    try {
+      if (token) {
+        window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
+      } else {
+        window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage quota/privacy mode errors
+    }
+  }
+
+  configureDemo(enabled: boolean, demoKey?: string): void {
+    this.demoEnabled = enabled;
+    this.demoApiKey = demoKey ?? null;
+  }
+
+  isUsingDemo(): boolean {
+    return !this.sessionToken && this.demoEnabled;
+  }
+
+  private buildHeaders(hasJsonBody: boolean): Record<string, string> {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+    };
+    if (hasJsonBody) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (this.sessionToken) {
+      headers['Authorization'] = `Bearer ${this.sessionToken}`;
+    } else if (this.demoEnabled) {
+      headers['X-Siembox-Demo'] = '1';
+      if (this.demoApiKey) {
+        headers['Authorization'] = `Bearer ${this.demoApiKey}`;
+      }
+    }
+    return headers;
+  }
+
+  private async request<T>(path: string, init?: RequestInit): Promise<T> {
+    const hasBody = init?.body !== undefined;
+    const mergedHeaders: Record<string, string> = {
+      ...this.buildHeaders(hasBody),
+      ...(init?.headers as Record<string, string> | undefined),
+    };
+    const response = await fetch(path, {
+      ...init,
+      headers: mergedHeaders,
+    });
+    if (!response.ok) {
+      let message = `HTTP ${response.status}`;
+      try {
+        const errPayload = (await response.json()) as { error?: string };
+        if (errPayload?.error) {
+          message = errPayload.error;
+        }
+      } catch {
+        // Keep HTTP status fallback
+      }
+      throw new ApiError(response.status, message);
+    }
+    return (await response.json()) as T;
+  }
+
+  async getAuthStatus(): Promise<AuthStatusResponse> {
+    return this.request<AuthStatusResponse>('/api/v1/auth/status');
+  }
+
+  async login(payload: LoginRequest): Promise<LoginResponse> {
+    const res = await this.request<LoginResponse>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    this.setSessionToken(res.token);
+    return res;
+  }
+
+  async logout(): Promise<void> {
+    try {
+      await this.request<{ ok: boolean }>('/api/v1/auth/logout', { method: 'POST' });
+    } finally {
+      this.setSessionToken(null);
+    }
+  }
+
+  async getOverview(): Promise<OverviewResponse> {
+    return this.request<OverviewResponse>('/api/v1/overview');
+  }
+
+  async query(req: QueryRequest): Promise<QueryResult> {
+    return this.request<QueryResult>('/api/v1/query', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  }
+
+  openTailSocket(opts: {
+    signal: SignalType;
+    filter?: string;
+    onFrame: (frame: TailFrame) => void;
+    onStateChange?: (connected: boolean) => void;
+    onError?: (message: string) => void;
+  }): () => void {
+    if (typeof WebSocket === 'undefined') {
+      opts.onError?.('WebSocket is unavailable in this environment');
+      return () => undefined;
+    }
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const params = new URLSearchParams({ signal: opts.signal });
+    if (opts.filter?.trim()) {
+      params.set('filter', opts.filter.trim());
+    }
+    const activeToken = this.sessionToken ?? (this.demoEnabled ? this.demoApiKey : null);
+    if (activeToken) {
+      params.set('token', activeToken);
+    }
+    const wsUrl = `${proto}//${window.location.host}/api/v1/tail?${params.toString()}`;
+    const socket = new WebSocket(wsUrl);
+
+    socket.onopen = () => opts.onStateChange?.(true);
+    socket.onclose = () => opts.onStateChange?.(false);
+    socket.onerror = () => opts.onError?.('Live tail WebSocket disconnected');
+    socket.onmessage = (ev) => {
+      try {
+        const parsed = JSON.parse(String(ev.data)) as TailFrame;
+        opts.onFrame(parsed);
+      } catch {
+        // Ignore malformed frame
+      }
+    };
+
+    return () => {
+      socket.close();
+    };
+  }
+
+  async listTraces(params?: {
+    service?: string;
+    min_duration_ms?: number;
+    status?: string;
+    start_ns?: number;
+    end_ns?: number;
+    limit?: number;
+  }): Promise<{ traces: TraceSummary[] }> {
+    const qs = new URLSearchParams();
+    if (params?.service) qs.set('service', params.service);
+    if (params?.min_duration_ms && params.min_duration_ms > 0) {
+      qs.set('min_duration_ms', String(params.min_duration_ms));
+    }
+    if (params?.status && params.status !== 'all') qs.set('status', params.status);
+    if (params?.start_ns) qs.set('start_ns', String(params.start_ns));
+    if (params?.end_ns) qs.set('end_ns', String(params.end_ns));
+    qs.set('limit', String(params?.limit ?? 50));
+    return this.request<{ traces: TraceSummary[] }>(`/api/v1/traces?${qs.toString()}`);
+  }
+
+  async getTrace(traceId: string): Promise<TraceDetailResponse> {
+    return this.request<TraceDetailResponse>(`/api/v1/traces/${encodeURIComponent(traceId)}`);
+  }
+
+  async getTopology(params?: { start_ns?: number; end_ns?: number }): Promise<TopologyResponse> {
+    const qs = new URLSearchParams();
+    if (params?.start_ns) qs.set('start_ns', String(params.start_ns));
+    if (params?.end_ns) qs.set('end_ns', String(params.end_ns));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request<TopologyResponse>(`/api/v1/topology${suffix}`);
+  }
+
+  async listMetricNames(): Promise<{ names: string[] }> {
+    return this.request<{ names: string[] }>('/api/v1/metrics/names');
+  }
+
+  async getMetricSeries(params: {
+    name: string;
+    start_ns?: number;
+    end_ns?: number;
+    step?: string;
+  }): Promise<MetricSeriesResponse> {
+    const qs = new URLSearchParams({ name: params.name, step: params.step ?? '1m' });
+    if (params.start_ns) qs.set('start_ns', String(params.start_ns));
+    if (params.end_ns) qs.set('end_ns', String(params.end_ns));
+    return this.request<MetricSeriesResponse>(`/api/v1/metrics/series?${qs.toString()}`);
+  }
+
+  async listSignals(params?: {
+    status?: string;
+    severity?: string;
+    limit?: number;
+  }): Promise<{ signals: SecuritySignal[] }> {
+    const qs = new URLSearchParams();
+    if (params?.status && params.status !== 'all') qs.set('status', params.status);
+    if (params?.severity && params.severity !== 'all') qs.set('severity', params.severity);
+    qs.set('limit', String(params?.limit ?? 100));
+    return this.request<{ signals: SecuritySignal[] }>(`/api/v1/siem/signals?${qs.toString()}`);
+  }
+
+  async updateSignalStatus(id: string, status: SignalStatus): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(`/api/v1/siem/signals/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    });
+  }
+
+  async getMitre(): Promise<MITREResponse> {
+    return this.request<MITREResponse>('/api/v1/siem/mitre');
+  }
+
+  async listEntities(limit = 50): Promise<{ entities: EntityRisk[] }> {
+    return this.request<{ entities: EntityRisk[] }>(`/api/v1/siem/entities?limit=${limit}`);
+  }
+
+  async listRules(): Promise<{ rules: SiemRule[] }> {
+    return this.request<{ rules: SiemRule[] }>('/api/v1/siem/rules');
+  }
+
+  async saveRule(yamlBody: string, enabled = true): Promise<{ rule: SiemRule }> {
+    return this.request<{ rule: SiemRule }>('/api/v1/siem/rules', {
+      method: 'POST',
+      body: JSON.stringify({ yaml_body: yamlBody, enabled }),
+    });
+  }
+
+  async replayRule(payload: ReplayRequest): Promise<ReplayResponse> {
+    return this.request<ReplayResponse>('/api/v1/siem/replay', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async listCases(): Promise<{ cases: CaseRecord[] }> {
+    return this.request<{ cases: CaseRecord[] }>('/api/v1/siem/cases');
+  }
+
+  async createCase(payload: {
+    title: string;
+    description: string;
+    severity: string;
+    assignee?: string;
+    signal_ids?: string[];
+    trace_ids?: string[];
+    ioc_tags?: string[];
+  }): Promise<{ case: CaseRecord }> {
+    return this.request<{ case: CaseRecord }>('/api/v1/siem/cases', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async getCase(id: string): Promise<CaseDetailResponse> {
+    return this.request<CaseDetailResponse>(`/api/v1/siem/cases/${encodeURIComponent(id)}`);
+  }
+
+  async updateCaseStatus(id: string, status: CaseStatus): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(`/api/v1/siem/cases/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    });
+  }
+
+  async addCaseComment(
+    id: string,
+    author: string,
+    body: string
+  ): Promise<{ comment: CaseComment }> {
+    return this.request<{ comment: CaseComment }>(
+      `/api/v1/siem/cases/${encodeURIComponent(id)}/comments`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ author, body }),
+      }
+    );
+  }
+
+  async listKeys(): Promise<{ keys: APIKeyRecord[] }> {
+    return this.request<{ keys: APIKeyRecord[] }>('/api/v1/admin/keys');
+  }
+
+  async createKey(name: string, scope: KeyScope): Promise<CreateKeyResponse> {
+    return this.request<CreateKeyResponse>('/api/v1/admin/keys', {
+      method: 'POST',
+      body: JSON.stringify({ name, scope }),
+    });
+  }
+
+  async revokeKey(id: string): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(`/api/v1/admin/keys/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+}
