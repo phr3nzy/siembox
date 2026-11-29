@@ -708,3 +708,82 @@ func TestOTLPJSONHexIDEdgeCases(t *testing.T) {
 		t.Fatalf("escaped inner string mutated: %q", spans[0].Attrs["raw_snippet"])
 	}
 }
+
+func TestStructuredNormalizationAWSWafECSCloudTrailAndNestJSPino(t *testing.T) {
+	fix := setupIngestAuth(t, nil)
+	sink := &memSink{}
+	h := ingest.NewOTLPHTTPHandler(sink, fix.tenants, fix.meta)
+
+	ndjsonLines := strings.Join([]string{
+		// 1. NestJS Pino error (level=50) from SecurityAuditListener
+		`{"level":50,"time":1764350000123,"pid":1,"hostname":"ecs-api-1","traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7","context":"SecurityAuditListener","securityAudit":true,"eventCategory":"identity","activityName":"merchant_member_updated","actorId":"usr_42","merchantId":"merch_7","role":"ADMIN","msg":"Admin role granted"}`,
+		// 2. AWS WAFv2 Regional JSON
+		`{"timestamp":1764350001000,"action":"BLOCK","terminatingRuleId":"RateLimitOtpRequests","terminatingRuleType":"RATE_BASED","webaclId":"arn:aws:wafv2:eu-west-1:123:regional/webacl/increo-prod-api-waf/1","httpRequest":{"clientIp":"198.51.100.77","country":"DE","uri":"/v1/auth/otp/request","httpMethod":"POST"}}`,
+		// 3. AWS EventBridge ECS Task State Change
+		`{"source":"aws.ecs","detail-type":"ECS Task State Change","detail":{"clusterArn":"arn:aws:ecs:eu-west-1:123:cluster/increo-prod","group":"service:increo-prod-api","lastStatus":"STOPPED","stopCode":"EssentialContainerExited","stoppedReason":"Essential container in task exited"}}`,
+		// 4. Falco CloudTrail JSON
+		`{"rule":"Increo KMS Key Disable Or Delete","priority":"CRITICAL","source":"aws_cloudtrail","output":"KMS key disabled (event=DisableKey user=ops source_ip=203.0.113.5)","output_fields":{"ct.name":"DisableKey","ct.srcip":"203.0.113.5","ct.user":"ops"}}`,
+	}, "\n")
+
+	reqND := httptest.NewRequest(http.MethodPost, "/api/v1/ingest/ndjson", strings.NewReader(ndjsonLines))
+	reqND.Header.Set("Authorization", "Bearer "+fix.ingestKey)
+	recND := httptest.NewRecorder()
+	h.HandleNDJSONHTTP(recND, reqND)
+	if recND.Code != http.StatusOK {
+		t.Fatalf("HandleNDJSONHTTP status=%d body=%s", recND.Code, recND.Body.String())
+	}
+
+	// 5. OTLP CloudWatch JSON body (no resource service.name, derived from cloudwatch.log.group.name)
+	otlpCW := `{
+		"resourceLogs": [{
+			"resource": {"attributes": [{"key": "cloudwatch.log.group.name", "value": {"stringValue": "/aws/ecs/increo-prod-api"}}]},
+			"scopeLogs": [{
+				"logRecords": [{
+					"timeUnixNano": "1764350005000000000",
+					"body": {"stringValue": "{\"level\":40,\"activityName\":\"payment_failed\",\"merchantId\":\"merch_99\",\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"msg\":\"Card declined\"}"}
+				}]
+			}]
+		}]
+	}`
+	reqOTLP := httptest.NewRequest(http.MethodPost, "/v1/logs", strings.NewReader(otlpCW))
+	reqOTLP.Header.Set("Authorization", "Bearer "+fix.ingestKey)
+	reqOTLP.Header.Set("Content-Type", "application/json")
+	recOTLP := httptest.NewRecorder()
+	h.HandleLogs(recOTLP, reqOTLP)
+	if recOTLP.Code != http.StatusOK {
+		t.Fatalf("HandleLogs status=%d body=%s", recOTLP.Code, recOTLP.Body.String())
+	}
+
+	logs, _, _ := sink.snapshot()
+	if len(logs) != 5 {
+		t.Fatalf("expected 5 normalized logs, got %d", len(logs))
+	}
+
+	// Verify Pino numeric level 50 -> ERROR and SecurityAuditListener promotions
+	if logs[0].Severity != "ERROR" || logs[0].TraceID != "4bf92f3577b34da6a3ce929d0e0e4736" ||
+		logs[0].Attrs["activity_name"] != "merchant_member_updated" || logs[0].Attrs["user.name"] != "usr_42" {
+		t.Fatalf("Pino audit normalization mismatch: %+v", logs[0])
+	}
+	// Verify AWS WAFv2 promotions
+	if logs[1].Service != "aws-waf" || logs[1].Severity != "WARN" ||
+		logs[1].Attrs["src_ip"] != "198.51.100.77" || logs[1].Attrs["aws.waf.action"] != "BLOCK" ||
+		logs[1].Attrs["aws.waf.rule_id"] != "RateLimitOtpRequests" || logs[1].Attrs["http.target"] != "/v1/auth/otp/request" {
+		t.Fatalf("AWS WAF normalization mismatch: %+v", logs[1])
+	}
+	// Verify ECS EventBridge promotions
+	if logs[2].Service != "increo-prod-api" || logs[2].Severity != "ERROR" ||
+		logs[2].Attrs["ecs.stop_code"] != "EssentialContainerExited" {
+		t.Fatalf("ECS normalization mismatch: %+v", logs[2])
+	}
+	// Verify Falco CloudTrail promotions
+	if logs[3].Service != "falco-cloudtrail" || logs[3].Severity != "FATAL" ||
+		logs[3].Attrs["cloud.event_name"] != "DisableKey" || logs[3].Attrs["src_ip"] != "203.0.113.5" ||
+		logs[3].Attrs["falco.rule"] != "Increo KMS Key Disable Or Delete" {
+		t.Fatalf("Falco CloudTrail normalization mismatch: %+v", logs[3])
+	}
+	// Verify OTLP CloudWatch JSON body promotions + log group service derivation
+	if logs[4].Service != "increo-prod-api" || logs[4].Severity != "WARN" ||
+		logs[4].TraceID != "0102030405060708090a0b0c0d0e0f10" || logs[4].Attrs["activity_name"] != "payment_failed" {
+		t.Fatalf("OTLP CloudWatch JSON body normalization mismatch: %+v", logs[4])
+	}
+}

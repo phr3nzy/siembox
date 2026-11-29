@@ -167,6 +167,8 @@ func ParseNDJSONLine(tenantID string, rawLine []byte, now time.Time) (model.LogR
 		}
 	}
 
+	enrichStructuredLogAttrs(attrs, &service, &host, &body, &sevRaw, &traceID, &spanID, true)
+
 	if service == "" {
 		service = "ndjson"
 	}
@@ -273,4 +275,150 @@ func popAttr(attrs map[string]string, key string) (string, bool) {
 		return "", false
 	}
 	return v, true
+}
+
+// enrichStructuredLogAttrs promotes AWS WAFv2, AWS CloudTrail, Falco CloudTrail,
+// AWS EventBridge ECS, NestJS Pino / SecurityAuditListener, and CloudWatch log-group
+// attributes into canonical Siembox semantic fields without dropping source evidence.
+func enrichStructuredLogAttrs(
+	attrs map[string]string,
+	service, host, body, sevRaw, traceID, spanID *string,
+	synthesizeBody bool,
+) {
+	if len(attrs) == 0 {
+		return
+	}
+
+	setIfMissing := func(dstKey, val string) {
+		val = strings.TrimSpace(val)
+		if val == "" {
+			return
+		}
+		if strings.TrimSpace(attrs[dstKey]) == "" {
+			attrs[dstKey] = val
+		}
+	}
+
+	isDefaultService := func(s string) bool {
+		s = strings.TrimSpace(s)
+		return s == "" || s == "unknown" || s == "ndjson"
+	}
+
+	// Trace & Span IDs from Pino / Next.js / OTel JSON logs
+	if *traceID == "" {
+		*traceID = firstAttr(attrs, "trace_id", "traceId")
+	}
+	if *spanID == "" {
+		*spanID = firstAttr(attrs, "span_id", "spanId")
+	}
+	if *sevRaw == "" {
+		*sevRaw = firstAttr(attrs, "severity", "level", "lvl", "priority")
+	}
+	if *host == "" {
+		*host = firstAttr(attrs, "host", "host.name", "hostname")
+	}
+
+	// NestJS Pino & application security audit fields
+	setIfMissing("activity_name", attrs["activityName"])
+	setIfMissing("event.category", attrs["eventCategory"])
+	setIfMissing("actor_id", attrs["actorId"])
+	setIfMissing("merchant_id", attrs["merchantId"])
+	setIfMissing("correlation_id", attrs["correlationId"])
+	setIfMissing("security_audit", attrs["securityAudit"])
+	setIfMissing("nestjs.context", attrs["context"])
+	setIfMissing("previous_role", attrs["previousRole"])
+	setIfMissing("failure_type", attrs["failureType"])
+	setIfMissing("failure_reason", attrs["failureReason"])
+	if attrs["user.name"] == "" && attrs["actor_id"] != "" {
+		attrs["user.name"] = attrs["actor_id"]
+	}
+
+	// AWS WAFv2 Regional / CloudFront JSON logs
+	if attrs["webaclId"] != "" || attrs["httpRequest.clientIp"] != "" || attrs["terminatingRuleId"] != "" {
+		setIfMissing("src_ip", attrs["httpRequest.clientIp"])
+		setIfMissing("aws.waf.action", strings.ToUpper(attrs["action"]))
+		setIfMissing("aws.waf.rule_id", attrs["terminatingRuleId"])
+		setIfMissing("aws.waf.rule_type", attrs["terminatingRuleType"])
+		setIfMissing("aws.waf.webacl_id", attrs["webaclId"])
+		setIfMissing("http.method", attrs["httpRequest.httpMethod"])
+		setIfMissing("http.target", attrs["httpRequest.uri"])
+		setIfMissing("geo.country", attrs["httpRequest.country"])
+		if isDefaultService(*service) {
+			*service = "aws-waf"
+		}
+		if *sevRaw == "" {
+			act := strings.ToUpper(attrs["aws.waf.action"])
+			if act == "BLOCK" || act == "CAPTCHA" || act == "CHALLENGE" {
+				*sevRaw = "WARN"
+			} else {
+				*sevRaw = "INFO"
+			}
+		}
+		if synthesizeBody && *body == "" {
+			*body = strings.TrimSpace(fmt.Sprintf("AWS WAF %s %s %s (%s)",
+				attrs["aws.waf.action"], attrs["http.method"], attrs["http.target"], attrs["aws.waf.rule_id"]))
+		}
+	}
+
+	// AWS CloudTrail & Falco CloudTrail JSON logs
+	if attrs["eventSource"] != "" || attrs["eventName"] != "" || attrs["output_fields.ct.name"] != "" || attrs["source"] == "aws_cloudtrail" {
+		setIfMissing("cloud.event_name", firstAttr(attrs, "eventName", "output_fields.ct.name"))
+		setIfMissing("cloud.event_source", attrs["eventSource"])
+		setIfMissing("src_ip", firstAttr(attrs, "sourceIPAddress", "output_fields.ct.srcip"))
+		setIfMissing("user.name", firstAttr(attrs, "userIdentity.userName", "userIdentity.sessionContext.sessionIssuer.userName", "output_fields.ct.user", "userIdentity.arn"))
+		setIfMissing("user.type", firstAttr(attrs, "userIdentity.type", "output_fields.ct.user.identitytype"))
+		setIfMissing("cloud.mfa_used", attrs["additionalEventData.MFAUsed"])
+		setIfMissing("cloud.error_code", firstAttr(attrs, "errorCode", "output_fields.ct.error"))
+		setIfMissing("falco.rule", attrs["rule"])
+		if isDefaultService(*service) {
+			if attrs["rule"] != "" {
+				*service = "falco-cloudtrail"
+			} else {
+				*service = "aws-cloudtrail"
+			}
+		}
+		if synthesizeBody && *body == "" {
+			if out := strings.TrimSpace(attrs["output"]); out != "" {
+				*body = out
+			}
+		}
+	}
+
+	// AWS EventBridge ECS Task / Deployment State Changes
+	if attrs["source"] == "aws.ecs" || attrs["detail.clusterArn"] != "" {
+		setIfMissing("ecs.detail_type", attrs["detail-type"])
+		setIfMissing("ecs.event_name", attrs["detail.eventName"])
+		setIfMissing("ecs.last_status", attrs["detail.lastStatus"])
+		setIfMissing("ecs.stop_code", attrs["detail.stopCode"])
+		setIfMissing("ecs.stopped_reason", attrs["detail.stoppedReason"])
+		setIfMissing("ecs.service_group", attrs["detail.group"])
+		if isDefaultService(*service) {
+			if grp := strings.TrimPrefix(attrs["detail.group"], "service:"); grp != "" {
+				*service = grp
+			} else {
+				*service = "aws-ecs"
+			}
+		}
+		if *sevRaw == "" && (attrs["ecs.stop_code"] == "EssentialContainerExited" || attrs["ecs.event_name"] == "SERVICE_DEPLOYMENT_FAILED") {
+			*sevRaw = "ERROR"
+		}
+	}
+
+	// Derive clean service name from CloudWatch log group when OTel resource service.name is unset
+	if isDefaultService(*service) {
+		if lg := strings.TrimSpace(attrs["cloudwatch.log.group.name"]); lg != "" {
+			clean := strings.Trim(lg, "/")
+			if idx := strings.LastIndexByte(clean, '/'); idx >= 0 && idx+1 < len(clean) {
+				*service = clean[idx+1:]
+			} else {
+				*service = clean
+			}
+		}
+	}
+
+	if synthesizeBody && *body == "" {
+		if act := attrs["activity_name"]; act != "" {
+			*body = act
+		}
+	}
 }

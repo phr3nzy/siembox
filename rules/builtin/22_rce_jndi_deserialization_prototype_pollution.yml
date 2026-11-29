@@ -1,0 +1,37 @@
+title: Remote Code Execution via JNDI, Deserialization, Command Injection, or Prototype Pollution
+id: siembox-builtin-022-rce-deser-proto-pollution
+status: stable
+description: Detects Log4Shell JNDI lookups, Node.js/NestJS __proto__ and constructor.prototype pollution, Java/Python/PHP unsafe deserialization gadgets, and OS command injection payloads.
+level: critical
+tags:
+  - attack.initial_access
+  - attack.execution
+  - attack.t1190
+  - attack.t1059
+logsource:
+  category: application
+  signal: any
+detection:
+  sel_jndi:
+    body|re: "(?i)\\$\\{(jndi:(ldap|ldaps|rmi|dns|nis|iiop)|lower:|upper:)[^}]+\\}"
+  sel_jndi_target:
+    http.target|contains:
+      - "${jndi:"
+      - "%24%7bjndi:"
+  sel_proto_pollution:
+    body|contains:
+      - '"__proto__"'
+      - '"constructor":{"prototype"'
+      - "constructor.prototype."
+    body|re: "(?i)(__proto__|constructor\"?\\s*:\\s*\\{\\s*\"?prototype)"
+  sel_unsafe_deser:
+    body|contains:
+      - "rO0ABXNy"
+      - "aced0005"
+      - "pickle.loads"
+      - "yaml.unsafe_load"
+      - "child_process.execSync"
+      - "org.apache.commons.collections.functors.InvokerTransformer"
+  sel_cmd_injection:
+    http.target|re: "(?i)(;|\\|\\||&&|%3b|%7c)\\s*(cat\\s+/etc/passwd|whoami|id\\b|uname\\s+-a|curl\\s+http|wget\\s+http)"
+  condition: 1 of sel_*

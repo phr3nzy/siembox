@@ -1,0 +1,25 @@
+title: Redis / ElastiCache CONFIG Cron/SSH Write, Rogue Replica, or Mass Data Wipe
+id: siembox-builtin-033-redis-config-lua-flush
+status: stable
+description: Detects Redis/ElastiCache exploitation techniques including CONFIG SET dir/dbfilename webshell/SSH key writes, SLAVEOF/REPLICAOF rogue replication, MODULE LOAD RCE, Lua sandbox escape probes, or destructive FLUSHALL/FLUSHDB commands.
+level: critical
+tags:
+  - attack.execution
+  - attack.impact
+  - attack.t1190
+  - attack.t1485
+logsource:
+  product: redis
+  signal: any
+detection:
+  sel_redis_rce_span:
+    db.statement|re: "(?i)^\\s*(config\\s+set\\s+(dir|dbfilename)|slaveof\\s+\\S+\\s+\\d+|replicaof\\s+\\S+\\s+\\d+|module\\s+load\\b|flushall\\b|flushdb\\b|debug\\s+segfault)"
+  sel_redis_rce_log:
+    body|re: "(?i)\\b(CONFIG\\s+SET\\s+(dir|dbfilename)|SLAVEOF\\s+[0-9a-z.-]+\\s+\\d+|REPLICAOF\\s+[0-9a-z.-]+\\s+\\d+|MODULE\\s+LOAD\\s+|FLUSHALL(\\s+ASYNC)?\\b)"
+  sel_redis_lua_escape:
+    body|contains|all:
+      - "EVAL"
+      - "package.loadlib"
+  filter_redis_promote:
+    db.statement|re: "(?i)^\\s*(slaveof|replicaof)\\s+no\\s+one\\b"
+  condition: (1 of sel_*) and not filter_redis_promote

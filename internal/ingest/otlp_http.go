@@ -527,18 +527,43 @@ func ConvertOTLPLogs(tenantID string, req *collogspb.ExportLogsServiceRequest, n
 				}
 
 				sevNum := int32(lr.GetSeverityNumber())
-				sevText := normalizeOTLPSeverity(lr.GetSeverityText(), sevNum)
-				if sevNum == 0 {
-					sevNum = defaultSeverityNum(sevText)
-				}
+				bodyStr := anyValueToString(lr.GetBody())
+				rawSevText := lr.GetSeverityText()
 
 				traceID := encodeOTLPID(lr.GetTraceId(), 16)
 				if traceID == "" && attrs != nil {
-					traceID = attrs["trace_id"]
+					traceID = firstAttr(attrs, "trace_id", "traceId")
 				}
 				spanID := encodeOTLPID(lr.GetSpanId(), 8)
 				if spanID == "" && attrs != nil {
-					spanID = attrs["span_id"]
+					spanID = firstAttr(attrs, "span_id", "spanId")
+				}
+
+				trimmedBody := strings.TrimSpace(bodyStr)
+				if len(trimmedBody) >= 2 && trimmedBody[0] == '{' && trimmedBody[len(trimmedBody)-1] == '}' && len(trimmedBody) <= 65536 {
+					var bodyObj map[string]any
+					dec := json.NewDecoder(strings.NewReader(trimmedBody))
+					dec.UseNumber()
+					if err := dec.Decode(&bodyObj); err == nil && len(bodyObj) > 0 {
+						if attrs == nil {
+							attrs = make(map[string]string, len(bodyObj))
+						}
+						bodyAttrs := make(map[string]string, len(bodyObj))
+						flattenJSONMap("", bodyObj, bodyAttrs)
+						for k, v := range bodyAttrs {
+							if _, exists := attrs[k]; !exists {
+								attrs[k] = v
+							}
+						}
+					}
+				}
+				if len(attrs) > 0 {
+					enrichStructuredLogAttrs(attrs, &svc, &host, &bodyStr, &rawSevText, &traceID, &spanID, false)
+				}
+
+				sevText := normalizeOTLPSeverity(rawSevText, sevNum)
+				if sevNum == 0 {
+					sevNum = defaultSeverityNum(sevText)
 				}
 
 				out = append(out, model.LogRecord{
@@ -551,7 +576,7 @@ func ConvertOTLPLogs(tenantID string, req *collogspb.ExportLogsServiceRequest, n
 					SeverityNum: sevNum,
 					Service:     svc,
 					Host:        host,
-					Body:        anyValueToString(lr.GetBody()),
+					Body:        bodyStr,
 					Attrs:       nilIfEmpty(attrs),
 				})
 			}
@@ -1014,12 +1039,18 @@ func normalizeOTLPSeverity(sevText string, sevNum int32) string {
 	switch clean {
 	case "TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL":
 		return clean
-	case "WARNING":
+	case "WARNING", "40": // Pino/Bunyan numeric level 40 = WARN
 		return "WARN"
-	case "CRITICAL", "EMERG", "ALERT", "CRIT":
+	case "CRITICAL", "EMERG", "ALERT", "CRIT", "60": // Pino/Bunyan numeric level 60 = FATAL
 		return "FATAL"
-	case "ERR":
+	case "ERR", "50": // Pino/Bunyan numeric level 50 = ERROR
 		return "ERROR"
+	case "NOTICE", "INFORMATIONAL", "30": // Pino/Bunyan numeric level 30 = INFO
+		return "INFO"
+	case "20": // Pino/Bunyan numeric level 20 = DEBUG
+		return "DEBUG"
+	case "10": // Pino/Bunyan numeric level 10 = TRACE
+		return "TRACE"
 	}
 	switch {
 	case sevNum >= 21:

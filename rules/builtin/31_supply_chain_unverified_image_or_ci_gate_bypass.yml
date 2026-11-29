@@ -1,0 +1,27 @@
+title: Software Supply-Chain Image Digest Mismatch or Failed CI Security Gate
+id: siembox-builtin-031-supply-chain-digest-mismatch
+status: stable
+description: Detects unverified container images deployed without Cosign provenance (ecs_image_digest_mismatch, cosign_verify_missing_or_failed) or CI security scan gates failing with secrets or critical vulnerabilities.
+level: critical
+tags:
+  - attack.initial_access
+  - attack.persistence
+  - attack.t1195.002
+  - attack.t1525
+logsource:
+  category: supply_chain
+  signal: logs
+detection:
+  sel_digest_mismatch:
+    activity_name: ecs_image_digest_mismatch
+  sel_cosign_fail:
+    activity_name: ci_supply_chain_verify
+    gate_failed: "true"
+  sel_ci_gate_critical:
+    activity_name: ci_security_scan
+    gate_failed: "true"
+    critical_count|gte: 1
+  sel_ci_gate_secret:
+    activity_name: ci_security_scan
+    secret_count|gte: 1
+  condition: 1 of sel_*

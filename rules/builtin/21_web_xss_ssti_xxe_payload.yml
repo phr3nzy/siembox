@@ -1,0 +1,31 @@
+title: Web Cross-Site Scripting (XSS), SSTI, or XXE Injection Payload
+id: siembox-builtin-021-web-xss-ssti-xxe
+status: stable
+description: Detects reflected/stored XSS vectors, Server-Side Template Injection (SSTI) expressions, and XML External Entity (XXE) file/SSRF declarations across HTTP spans and application logs.
+level: high
+tags:
+  - attack.initial_access
+  - attack.execution
+  - attack.t1190
+  - attack.t1059.007
+logsource:
+  category: webserver
+  signal: any
+detection:
+  sel_xss_target:
+    http.target|re: "(?i)(<script[^>]*>|%3cscript|javascript:|onerror\\s*=|onload\\s*=|<svg[^>]*onload)"
+  sel_xss_body:
+    body|re: "(?i)(<script[^>]*>.*</script>|javascript:alert\\(|<img[^>]+onerror\\s*=)"
+  sel_ssti:
+    http.target|contains:
+      - "{{7*7}}"
+      - "${7*7}"
+      - "{{config.items()}}"
+      - "__globals__"
+      - "<%= 7*7 %>"
+  sel_xxe:
+    body|contains|all:
+      - "<!ENTITY"
+      - "SYSTEM"
+    body|re: "(?i)<!ENTITY\\s+\\S+\\s+SYSTEM\\s+['\"](file|http|ftp|php|expect)://"
+  condition: 1 of sel_*

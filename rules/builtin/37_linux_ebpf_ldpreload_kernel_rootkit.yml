@@ -1,0 +1,27 @@
+title: Linux LD_PRELOAD Hijack, Kernel Module Rootkit, or Rogue eBPF Load
+id: siembox-builtin-037-linux-rootkit-ldpreload
+status: stable
+description: Detects Linux userland and kernel stealth persistence via /etc/ld.so.preload modification, suspicious LD_PRELOAD shared objects from /tmp or /dev/shm, out-of-tree insmod rootkits, or rogue bpftool program loads.
+level: critical
+tags:
+  - attack.persistence
+  - attack.defense_evasion
+  - attack.t1574.006
+  - attack.t1014
+logsource:
+  product: linux
+  category: process_creation
+  signal: logs
+detection:
+  sel_ld_so_preload:
+    body|contains: "/etc/ld.so.preload"
+  sel_ld_preload_tmp:
+    body|re: "(?i)LD_PRELOAD=[^\\s'\"]*(/tmp/|/dev/shm/|/var/tmp/)"
+  sel_kernel_mod_tmp:
+    body|re: "(?i)\\b(insmod|modprobe)\\b.*(/tmp/|/dev/shm/|/var/tmp/|diamorphine|reptile)"
+  sel_rogue_ebpf:
+    body|contains|all:
+      - "bpftool"
+      - "prog"
+      - "load"
+  condition: 1 of sel_*

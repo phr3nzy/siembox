@@ -1,0 +1,38 @@
+title: AWS ECS or Container Abnormal Task Crashloop and OOM Spike
+id: siembox-builtin-030-ecs-task-crashloop-spike
+status: stable
+description: Detects abnormal AWS ECS task crashloops, OutOfMemory kills, or SERVICE_DEPLOYMENT_FAILED events while excluding routine rolling scheduler stops.
+level: high
+tags:
+  - attack.impact
+  - attack.t1499
+  - attack.t1529
+logsource:
+  product: aws
+  service: ecs
+  signal: logs
+detection:
+  sel_ecs_crash:
+    ecs.stop_code:
+      - EssentialContainerExited
+      - TaskFailedToStart
+      - ContainerRuntimeError
+  sel_ecs_oom_or_fail:
+    body|contains:
+      - "OutOfMemoryError"
+      - "OOMKilled"
+      - "SERVICE_DEPLOYMENT_FAILED"
+  sel_ecs_activity:
+    activity_name: ecs_task_stopped
+  filter_routine_deploy:
+    ecs.stop_code:
+      - ServiceSchedulerInitiated
+      - UserInitiated
+      - SpotInterruption
+  condition: (1 of sel_*) and not filter_routine_deploy
+correlation:
+  type: threshold
+  group_by:
+    - service
+  window: 5m
+  count: 5

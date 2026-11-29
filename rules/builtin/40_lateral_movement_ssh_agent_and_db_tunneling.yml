@@ -1,0 +1,20 @@
+title: Covert SSH Port Forwarding, SOCKS Proxy, or Reverse Tunnel Lateral Movement
+id: siembox-builtin-040-ssh-tunnel-port-forward
+status: stable
+description: Detects covert network tunneling and lateral movement via SSH local/remote/dynamic port forwarding (-L/-R/-D to internal DB/Redis ports), GatewayPorts exposure, or chisel/ligolo/frpc reverse proxies.
+level: high
+tags:
+  - attack.lateral_movement
+  - attack.command_and_control
+  - attack.t1021.004
+  - attack.t1572
+logsource:
+  product: linux
+  category: process_creation
+  signal: logs
+detection:
+  sel_ssh_forward:
+    body|re: "(?i)\\bssh\\b.*\\s-(L|R|D)\\s*([0-9.*]+:)?\\d+"
+  sel_tunnel_tools:
+    body|re: "(?i)\\b(chisel\\s+client|ligolo-agent|frpc\\s+-c|cloudflared\\s+access\\s+tcp|socat\\s+TCP-LISTEN:\\d+.*:(5432|6379|3306|27017))"
+  condition: sel_ssh_forward or sel_tunnel_tools

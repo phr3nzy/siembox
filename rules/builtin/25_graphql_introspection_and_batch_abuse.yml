@@ -1,0 +1,28 @@
+title: GraphQL Schema Introspection Reconnaissance and Deep Query Batching Abuse
+id: siembox-builtin-025-graphql-introspection-batch
+status: stable
+description: Detects unauthenticated GraphQL __schema/__type introspection enumeration and excessive query depth or alias batching attacks targeting /graphql APIs.
+level: medium
+tags:
+  - attack.reconnaissance
+  - attack.impact
+  - attack.t1595.002
+  - attack.t1499
+logsource:
+  category: application
+  signal: any
+detection:
+  sel_gql_introspection_log:
+    body|contains:
+      - "__schema"
+      - "IntrospectionQuery"
+    body|re: "(?i)(/graphql|graphql).*(__schema|IntrospectionQuery)"
+  sel_gql_introspection_span:
+    http.target|contains: "/graphql"
+    db.statement|contains: "__schema"
+  sel_gql_depth_abuse:
+    body|contains:
+      - "Query depth limit"
+      - "GraphQL query complexity exceeded"
+      - "batched GraphQL operations limit exceeded"
+  condition: 1 of sel_*

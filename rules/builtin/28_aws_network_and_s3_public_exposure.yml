@@ -1,0 +1,41 @@
+title: AWS Security Group Opened to Internet or S3 Public Access Block Removed
+id: siembox-builtin-028-aws-sg-s3-public-exposure
+status: stable
+description: Detects cloud firewall exposure opening Security Group ingress to 0.0.0.0/0 or ::/0 on sensitive ports, or removing S3 Bucket PublicAccessBlock / ACL protections.
+level: high
+tags:
+  - attack.defense_evasion
+  - attack.collection
+  - attack.t1562.007
+  - attack.t1530
+logsource:
+  product: aws
+  service: cloudtrail
+  signal: logs
+detection:
+  sel_sg_world_open:
+    cloud.event_name:
+      - AuthorizeSecurityGroupIngress
+      - ModifySecurityGroupRules
+    body|contains:
+      - "0.0.0.0/0"
+      - "::/0"
+  sel_falco_sg:
+    falco.rule: Increo Security Group Open To Internet
+  sel_s3_public:
+    cloud.event_name:
+      - DeleteBucketPublicAccessBlock
+      - DeleteAccountPublicAccessBlock
+  sel_s3_public_acl:
+    cloud.event_name:
+      - PutBucketAcl
+      - PutBucketPolicy
+    body|contains:
+      - "AllUsers"
+      - "AuthenticatedUsers"
+      - '"Principal":"*"'
+  filter_denied:
+    cloud.error_code|contains:
+      - AccessDenied
+      - UnauthorizedOperation
+  condition: (1 of sel_*) and not filter_denied

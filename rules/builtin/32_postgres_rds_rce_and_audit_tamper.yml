@@ -1,0 +1,28 @@
+title: PostgreSQL / AWS RDS Command Execution, Superuser Escalation, or File Read
+id: siembox-builtin-032-postgres-rce-tamper
+status: stable
+description: Detects PostgreSQL/RDS OS command execution via COPY TO/FROM PROGRAM, server file reads (pg_read_server_files, pg_ls_dir, lo_export), untrusted PL/Pythonu/PL/Perlu creation, or unauthorized SUPERUSER role grants.
+level: critical
+tags:
+  - attack.execution
+  - attack.privilege_escalation
+  - attack.t1190
+  - attack.t1059
+logsource:
+  product: postgresql
+  signal: any
+detection:
+  sel_copy_program_span:
+    db.statement|re: "(?i)copy\\s+.*\\s+(to|from)\\s+program\\s+"
+  sel_copy_program_log:
+    body|re: "(?i)copy\\s+.*\\s+(to|from)\\s+program\\s+"
+  sel_pg_file_or_exec_span:
+    db.statement|contains:
+      - "pg_read_file("
+      - "pg_read_binary_file("
+      - "lo_export("
+      - "pg_execute_server_program"
+      - "pg_read_server_files"
+  sel_pg_superuser_log:
+    body|re: "(?i)(alter\\s+(role|user)\\s+\\S+\\s+with\\s+superuser|grant\\s+(rds_superuser|pg_execute_server_program)\\s+to\\s+|create\\s+language\\s+pl(pythonu|perlu|sh))"
+  condition: 1 of sel_*

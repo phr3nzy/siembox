@@ -838,8 +838,8 @@ func TestBuiltin20RulesPositiveAndBenignFixtures(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListRules: %v", err)
 	}
-	if len(rules) != 20 {
-		t.Fatalf("expected exactly 20 built-in rules, got %d", len(rules))
+	if len(rules) != 40 {
+		t.Fatalf("expected exactly 40 built-in rules, got %d", len(rules))
 	}
 
 	seenIDs := make(map[string]bool)
@@ -856,17 +856,21 @@ func TestBuiltin20RulesPositiveAndBenignFixtures(t *testing.T) {
 		seenIDs[r.ID] = true
 	}
 
-	// Verify ZERO false positives across realistic benign microservice logs and spans!
+	// Verify ZERO false positives across realistic benign microservice, cloud, WAF, DB, and cache logs/spans!
 	benignLogs := []model.LogRecord{
 		{TenantID: "tenant-benign", Seq: 1, Timestamp: 1_700_000_000_000_000_000, Service: "api-gateway", Host: "web-1", Severity: "INFO", Body: "GET /healthz 200 OK", Attrs: map[string]string{"http.status_code": "200", "src_ip": "198.51.100.10"}},
 		{TenantID: "tenant-benign", Seq: 2, Timestamp: 1_700_000_001_000_000_000, Service: "sshd", Host: "bastion-1", Severity: "INFO", Body: "Accepted publickey for deploy from 198.51.100.11 port 51234 ssh2", Attrs: map[string]string{"user.name": "deploy", "src_ip": "198.51.100.11"}},
 		{TenantID: "tenant-benign", Seq: 3, Timestamp: 1_700_000_002_000_000_000, Service: "coredns", Host: "dns-1", Severity: "INFO", Body: "A? api.siembox.com. NOERROR", Attrs: map[string]string{"dns.question.name": "api.siembox.com"}},
 		{TenantID: "tenant-benign", Seq: 4, Timestamp: 1_700_000_003_000_000_000, Service: "worker", Host: "worker-1", Severity: "INFO", Body: "processed job batch=42", Attrs: map[string]string{"bytes_out": "2048", "direction": "outbound"}},
 		{TenantID: "tenant-benign", Seq: 5, Timestamp: 1_700_000_004_000_000_000, Service: "kube-apiserver", Host: "k8s-cp-1", Severity: "INFO", Body: "audit verb=get resource=pods", Attrs: map[string]string{"k8s.resource": "pods", "k8s.verb": "get", "user.name": "system:serviceaccount:default:app"}},
+		{TenantID: "tenant-benign", Seq: 6, Timestamp: 1_700_000_005_000_000_000, Service: "aws-waf", Host: "alb-1", Severity: "INFO", Body: "AWS WAF ALLOW POST /v1/orders", Attrs: map[string]string{"aws.waf.action": "ALLOW", "http.target": "/v1/orders", "src_ip": "198.51.100.12"}},
+		{TenantID: "tenant-benign", Seq: 7, Timestamp: 1_700_000_006_000_000_000, Service: "increo-prod-api", Host: "ecs-1", Severity: "INFO", Body: "NestJS request completed", Attrs: map[string]string{"nestjs.context": "OrdersController", "ecs.stop_code": "ServiceSchedulerInitiated"}},
+		{TenantID: "tenant-benign", Seq: 8, Timestamp: 1_700_000_007_000_000_000, Service: "increo-prod-web", Host: "ecs-2", Severity: "INFO", Body: "GET /_next/image?url=%2Fhero.webp&w=640&q=75 200", Attrs: map[string]string{"http.target": "/_next/image?url=%2Fhero.webp&w=640&q=75"}},
 	}
 	benignSpans := []model.SpanRecord{
 		{TenantID: "tenant-benign", Seq: 10, Timestamp: 1_700_000_000_000_000_000, DurationNS: int64(18 * time.Millisecond), TraceID: "tr-benign-1", SpanID: "sp-1", Service: "api-gateway", Operation: "GET /api/v1/items", StatusCode: "OK", Attrs: map[string]string{"http.status_code": "200", "http.target": "/api/v1/items?limit=25"}},
 		{TenantID: "tenant-benign", Seq: 11, Timestamp: 1_700_000_001_000_000_000, DurationNS: int64(5 * time.Millisecond), TraceID: "tr-benign-1", SpanID: "sp-2", Service: "payments-db", Operation: "SELECT orders", StatusCode: "OK", Attrs: map[string]string{"db.statement": "SELECT id, total FROM orders WHERE tenant_id = $1 LIMIT 50", "db.rows_returned": "12"}},
+		{TenantID: "tenant-benign", Seq: 12, Timestamp: 1_700_000_002_000_000_000, DurationNS: int64(2 * time.Millisecond), TraceID: "tr-benign-1", SpanID: "sp-3", Service: "elasticache-redis", Operation: "GET session", StatusCode: "OK", Attrs: map[string]string{"db.statement": "GET sess:merch_01"}},
 	}
 	if s, err := eng.ProcessLogs(ctx, "tenant-benign", benignLogs); err != nil || len(s) != 0 {
 		t.Fatalf("expected 0 false positives on benign logs, got %v (err=%v)", s, err)
@@ -875,10 +879,10 @@ func TestBuiltin20RulesPositiveAndBenignFixtures(t *testing.T) {
 		t.Fatalf("expected 0 false positives on benign spans, got %v (err=%v)", s, err)
 	}
 
-	// Verify ALL 20 built-in rules fire on their positive synthetic attack fixtures!
+	// Verify ALL 40 built-in rules fire on their positive synthetic attack fixtures!
 	fixtures := siem.BuiltinRuleTestFixtures()
-	if len(fixtures) != 20 {
-		t.Fatalf("expected 20 builtin rule fixtures, got %d", len(fixtures))
+	if len(fixtures) != 40 {
+		t.Fatalf("expected 40 builtin rule fixtures, got %d", len(fixtures))
 	}
 	for _, fx := range fixtures {
 		t.Run(fx.RuleID, func(t *testing.T) {

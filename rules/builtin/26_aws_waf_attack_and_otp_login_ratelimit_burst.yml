@@ -1,0 +1,30 @@
+title: AWS WAF Managed Exploit Block or Auth/OTP Rate-Limit Burst
+id: siembox-builtin-026-aws-waf-block-burst
+status: stable
+description: Detects high-rate AWS WAFv2 BLOCK enforcement against SQLi, KnownBadInputs, IP Reputation, or rate-limited OTP/Login/Payment endpoints from a single client IP.
+level: high
+tags:
+  - attack.initial_access
+  - attack.credential_access
+  - attack.t1190
+  - attack.t1110
+logsource:
+  product: aws
+  service: waf
+  signal: logs
+detection:
+  sel_waf_block:
+    aws.waf.action: BLOCK
+  sel_waf_activity:
+    activity_name: waf_request_blocked
+  filter_loopback:
+    src_ip|cidr:
+      - 127.0.0.0/8
+  condition: (sel_waf_block or sel_waf_activity) and not filter_loopback
+correlation:
+  type: threshold
+  group_by_any:
+    - src_ip
+    - aws.waf.rule_id
+  window: 5m
+  count: 10

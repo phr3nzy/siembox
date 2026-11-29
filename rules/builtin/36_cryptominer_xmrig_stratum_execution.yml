@@ -1,0 +1,28 @@
+title: Unauthorized Cryptominer Execution or Stratum Pool Connection
+id: siembox-builtin-036-cryptominer-stratum
+status: stable
+description: Detects XMRig/CPU/GPU cryptominers and Stratum mining pool protocol handshakes across host/container process logs and egress telemetry.
+level: critical
+tags:
+  - attack.impact
+  - attack.resource_development
+  - attack.t1496
+  - attack.t1587
+logsource:
+  category: process_creation
+  signal: logs
+detection:
+  sel_stratum_proto:
+    body|contains:
+      - "stratum+tcp://"
+      - "stratum+ssl://"
+      - "stratum+tls://"
+  sel_miner_flags:
+    body|contains:
+      - "xmrig"
+      - "--donate-level="
+      - "--coin=monero"
+      - "rx/0"
+      - "cryptonight"
+    body|re: "(?i)(xmrig|--donate-level|--url=\\S+:\\d+|pool\\.minexmr|nanopool\\.org|supportxmr\\.com)"
+  condition: sel_stratum_proto or sel_miner_flags

@@ -1543,13 +1543,24 @@ func lookupAttrWithAliasesSingle(attrs map[string]string, key string) (string, b
 	var v string
 	switch key {
 	case "src_ip":
-		v = firstNonEmpty5(attrs["client.address"], attrs["http.client_ip"], attrs["source.ip"], attrs["src"], attrs["ClientIP"])
+		v = firstNonEmpty(
+			attrs["client.address"], attrs["http.client_ip"], attrs["source.ip"],
+			attrs["src"], attrs["ClientIP"], attrs["httpRequest.clientIp"],
+			attrs["sourceIPAddress"], attrs["output_fields.ct.srcip"],
+		)
 	case "dst_ip":
 		v = firstNonEmpty3(attrs["destination.ip"], attrs["server.address"], attrs["dst"])
 	case "user.name", "user":
-		v = firstNonEmpty5(attrs["user.name"], attrs["user"], attrs["suser"], attrs["duser"], attrs["username"])
+		v = firstNonEmpty(
+			attrs["user.name"], attrs["user"], attrs["suser"], attrs["duser"],
+			attrs["username"], attrs["actor_id"], attrs["actorId"],
+			attrs["userIdentity.userName"], attrs["output_fields.ct.user"],
+		)
 	case "http.target", "url.path":
-		v = firstNonEmpty5(attrs["http.target"], attrs["url.path"], attrs["http.url"], attrs["url.full"], attrs["ClientRequestURI"])
+		v = firstNonEmpty(
+			attrs["http.target"], attrs["url.path"], attrs["http.url"],
+			attrs["url.full"], attrs["ClientRequestURI"], attrs["httpRequest.uri"],
+		)
 	case "http.status_code":
 		v = firstNonEmpty3(attrs["http.status_code"], attrs["http.response.status_code"], attrs["EdgeResponseStatus"])
 	case "db.statement":
@@ -1560,6 +1571,16 @@ func lookupAttrWithAliasesSingle(attrs map[string]string, key string) (string, b
 		v = firstNonEmpty3(attrs["process.command_line"], attrs["cmdline"], attrs["command"])
 	case "cf.waf_action":
 		v = firstNonEmpty2(attrs["cf.waf_action"], attrs["WAFAction"])
+	case "aws.waf.action":
+		v = firstNonEmpty2(attrs["aws.waf.action"], attrs["action"])
+	case "aws.waf.rule_id":
+		v = firstNonEmpty2(attrs["aws.waf.rule_id"], attrs["terminatingRuleId"])
+	case "cloud.event_name":
+		v = firstNonEmpty3(attrs["cloud.event_name"], attrs["eventName"], attrs["output_fields.ct.name"])
+	case "falco.rule":
+		v = firstNonEmpty2(attrs["falco.rule"], attrs["rule"])
+	case "activity_name":
+		v = firstNonEmpty2(attrs["activity_name"], attrs["activityName"])
 	}
 	if v == "" {
 		return "", false

@@ -1,0 +1,39 @@
+title: JWT alg:none Signature Bypass, JWKS Header Injection, or Token Forgery Burst
+id: siembox-builtin-024-jwt-oauth-forgery
+status: stable
+description: Detects forged JSON Web Tokens using alg:none headers, untrusted jku/x5u remote key injection, or repeated JWT cryptographic signature verification failures from a single client.
+level: high
+tags:
+  - attack.credential_access
+  - attack.defense_evasion
+  - attack.t1550.001
+  - attack.t1078
+logsource:
+  category: authentication
+  signal: logs
+detection:
+  sel_alg_none:
+    body|contains:
+      - "eyJhbGciOiJub25l"
+      - "eyJhbGciOiJOT05F"
+      - "jwt algorithm none is not allowed"
+      - "alg:none"
+  sel_jwks_injection:
+    body|contains:
+      - "untrusted jku header"
+      - "untrusted x5u header"
+      - "invalid jwks_uri host"
+  sel_sig_invalid:
+    body|contains:
+      - "JsonWebTokenError: invalid signature"
+      - "jwt signature is invalid"
+      - "crypto/rsa: verification error"
+    src_ip|re: ".+"
+  condition: sel_alg_none or sel_jwks_injection or sel_sig_invalid
+correlation:
+  type: threshold
+  group_by_any:
+    - src_ip
+    - service
+  window: 3m
+  count: 3

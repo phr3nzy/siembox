@@ -148,7 +148,7 @@ func (e *Engine) RegisterWebhook(tenantID string, target WebhookTarget) {
 	e.mu.Unlock()
 }
 
-// LoadBuiltinRules compiles and activates all 20 embedded rules from rules/builtin/*.yml.
+// LoadBuiltinRules compiles and activates all embedded rules from rules/builtin/*.yml.
 func (e *Engine) LoadBuiltinRules() error {
 	pack, err := LoadBuiltinRulePack()
 	if err != nil {
