@@ -1,6 +1,8 @@
 # Binaries and build outputs
 bin/
 dist/
+!internal/api/ui/dist/
+!internal/api/ui/dist/**
 web/dist/
 web/node_modules/
 site/dist/

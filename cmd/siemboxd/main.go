@@ -1,0 +1,95 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/phr3nzy/siembox/internal/api"
+	"github.com/phr3nzy/siembox/internal/config"
+	"github.com/phr3nzy/siembox/internal/engine"
+	"github.com/phr3nzy/siembox/internal/ingest"
+	"github.com/phr3nzy/siembox/internal/tenant"
+)
+
+func main() {
+	cfg, err := config.Load(os.Args[1:], os.Getenv)
+	if err != nil {
+		log.Fatalf("siemboxd: %v", err)
+	}
+
+	coord, err := engine.NewCoordinator(cfg)
+	if err != nil {
+		log.Fatalf("siemboxd: init coordinator: %v", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if err := coord.Start(ctx); err != nil {
+		_ = coord.Close()
+		log.Fatalf("siemboxd: start coordinator: %v", err)
+	}
+
+	if res := coord.BootstrapResult(); res != nil && res.Created {
+		fmt.Printf("siemboxd: provisioned single-org tenant %q (%s)\n", res.Tenant.Slug, res.Tenant.ID)
+		if res.AdminAPIKey != "" {
+			fmt.Printf("siemboxd: bootstrap admin key  = %s\n", res.AdminAPIKey)
+		}
+		if res.IngestAPIKey != "" {
+			fmt.Printf("siemboxd: bootstrap ingest key = %s\n", res.IngestAPIKey)
+		}
+	}
+	if cfg.DemoWorkspace {
+		fmt.Printf("siemboxd: demo workspace enabled (readonly key = %s)\n", tenant.DemoPublicAPIKey)
+	}
+
+	httpSrv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           api.NewServer(coord, cfg).Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	grpcLn, err := net.Listen("tcp", cfg.GRPCAddr)
+	if err != nil {
+		_ = coord.Close()
+		log.Fatalf("siemboxd: listen grpc %s: %v", cfg.GRPCAddr, err)
+	}
+	grpcSrv := ingest.NewOTLPGRPCServer(coord, coord.Tenants(), coord.Meta())
+
+	errCh := make(chan error, 2)
+	go func() {
+		log.Printf("siemboxd: HTTP/OTLP/SPA listening on %s (data_dir=%s)", cfg.ListenAddr, cfg.DataDir)
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("http server: %w", err)
+		}
+	}()
+	go func() {
+		log.Printf("siemboxd: OTLP gRPC listening on %s", cfg.GRPCAddr)
+		if err := grpcSrv.Serve(grpcLn); err != nil {
+			errCh <- fmt.Errorf("grpc server: %w", err)
+		}
+	}()
+
+	select {
+	case <-ctx.Done():
+		log.Println("siemboxd: shutting down...")
+	case srvErr := <-errCh:
+		log.Printf("siemboxd: fatal server error: %v", srvErr)
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = httpSrv.Shutdown(shutdownCtx)
+	grpcSrv.GracefulStop()
+	if err := coord.Close(); err != nil {
+		log.Printf("siemboxd: close error: %v", err)
+	}
+}

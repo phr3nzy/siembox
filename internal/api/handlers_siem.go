@@ -1,0 +1,356 @@
+package api
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/phr3nzy/siembox/internal/model"
+	"github.com/phr3nzy/siembox/internal/siem"
+	"github.com/phr3nzy/siembox/internal/store/meta"
+)
+
+func (s *Server) handleListSignals(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	q := r.URL.Query()
+	limit := int(parseInt64Param(q.Get("limit"), 100))
+	if limit <= 0 {
+		limit = 100
+	}
+	filter := model.SignalFilter{
+		Status:   strings.TrimSpace(q.Get("status")),
+		Severity: strings.TrimSpace(q.Get("severity")),
+		Limit:    limit,
+	}
+	sigs, err := s.coord.SIEM().ListSignals(r.Context(), p.TenantID, filter)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if sigs == nil {
+		sigs = []model.SecuritySignal{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"signals": sigs})
+}
+
+func (s *Server) handleUpdateSignalStatus(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	id := strings.TrimSpace(chi.URLParam(r, "id"))
+	var body struct {
+		Status string `json:"status"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.coord.SIEM().UpdateSignalStatus(r.Context(), p.TenantID, id, body.Status); err != nil {
+		if errors.Is(err, meta.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "signal not found")
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+type mitreTechDTO struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	RuleCount     int    `json:"rule_count"`
+	ActiveSignals int    `json:"active_signals"`
+}
+
+type mitreTacticDTO struct {
+	ID         string         `json:"id"`
+	Name       string         `json:"name"`
+	Techniques []mitreTechDTO `json:"techniques"`
+}
+
+func (s *Server) handleGetMITRE(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	cov, err := s.coord.SIEM().MITREMatrix(r.Context(), p.TenantID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	tactics := make([]mitreTacticDTO, 0, len(cov.Tactics))
+	for _, tac := range cov.Tactics {
+		techs := make([]mitreTechDTO, 0, len(tac.Techniques))
+		for _, tech := range tac.Techniques {
+			techs = append(techs, mitreTechDTO{
+				ID:            tech.ID,
+				Name:          tech.Name,
+				RuleCount:     tech.RuleCount,
+				ActiveSignals: tech.SignalCount,
+			})
+		}
+		tactics = append(tactics, mitreTacticDTO{
+			ID:         tac.ID,
+			Name:       tac.Name,
+			Techniques: techs,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tactics": tactics})
+}
+
+func (s *Server) handleListEntities(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	limit := int(parseInt64Param(r.URL.Query().Get("limit"), 50))
+	if limit <= 0 {
+		limit = 50
+	}
+	ents, err := s.coord.SIEM().TopRiskyEntities(r.Context(), p.TenantID, limit)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if ents == nil {
+		ents = []model.EntityRisk{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entities": ents})
+}
+
+type siemRuleDTO struct {
+	ID              string   `json:"id"`
+	Title           string   `json:"title"`
+	Level           string   `json:"level"`
+	Enabled         bool     `json:"enabled"`
+	Builtin         bool     `json:"builtin"`
+	Type            string   `json:"type"`
+	MITRETactics    []string `json:"mitre_tactics,omitempty"`
+	MITRETechniques []string `json:"mitre_techniques,omitempty"`
+	YAMLBody        string   `json:"yaml_body"`
+}
+
+func toRuleDTO(r siem.RuleInfo) siemRuleDTO {
+	return siemRuleDTO{
+		ID:              r.ID,
+		Title:           r.Title,
+		Level:           r.Severity,
+		Enabled:         r.Enabled,
+		Builtin:         r.Builtin,
+		Type:            r.CorrelationType,
+		MITRETactics:    r.MITRETactics,
+		MITRETechniques: r.MITRETechniques,
+		YAMLBody:        r.YAMLBody,
+	}
+}
+
+func (s *Server) handleListRules(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	rules, err := s.coord.SIEM().ListRules(r.Context(), p.TenantID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]siemRuleDTO, 0, len(rules))
+	for _, rl := range rules {
+		out = append(out, toRuleDTO(rl))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rules": out})
+}
+
+func (s *Server) handleSaveRule(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	var body struct {
+		YAMLBody string `json:"yaml_body"`
+		Enabled  *bool  `json:"enabled"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	enabled := true
+	if body.Enabled != nil {
+		enabled = *body.Enabled
+	}
+	info, err := s.coord.SIEM().UpsertTenantRule(r.Context(), p.TenantID, []byte(body.YAMLBody), enabled)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rule": toRuleDTO(*info)})
+}
+
+func (s *Server) handleReplayRule(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		YAMLBody string             `json:"yaml_body"`
+		Logs     []model.LogRecord  `json:"logs"`
+		Spans    []model.SpanRecord `json:"spans"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.coord.SIEM().Replay(r.Context(), []byte(body.YAMLBody), body.Logs, body.Spans)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if res.Signals == nil {
+		res.Signals = []model.SecuritySignal{}
+	}
+	if res.Diagnostics == nil {
+		res.Diagnostics = []string{}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleListCases(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	cases, err := s.coord.SIEM().ListCases(r.Context(), p.TenantID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if cases == nil {
+		cases = []model.Case{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"cases": cases})
+}
+
+func (s *Server) handleCreateCase(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	var body struct {
+		Title       string   `json:"title"`
+		Description string   `json:"description"`
+		Severity    string   `json:"severity"`
+		Assignee    string   `json:"assignee"`
+		SignalIDs   []string `json:"signal_ids"`
+		TraceIDs    []string `json:"trace_ids"`
+		IOCTags     []string `json:"ioc_tags"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	c, err := s.coord.SIEM().CreateCaseFromSignals(
+		r.Context(),
+		p.TenantID,
+		body.Title,
+		body.Description,
+		body.SignalIDs,
+		body.IOCTags,
+	)
+	if err != nil {
+		if errors.Is(err, meta.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	updated := false
+	if strings.TrimSpace(body.Assignee) != "" {
+		c.Assignee = strings.TrimSpace(body.Assignee)
+		updated = true
+	}
+	if len(body.SignalIDs) == 0 && strings.TrimSpace(body.Severity) != "" {
+		c.Severity = strings.ToLower(strings.TrimSpace(body.Severity))
+		updated = true
+	}
+	for _, tr := range body.TraceIDs {
+		tr = strings.TrimSpace(tr)
+		if tr == "" {
+			continue
+		}
+		if !containsString(c.TraceIDs, tr) {
+			c.TraceIDs = append(c.TraceIDs, tr)
+			updated = true
+		}
+	}
+	if updated {
+		if err := s.coord.Meta().UpdateCase(r.Context(), *c); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{"case": c})
+}
+
+func (s *Server) handleGetCase(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	id := strings.TrimSpace(chi.URLParam(r, "id"))
+	c, comments, err := s.coord.SIEM().GetCase(r.Context(), p.TenantID, id)
+	if err != nil {
+		if errors.Is(err, meta.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "case not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if comments == nil {
+		comments = []model.CaseComment{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"case":     c,
+		"comments": comments,
+	})
+}
+
+func (s *Server) handleUpdateCaseStatus(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	id := strings.TrimSpace(chi.URLParam(r, "id"))
+	var body struct {
+		Status string `json:"status"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	actor := p.Email
+	if actor == "" {
+		actor = string(p.Scope)
+	}
+	if err := s.coord.SIEM().UpdateCaseStatus(r.Context(), p.TenantID, id, actor, body.Status); err != nil {
+		if errors.Is(err, meta.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "case not found")
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAddCaseComment(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	id := strings.TrimSpace(chi.URLParam(r, "id"))
+	var body struct {
+		Author string `json:"author"`
+		Body   string `json:"body"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	author := strings.TrimSpace(body.Author)
+	if author == "" {
+		author = p.Email
+	}
+	cmt, err := s.coord.SIEM().AddCaseComment(r.Context(), p.TenantID, id, author, body.Body)
+	if err != nil {
+		if errors.Is(err, meta.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "case not found")
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"comment": cmt})
+}
+
+func containsString(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}

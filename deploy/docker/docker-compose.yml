@@ -1,0 +1,35 @@
+services:
+  siemboxd:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    container_name: siemboxd
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:4317:4317"
+    volumes:
+      - siembox_data:/data
+    command:
+      - "--data-dir"
+      - "/data"
+      - "--listen-addr"
+      - ":8080"
+      - "--grpc-addr"
+      - ":4317"
+      - "--single-org"
+      - "--demo-workspace"
+    environment:
+      SIEMBOX_ADMIN_BOOTSTRAP_TOKEN: "${SIEMBOX_ADMIN_BOOTSTRAP_TOKEN:-}"
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: siembox-cloudflared
+    restart: unless-stopped
+    network_mode: "service:siemboxd"
+    depends_on:
+      - siemboxd
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+
+volumes:
+  siembox_data:

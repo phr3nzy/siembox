@@ -4,23 +4,26 @@ GO ?= go
 LDFLAGS := -s -w
 BIN_DIR := bin
 
-.PHONY: all build test lint clean
+.PHONY: all build build-ui test lint clean
 
 all: lint test build
 
+build-ui:
+	pnpm --dir web install --frozen-lockfile
+	pnpm --dir web build
+	mkdir -p internal/api/ui/dist
+	rm -rf internal/api/ui/dist/*
+	cp -r web/dist/* internal/api/ui/dist/
+
 build:
 	@mkdir -p $(BIN_DIR)
-	@if [ -d ./cmd/siemboxd ]; then \
-		CGO_ENABLED=0 $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/siemboxd ./cmd/siemboxd; \
-	fi
-	@if [ -d ./cmd/siembox ]; then \
-		CGO_ENABLED=0 $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/siembox ./cmd/siembox; \
-	fi
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/siemboxd ./cmd/siemboxd
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/siembox ./cmd/siembox
 	CGO_ENABLED=0 $(GO) build ./...
 
 test:
-	CGO_ENABLED=0 $(GO) test ./...
-	CGO_ENABLED=1 $(GO) test -race ./...
+	CGO_ENABLED=0 $(GO) test -count=1 ./...
+	CGO_ENABLED=1 $(GO) test -race -count=1 ./...
 
 lint:
 	CGO_ENABLED=0 $(GO) vet ./...

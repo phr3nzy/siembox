@@ -1,0 +1,23 @@
+[Unit]
+Description=Siembox Unified Observability & SIEM Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=siembox
+Group=siembox
+StateDirectory=siembox
+WorkingDirectory=/var/lib/siembox
+ExecStart=/usr/local/bin/siemboxd --data-dir /var/lib/siembox --listen-addr 127.0.0.1:8080 --grpc-addr 127.0.0.1:4317 --single-org
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/siembox
+
+[Install]
+WantedBy=multi-user.target

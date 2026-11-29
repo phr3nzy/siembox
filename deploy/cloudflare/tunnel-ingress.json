@@ -1,0 +1,26 @@
+{
+  "tunnel_id": "c22fa7d0-890d-44bf-b490-9d907a296834",
+  "config": {
+    "ingress": [
+      {
+        "hostname": "app.siembox.com",
+        "service": "http://127.0.0.1:8080",
+        "originRequest": {
+          "noTLSVerify": false,
+          "http2Origin": true
+        }
+      },
+      {
+        "hostname": "ingest.siembox.com",
+        "service": "http://127.0.0.1:8080",
+        "originRequest": {
+          "noTLSVerify": false,
+          "http2Origin": true
+        }
+      },
+      {
+        "service": "http_status:404"
+      }
+    ]
+  }
+}
