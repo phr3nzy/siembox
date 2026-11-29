@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -24,9 +25,10 @@ const (
 
 // ParsedScan holds normalized metadata and deduplicatable findings extracted from a scanner report.
 type ParsedScan struct {
-	Run       model.ScanRun
-	Findings  []model.ScanFinding
-	Reconcile bool
+	Run                model.ScanRun
+	Findings           []model.ScanFinding
+	Reconcile          bool
+	GateFailedOverride *bool
 }
 
 type uploadEnvelope struct {
@@ -143,14 +145,14 @@ func Parse(meta model.ScanIngestMetadata, rawPayload []byte, now time.Time) (*Pa
 		f.Repo = firstNonEmpty(f.Repo, run.Repo)
 		f.Branch = firstNonEmpty(f.Branch, run.Branch)
 		f.CommitSHA = firstNonEmpty(f.CommitSHA, run.CommitSHA)
-		f.Service = firstNonEmpty(f.Service, run.Service)
+		f.Service = firstNonEmpty(f.Service, run.Service, inferMonorepoService(f.FilePath))
 		f.Environment = firstNonEmpty(f.Environment, run.Environment)
 		f.Target = firstNonEmpty(f.Target, run.Target)
 		f.ImageDigest = firstNonEmpty(f.ImageDigest, run.ImageDigest)
 		if f.Fingerprint == "" {
 			f.Fingerprint = buildFingerprint(
 				f.Scanner, f.Category, f.RuleID, f.Repo, f.Branch, f.Target,
-				f.FilePath, f.Package, f.CVE, strconv.Itoa(f.StartLine),
+				f.FilePath, f.Package, f.CVE, strconv.Itoa(f.StartLine), strconv.Itoa(f.EndLine),
 			)
 		}
 		if f.Severity == "critical" || f.Category == model.FindingCategorySecret {
@@ -165,9 +167,10 @@ func Parse(meta model.ScanIngestMetadata, rawPayload []byte, now time.Time) (*Pa
 	}
 
 	return &ParsedScan{
-		Run:       run,
-		Findings:  findings,
-		Reconcile: reconcile,
+		Run:                run,
+		Findings:           findings,
+		Reconcile:          reconcile,
+		GateFailedOverride: meta.GateFailed,
 	}, nil
 }
 
@@ -339,6 +342,7 @@ type trivySecret struct {
 	Title     string `json:"Title"`
 	StartLine int    `json:"StartLine"`
 	EndLine   int    `json:"EndLine"`
+	Offset    int    `json:"Offset"`
 	Match     string `json:"Match"`
 }
 
@@ -350,18 +354,38 @@ type trivyLicenseResult struct {
 	Name     string `json:"Name"`
 }
 
+func normalizeContainerImageTarget(rawTarget string, isImage bool) (cleanTarget string, embeddedDigest string) {
+	t := strings.TrimSpace(rawTarget)
+	if t == "" || t == "." {
+		return "repo", ""
+	}
+	if idx := strings.Index(t, "@sha256:"); idx >= 0 {
+		embeddedDigest = t[idx+1:]
+		t = t[:idx]
+		isImage = true
+	}
+	if isImage {
+		lastSlash := strings.LastIndexByte(t, '/')
+		if colon := strings.LastIndexByte(t, ':'); colon > lastSlash {
+			t = t[:colon]
+		}
+	}
+	if t == "" {
+		t = "repo"
+	}
+	return t, embeddedDigest
+}
+
 func parseTrivy(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model.ScanRun, []model.ScanFinding, error) {
 	var doc trivyReport
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return model.ScanRun{}, nil, fmt.Errorf("scans: parse trivy json: %w", err)
 	}
 
-	target := strings.TrimSpace(doc.ArtifactName)
-	if target == "" || target == "." {
-		target = "repo"
-	}
-	imgDigest := ""
-	if strings.EqualFold(doc.ArtifactType, "container_image") && strings.HasPrefix(doc.ArtifactID, "sha256:") {
+	isImage := strings.EqualFold(doc.ArtifactType, "container_image")
+	target, embeddedDigest := normalizeContainerImageTarget(doc.ArtifactName, isImage)
+	imgDigest := embeddedDigest
+	if isImage && strings.HasPrefix(doc.ArtifactID, "sha256:") {
 		imgDigest = doc.ArtifactID
 	}
 
@@ -376,7 +400,9 @@ func parseTrivy(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 		ImageDigest: imgDigest,
 	}
 
-	isImage := strings.EqualFold(doc.ArtifactType, "container_image")
+	effRepo := normalizeRepoSlug(firstNonEmpty(meta.Repo, run.Repo))
+	effBranch := firstNonEmpty(meta.Branch, run.Branch)
+	effTarget := firstNonEmpty(meta.Target, run.Target)
 	var out []model.ScanFinding
 
 	for _, res := range doc.Results {
@@ -409,9 +435,7 @@ func parseTrivy(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 			}
 			fp := buildFingerprint(
 				"trivy", cat, v.VulnerabilityID,
-				firstNonEmpty(meta.Repo, run.Repo),
-				firstNonEmpty(meta.Branch, run.Branch),
-				firstNonEmpty(meta.Target, run.Target),
+				effRepo, effBranch, effTarget,
 				fileTarget, v.PkgName, v.InstalledVersion,
 			)
 			out = append(out, model.ScanFinding{
@@ -442,10 +466,8 @@ func parseTrivy(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 			}
 			fp := buildFingerprint(
 				"trivy", model.FindingCategoryIaC, ruleID,
-				firstNonEmpty(meta.Repo, run.Repo),
-				firstNonEmpty(meta.Branch, run.Branch),
-				firstNonEmpty(meta.Target, run.Target),
-				fileTarget, strconv.Itoa(m.CauseMetadata.StartLine),
+				effRepo, effBranch, effTarget,
+				fileTarget, strconv.Itoa(m.CauseMetadata.StartLine), strconv.Itoa(m.CauseMetadata.EndLine),
 			)
 			out = append(out, model.ScanFinding{
 				Fingerprint: fp,
@@ -466,10 +488,8 @@ func parseTrivy(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 			title := firstNonEmpty(s.Title, "Exposed secret ("+ruleID+")")
 			fp := buildFingerprint(
 				"trivy", model.FindingCategorySecret, ruleID,
-				firstNonEmpty(meta.Repo, run.Repo),
-				firstNonEmpty(meta.Branch, run.Branch),
-				firstNonEmpty(meta.Target, run.Target),
-				fileTarget, strconv.Itoa(s.StartLine),
+				effRepo, effBranch, effTarget,
+				fileTarget, strconv.Itoa(s.StartLine), strconv.Itoa(s.EndLine), strconv.Itoa(s.Offset),
 			)
 			out = append(out, model.ScanFinding{
 				Fingerprint: fp,
@@ -489,9 +509,7 @@ func parseTrivy(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 			ruleID := "license:" + firstNonEmpty(lic.Name, "restricted")
 			fp := buildFingerprint(
 				"trivy", model.FindingCategoryLicense, ruleID,
-				firstNonEmpty(meta.Repo, run.Repo),
-				firstNonEmpty(meta.Branch, run.Branch),
-				firstNonEmpty(meta.Target, run.Target),
+				effRepo, effBranch, effTarget,
 				firstNonEmpty(lic.FilePath, fileTarget), lic.PkgName,
 			)
 			out = append(out, model.ScanFinding{
@@ -523,9 +541,11 @@ type semgrepResult struct {
 	Path    string `json:"path"`
 	Start   struct {
 		Line int `json:"line"`
+		Col  int `json:"col"`
 	} `json:"start"`
 	End struct {
 		Line int `json:"line"`
+		Col  int `json:"col"`
 	} `json:"end"`
 	Extra struct {
 		Message     string          `json:"message"`
@@ -556,6 +576,10 @@ func parseSemgrep(meta model.ScanIngestMetadata, raw []byte, now time.Time) (mod
 		Target:    firstNonEmpty(meta.Target, "repo"),
 	}
 
+	effRepo := normalizeRepoSlug(firstNonEmpty(meta.Repo, run.Repo))
+	effBranch := firstNonEmpty(meta.Branch, run.Branch)
+	effTarget := firstNonEmpty(meta.Target, run.Target)
+
 	out := make([]model.ScanFinding, 0, len(doc.Results))
 	for _, r := range doc.Results {
 		sev := mapSemgrepSeverity(r.Extra.Severity, r.Extra.Metadata.Impact, r.Extra.Metadata.Likelihood)
@@ -576,21 +600,27 @@ func parseSemgrep(meta model.ScanIngestMetadata, raw []byte, now time.Time) (mod
 		if rawFP != "" && !strings.EqualFold(rawFP, "requires login") {
 			fp = buildFingerprint(
 				"semgrep", cat, r.CheckID,
-				firstNonEmpty(meta.Repo, run.Repo),
-				firstNonEmpty(meta.Branch, run.Branch),
+				effRepo, effBranch, effTarget,
 				rawFP,
 			)
 		} else {
 			fp = buildFingerprint(
 				"semgrep", cat, r.CheckID,
-				firstNonEmpty(meta.Repo, run.Repo),
-				firstNonEmpty(meta.Branch, run.Branch),
-				r.Path, strconv.Itoa(r.Start.Line),
+				effRepo, effBranch, effTarget,
+				r.Path,
+				strconv.Itoa(r.Start.Line),
+				strconv.Itoa(r.End.Line),
+				strconv.Itoa(r.Start.Col),
+				strconv.Itoa(r.End.Col),
 			)
 		}
 
 		msg := strings.TrimSpace(r.Extra.Message)
 		title := shortRuleTitle(r.CheckID, msg)
+		if cat == model.FindingCategorySecret {
+			msg = maskInlineSecretAssignments(msg)
+			title = maskInlineSecretAssignments(title)
+		}
 
 		out = append(out, model.ScanFinding{
 			Fingerprint: fp,
@@ -640,6 +670,8 @@ type gitleaksFinding struct {
 	Description string  `json:"Description"`
 	StartLine   int     `json:"StartLine"`
 	EndLine     int     `json:"EndLine"`
+	StartColumn int     `json:"StartColumn"`
+	EndColumn   int     `json:"EndColumn"`
 	Match       string  `json:"Match"`
 	Secret      string  `json:"Secret"`
 	File        string  `json:"File"`
@@ -661,6 +693,10 @@ func parseGitleaks(meta model.ScanIngestMetadata, raw []byte, now time.Time) (mo
 		Format:    FormatGitleaks,
 		Target:    firstNonEmpty(meta.Target, "repo"),
 	}
+
+	effRepo := normalizeRepoSlug(firstNonEmpty(meta.Repo, run.Repo))
+	effBranch := firstNonEmpty(meta.Branch, run.Branch)
+	effTarget := firstNonEmpty(meta.Target, run.Target)
 
 	out := make([]model.ScanFinding, 0, len(items))
 	for _, it := range items {
@@ -684,12 +720,11 @@ func parseGitleaks(meta model.ScanIngestMetadata, raw []byte, now time.Time) (mo
 
 		rawFP := strings.TrimSpace(it.Fingerprint)
 		if rawFP == "" {
-			rawFP = fmt.Sprintf("%s:%s:%d", it.File, ruleID, it.StartLine)
+			rawFP = fmt.Sprintf("%s:%s:%d:%d", it.File, ruleID, it.StartLine, it.StartColumn)
 		}
 		fp := buildFingerprint(
 			"gitleaks", model.FindingCategorySecret, ruleID,
-			firstNonEmpty(meta.Repo, run.Repo),
-			firstNonEmpty(meta.Branch, run.Branch),
+			effRepo, effBranch, effTarget,
 			rawFP,
 		)
 
@@ -777,11 +812,40 @@ type sarifResult struct {
 				URI string `json:"uri"`
 			} `json:"artifactLocation"`
 			Region struct {
-				StartLine int `json:"startLine"`
-				EndLine   int `json:"endLine"`
+				StartLine   int `json:"startLine"`
+				EndLine     int `json:"endLine"`
+				StartColumn int `json:"startColumn"`
+				EndColumn   int `json:"endColumn"`
 			} `json:"region"`
 		} `json:"physicalLocation"`
 	} `json:"locations"`
+}
+
+func deterministicSARIFFingerprintSeed(m map[string]string) string {
+	if len(m) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(m))
+	for k, v := range m {
+		cleanV := strings.TrimSpace(v)
+		if cleanV != "" && !strings.EqualFold(cleanV, "requires login") {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte(0x1f)
+		}
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(strings.TrimSpace(m[k]))
+	}
+	return b.String()
 }
 
 func parseSARIF(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model.ScanRun, []model.ScanFinding, error) {
@@ -816,6 +880,10 @@ func parseSARIF(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 			}
 		}
 
+		effRepo := normalizeRepoSlug(firstNonEmpty(meta.Repo, run.Repo))
+		effBranch := firstNonEmpty(meta.Branch, run.Branch)
+		effTarget := firstNonEmpty(meta.Target, run.Target)
+
 		rulesByID := make(map[string]sarifRule, len(sr.Tool.Driver.Rules))
 		for _, rl := range sr.Tool.Driver.Rules {
 			rulesByID[rl.ID] = rl
@@ -846,12 +914,14 @@ func parseSARIF(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 			cat := inferSARIFCategory(toolName, ruleID, ruleDef.Properties.Tags)
 
 			var filePath string
-			var startLine, endLine int
+			var startLine, endLine, startCol, endCol int
 			if len(res.Locations) > 0 {
 				loc := res.Locations[0].PhysicalLocation
 				filePath = strings.TrimPrefix(loc.ArtifactLocation.URI, "file://")
 				startLine = loc.Region.StartLine
 				endLine = loc.Region.EndLine
+				startCol = loc.Region.StartColumn
+				endCol = loc.Region.EndColumn
 			}
 
 			msg := strings.TrimSpace(res.Message.Text)
@@ -863,35 +933,26 @@ func parseSARIF(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 				title = maskInlineSecretAssignments(title)
 			}
 
-			fpSeed := ""
-			for _, v := range res.PartialFingerprints {
-				if v != "" && !strings.EqualFold(v, "requires login") {
-					fpSeed = v
-					break
-				}
-			}
+			fpSeed := deterministicSARIFFingerprintSeed(res.PartialFingerprints)
 			if fpSeed == "" {
-				for _, v := range res.Fingerprints {
-					if v != "" && !strings.EqualFold(v, "requires login") {
-						fpSeed = v
-						break
-					}
-				}
+				fpSeed = deterministicSARIFFingerprintSeed(res.Fingerprints)
 			}
 			var fp string
 			if fpSeed != "" {
 				fp = buildFingerprint(
 					toolName, cat, ruleID,
-					firstNonEmpty(meta.Repo, run.Repo),
-					firstNonEmpty(meta.Branch, run.Branch),
+					effRepo, effBranch, effTarget,
 					fpSeed,
 				)
 			} else {
 				fp = buildFingerprint(
 					toolName, cat, ruleID,
-					firstNonEmpty(meta.Repo, run.Repo),
-					firstNonEmpty(meta.Branch, run.Branch),
-					filePath, strconv.Itoa(startLine),
+					effRepo, effBranch, effTarget,
+					filePath,
+					strconv.Itoa(startLine),
+					strconv.Itoa(endLine),
+					strconv.Itoa(startCol),
+					strconv.Itoa(endCol),
 				)
 			}
 
@@ -1158,6 +1219,27 @@ func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if t := strings.TrimSpace(v); t != "" {
 			return t
+		}
+	}
+	return ""
+}
+
+// inferMonorepoService extracts the application/service directory from monorepo paths
+// such as "apps/b2b-platform-api/src/..." or "services/payments-api/..." when no explicit
+// service name was passed at ingest time.
+func inferMonorepoService(filePath string) string {
+	p := strings.TrimSpace(strings.ReplaceAll(filePath, "\\", "/"))
+	p = strings.TrimPrefix(p, "./")
+	p = strings.TrimPrefix(p, "/")
+	for _, root := range []string{"apps/", "services/"} {
+		if strings.HasPrefix(p, root) {
+			rem := p[len(root):]
+			if slash := strings.IndexByte(rem, '/'); slash > 0 {
+				cand := strings.TrimSpace(rem[:slash])
+				if cand != "" && cand != "node_modules" && cand != "shared" {
+					return cand
+				}
+			}
 		}
 	}
 	return ""

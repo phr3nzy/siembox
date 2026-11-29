@@ -15,32 +15,44 @@ import (
 // Generator emits continuous synthetic microservice telemetry and realistic multi-stage
 // security attack chains into an ingest.Sink for the read-only --demo-workspace showcase.
 type Generator struct {
-	sink     ingest.Sink
-	tenantID string
-	cycle    atomic.Uint64
+	sink        ingest.Sink
+	tenantID    string
+	cycle       atomic.Uint64
+	scansSeeded atomic.Bool
 }
 
 // NewGenerator creates a deterministic synthetic telemetry and attack-chain generator.
 func NewGenerator(sink ingest.Sink, tenantID string) *Generator {
+	return NewGeneratorWithScanState(sink, tenantID, false)
+}
+
+// NewGeneratorWithScanState creates a demo generator and skips initial scan seeding when alreadySeeded is true.
+func NewGeneratorWithScanState(sink ingest.Sink, tenantID string, alreadySeeded bool) *Generator {
 	if tenantID == "" {
 		tenantID = "demo"
 	}
-	return &Generator{
+	g := &Generator{
 		sink:     sink,
 		tenantID: tenantID,
 	}
+	if alreadySeeded {
+		g.scansSeeded.Store(true)
+	}
+	return g
 }
 
-// Run emits an immediate synthetic cycle and then repeats every interval until ctx is done.
+// Run emits an immediate synthetic cycle if none has run yet, and then repeats every interval until ctx is done.
 func (g *Generator) Run(ctx context.Context, interval time.Duration) error {
 	if interval <= 0 {
 		interval = 5 * time.Second
 	}
-	if err := g.EmitCycle(ctx, time.Now().UTC()); err != nil {
-		if ctx.Err() != nil {
-			return nil
+	if g.cycle.Load() == 0 {
+		if err := g.EmitCycle(ctx, time.Now().UTC()); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
 		}
-		return err
 	}
 
 	ticker := time.NewTicker(interval)
@@ -513,8 +525,8 @@ func (g *Generator) EmitCycle(ctx context.Context, now time.Time) error {
 		return err
 	}
 
-	// Seed realistic CI security scan runs (Trivy, Semgrep, Gitleaks) on initial bootstrap cycle.
-	if seq == 1 {
+	// Seed realistic CI security scan runs (Trivy, Semgrep, Gitleaks) once per persistent workspace.
+	if g.scansSeeded.CompareAndSwap(false, true) {
 		if scanSink, ok := g.sink.(ingest.ScanSink); ok {
 			g.seedDemoScans(ctx, scanSink)
 		}

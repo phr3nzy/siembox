@@ -24,5 +24,6 @@ detection:
       - "--coin=monero"
       - "rx/0"
       - "cryptonight"
-    body|re: "(?i)(xmrig|--donate-level|--url=\\S+:\\d+|pool\\.minexmr|nanopool\\.org|supportxmr\\.com)"
-  condition: sel_stratum_proto or sel_miner_flags
+  sel_miner_pools:
+    body|re: "(?i)(pool\\.minexmr|nanopool\\.org|supportxmr\\.com|c3pool\\.com|hashvault\\.pro)"
+  condition: 1 of sel_*

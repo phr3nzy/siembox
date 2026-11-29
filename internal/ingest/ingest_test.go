@@ -786,4 +786,29 @@ func TestStructuredNormalizationAWSWafECSCloudTrailAndNestJSPino(t *testing.T) {
 		logs[4].TraceID != "0102030405060708090a0b0c0d0e0f10" || logs[4].Attrs["activity_name"] != "payment_failed" {
 		t.Fatalf("OTLP CloudWatch JSON body normalization mismatch: %+v", logs[4])
 	}
+
+	// 6. Verify NestJS pino-http nested req / res / err objects (including ::ffff: IPv4-mapped remoteAddress)
+	pinoHTTP := `{"level":50,"time":1764350010000,"hostname":"ecs-api-2","req":{"id":"req-99","method":"POST","url":"/v1/auth/login","remoteAddress":"::ffff:198.51.100.44","headers":{"host":"api.twig.example","user-agent":"sqlmap/1.8","x-forwarded-for":"203.0.113.88, 10.0.1.5"}},"res":{"statusCode":401},"err":{"type":"UnauthorizedException","message":"JsonWebTokenError: invalid signature"},"msg":"request errored"}`
+	reqPino := httptest.NewRequest(http.MethodPost, "/api/v1/ingest/ndjson", strings.NewReader(pinoHTTP))
+	reqPino.Header.Set("Authorization", "Bearer "+fix.ingestKey)
+	recPino := httptest.NewRecorder()
+	h.HandleNDJSONHTTP(recPino, reqPino)
+	if recPino.Code != http.StatusOK {
+		t.Fatalf("HandleNDJSONHTTP pino-http status=%d body=%s", recPino.Code, recPino.Body.String())
+	}
+	logsAfter, _, _ := sink.snapshot()
+	if len(logsAfter) != 6 {
+		t.Fatalf("expected 6 logs after pino-http ingest, got %d", len(logsAfter))
+	}
+	pl := logsAfter[5]
+	if pl.Attrs["http.method"] != "POST" ||
+		pl.Attrs["http.target"] != "/v1/auth/login" ||
+		pl.Attrs["http.status_code"] != "401" ||
+		pl.Attrs["http.user_agent"] != "sqlmap/1.8" ||
+		pl.Attrs["src_ip"] != "203.0.113.88" ||
+		pl.Attrs["correlation_id"] != "req-99" ||
+		pl.Attrs["error.type"] != "UnauthorizedException" ||
+		!strings.Contains(pl.Body, "JsonWebTokenError: invalid signature") {
+		t.Fatalf("NestJS pino-http req/res/err normalization mismatch: %+v", pl)
+	}
 }

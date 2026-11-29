@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -225,5 +228,182 @@ func TestCISecurityScansIngestReconcileRuntimeCorrelationAndSiQL(t *testing.T) {
 	}
 	if len(sigRes.Rows) == 0 {
 		t.Fatalf("expected SIEM rule 031 to fire on Gitleaks CI secret detection")
+	}
+
+	// 8. Regression: Triage secret finding as false_positive -> subsequent scan MUST report gate_failed=false!
+	secFindings, err := adminCli.ListFindings(ctx, model.FindingFilter{Repo: "acme/orders", Scanner: "gitleaks", Status: "open"})
+	if err != nil || len(secFindings) != 1 {
+		t.Fatalf("expected 1 open gitleaks finding, got %+v (err=%v)", secFindings, err)
+	}
+	fpPatch, _ := http.NewRequest(http.MethodPatch, srv.URL+"/api/v1/scans/findings/"+secFindings[0].ID, bytes.NewBufferString(`{"status":"false_positive"}`))
+	fpPatch.Header.Set("Authorization", "Bearer "+boot.AdminAPIKey)
+	fpPatch.Header.Set("Content-Type", "application/json")
+	fpPatchResp, err := http.DefaultClient.Do(fpPatch)
+	if err != nil || fpPatchResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH false_positive failed: status=%v err=%v", fpPatchResp, err)
+	}
+	fpPatchResp.Body.Close()
+
+	upSuppressed, err := ingestCli.UploadScan(ctx, model.ScanIngestMetadata{
+		Repo:    "acme/orders",
+		Branch:  "main",
+		Service: "orders-api",
+		Target:  "secrets",
+	}, gitleaksRaw)
+	if err != nil {
+		t.Fatalf("re-upload suppressed gitleaks: %v", err)
+	}
+	if upSuppressed.SecretCount != 0 || upSuppressed.GateFailed {
+		t.Fatalf("suppressed false_positive secret must NOT trip GateFailed or SecretCount: %+v", upSuppressed)
+	}
+
+	// 9. Regression: SiQL `findings` query with narrow Last-15m Explorer window MUST still return open posture findings
+	// discovered hours/days earlier, AND support `runtime_exposed == true`!
+	oldScanTime := time.Now().UTC().Add(-48 * time.Hour).UnixNano()
+	if _, err := coord.Meta().RecordScanRun(ctx, "default", model.ScanRun{
+		Timestamp: oldScanTime,
+		Scanner:   "trivy",
+		Format:    "trivy",
+		Repo:      "acme/legacy",
+		Branch:    "main",
+		Service:   "orders-api",
+		Target:    "repo",
+	}, []model.ScanFinding{{
+		Fingerprint: "legacy-open-fp-001",
+		Scanner:     "trivy",
+		Category:    model.FindingCategorySCA,
+		RuleID:      "CVE-2024-99999",
+		Title:       "48h old open vulnerability",
+		Severity:    "high",
+		Service:     "orders-api",
+	}}, true); err != nil {
+		t.Fatalf("RecordScanRun 48h old: %v", err)
+	}
+
+	narrowReqBody, _ := json.Marshal(model.QueryRequest{
+		Query:   `findings | where repo == "acme/legacy" and status == "open" and runtime_exposed == true`,
+		StartNS: time.Now().UTC().Add(-15 * time.Minute).UnixNano(),
+		EndNS:   time.Now().UTC().UnixNano(),
+		Limit:   50,
+	})
+	qReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/query", bytes.NewReader(narrowReqBody))
+	qReq.Header.Set("Authorization", "Bearer "+boot.AdminAPIKey)
+	qReq.Header.Set("Content-Type", "application/json")
+	qResp, err := http.DefaultClient.Do(qReq)
+	if err != nil || qResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/v1/query narrow window failed: status=%v err=%v", qResp, err)
+	}
+	var narrowRes model.QueryResult
+	_ = json.NewDecoder(qResp.Body).Decode(&narrowRes)
+	qResp.Body.Close()
+	if len(narrowRes.Rows) != 1 {
+		t.Fatalf("expected 48h-old open finding to appear in Last-15m Explorer posture query with runtime_exposed==true, got %d rows", len(narrowRes.Rows))
+	}
+
+	// 10. Regression: Multipart form-data upload (`curl -F file=@... -F repo=...`)
+	var mpBuf bytes.Buffer
+	mw := multipart.NewWriter(&mpBuf)
+	_ = mw.WriteField("repo", "acme/multipart-svc")
+	_ = mw.WriteField("branch", "main")
+	_ = mw.WriteField("service", "orders-api")
+	fw, _ := mw.CreateFormFile("file", "semgrep.json")
+	_, _ = fw.Write([]byte(`{"version":"1.104.0","results":[{"check_id":"js.eval","path":"index.js","start":{"line":3},"end":{"line":3},"extra":{"message":"eval used","severity":"ERROR","fingerprint":"requires login","metadata":{}}}]}`))
+	_ = mw.Close()
+
+	mpReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/ingest/scan", &mpBuf)
+	mpReq.Header.Set("Authorization", "Bearer "+boot.IngestAPIKey)
+	mpReq.Header.Set("Content-Type", mw.FormDataContentType())
+	mpResp, err := http.DefaultClient.Do(mpReq)
+	if err != nil || mpResp.StatusCode != http.StatusOK {
+		t.Fatalf("multipart scan upload failed: status=%v err=%v", mpResp, err)
+	}
+	mpResp.Body.Close()
+	mpFindings, err := adminCli.ListFindings(ctx, model.FindingFilter{Repo: "acme/multipart-svc", Status: "open"})
+	if err != nil || len(mpFindings) != 1 || !mpFindings[0].RuntimeExposed {
+		t.Fatalf("expected 1 runtime-exposed finding from multipart upload, got %+v (err=%v)", mpFindings, err)
+	}
+}
+
+func TestConcurrentLargeTrivyContainerScanStress(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(t.TempDir(), "stress-data")
+	cfg.SingleOrg = true
+
+	coord, err := engine.NewCoordinator(cfg)
+	if err != nil {
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+	if err := coord.Start(ctx); err != nil {
+		t.Fatalf("coord.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = coord.Close() })
+
+	// Build a large Trivy container report with 1,500 OS package CVEs (~1.2 MiB each) across 4 concurrent workers
+	const workers = 4
+	const vulnsPerReport = 1500
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+
+	for w := 0; w < workers; w++ {
+		workerID := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var sb bytes.Buffer
+			fmt.Fprintf(&sb, `{"SchemaVersion":2,"ArtifactName":"123456.dkr.ecr.eu-west-1.amazonaws.com/svc-%d@sha256:abcdef%d","ArtifactType":"container_image","Results":[{"Target":"debian 12","Class":"os-pkgs","Vulnerabilities":[`, workerID, workerID)
+			for i := 0; i < vulnsPerReport; i++ {
+				if i > 0 {
+					sb.WriteByte(',')
+				}
+				fmt.Fprintf(&sb, `{"VulnerabilityID":"CVE-2025-%05d","PkgName":"libpkg-%d","InstalledVersion":"1.0.%d","FixedVersion":"1.1.%d","Severity":"HIGH","Title":"Synthetic stress CVE %d","Description":"%s"}`,
+					i+1, i%200, i%10, i%10, i+1, "Detailed advisory payload padding for realistic multi-megabyte container CVE scan stress testing in SQLite WAL.")
+			}
+			sb.WriteString(`]}]}`)
+
+			res, err := coord.IngestScan(ctx, "default", model.ScanIngestMetadata{
+				Repo:    "acme/platform",
+				Branch:  "main",
+				Service: fmt.Sprintf("svc-%d", workerID),
+			}, sb.Bytes())
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if len(res.Findings) != vulnsPerReport {
+				errCh <- fmt.Errorf("worker %d: got %d findings, want %d", workerID, len(res.Findings), vulnsPerReport)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent scan stress error: %v", err)
+	}
+
+	// Verify summary accurately aggregates all 6,000 open findings (exceeding the old 5,000-row cap!)
+	if err := coord.IngestSpans(ctx, "default", []model.SpanRecord{
+		{Timestamp: time.Now().UnixNano(), TraceID: "0102030405060708090a0b0c0d0e0f10", SpanID: "0102030405060708", Service: "svc-0", Operation: "GET /health", StatusCode: "OK"},
+		{Timestamp: time.Now().UnixNano(), TraceID: "0102030405060708090a0b0c0d0e0f11", SpanID: "0102030405060709", Service: "svc-3", Operation: "GET /health", StatusCode: "OK"},
+	}); err != nil {
+		t.Fatalf("IngestSpans: %v", err)
+	}
+
+	srv := httptest.NewServer(api.NewServer(coord, cfg).Handler())
+	defer srv.Close()
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/scans/summary", nil)
+	req.Header.Set("Authorization", "Bearer "+coord.BootstrapResult().AdminAPIKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/scans/summary: status=%v err=%v", resp, err)
+	}
+	var sum model.ScanSummary
+	_ = json.NewDecoder(resp.Body).Decode(&sum)
+	resp.Body.Close()
+	if sum.OpenFindings != workers*vulnsPerReport {
+		t.Fatalf("expected %d open findings, got %d", workers*vulnsPerReport, sum.OpenFindings)
+	}
+	if sum.RuntimeExposedCount != 2*vulnsPerReport {
+		t.Fatalf("expected %d runtime_exposed_count across svc-0 and svc-3 without 5000-row cap, got %d", 2*vulnsPerReport, sum.RuntimeExposedCount)
 	}
 }

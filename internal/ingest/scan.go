@@ -1,8 +1,12 @@
 package ingest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"strconv"
 	"strings"
@@ -31,7 +35,8 @@ func NewScanHandler(sink Sink, scanSink ScanSink, tenants *tenant.Service, metaS
 	}
 }
 
-// HandleScanHTTP ingests raw scanner JSON/SARIF or a JSON upload envelope via POST /api/v1/ingest/scan.
+// HandleScanHTTP ingests raw scanner JSON/SARIF, multipart/form-data file uploads,
+// or a JSON upload envelope via POST /api/v1/ingest/scan.
 func (h *ScanHandler) HandleScanHTTP(w http.ResponseWriter, r *http.Request) {
 	tenantID, payload, ok := h.base.authenticateAndReadBody(w, r)
 	if !ok {
@@ -44,24 +49,43 @@ func (h *ScanHandler) HandleScanHTTP(w http.ResponseWriter, r *http.Request) {
 
 	q := r.URL.Query()
 	hdr := r.Header
-	meta := model.ScanIngestMetadata{
-		Format:      firstHeaderOrQuery(q.Get("format"), hdr.Get("X-Siembox-Format")),
-		Scanner:     firstHeaderOrQuery(q.Get("scanner"), hdr.Get("X-Siembox-Scanner")),
-		Repo:        firstHeaderOrQuery(q.Get("repo"), hdr.Get("X-Siembox-Repo")),
-		Branch:      firstHeaderOrQuery(q.Get("branch"), hdr.Get("X-Siembox-Branch")),
-		CommitSHA:   firstHeaderOrQuery(q.Get("commit"), q.Get("commit_sha"), hdr.Get("X-Siembox-Commit")),
-		PipelineID:  firstHeaderOrQuery(q.Get("pipeline_id"), hdr.Get("X-Siembox-Pipeline")),
-		Service:     firstHeaderOrQuery(q.Get("service"), hdr.Get("X-Siembox-Service")),
-		Environment: firstHeaderOrQuery(q.Get("env"), q.Get("environment"), hdr.Get("X-Siembox-Env")),
-		Target:      firstHeaderOrQuery(q.Get("target"), hdr.Get("X-Siembox-Target")),
-		ImageDigest: firstHeaderOrQuery(q.Get("image_digest"), hdr.Get("X-Siembox-Image-Digest")),
+	formFields := make(map[string]string)
+
+	if ct := strings.TrimSpace(hdr.Get("Content-Type")); ct != "" {
+		if mediaType, params, mErr := mime.ParseMediaType(ct); mErr == nil && strings.EqualFold(mediaType, "multipart/form-data") {
+			boundary := params["boundary"]
+			if boundary == "" {
+				writeJSONError(w, http.StatusBadRequest, "multipart/form-data missing boundary")
+				return
+			}
+			extracted, fields, pErr := extractMultipartScanPayload(payload, boundary)
+			if pErr != nil {
+				writeJSONError(w, http.StatusBadRequest, pErr.Error())
+				return
+			}
+			payload = extracted
+			formFields = fields
+		}
 	}
-	if recStr := firstHeaderOrQuery(q.Get("reconcile"), hdr.Get("X-Siembox-Reconcile")); recStr != "" {
+
+	meta := model.ScanIngestMetadata{
+		Format:      firstHeaderOrQuery(q.Get("format"), hdr.Get("X-Siembox-Format"), formFields["format"]),
+		Scanner:     firstHeaderOrQuery(q.Get("scanner"), hdr.Get("X-Siembox-Scanner"), formFields["scanner"]),
+		Repo:        firstHeaderOrQuery(q.Get("repo"), hdr.Get("X-Siembox-Repo"), formFields["repo"]),
+		Branch:      firstHeaderOrQuery(q.Get("branch"), hdr.Get("X-Siembox-Branch"), formFields["branch"]),
+		CommitSHA:   firstHeaderOrQuery(q.Get("commit"), q.Get("commit_sha"), hdr.Get("X-Siembox-Commit"), formFields["commit"], formFields["commit_sha"]),
+		PipelineID:  firstHeaderOrQuery(q.Get("pipeline_id"), hdr.Get("X-Siembox-Pipeline"), formFields["pipeline_id"]),
+		Service:     firstHeaderOrQuery(q.Get("service"), hdr.Get("X-Siembox-Service"), formFields["service"]),
+		Environment: firstHeaderOrQuery(q.Get("env"), q.Get("environment"), hdr.Get("X-Siembox-Env"), formFields["env"], formFields["environment"]),
+		Target:      firstHeaderOrQuery(q.Get("target"), hdr.Get("X-Siembox-Target"), formFields["target"]),
+		ImageDigest: firstHeaderOrQuery(q.Get("image_digest"), hdr.Get("X-Siembox-Image-Digest"), formFields["image_digest"]),
+	}
+	if recStr := firstHeaderOrQuery(q.Get("reconcile"), hdr.Get("X-Siembox-Reconcile"), formFields["reconcile"]); recStr != "" {
 		if b, err := strconv.ParseBool(recStr); err == nil {
 			meta.Reconcile = &b
 		}
 	}
-	if gfStr := firstHeaderOrQuery(q.Get("gate_failed"), hdr.Get("X-Siembox-Gate-Failed")); gfStr != "" {
+	if gfStr := firstHeaderOrQuery(q.Get("gate_failed"), hdr.Get("X-Siembox-Gate-Failed"), formFields["gate_failed"]); gfStr != "" {
 		if b, err := strconv.ParseBool(gfStr); err == nil {
 			meta.GateFailed = &b
 		}
@@ -87,6 +111,38 @@ func (h *ScanHandler) HandleScanHTTP(w http.ResponseWriter, r *http.Request) {
 		"secret_count":      res.Run.SecretCount,
 		"gate_failed":       res.Run.GateFailed,
 	})
+}
+
+func extractMultipartScanPayload(body []byte, boundary string) ([]byte, map[string]string, error) {
+	mr := multipart.NewReader(bytes.NewReader(body), boundary)
+	fields := make(map[string]string)
+	var reportPayload []byte
+
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		data, err := readBoundedStream(part, 0, MaxIngestBodyBytes)
+		_ = part.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+		formName := strings.ToLower(strings.TrimSpace(part.FormName()))
+		if part.FileName() != "" || formName == "file" || formName == "report" {
+			if len(reportPayload) == 0 {
+				reportPayload = data
+			}
+			continue
+		}
+		if formName != "" {
+			fields[formName] = strings.TrimSpace(string(data))
+		}
+	}
+	return reportPayload, fields, nil
 }
 
 func firstHeaderOrQuery(vals ...string) string {
