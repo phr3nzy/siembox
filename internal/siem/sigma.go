@@ -1,0 +1,1413 @@
+package siem
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"path"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/phr3nzy/siembox/internal/model"
+	"gopkg.in/yaml.v3"
+)
+
+// CorrelationType identifies the evaluation paradigm of a SIEM rule.
+type CorrelationType string
+
+const (
+	CorrelationStateless CorrelationType = "stateless"
+	CorrelationThreshold CorrelationType = "threshold"
+	CorrelationSequence  CorrelationType = "sequence"
+	CorrelationFirstSeen CorrelationType = "first_seen"
+	CorrelationAnomaly   CorrelationType = "anomaly"
+)
+
+const maxRegexPatternLen = 4096
+
+// LogSourceSpec describes the Sigma logsource routing metadata.
+type LogSourceSpec struct {
+	Category string `yaml:"category" json:"category,omitempty"`
+	Product  string `yaml:"product" json:"product,omitempty"`
+	Service  string `yaml:"service" json:"service,omitempty"`
+	Signal   string `yaml:"signal" json:"signal,omitempty"` // "logs", "spans", or "any"
+}
+
+// CompiledStep represents one ordered stage in a cross-signal sequence rule.
+type CompiledStep struct {
+	Name   string
+	Signal string // "logs", "spans", or "any"
+	Match  func(ev eventAccessor) bool
+}
+
+// CorrelationSpec holds validated parameters for stateful correlation rules.
+type CorrelationSpec struct {
+	Type          CorrelationType `json:"type"`
+	GroupBy       []string        `json:"group_by,omitempty"`
+	GroupByAny    []string        `json:"group_by_any,omitempty"`
+	Window        time.Duration   `json:"window,omitempty"`
+	Count         int             `json:"count,omitempty"`
+	DistinctField string          `json:"distinct_field,omitempty"`
+	Steps         []CompiledStep  `json:"-"`
+	EntityField   string          `json:"entity_field,omitempty"`
+	ValueField    string          `json:"value_field,omitempty"`
+	WarmupEvents  int             `json:"warmup_events,omitempty"`
+	MetricField   string          `json:"metric_field,omitempty"`
+	ZScore        float64         `json:"z_score,omitempty"`
+	MinSamples    int             `json:"min_samples,omitempty"`
+}
+
+// CompiledRule is an immutable, pre-compiled Sigma + correlation rule evaluator.
+type CompiledRule struct {
+	ID              string          `json:"id"`
+	Title           string          `json:"title"`
+	Description     string          `json:"description,omitempty"`
+	Status          string          `json:"status"`
+	Level           string          `json:"level"`
+	Author          string          `json:"author,omitempty"`
+	Tags            []string        `json:"tags,omitempty"`
+	MITRETactics    []string        `json:"mitre_tactics,omitempty"`
+	MITRETechniques []string        `json:"mitre_techniques,omitempty"`
+	LogSource       LogSourceSpec   `json:"logsource"`
+	Suppression     time.Duration   `json:"suppression"`
+	Correlation     CorrelationSpec `json:"correlation"`
+	RawYAML         string          `json:"yaml_body"`
+
+	targetSignal string // "logs", "spans", or "any"
+	selections   map[string]selectionMatcher
+	condAST      condNode
+}
+
+// MatchLog evaluates the base Sigma detection AST against a single LogRecord.
+func (r *CompiledRule) MatchLog(rec model.LogRecord) bool {
+	if r == nil || r.condAST == nil {
+		return false
+	}
+	if r.targetSignal == "spans" {
+		return false
+	}
+	return r.condAST.eval(logEventView{rec: rec}, r.selections)
+}
+
+// MatchSpan evaluates the base Sigma detection AST against a single SpanRecord.
+func (r *CompiledRule) MatchSpan(rec model.SpanRecord) bool {
+	if r == nil || r.condAST == nil {
+		return false
+	}
+	if r.targetSignal == "logs" {
+		return false
+	}
+	return r.condAST.eval(spanEventView{rec: rec}, r.selections)
+}
+
+func (r *CompiledRule) matchesEvent(ev eventAccessor) bool {
+	if r == nil || r.condAST == nil {
+		return false
+	}
+	if r.targetSignal == "logs" && ev.signalType() != model.SignalLogs {
+		return false
+	}
+	if r.targetSignal == "spans" && ev.signalType() != model.SignalSpans {
+		return false
+	}
+	return r.condAST.eval(ev, r.selections)
+}
+
+// rawRuleYAML captures the top-level YAML structure of a Sigma + Siembox correlation rule.
+type rawRuleYAML struct {
+	Title       string         `yaml:"title"`
+	ID          string         `yaml:"id"`
+	Status      string         `yaml:"status"`
+	Description string         `yaml:"description"`
+	Author      string         `yaml:"author"`
+	Level       string         `yaml:"level"`
+	Tags        []string       `yaml:"tags"`
+	LogSource   LogSourceSpec  `yaml:"logsource"`
+	Suppression string         `yaml:"suppression"`
+	Detection   map[string]any `yaml:"detection"`
+	Correlation rawCorrelation `yaml:"correlation"`
+}
+
+type rawCorrelation struct {
+	Type          string        `yaml:"type"`
+	GroupBy       []string      `yaml:"group_by"`
+	GroupByAny    []string      `yaml:"group_by_any"`
+	Window        string        `yaml:"window"`
+	Suppression   string        `yaml:"suppression"`
+	Count         int           `yaml:"count"`
+	DistinctField string        `yaml:"distinct_field"`
+	Steps         []rawStepYAML `yaml:"steps"`
+	EntityField   string        `yaml:"entity_field"`
+	ValueField    string        `yaml:"value_field"`
+	WarmupEvents  int           `yaml:"warmup_events"`
+	MetricField   string        `yaml:"metric_field"`
+	ZScore        float64       `yaml:"z_score"`
+	MinSamples    int           `yaml:"min_samples"`
+}
+
+type rawStepYAML struct {
+	Name      string         `yaml:"name"`
+	Signal    string         `yaml:"signal"`
+	Selection string         `yaml:"selection"`
+	Condition string         `yaml:"condition"`
+	Detection map[string]any `yaml:"detection"`
+}
+
+// CompileRule parses and compiles a Sigma + Siembox correlation YAML document into a thread-safe evaluator.
+func CompileRule(yamlBytes []byte) (*CompiledRule, error) {
+	if len(strings.TrimSpace(string(yamlBytes))) == 0 {
+		return nil, errors.New("siem: empty rule yaml")
+	}
+
+	var root yaml.Node
+	if err := yaml.Unmarshal(yamlBytes, &root); err != nil {
+		return nil, fmt.Errorf("siem: parse yaml: %w", err)
+	}
+	if err := checkDuplicateYAMLKeys(&root); err != nil {
+		return nil, err
+	}
+
+	var raw rawRuleYAML
+	if err := root.Decode(&raw); err != nil {
+		return nil, fmt.Errorf("siem: decode rule yaml: %w", err)
+	}
+
+	raw.ID = strings.TrimSpace(raw.ID)
+	raw.Title = strings.TrimSpace(raw.Title)
+	if raw.ID == "" {
+		return nil, errors.New("siem: rule id is required")
+	}
+	if raw.Title == "" {
+		return nil, fmt.Errorf("siem: rule %q title is required", raw.ID)
+	}
+
+	level, err := normalizeSeverity(raw.Level)
+	if err != nil {
+		return nil, fmt.Errorf("siem: rule %q: %w", raw.ID, err)
+	}
+	status := strings.ToLower(strings.TrimSpace(raw.Status))
+	if status == "" {
+		status = "stable"
+	}
+
+	targetSig, err := resolveTargetSignal(raw.LogSource, raw.Correlation.Type)
+	if err != nil {
+		return nil, fmt.Errorf("siem: rule %q: %w", raw.ID, err)
+	}
+
+	selections := make(map[string]selectionMatcher)
+	var conditionRaw string
+	for k, v := range raw.Detection {
+		if k == "condition" {
+			s, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("siem: rule %q detection.condition must be a string", raw.ID)
+			}
+			conditionRaw = strings.TrimSpace(s)
+			continue
+		}
+		if k == "timeframe" {
+			continue
+		}
+		m, err := compileSelection(k, v)
+		if err != nil {
+			return nil, fmt.Errorf("siem: rule %q selection %q: %w", raw.ID, k, err)
+		}
+		selections[k] = m
+	}
+
+	corr, err := compileCorrelation(raw.ID, raw.Correlation, selections)
+	if err != nil {
+		return nil, err
+	}
+	if corr.Type == CorrelationSequence {
+		targetSig = "any"
+	}
+
+	var condAST condNode
+	if conditionRaw == "" {
+		if corr.Type == CorrelationSequence && len(corr.Steps) >= 2 {
+			// Sequence rules may rely exclusively on per-step predicates.
+			condAST = boolConstNode{val: true}
+		} else {
+			return nil, fmt.Errorf("siem: rule %q missing detection.condition", raw.ID)
+		}
+	} else if corr.Type == CorrelationSequence && strings.EqualFold(conditionRaw, "sequence") {
+		condAST = boolConstNode{val: true}
+	} else {
+		if len(selections) == 0 {
+			return nil, fmt.Errorf("siem: rule %q defines no detection selections", raw.ID)
+		}
+		condAST, err = parseConditionAST(conditionRaw, selections)
+		if err != nil {
+			return nil, fmt.Errorf("siem: rule %q invalid condition %q: %w", raw.ID, conditionRaw, err)
+		}
+	}
+
+	suppression := 5 * time.Minute
+	supRaw := strings.TrimSpace(raw.Suppression)
+	if supRaw == "" {
+		supRaw = strings.TrimSpace(raw.Correlation.Suppression)
+	}
+	if supRaw != "" {
+		d, err := time.ParseDuration(supRaw)
+		if err != nil || d < 0 {
+			return nil, fmt.Errorf("siem: rule %q invalid suppression duration %q", raw.ID, supRaw)
+		}
+		suppression = d
+	} else if corr.Window > 0 && corr.Window < suppression {
+		suppression = corr.Window
+	}
+
+	tactics, techniques := parseMITRETags(raw.Tags)
+
+	return &CompiledRule{
+		ID:              raw.ID,
+		Title:           raw.Title,
+		Description:     strings.TrimSpace(raw.Description),
+		Status:          status,
+		Level:           level,
+		Author:          strings.TrimSpace(raw.Author),
+		Tags:            raw.Tags,
+		MITRETactics:    tactics,
+		MITRETechniques: techniques,
+		LogSource:       raw.LogSource,
+		Suppression:     suppression,
+		Correlation:     corr,
+		RawYAML:         string(yamlBytes),
+		targetSignal:    targetSig,
+		selections:      selections,
+		condAST:         condAST,
+	}, nil
+}
+
+func checkDuplicateYAMLKeys(n *yaml.Node) error {
+	if n == nil {
+		return nil
+	}
+	if n.Kind == yaml.MappingNode {
+		seen := make(map[string]bool, len(n.Content)/2)
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			k := n.Content[i].Value
+			if seen[k] {
+				return fmt.Errorf("siem: duplicate yaml mapping key %q at line %d", k, n.Content[i].Line)
+			}
+			seen[k] = true
+			if err := checkDuplicateYAMLKeys(n.Content[i+1]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, child := range n.Content {
+		if err := checkDuplicateYAMLKeys(child); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func normalizeSeverity(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "medium":
+		return "medium", nil
+	case "informational", "info", "low":
+		return "low", nil
+	case "high":
+		return "high", nil
+	case "critical", "crit":
+		return "critical", nil
+	default:
+		return "", fmt.Errorf("unsupported severity level %q", raw)
+	}
+}
+
+func resolveTargetSignal(ls LogSourceSpec, corrType string) (string, error) {
+	if strings.EqualFold(strings.TrimSpace(corrType), string(CorrelationSequence)) {
+		return "any", nil
+	}
+	sig := strings.ToLower(strings.TrimSpace(ls.Signal))
+	switch sig {
+	case "":
+		cat := strings.ToLower(strings.TrimSpace(ls.Category))
+		if cat == "spans" || cat == "span" || cat == "traces" || cat == "trace" {
+			return "spans", nil
+		}
+		if cat == "cross_signal" || cat == "any" {
+			return "any", nil
+		}
+		return "logs", nil
+	case "logs", "log":
+		return "logs", nil
+	case "spans", "span", "traces", "trace":
+		return "spans", nil
+	case "any", "both", "all":
+		return "any", nil
+	default:
+		return "", fmt.Errorf("unknown logsource.signal %q", ls.Signal)
+	}
+}
+
+func compileCorrelation(ruleID string, raw rawCorrelation, topSelections map[string]selectionMatcher) (CorrelationSpec, error) {
+	typStr := strings.ToLower(strings.TrimSpace(raw.Type))
+	if typStr == "" || typStr == string(CorrelationStateless) {
+		return CorrelationSpec{Type: CorrelationStateless}, nil
+	}
+
+	cleanList := func(in []string) []string {
+		var out []string
+		for _, item := range in {
+			if s := strings.TrimSpace(item); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+
+	switch CorrelationType(typStr) {
+	case CorrelationThreshold:
+		win, err := time.ParseDuration(strings.TrimSpace(raw.Window))
+		if err != nil || win <= 0 {
+			return CorrelationSpec{}, fmt.Errorf("siem: rule %q threshold requires positive window", ruleID)
+		}
+		if raw.Count < 1 {
+			return CorrelationSpec{}, fmt.Errorf("siem: rule %q threshold requires count >= 1", ruleID)
+		}
+		return CorrelationSpec{
+			Type:          CorrelationThreshold,
+			GroupBy:       cleanList(raw.GroupBy),
+			GroupByAny:    cleanList(raw.GroupByAny),
+			Window:        win,
+			Count:         raw.Count,
+			DistinctField: strings.TrimSpace(raw.DistinctField),
+		}, nil
+
+	case CorrelationSequence:
+		win, err := time.ParseDuration(strings.TrimSpace(raw.Window))
+		if err != nil || win <= 0 {
+			return CorrelationSpec{}, fmt.Errorf("siem: rule %q sequence requires positive window", ruleID)
+		}
+		gb := cleanList(raw.GroupBy)
+		gbAny := cleanList(raw.GroupByAny)
+		if len(gb) == 0 && len(gbAny) == 0 {
+			return CorrelationSpec{}, fmt.Errorf("siem: rule %q sequence requires group_by or group_by_any", ruleID)
+		}
+		if len(raw.Steps) < 2 {
+			return CorrelationSpec{}, fmt.Errorf("siem: rule %q sequence requires at least 2 steps", ruleID)
+		}
+		steps := make([]CompiledStep, 0, len(raw.Steps))
+		for idx, st := range raw.Steps {
+			stepSig := strings.ToLower(strings.TrimSpace(st.Signal))
+			switch stepSig {
+			case "", "any":
+				stepSig = "any"
+			case "logs", "log":
+				stepSig = "logs"
+			case "spans", "span", "traces", "trace":
+				stepSig = "spans"
+			default:
+				return CorrelationSpec{}, fmt.Errorf("siem: rule %q step %d invalid signal %q", ruleID, idx, st.Signal)
+			}
+
+			var stepFn func(ev eventAccessor) bool
+			switch {
+			case strings.TrimSpace(st.Selection) != "":
+				selName := strings.TrimSpace(st.Selection)
+				sel, ok := topSelections[selName]
+				if !ok {
+					return CorrelationSpec{}, fmt.Errorf("siem: rule %q step %d references unknown selection %q", ruleID, idx, selName)
+				}
+				stepFn = sel
+			case strings.TrimSpace(st.Condition) != "":
+				ast, err := parseConditionAST(strings.TrimSpace(st.Condition), topSelections)
+				if err != nil {
+					return CorrelationSpec{}, fmt.Errorf("siem: rule %q step %d invalid condition: %w", ruleID, idx, err)
+				}
+				stepFn = func(ev eventAccessor) bool {
+					return ast.eval(ev, topSelections)
+				}
+			case len(st.Detection) > 0:
+				sel, err := compileSelection(fmt.Sprintf("step_%d", idx), st.Detection)
+				if err != nil {
+					return CorrelationSpec{}, fmt.Errorf("siem: rule %q step %d inline detection: %w", ruleID, idx, err)
+				}
+				stepFn = sel
+			default:
+				return CorrelationSpec{}, fmt.Errorf("siem: rule %q step %d must specify selection, condition, or detection", ruleID, idx)
+			}
+
+			capturedSig := stepSig
+			capturedMatch := stepFn
+			name := strings.TrimSpace(st.Name)
+			if name == "" {
+				name = fmt.Sprintf("step_%d", idx+1)
+			}
+			steps = append(steps, CompiledStep{
+				Name:   name,
+				Signal: capturedSig,
+				Match: func(ev eventAccessor) bool {
+					if capturedSig == "logs" && ev.signalType() != model.SignalLogs {
+						return false
+					}
+					if capturedSig == "spans" && ev.signalType() != model.SignalSpans {
+						return false
+					}
+					return capturedMatch(ev)
+				},
+			})
+		}
+		return CorrelationSpec{
+			Type:       CorrelationSequence,
+			GroupBy:    gb,
+			GroupByAny: gbAny,
+			Window:     win,
+			Steps:      steps,
+		}, nil
+
+	case CorrelationFirstSeen:
+		ef := strings.TrimSpace(raw.EntityField)
+		vf := strings.TrimSpace(raw.ValueField)
+		if ef == "" || vf == "" {
+			return CorrelationSpec{}, fmt.Errorf("siem: rule %q first_seen requires entity_field and value_field", ruleID)
+		}
+		warmup := raw.WarmupEvents
+		if warmup <= 0 {
+			warmup = 5
+		}
+		return CorrelationSpec{
+			Type:         CorrelationFirstSeen,
+			EntityField:  ef,
+			ValueField:   vf,
+			WarmupEvents: warmup,
+		}, nil
+
+	case CorrelationAnomaly:
+		mf := strings.TrimSpace(raw.MetricField)
+		if mf == "" {
+			return CorrelationSpec{}, fmt.Errorf("siem: rule %q anomaly requires metric_field", ruleID)
+		}
+		if raw.ZScore <= 0 {
+			return CorrelationSpec{}, fmt.Errorf("siem: rule %q anomaly requires z_score > 0", ruleID)
+		}
+		minSamples := raw.MinSamples
+		if minSamples < 2 {
+			minSamples = 20
+		}
+		return CorrelationSpec{
+			Type:        CorrelationAnomaly,
+			GroupBy:     cleanList(raw.GroupBy),
+			GroupByAny:  cleanList(raw.GroupByAny),
+			MetricField: mf,
+			ZScore:      raw.ZScore,
+			MinSamples:  minSamples,
+		}, nil
+
+	default:
+		return CorrelationSpec{}, fmt.Errorf("siem: rule %q unsupported correlation type %q", ruleID, raw.Type)
+	}
+}
+
+// --- Selection & Modifier Compiler ---
+
+type selectionMatcher func(ev eventAccessor) bool
+
+func compileSelection(name string, raw any) (selectionMatcher, error) {
+	switch v := raw.(type) {
+	case map[string]any:
+		if len(v) == 0 {
+			return nil, fmt.Errorf("empty selection %q", name)
+		}
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var fieldMatchers []selectionMatcher
+		for _, spec := range keys {
+			fm, err := compileFieldClause(spec, v[spec])
+			if err != nil {
+				return nil, err
+			}
+			fieldMatchers = append(fieldMatchers, fm)
+		}
+		return func(ev eventAccessor) bool {
+			for _, fm := range fieldMatchers {
+				if !fm(ev) {
+					return false
+				}
+			}
+			return true
+		}, nil
+
+	case []any:
+		if len(v) == 0 {
+			return nil, fmt.Errorf("empty list selection %q", name)
+		}
+		// Sigma list of maps (OR of maps) or keyword list of strings (OR of case-insensitive contains over all strings)
+		if _, isMap := v[0].(map[string]any); isMap {
+			var sub []selectionMatcher
+			for i, item := range v {
+				mp, ok := item.(map[string]any)
+				if !ok {
+					return nil, fmt.Errorf("mixed types in list selection %q at index %d", name, i)
+				}
+				m, err := compileSelection(fmt.Sprintf("%s[%d]", name, i), mp)
+				if err != nil {
+					return nil, err
+				}
+				sub = append(sub, m)
+			}
+			return func(ev eventAccessor) bool {
+				for _, m := range sub {
+					if m(ev) {
+						return true
+					}
+				}
+				return false
+			}, nil
+		}
+		var keywords []string
+		for _, item := range v {
+			keywords = append(keywords, strings.ToLower(scalarToString(item)))
+		}
+		return func(ev eventAccessor) bool {
+			haystack := ev.allStrings()
+			for _, kw := range keywords {
+				for _, h := range haystack {
+					if strings.Contains(strings.ToLower(h), kw) {
+						return true
+					}
+				}
+			}
+			return false
+		}, nil
+
+	default:
+		return nil, fmt.Errorf("unsupported selection %q type %T", name, raw)
+	}
+}
+
+type matchMode int
+
+const (
+	modeExact matchMode = iota
+	modeContains
+	modeStartsWith
+	modeEndsWith
+	modeRegex
+	modeCIDR
+	modeGT
+	modeGTE
+	modeLT
+	modeLTE
+)
+
+func compileFieldClause(spec string, rawVal any) (selectionMatcher, error) {
+	parts := strings.Split(spec, "|")
+	field := strings.TrimSpace(parts[0])
+	if field == "" {
+		return nil, fmt.Errorf("missing field name in %q", spec)
+	}
+
+	mode := modeExact
+	modeSet := false
+	requireAll := false
+	caseSensitive := false
+
+	for _, modRaw := range parts[1:] {
+		mod := strings.ToLower(strings.TrimSpace(modRaw))
+		switch mod {
+		case "all":
+			requireAll = true
+		case "cased":
+			caseSensitive = true
+		case "contains":
+			if modeSet {
+				return nil, fmt.Errorf("conflicting modifiers in %q", spec)
+			}
+			mode, modeSet = modeContains, true
+		case "startswith":
+			if modeSet {
+				return nil, fmt.Errorf("conflicting modifiers in %q", spec)
+			}
+			mode, modeSet = modeStartsWith, true
+		case "endswith":
+			if modeSet {
+				return nil, fmt.Errorf("conflicting modifiers in %q", spec)
+			}
+			mode, modeSet = modeEndsWith, true
+		case "re", "regex":
+			if modeSet {
+				return nil, fmt.Errorf("conflicting modifiers in %q", spec)
+			}
+			mode, modeSet = modeRegex, true
+		case "cidr":
+			if modeSet {
+				return nil, fmt.Errorf("conflicting modifiers in %q", spec)
+			}
+			mode, modeSet = modeCIDR, true
+		case "gt":
+			if modeSet {
+				return nil, fmt.Errorf("conflicting modifiers in %q", spec)
+			}
+			mode, modeSet = modeGT, true
+		case "gte":
+			if modeSet {
+				return nil, fmt.Errorf("conflicting modifiers in %q", spec)
+			}
+			mode, modeSet = modeGTE, true
+		case "lt":
+			if modeSet {
+				return nil, fmt.Errorf("conflicting modifiers in %q", spec)
+			}
+			mode, modeSet = modeLT, true
+		case "lte":
+			if modeSet {
+				return nil, fmt.Errorf("conflicting modifiers in %q", spec)
+			}
+			mode, modeSet = modeLTE, true
+		default:
+			return nil, fmt.Errorf("unknown field modifier %q in %q", mod, spec)
+		}
+	}
+
+	rawItems := expandValueList(rawVal)
+	if len(rawItems) == 0 {
+		return nil, fmt.Errorf("empty value list for %q", spec)
+	}
+
+	preds := make([]func(string) bool, 0, len(rawItems))
+	for _, item := range rawItems {
+		p, err := compileSingleValuePredicate(mode, caseSensitive, item)
+		if err != nil {
+			return nil, fmt.Errorf("field %q: %w", spec, err)
+		}
+		preds = append(preds, p)
+	}
+
+	return func(ev eventAccessor) bool {
+		candidates := ev.fieldValues(field)
+		if len(candidates) == 0 {
+			return false
+		}
+		if requireAll {
+			for _, p := range preds {
+				matched := false
+				for _, c := range candidates {
+					if p(c) {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					return false
+				}
+			}
+			return true
+		}
+		for _, p := range preds {
+			for _, c := range candidates {
+				if p(c) {
+					return true
+				}
+			}
+		}
+		return false
+	}, nil
+}
+
+func compileSingleValuePredicate(mode matchMode, caseSensitive bool, raw any) (func(string) bool, error) {
+	strVal := scalarToString(raw)
+
+	switch mode {
+	case modeExact:
+		if numTarget, isNum := scalarToFloat(raw); isNum {
+			cmpStr := strVal
+			return func(actual string) bool {
+				if actual == cmpStr {
+					return true
+				}
+				if f, err := strconv.ParseFloat(strings.TrimSpace(actual), 64); err == nil {
+					return f == numTarget
+				}
+				return false
+			}, nil
+		}
+		if caseSensitive {
+			target := strVal
+			return func(actual string) bool { return actual == target }, nil
+		}
+		targetFold := strVal
+		return func(actual string) bool { return strings.EqualFold(actual, targetFold) }, nil
+
+	case modeContains:
+		if caseSensitive {
+			needle := strVal
+			return func(actual string) bool { return strings.Contains(actual, needle) }, nil
+		}
+		needle := strings.ToLower(strVal)
+		return func(actual string) bool { return strings.Contains(strings.ToLower(actual), needle) }, nil
+
+	case modeStartsWith:
+		if caseSensitive {
+			prefix := strVal
+			return func(actual string) bool { return strings.HasPrefix(actual, prefix) }, nil
+		}
+		prefix := strings.ToLower(strVal)
+		return func(actual string) bool { return strings.HasPrefix(strings.ToLower(actual), prefix) }, nil
+
+	case modeEndsWith:
+		if caseSensitive {
+			suffix := strVal
+			return func(actual string) bool { return strings.HasSuffix(actual, suffix) }, nil
+		}
+		suffix := strings.ToLower(strVal)
+		return func(actual string) bool { return strings.HasSuffix(strings.ToLower(actual), suffix) }, nil
+
+	case modeRegex:
+		if len(strVal) > maxRegexPatternLen {
+			return nil, fmt.Errorf("regex pattern length %d exceeds limit %d", len(strVal), maxRegexPatternLen)
+		}
+		re, err := regexp.Compile(strVal)
+		if err != nil {
+			return nil, fmt.Errorf("invalid regex %q: %w", strVal, err)
+		}
+		return func(actual string) bool { return re.MatchString(actual) }, nil
+
+	case modeCIDR:
+		pfx, err := netip.ParsePrefix(strings.TrimSpace(strVal))
+		if err != nil {
+			return nil, fmt.Errorf("invalid CIDR %q: %w", strVal, err)
+		}
+		pfx = pfx.Masked()
+		return func(actual string) bool {
+			ip, err := netip.ParseAddr(strings.TrimSpace(actual))
+			if err != nil {
+				return false
+			}
+			return pfx.Contains(ip.Unmap())
+		}, nil
+
+	case modeGT, modeGTE, modeLT, modeLTE:
+		thresh, ok := scalarToFloat(raw)
+		if !ok {
+			f, err := strconv.ParseFloat(strings.TrimSpace(strVal), 64)
+			if err != nil {
+				return nil, fmt.Errorf("numeric modifier requires number, got %q", strVal)
+			}
+			thresh = f
+		}
+		return func(actual string) bool {
+			v, err := strconv.ParseFloat(strings.TrimSpace(actual), 64)
+			if err != nil {
+				return false
+			}
+			switch mode {
+			case modeGT:
+				return v > thresh
+			case modeGTE:
+				return v >= thresh
+			case modeLT:
+				return v < thresh
+			case modeLTE:
+				return v <= thresh
+			default:
+				return false
+			}
+		}, nil
+
+	default:
+		return nil, errors.New("unsupported match mode")
+	}
+}
+
+func expandValueList(raw any) []any {
+	if s, ok := raw.([]any); ok {
+		return s
+	}
+	return []any{raw}
+}
+
+func scalarToString(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return x
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case uint64:
+		return strconv.FormatUint(x, 10)
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case bool:
+		return strconv.FormatBool(x)
+	default:
+		return fmt.Sprint(x)
+	}
+}
+
+func scalarToFloat(v any) (float64, bool) {
+	switch x := v.(type) {
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case uint64:
+		return float64(x), true
+	case float64:
+		return x, true
+	default:
+		return 0, false
+	}
+}
+
+// --- Boolean Condition Lexer & Recursive-Descent AST ---
+
+type condNode interface {
+	eval(ev eventAccessor, sels map[string]selectionMatcher) bool
+}
+
+type boolConstNode struct{ val bool }
+
+func (n boolConstNode) eval(eventAccessor, map[string]selectionMatcher) bool { return n.val }
+
+type selRefNode struct{ name string }
+
+func (n selRefNode) eval(ev eventAccessor, sels map[string]selectionMatcher) bool {
+	fn, ok := sels[n.name]
+	if !ok {
+		return false
+	}
+	return fn(ev)
+}
+
+type notNode struct{ child condNode }
+
+func (n notNode) eval(ev eventAccessor, sels map[string]selectionMatcher) bool {
+	return !n.child.eval(ev, sels)
+}
+
+type andNode struct{ left, right condNode }
+
+func (n andNode) eval(ev eventAccessor, sels map[string]selectionMatcher) bool {
+	return n.left.eval(ev, sels) && n.right.eval(ev, sels)
+}
+
+type orNode struct{ left, right condNode }
+
+func (n orNode) eval(ev eventAccessor, sels map[string]selectionMatcher) bool {
+	return n.left.eval(ev, sels) || n.right.eval(ev, sels)
+}
+
+type quantifierNode struct {
+	names    []string
+	minMatch int
+}
+
+func (n quantifierNode) eval(ev eventAccessor, sels map[string]selectionMatcher) bool {
+	hits := 0
+	for _, name := range n.names {
+		if fn, ok := sels[name]; ok && fn(ev) {
+			hits++
+			if hits >= n.minMatch {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type condTokKind int
+
+const (
+	tokEOF condTokKind = iota
+	tokLParen
+	tokRParen
+	tokWord
+)
+
+type condToken struct {
+	kind condTokKind
+	val  string
+}
+
+func tokenizeCondition(src string) ([]condToken, error) {
+	var toks []condToken
+	i := 0
+	for i < len(src) {
+		ch := src[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			i++
+			continue
+		}
+		if ch == '(' {
+			toks = append(toks, condToken{kind: tokLParen, val: "("})
+			i++
+			continue
+		}
+		if ch == ')' {
+			toks = append(toks, condToken{kind: tokRParen, val: ")"})
+			i++
+			continue
+		}
+		start := i
+		for i < len(src) {
+			c := src[i]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '(' || c == ')' {
+				break
+			}
+			i++
+		}
+		toks = append(toks, condToken{kind: tokWord, val: src[start:i]})
+	}
+	toks = append(toks, condToken{kind: tokEOF})
+	return toks, nil
+}
+
+type condParser struct {
+	toks []condToken
+	pos  int
+	sels map[string]selectionMatcher
+}
+
+func parseConditionAST(src string, sels map[string]selectionMatcher) (condNode, error) {
+	toks, err := tokenizeCondition(src)
+	if err != nil {
+		return nil, err
+	}
+	p := &condParser{toks: toks, pos: 0, sels: sels}
+	node, err := p.parseOr()
+	if err != nil {
+		return nil, err
+	}
+	if p.peek().kind != tokEOF {
+		return nil, fmt.Errorf("unexpected trailing token %q", p.peek().val)
+	}
+	return node, nil
+}
+
+func (p *condParser) peek() condToken {
+	if p.pos >= len(p.toks) {
+		return condToken{kind: tokEOF}
+	}
+	return p.toks[p.pos]
+}
+
+func (p *condParser) next() condToken {
+	t := p.peek()
+	if p.pos < len(p.toks) {
+		p.pos++
+	}
+	return t
+}
+
+func (p *condParser) parseOr() (condNode, error) {
+	left, err := p.parseAnd()
+	if err != nil {
+		return nil, err
+	}
+	for p.peek().kind == tokWord && strings.EqualFold(p.peek().val, "or") {
+		p.next()
+		right, err := p.parseAnd()
+		if err != nil {
+			return nil, err
+		}
+		left = orNode{left: left, right: right}
+	}
+	return left, nil
+}
+
+func (p *condParser) parseAnd() (condNode, error) {
+	left, err := p.parseNot()
+	if err != nil {
+		return nil, err
+	}
+	for p.peek().kind == tokWord && strings.EqualFold(p.peek().val, "and") {
+		p.next()
+		right, err := p.parseNot()
+		if err != nil {
+			return nil, err
+		}
+		left = andNode{left: left, right: right}
+	}
+	return left, nil
+}
+
+func (p *condParser) parseNot() (condNode, error) {
+	if p.peek().kind == tokWord && strings.EqualFold(p.peek().val, "not") {
+		p.next()
+		child, err := p.parseNot()
+		if err != nil {
+			return nil, err
+		}
+		return notNode{child: child}, nil
+	}
+	return p.parsePrimary()
+}
+
+func (p *condParser) parsePrimary() (condNode, error) {
+	tok := p.peek()
+	switch tok.kind {
+	case tokLParen:
+		p.next()
+		inner, err := p.parseOr()
+		if err != nil {
+			return nil, err
+		}
+		if p.peek().kind != tokRParen {
+			return nil, errors.New("expected closing ')'")
+		}
+		p.next()
+		return inner, nil
+
+	case tokWord:
+		// Check for quantifier: `<N|all> of <them|pattern>`
+		if p.pos+1 < len(p.toks) && p.toks[p.pos+1].kind == tokWord && strings.EqualFold(p.toks[p.pos+1].val, "of") {
+			quantTok := p.next().val
+			p.next() // consume "of"
+			targetTok := p.next()
+			if targetTok.kind != tokWord {
+				return nil, fmt.Errorf("expected selection pattern after '%s of'", quantTok)
+			}
+			matchedNames, err := resolveSelectionPattern(targetTok.val, p.sels)
+			if err != nil {
+				return nil, err
+			}
+			if strings.EqualFold(quantTok, "all") {
+				return quantifierNode{names: matchedNames, minMatch: len(matchedNames)}, nil
+			}
+			n, err := strconv.Atoi(quantTok)
+			if err != nil || n < 1 {
+				return nil, fmt.Errorf("invalid quantifier count %q", quantTok)
+			}
+			if n > len(matchedNames) {
+				return nil, fmt.Errorf("quantifier '%d of %s' exceeds %d matched selections", n, targetTok.val, len(matchedNames))
+			}
+			return quantifierNode{names: matchedNames, minMatch: n}, nil
+		}
+
+		p.next()
+		if _, ok := p.sels[tok.val]; !ok {
+			return nil, fmt.Errorf("unknown selection %q", tok.val)
+		}
+		return selRefNode{name: tok.val}, nil
+
+	default:
+		return nil, fmt.Errorf("unexpected token %q", tok.val)
+	}
+}
+
+func resolveSelectionPattern(pattern string, sels map[string]selectionMatcher) ([]string, error) {
+	var names []string
+	if strings.EqualFold(pattern, "them") {
+		for name := range sels {
+			names = append(names, name)
+		}
+	} else {
+		for name := range sels {
+			ok, err := path.Match(pattern, name)
+			if err != nil {
+				return nil, fmt.Errorf("invalid pattern %q: %w", pattern, err)
+			}
+			if ok {
+				names = append(names, name)
+			}
+		}
+	}
+	sort.Strings(names)
+	if len(names) == 0 {
+		return nil, fmt.Errorf("pattern %q matched zero selections", pattern)
+	}
+	return names, nil
+}
+
+// --- Unified Telemetry Event Accessors ---
+
+type eventAccessor interface {
+	signalType() model.SignalType
+	timestamp() int64
+	seq() uint64
+	traceID() string
+	service() string
+	host() string
+	summaryText() string
+	fieldValues(field string) []string
+	firstFieldValue(field string) string
+	allStrings() []string
+	snapshotAttrs() map[string]string
+}
+
+type logEventView struct {
+	rec model.LogRecord
+}
+
+func (v logEventView) signalType() model.SignalType { return model.SignalLogs }
+func (v logEventView) timestamp() int64             { return v.rec.Timestamp }
+func (v logEventView) seq() uint64                  { return v.rec.Seq }
+func (v logEventView) service() string              { return firstNonEmpty(v.rec.Service, v.rec.Attrs["service.name"], v.rec.Attrs["service"]) }
+func (v logEventView) host() string                 { return firstNonEmpty(v.rec.Host, v.rec.Attrs["host.name"], v.rec.Attrs["host"]) }
+func (v logEventView) summaryText() string          { return v.rec.Body }
+
+func (v logEventView) traceID() string {
+	return firstNonEmpty(v.rec.TraceID, v.rec.Attrs["trace_id"], v.rec.Attrs["traceId"])
+}
+
+func (v logEventView) firstFieldValue(field string) string {
+	vals := v.fieldValues(field)
+	if len(vals) == 0 {
+		return ""
+	}
+	return vals[0]
+}
+
+func (v logEventView) fieldValues(field string) []string {
+	key := strings.TrimPrefix(strings.TrimSpace(field), "attrs.")
+	switch key {
+	case "tenant_id":
+		return nonEmptySlice(v.rec.TenantID)
+	case "seq":
+		return []string{strconv.FormatUint(v.rec.Seq, 10)}
+	case "timestamp", "ts":
+		return []string{strconv.FormatInt(v.rec.Timestamp, 10)}
+	case "trace_id", "traceId":
+		return nonEmptySlice(v.traceID())
+	case "span_id", "spanId":
+		return nonEmptySlice(firstNonEmpty(v.rec.SpanID, v.rec.Attrs["span_id"]))
+	case "severity", "level":
+		return nonEmptySlice(firstNonEmpty(v.rec.Severity, v.rec.Attrs["severity"]))
+	case "severity_num":
+		return []string{strconv.FormatInt(int64(v.rec.SeverityNum), 10)}
+	case "service", "service.name":
+		return nonEmptySlice(v.service())
+	case "host", "host.name", "hostname":
+		return nonEmptySlice(v.host())
+	case "body", "message", "msg":
+		return nonEmptySlice(firstNonEmpty(v.rec.Body, v.rec.Attrs["body"], v.rec.Attrs["message"]))
+	}
+	return lookupAttrWithAliases(v.rec.Attrs, key)
+}
+
+func (v logEventView) allStrings() []string {
+	out := make([]string, 0, 4+len(v.rec.Attrs))
+	if v.rec.Body != "" {
+		out = append(out, v.rec.Body)
+	}
+	if v.rec.Service != "" {
+		out = append(out, v.rec.Service)
+	}
+	if v.rec.Host != "" {
+		out = append(out, v.rec.Host)
+	}
+	for _, val := range v.rec.Attrs {
+		if val != "" {
+			out = append(out, val)
+		}
+	}
+	return out
+}
+
+func (v logEventView) snapshotAttrs() map[string]string {
+	out := make(map[string]string, len(v.rec.Attrs)+4)
+	for k, val := range v.rec.Attrs {
+		out[k] = val
+	}
+	if v.rec.Service != "" {
+		out["service"] = v.rec.Service
+	}
+	if v.rec.Host != "" {
+		out["host"] = v.rec.Host
+	}
+	if v.rec.Severity != "" {
+		out["severity"] = v.rec.Severity
+	}
+	if v.rec.TraceID != "" {
+		out["trace_id"] = v.rec.TraceID
+	}
+	return out
+}
+
+type spanEventView struct {
+	rec model.SpanRecord
+}
+
+func (v spanEventView) signalType() model.SignalType { return model.SignalSpans }
+func (v spanEventView) timestamp() int64             { return v.rec.Timestamp }
+func (v spanEventView) seq() uint64                  { return v.rec.Seq }
+func (v spanEventView) traceID() string              { return firstNonEmpty(v.rec.TraceID, v.rec.Attrs["trace_id"]) }
+func (v spanEventView) service() string              { return firstNonEmpty(v.rec.Service, v.rec.Attrs["service.name"], v.rec.Attrs["service"]) }
+func (v spanEventView) host() string                 { return firstNonEmpty(v.rec.Host, v.rec.Attrs["host.name"], v.rec.Attrs["host"]) }
+
+func (v spanEventView) summaryText() string {
+	if v.rec.StatusMsg != "" {
+		return v.rec.Operation + " (" + v.rec.StatusMsg + ")"
+	}
+	return v.rec.Operation
+}
+
+func (v spanEventView) firstFieldValue(field string) string {
+	vals := v.fieldValues(field)
+	if len(vals) == 0 {
+		return ""
+	}
+	return vals[0]
+}
+
+func (v spanEventView) fieldValues(field string) []string {
+	key := strings.TrimPrefix(strings.TrimSpace(field), "attrs.")
+	switch key {
+	case "tenant_id":
+		return nonEmptySlice(v.rec.TenantID)
+	case "seq":
+		return []string{strconv.FormatUint(v.rec.Seq, 10)}
+	case "timestamp", "ts":
+		return []string{strconv.FormatInt(v.rec.Timestamp, 10)}
+	case "end_timestamp":
+		return []string{strconv.FormatInt(v.rec.EndTimestamp, 10)}
+	case "duration_ns":
+		return []string{strconv.FormatInt(v.rec.DurationNS, 10)}
+	case "duration_ms":
+		ms := float64(v.rec.DurationNS) / 1e6
+		return []string{strconv.FormatFloat(ms, 'f', -1, 64)}
+	case "trace_id", "traceId":
+		return nonEmptySlice(v.traceID())
+	case "span_id", "spanId":
+		return nonEmptySlice(v.rec.SpanID)
+	case "parent_span_id":
+		return nonEmptySlice(v.rec.ParentSpanID)
+	case "service", "service.name":
+		return nonEmptySlice(v.service())
+	case "operation", "name", "span.name":
+		return nonEmptySlice(v.rec.Operation)
+	case "kind", "span.kind":
+		return nonEmptySlice(v.rec.Kind)
+	case "status_code", "status":
+		return nonEmptySlice(firstNonEmpty(v.rec.StatusCode, v.rec.Attrs["status_code"]))
+	case "status_msg", "status.message":
+		return nonEmptySlice(firstNonEmpty(v.rec.StatusMsg, v.rec.Attrs["status_msg"]))
+	case "host", "host.name", "hostname":
+		return nonEmptySlice(v.host())
+	case "events.name", "event.name":
+		var out []string
+		for _, ev := range v.rec.Events {
+			if ev.Name != "" {
+				out = append(out, ev.Name)
+			}
+		}
+		return out
+	}
+
+	vals := lookupAttrWithAliases(v.rec.Attrs, key)
+	if len(vals) == 0 && key == "db.error" && v.rec.StatusMsg != "" {
+		return []string{v.rec.StatusMsg}
+	}
+	for _, ev := range v.rec.Events {
+		if evVal, ok := ev.Attrs[key]; ok && evVal != "" {
+			vals = append(vals, evVal)
+		}
+	}
+	return vals
+}
+
+func (v spanEventView) allStrings() []string {
+	out := make([]string, 0, 5+len(v.rec.Attrs))
+	if v.rec.Operation != "" {
+		out = append(out, v.rec.Operation)
+	}
+	if v.rec.StatusMsg != "" {
+		out = append(out, v.rec.StatusMsg)
+	}
+	if v.rec.Service != "" {
+		out = append(out, v.rec.Service)
+	}
+	for _, val := range v.rec.Attrs {
+		if val != "" {
+			out = append(out, val)
+		}
+	}
+	for _, ev := range v.rec.Events {
+		if ev.Name != "" {
+			out = append(out, ev.Name)
+		}
+		for _, val := range ev.Attrs {
+			if val != "" {
+				out = append(out, val)
+			}
+		}
+	}
+	return out
+}
+
+func (v spanEventView) snapshotAttrs() map[string]string {
+	out := make(map[string]string, len(v.rec.Attrs)+5)
+	for k, val := range v.rec.Attrs {
+		out[k] = val
+	}
+	if v.rec.Service != "" {
+		out["service"] = v.rec.Service
+	}
+	if v.rec.Host != "" {
+		out["host"] = v.rec.Host
+	}
+	if v.rec.Operation != "" {
+		out["operation"] = v.rec.Operation
+	}
+	if v.rec.StatusCode != "" {
+		out["status_code"] = v.rec.StatusCode
+	}
+	if v.rec.TraceID != "" {
+		out["trace_id"] = v.rec.TraceID
+	}
+	return out
+}
+
+func lookupAttrWithAliases(attrs map[string]string, key string) []string {
+	if len(attrs) == 0 {
+		return nil
+	}
+	if v, ok := attrs[key]; ok && v != "" {
+		return []string{v}
+	}
+	switch key {
+	case "src_ip":
+		return nonEmptySlice(firstNonEmpty(attrs["client.address"], attrs["http.client_ip"], attrs["source.ip"], attrs["src"], attrs["ClientIP"]))
+	case "dst_ip":
+		return nonEmptySlice(firstNonEmpty(attrs["destination.ip"], attrs["server.address"], attrs["dst"]))
+	case "user.name", "user":
+		return nonEmptySlice(firstNonEmpty(attrs["user.name"], attrs["user"], attrs["suser"], attrs["duser"], attrs["username"]))
+	case "http.target", "url.path":
+		return nonEmptySlice(firstNonEmpty(attrs["http.target"], attrs["url.path"], attrs["http.url"], attrs["url.full"], attrs["ClientRequestURI"]))
+	case "http.status_code":
+		return nonEmptySlice(firstNonEmpty(attrs["http.status_code"], attrs["http.response.status_code"], attrs["EdgeResponseStatus"]))
+	case "db.statement":
+		return nonEmptySlice(firstNonEmpty(attrs["db.statement"], attrs["db.query.text"]))
+	case "db.error":
+		return nonEmptySlice(firstNonEmpty(attrs["db.error"], attrs["error.message"], attrs["exception.message"]))
+	case "process.command_line":
+		return nonEmptySlice(firstNonEmpty(attrs["process.command_line"], attrs["cmdline"], attrs["command"]))
+	case "cf.waf_action":
+		return nonEmptySlice(firstNonEmpty(attrs["cf.waf_action"], attrs["WAFAction"]))
+	}
+	return nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, s := range vals {
+		if s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func nonEmptySlice(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return []string{s}
+}

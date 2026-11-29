@@ -1,0 +1,34 @@
+title: Suspicious Reverse Shell Command Line Execution
+id: siembox-builtin-004-reverse-shell-cmdline
+status: stable
+description: Detects interactive reverse shells spawned via bash /dev/tcp, netcat, mkfifo, socat, or python pty.spawn.
+level: critical
+tags:
+  - attack.execution
+  - attack.command_and_control
+  - attack.t1059.004
+  - attack.t1071.001
+logsource:
+  product: linux
+  category: process_creation
+  signal: logs
+detection:
+  sel_dev_tcp:
+    body|contains:
+      - "/dev/tcp/"
+      - "/dev/udp/"
+  sel_netcat_exec:
+    body|re: "(?i)\\b(nc|ncat|netcat)\\b.*\\s-(e|c)\\s+(/bin/)?(ba)?sh"
+  sel_mkfifo:
+    body|contains|all:
+      - "mkfifo"
+      - "sh -i"
+  sel_python_pty:
+    body|contains|all:
+      - "socket"
+      - "pty.spawn"
+  sel_socat:
+    body|contains|all:
+      - "socat"
+      - "EXEC:"
+  condition: 1 of sel_*

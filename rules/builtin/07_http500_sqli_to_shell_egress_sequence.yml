@@ -1,0 +1,54 @@
+title: HTTP 500 SQL Error Span Followed By Child Shell or Suspicious Egress Log
+id: siembox-builtin-007-http500-to-shell-egress
+status: stable
+description: Cross-signal sequence correlating an HTTP 500 / database error trace span with a subsequent shell execution or external egress log on the same trace_id or host within 2 minutes.
+level: critical
+tags:
+  - attack.initial_access
+  - attack.execution
+  - attack.t1190
+  - attack.t1059.004
+logsource:
+  category: cross_signal
+  signal: any
+detection:
+  span_500_status:
+    status_code: ERROR
+    http.status_code|gte: 500
+  span_db_ind:
+    db.error|contains:
+      - "syntax error"
+      - "SQL"
+      - "pq:"
+      - "sqlite"
+      - "mysql"
+      - "ORA-"
+  span_msg_ind:
+    status_msg|contains:
+      - "syntax error"
+      - "SQL"
+      - "injection"
+      - "database error"
+  log_shell_or_egress:
+    body|contains:
+      - "/bin/sh"
+      - "/bin/bash"
+      - "sh -c"
+      - "curl "
+      - "wget "
+      - "outbound connection to"
+      - "suspicious egress"
+  condition: (span_500_status and (span_db_ind or span_msg_ind)) or log_shell_or_egress
+correlation:
+  type: sequence
+  group_by_any:
+    - trace_id
+    - host
+  window: 2m
+  steps:
+    - name: sql_error_500_span
+      signal: spans
+      condition: span_500_status and (span_db_ind or span_msg_ind)
+    - name: shell_or_egress_log
+      signal: logs
+      selection: log_shell_or_egress

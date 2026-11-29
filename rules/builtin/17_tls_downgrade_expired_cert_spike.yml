@@ -1,0 +1,32 @@
+title: TLS Protocol Downgrade or Expired/Untrusted Certificate Handshake Spike
+id: siembox-builtin-017-tls-downgrade-cert-spike
+status: stable
+description: Detects a surge of deprecated SSLv3/TLSv1.0/TLSv1.1 handshakes or certificate verification errors indicating MITM interception or broken mTLS trust.
+level: medium
+tags:
+  - attack.credential_access
+  - attack.command_and_control
+  - attack.t1557
+  - attack.t1573
+logsource:
+  category: network_connection
+  signal: logs
+detection:
+  sel_deprecated_tls:
+    tls.version:
+      - SSLv3
+      - TLSv1.0
+      - TLSv1.1
+  sel_cert_errors:
+    body|contains:
+      - "x509: certificate has expired"
+      - "x509: certificate signed by unknown authority"
+      - "tls: unsupported SSLv2 handshake"
+      - "tls: downgrade attempt detected"
+  condition: sel_deprecated_tls or sel_cert_errors
+correlation:
+  type: threshold
+  group_by:
+    - service
+  window: 5m
+  count: 8

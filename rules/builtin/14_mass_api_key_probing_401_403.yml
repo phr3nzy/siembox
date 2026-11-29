@@ -1,0 +1,33 @@
+title: Mass HTTP 401/403 API Key Probing From Single Source IP
+id: siembox-builtin-014-api-key-probing
+status: stable
+description: Detects rapid enumeration or guessing of scoped API keys resulting in repeated HTTP 401/403 responses on API endpoints.
+level: medium
+tags:
+  - attack.credential_access
+  - attack.discovery
+  - attack.t1110
+logsource:
+  category: webserver
+  signal: logs
+detection:
+  sel_api_route:
+    http.target|startswith:
+      - "/api/"
+      - "/v1/"
+  sel_unauth:
+    http.status_code:
+      - "401"
+      - "403"
+  sel_key_msg:
+    body|contains:
+      - "invalid api key"
+      - "revoked api key"
+      - "unauthorized bearer token"
+  condition: (sel_api_route and sel_unauth) or sel_key_msg
+correlation:
+  type: threshold
+  group_by:
+    - src_ip
+  window: 2m
+  count: 12

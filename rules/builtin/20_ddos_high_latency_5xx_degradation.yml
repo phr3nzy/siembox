@@ -1,0 +1,24 @@
+title: High-Latency HTTP 5xx Service Degradation and DDoS Flood
+id: siembox-builtin-020-ddos-5xx-latency-spike
+status: stable
+description: Detects a burst of slow (>=2000ms) server spans failing with HTTP 5xx / ERROR status within 1 minute on a single service, indicating application-layer DDoS or resource exhaustion.
+level: high
+tags:
+  - attack.impact
+  - attack.t1498
+  - attack.t1499
+logsource:
+  category: traces
+  signal: spans
+detection:
+  sel_slow_5xx:
+    duration_ms|gte: 2000
+    status_code: ERROR
+    http.status_code|gte: 500
+  condition: sel_slow_5xx
+correlation:
+  type: threshold
+  group_by:
+    - service
+  window: 1m
+  count: 15

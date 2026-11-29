@@ -1,0 +1,24 @@
+title: Audit Daemon Tampering or System Log Deletion
+id: siembox-builtin-019-log-deletion-auditd-stop
+status: stable
+description: Detects anti-forensic defense evasion commands stopping auditd/rsyslog, flushing audit rules, or wiping /var/log and login accounting files.
+level: critical
+tags:
+  - attack.defense_evasion
+  - attack.t1070.002
+  - attack.t1562.001
+logsource:
+  product: linux
+  category: process_creation
+  signal: logs
+detection:
+  sel_auditd_stop:
+    body|contains:
+      - "systemctl stop auditd"
+      - "systemctl disable auditd"
+      - "service auditd stop"
+      - "auditctl -D"
+      - "auditctl -e 0"
+  sel_log_wipe:
+    body|re: "(?i)(rm\\s+-rf?\\s+/var/log/|shred\\s+.*(/var/log/|wtmp|btmp)|truncate\\s+-s\\s*0\\s+/var/log/)"
+  condition: sel_auditd_stop or sel_log_wipe

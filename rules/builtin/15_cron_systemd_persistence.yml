@@ -1,0 +1,33 @@
+title: Unauthorized Cron Job or Systemd Service Persistence Installation
+id: siembox-builtin-015-cron-systemd-persistence
+status: stable
+description: Detects persistence installation via /etc/cron*, /var/spool/cron, crontab injection, or custom /etc/systemd/system unit creation and enablement.
+level: high
+tags:
+  - attack.persistence
+  - attack.privilege_escalation
+  - attack.t1053.003
+  - attack.t1543.002
+logsource:
+  product: linux
+  category: process_creation
+  signal: logs
+detection:
+  sel_cron:
+    body|contains:
+      - "/etc/cron."
+      - "/etc/crontab"
+      - "/var/spool/cron/crontabs"
+    body|re: "(?i)(curl|wget|bash|sh\\s+-c|python|nc\\s+|base64|crontab\\s+-)"
+  sel_systemd:
+    body|contains: "/etc/systemd/system/"
+    body|endswith: ".service"
+  sel_systemctl_enable:
+    body|contains|all:
+      - "systemctl"
+      - "enable"
+    body|contains:
+      - "/tmp/"
+      - "/dev/shm/"
+      - "/var/tmp/"
+  condition: 1 of sel_*

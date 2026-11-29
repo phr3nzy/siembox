@@ -1,0 +1,19 @@
+title: Database Mass Row Export or Bulk Table Dump Span
+id: siembox-builtin-018-db-mass-row-export
+status: stable
+description: Detects database query spans returning 50,000+ rows in a single call or executing bulk export statements (COPY TO STDOUT, INTO OUTFILE).
+level: high
+tags:
+  - attack.collection
+  - attack.exfiltration
+  - attack.t1530
+  - attack.t1005
+logsource:
+  category: traces
+  signal: spans
+detection:
+  sel_mass_rows:
+    db.rows_returned|gte: 50000
+  sel_bulk_dump_sql:
+    db.statement|re: "(?i)(copy\\s+\\S+\\s+to\\s+stdout|select\\s+.*\\s+into\\s+(outfile|dumpfile))"
+  condition: sel_mass_rows or sel_bulk_dump_sql

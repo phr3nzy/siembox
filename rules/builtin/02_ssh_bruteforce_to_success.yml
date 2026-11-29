@@ -1,0 +1,44 @@
+title: SSH Brute-Force Followed By Successful Login
+id: siembox-builtin-002-ssh-bruteforce-success
+status: stable
+description: Detects multiple SSH authentication failures from a source IP followed within 10 minutes by a successful SSH session from the same IP.
+level: critical
+tags:
+  - attack.credential_access
+  - attack.initial_access
+  - attack.t1110.001
+  - attack.t1078
+logsource:
+  product: linux
+  service: sshd
+  signal: logs
+detection:
+  ssh_fail:
+    body|contains:
+      - "Failed password for"
+      - "Invalid user "
+      - "authentication failure"
+  ssh_success:
+    body|contains:
+      - "Accepted password for"
+      - "Accepted publickey for"
+      - "Accepted keyboard-interactive"
+  condition: ssh_fail or ssh_success
+correlation:
+  type: sequence
+  group_by:
+    - src_ip
+  window: 10m
+  steps:
+    - name: fail_1
+      signal: logs
+      selection: ssh_fail
+    - name: fail_2
+      signal: logs
+      selection: ssh_fail
+    - name: fail_3
+      signal: logs
+      selection: ssh_fail
+    - name: login_accepted
+      signal: logs
+      selection: ssh_success

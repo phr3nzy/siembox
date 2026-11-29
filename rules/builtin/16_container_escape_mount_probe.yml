@@ -1,0 +1,27 @@
+title: Container Escape via Host Namespace, Docker Socket, or Cgroup release_agent
+id: siembox-builtin-016-container-escape-probe
+status: stable
+description: Detects container breakout techniques including nsenter into PID 1, docker.sock API abuse, cgroup notify_on_release/release_agent exploitation, or raw host disk mounts.
+level: critical
+tags:
+  - attack.privilege_escalation
+  - attack.t1611
+logsource:
+  product: linux
+  category: process_creation
+  signal: logs
+detection:
+  sel_nsenter_pid1:
+    body|contains|all:
+      - "nsenter"
+      - "-t 1"
+  sel_docker_sock:
+    body|contains: "/var/run/docker.sock"
+    body|re: "(?i)(curl|socat|docker\\s+.*--privileged|-v\\s+/:/)"
+  sel_cgroup_escape:
+    body|contains:
+      - "release_agent"
+      - "notify_on_release"
+  sel_host_disk_mount:
+    body|re: "(?i)\\bmount\\b.*(/dev/(sd[a-z]|nvme\\d+n\\d+|xvda))"
+  condition: 1 of sel_*
