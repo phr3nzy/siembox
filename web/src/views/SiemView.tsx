@@ -15,7 +15,7 @@ import type {
   SignalStatus,
   SpanRecord,
 } from '../types';
-import { formatNsTimestamp, severityRank } from '../utils/format';
+import { formatCompactCount, formatNsTimestamp, formatNumber, severityRank } from '../utils/format';
 import { collectObservedSchema, evaluateSiqlFilter } from '../utils/siql';
 import { toast } from '../components/ToastHost';
 import { IconClose, IconPlay, IconRefresh } from '../components/Icons';
@@ -615,17 +615,17 @@ export function SiemView({
               [
                 {
                   id: 'signals',
-                  label: `Signals Queue (${signals === null && signalsLoading ? '…' : visibleSignals.length})`,
+                  label: `Signals Queue (${signals === null && signalsLoading ? '…' : formatCompactCount(visibleSignals.length)})`,
                 },
                 { id: 'mitre', label: 'MITRE ATT&CK' },
                 {
                   id: 'entities',
-                  label: `Entity Risk (${entities === null && entitiesLoading ? '…' : entityList.length})`,
+                  label: `Entity Risk (${entities === null && entitiesLoading ? '…' : formatCompactCount(entityList.length)})`,
                 },
                 { id: 'rules', label: 'Rule Studio & Replay' },
                 {
                   id: 'cases',
-                  label: `Caseboard (${cases === null && casesLoading ? '…' : caseList.length})`,
+                  label: `Caseboard (${cases === null && casesLoading ? '…' : formatCompactCount(caseList.length)})`,
                 },
               ] as Array<{ id: SiemTabId; label: string }>
             ).map((t, idx, arr) => (
@@ -1012,15 +1012,23 @@ export function SiemView({
                                   display: 'flex',
                                   justifyContent: 'space-between',
                                   alignItems: 'center',
+                                  gap: 6,
                                   marginBottom: 4,
                                 }}
                               >
-                                <span className="mono" style={{ fontWeight: 600, fontSize: 11.5 }}>
+                                <span
+                                  className="mono"
+                                  style={{ fontWeight: 600, fontSize: 11.5, flexShrink: 0 }}
+                                >
                                   {tech.id}
                                 </span>
                                 {tech.active_signals > 0 && (
-                                  <span className="sbx-badge sbx-badge-critical">
-                                    {tech.active_signals} sig
+                                  <span
+                                    className="sbx-badge sbx-badge-critical"
+                                    style={{ flexShrink: 0 }}
+                                    title={`${formatNumber(tech.active_signals, 0)} active signals`}
+                                  >
+                                    {formatCompactCount(tech.active_signals)} sig
                                   </span>
                                 )}
                               </div>
@@ -1029,7 +1037,8 @@ export function SiemView({
                                 className="mono"
                                 style={{ fontSize: 10.5, color: 'var(--text-muted)' }}
                               >
-                                {tech.rule_count} active rules
+                                {formatCompactCount(tech.rule_count)} active{' '}
+                                {tech.rule_count === 1 ? 'rule' : 'rules'}
                               </div>
                             </button>
                           );
@@ -1073,8 +1082,10 @@ export function SiemView({
                 </div>
               </div>
               <div className="sbx-panel-body mono" style={{ fontSize: 12 }}>
-                <strong>{selectedMitreCell.rule_count}</strong> rules covering technique,{' '}
-                <strong>{selectedMitreCell.active_signals}</strong> active signals
+                <strong>{formatNumber(selectedMitreCell.rule_count, 0)}</strong>{' '}
+                {selectedMitreCell.rule_count === 1 ? 'rule' : 'rules'} covering technique,{' '}
+                <strong>{formatNumber(selectedMitreCell.active_signals, 0)}</strong> active{' '}
+                {selectedMitreCell.active_signals === 1 ? 'signal' : 'signals'}
               </div>
             </div>
           )}
@@ -1151,8 +1162,13 @@ export function SiemView({
                         >
                           {ent.entity_id}
                         </div>
-                        <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                          {ent.signal_count} correlated signals
+                        <div
+                          className="mono"
+                          style={{ fontSize: 11, color: 'var(--text-muted)' }}
+                          title={`${formatNumber(ent.signal_count, 0)} correlated signals`}
+                        >
+                          {formatCompactCount(ent.signal_count)} correlated{' '}
+                          {ent.signal_count === 1 ? 'signal' : 'signals'}
                         </div>
                       </div>
 

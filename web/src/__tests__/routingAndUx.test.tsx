@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { App } from '../App';
+import { formatCompactCount } from '../utils/format';
 import { buildConsoleUrl, parseConsoleUrl } from '../utils/router';
 
 function createDelayedResolver<T>() {
@@ -918,5 +919,71 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     await waitFor(() => {
       expect(screen.getByTestId('active-span-inspector')).toHaveTextContent('(span-root-001)');
     });
+  });
+
+  it('formats thousand and million counts into compact signifiers without rounding across tier boundaries', () => {
+    expect(formatCompactCount(0)).toBe('0');
+    expect(formatCompactCount(999)).toBe('999');
+    expect(formatCompactCount(1_000)).toBe('1k');
+    expect(formatCompactCount(1_449)).toBe('1.4k');
+    expect(formatCompactCount(9_999)).toBe('9.9k');
+    expect(formatCompactCount(99_999)).toBe('99.9k');
+    expect(formatCompactCount(100_000)).toBe('100k');
+    expect(formatCompactCount(999_999)).toBe('999k');
+    expect(formatCompactCount(1_000_000)).toBe('1m');
+    expect(formatCompactCount(1_200_000)).toBe('1.2m');
+    expect(formatCompactCount(1_298_570)).toBe('1.29m');
+    expect(formatCompactCount(12_985_700)).toBe('12.9m');
+    expect(formatCompactCount(100_000_000)).toBe('100m');
+    expect(formatCompactCount(2_450_000_000)).toBe('2.45b');
+  });
+
+  it('renders compact MITRE tactic and matrix pills (1.4k / 1.29m) with exact hover titles', async () => {
+    const baseFetch = createCustomizableMock().fetchImpl;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const url = new URL(rawUrl, 'http://localhost');
+        if (url.pathname === '/api/v1/siem/mitre' || (url.pathname === '/api/v1/overview' && url.searchParams.get('section') === 'mitre')) {
+          const tactics = [
+            {
+              id: 'TA0001',
+              name: 'Initial Access',
+              techniques: [
+                { id: 'T1190', name: 'Exploit Public-Facing Application', rule_count: 13, active_signals: 1449 },
+              ],
+            },
+            {
+              id: 'TA0002',
+              name: 'Execution',
+              techniques: [
+                { id: 'T1059', name: 'Command and Scripting Interpreter', rule_count: 1, active_signals: 1298570 },
+              ],
+            },
+          ];
+          const body = url.pathname === '/api/v1/siem/mitre' ? { tactics } : { mitre_tactics: tactics };
+          return new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return baseFetch(input, init);
+      })
+    );
+
+    window.history.replaceState(null, '', '/');
+    render(<App />);
+
+    const initialCard = await screen.findByTestId('overview-tactic-TA0001');
+    const execCard = await screen.findByTestId('overview-tactic-TA0002');
+    expect(within(initialCard).getByText('1.4k active')).toHaveAttribute('title', '1,449 active signals');
+    expect(within(initialCard).getByText('13 rules')).toBeInTheDocument();
+    expect(within(execCard).getByText('1.29m active')).toHaveAttribute('title', '1,298,570 active signals');
+    expect(within(execCard).getByText('1 rule')).toBeInTheDocument();
+
+    fireEvent.click(initialCard);
+    const matrixCell = await screen.findByTestId('mitre-cell-T1190');
+    expect(within(matrixCell).getByText('1.4k sig')).toHaveAttribute('title', '1,449 active signals');
   });
 });
