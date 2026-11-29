@@ -10,23 +10,48 @@ import {
 } from '../utils/format';
 import { highlightCode } from '../utils/highlight';
 import { collectObservedSchema } from '../utils/siql';
+import { useContainerWidth } from '../utils/useContainerWidth';
 import { toast } from '../components/ToastHost';
 import { IconClose, IconCopy, IconPause, IconPlay } from '../components/Icons';
 import { Select } from '../components/Select';
 import { SiqlEditor } from '../components/SiqlEditor';
 import { Tooltip } from '../components/Tooltip';
+import {
+  ChartSkeleton,
+  SectionSpinner,
+  SkeletonBar,
+  TableSkeleton,
+} from '../components/Skeleton';
+
+export interface ExplorerRouteSync {
+  query?: string;
+  range?: string;
+  limit?: number;
+  tail?: boolean;
+  tailSignal?: SignalType;
+  tailFilter?: string;
+  replace?: boolean;
+}
 
 interface ExplorerViewProps {
   api: SiemboxApiClient;
   initialQuery?: string;
-  onJumpToTrace: (traceId: string) => void;
+  initialRange?: string;
+  initialLimit?: number;
+  initialTail?: boolean;
+  initialTailSignal?: SignalType;
+  initialTailFilter?: string;
+  onSyncRoute?: (next: ExplorerRouteSync) => void;
+  onJumpToTrace: (traceId: string, spanId?: string) => void;
 }
+
+const DEFAULT_SIQL_QUERY = 'logs | where severity == "ERROR" | sort by timestamp desc | limit 200';
 
 const SIQL_PRESETS: Array<{ label: string; signal: SignalType; query: string }> = [
   {
     label: 'Error Logs',
     signal: 'logs',
-    query: 'logs | where severity == "ERROR" | sort by timestamp desc | limit 200',
+    query: DEFAULT_SIQL_QUERY,
   },
   {
     label: 'Slow / Error Spans',
@@ -69,14 +94,22 @@ const TIME_WINDOWS: Array<{ id: string; label: string; durationNs: number }> = [
   { id: 'all', label: 'All Time', durationNs: 0 },
 ];
 
-export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewProps) {
-  const [query, setQuery] = useState(
-    initialQuery ?? 'logs | where severity == "ERROR" | sort by timestamp desc | limit 200'
-  );
-  const [timeWindow, setTimeWindow] = useState('all');
-  const [limit, setLimit] = useState(200);
+export function ExplorerView({
+  api,
+  initialQuery,
+  initialRange = 'all',
+  initialLimit = 200,
+  initialTail = false,
+  initialTailSignal = 'logs',
+  initialTailFilter = '',
+  onSyncRoute,
+  onJumpToTrace,
+}: ExplorerViewProps) {
+  const [query, setQuery] = useState(initialQuery ?? DEFAULT_SIQL_QUERY);
+  const [timeWindow, setTimeWindow] = useState(initialRange);
+  const [limit, setLimit] = useState(initialLimit);
   const [result, setResult] = useState<QueryResult | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedRowIdx, setSelectedRowIdx] = useState<number | null>(null);
 
@@ -85,6 +118,8 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
   const [brushEndBin, setBrushEndBin] = useState<number | null>(null);
   const [isDraggingBrush, setIsDraggingBrush] = useState(false);
   const [hoverBinIdx, setHoverBinIdx] = useState<number | null>(null);
+  const histWrapRef = useRef<HTMLDivElement>(null);
+  const histWidth = useContainerWidth(histWrapRef, 720);
 
   useEffect(() => {
     if (!isDraggingBrush) return;
@@ -94,26 +129,52 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
   }, [isDraggingBrush]);
 
   // Live WebSocket tail state
-  const [tailActive, setTailActive] = useState(false);
+  const [tailActive, setTailActive] = useState(initialTail);
   const [tailPaused, setTailPaused] = useState(false);
   const [tailConnected, setTailConnected] = useState(false);
-  const [tailSignal, setTailSignal] = useState<SignalType>('logs');
-  const [tailFilter, setTailFilter] = useState('');
+  const [tailSignal, setTailSignal] = useState<SignalType>(initialTailSignal);
+  const [tailFilter, setTailFilter] = useState(initialTailFilter);
   const [tailRows, setTailRows] = useState<Array<Record<string, unknown>>>([]);
   const tailPausedRef = useRef(false);
   tailPausedRef.current = tailPaused;
 
+  useEffect(() => {
+    setTimeWindow(initialRange);
+  }, [initialRange]);
+
+  useEffect(() => {
+    setLimit(initialLimit);
+  }, [initialLimit]);
+
+  useEffect(() => {
+    setTailActive(initialTail);
+  }, [initialTail]);
+
   const runQuery = useCallback(
-    async (overrideQuery?: string) => {
+    async (
+      overrideQuery?: string,
+      opts?: { range?: string; rowLimit?: number; syncUrl?: boolean }
+    ) => {
       const q = (overrideQuery ?? query).trim();
       if (!q) return;
+      const activeRange = opts?.range ?? timeWindow;
+      const activeLimit = opts?.rowLimit ?? limit;
+      if (opts?.syncUrl) {
+        onSyncRoute?.({
+          query: q,
+          range: activeRange,
+          limit: activeLimit,
+          tail: false,
+          replace: true,
+        });
+      }
       setLoading(true);
       setError(null);
       setSelectedRowIdx(null);
       setBrushStartBin(null);
       setBrushEndBin(null);
       try {
-        const win = TIME_WINDOWS.find((w) => w.id === timeWindow);
+        const win = TIME_WINDOWS.find((w) => w.id === activeRange);
         const nowNs = Date.now() * 1_000_000;
         const startNs = win && win.durationNs > 0 ? nowNs - win.durationNs : 0;
         const endNs = win && win.durationNs > 0 ? nowNs : 0;
@@ -121,24 +182,25 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
           query: q,
           start_ns: startNs,
           end_ns: endNs,
-          limit,
+          limit: activeLimit,
         });
         setResult(res);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'SiQL query failed');
+        setError(err instanceof Error ? err.message : 'SiQL query failed.');
       } finally {
         setLoading(false);
       }
     },
-    [api, query, timeWindow, limit]
+    [api, query, timeWindow, limit, onSyncRoute]
   );
 
   useEffect(() => {
-    if (initialQuery) {
-      setQuery(initialQuery);
-      void runQuery(initialQuery);
+    const q = initialQuery ?? DEFAULT_SIQL_QUERY;
+    setQuery(q);
+    if (!initialTail) {
+      void runQuery(q);
     } else {
-      void runQuery();
+      setLoading(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialQuery]);
@@ -166,6 +228,7 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
   }, [api, tailActive, tailSignal, tailFilter]);
 
   const rawRows = tailActive ? tailRows : result?.rows ?? [];
+  const isInitialLoading = !tailActive && loading && result === null;
 
   // Compute 24-bin SVG Event Volume Histogram
   const histogram = useMemo(() => {
@@ -241,7 +304,6 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
       }
     }
 
-    // Also inspect attrs.src_ip if present
     const ipCounts = new Map<string, number>();
     for (const r of displayedRows) {
       const attrs = r.attrs as Record<string, unknown> | undefined;
@@ -267,7 +329,7 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
     const next = appendSiqlFilter(query, field, value, negate);
     setQuery(next);
     if (!tailActive) {
-      void runQuery(next);
+      void runQuery(next, { syncUrl: true });
     }
   };
 
@@ -292,7 +354,7 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
   }, [result, tailActive, tailSignal]);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
       {/* Query Editor Panel */}
       <div className="sbx-panel">
         <div className="sbx-panel-header">
@@ -307,13 +369,14 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                   onClick={() => {
                     setTailActive(false);
                     setQuery(p.query);
-                    void runQuery(p.query);
+                    void runQuery(p.query, { syncUrl: true });
                   }}
                 >
                   {p.label}
                 </button>
               ))}
             </div>
+            {loading && result !== null && !tailActive && <SectionSpinner label="Querying" />}
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -322,7 +385,10 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
               value={timeWindow}
               align="right"
               options={TIME_WINDOWS.map((w) => ({ value: w.id, label: w.label }))}
-              onChange={(val) => setTimeWindow(val)}
+              onChange={(val) => {
+                setTimeWindow(val);
+                onSyncRoute?.({ range: val, replace: true });
+              }}
             />
             <Select
               ariaLabel="Row Limit"
@@ -334,12 +400,24 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                 { value: 200, label: '200 rows' },
                 { value: 500, label: '500 rows' },
               ]}
-              onChange={(val) => setLimit(val)}
+              onChange={(val) => {
+                setLimit(val);
+                onSyncRoute?.({ limit: val, replace: true });
+              }}
             />
             <button
               type="button"
               className={`sbx-btn ${tailActive ? 'sbx-btn-danger' : ''}`}
-              onClick={() => setTailActive((v) => !v)}
+              onClick={() => {
+                const next = !tailActive;
+                setTailActive(next);
+                onSyncRoute?.({
+                  tail: next,
+                  tailSignal,
+                  tailFilter,
+                  replace: false,
+                });
+              }}
             >
               <IconPlay size={12} /> {tailActive ? 'Stop Live Tail' : 'Live Tail'}
             </button>
@@ -355,7 +433,7 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                   mode="query"
                   value={query}
                   onChange={setQuery}
-                  onSubmit={() => void runQuery()}
+                  onSubmit={() => void runQuery(undefined, { syncUrl: true })}
                   observedFields={observedSchema.fields}
                   observedValues={observedSchema.values}
                   placeholder='logs | where severity == "ERROR" | limit 200'
@@ -364,7 +442,7 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                   type="button"
                   className="sbx-btn sbx-btn-primary"
                   style={{ height: 34 }}
-                  onClick={() => void runQuery()}
+                  onClick={() => void runQuery(undefined, { syncUrl: true })}
                   disabled={loading}
                 >
                   <IconPlay size={13} /> {loading ? 'Executing…' : 'Run Query'}
@@ -402,7 +480,10 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                   { value: 'signals', label: 'signals' },
                   { value: 'findings', label: 'findings' },
                 ]}
-                onChange={(val) => setTailSignal(val)}
+                onChange={(val) => {
+                  setTailSignal(val);
+                  onSyncRoute?.({ tail: true, tailSignal: val, replace: true });
+                }}
               />
               <SiqlEditor
                 ariaLabel="Live Tail Filter"
@@ -413,7 +494,10 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                 observedValues={observedSchema.values}
                 placeholder='Optional pushdown filter, e.g. severity == "ERROR"'
                 value={tailFilter}
-                onChange={setTailFilter}
+                onChange={(val) => {
+                  setTailFilter(val);
+                  onSyncRoute?.({ tail: true, tailFilter: val, replace: true });
+                }}
               />
               <button
                 type="button"
@@ -430,7 +514,7 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
           )}
 
           {/* Execution & Segment Pruning Stats Bar */}
-          {result?.stats && !tailActive && (
+          {!tailActive && (
             <div
               className="mono"
               style={{
@@ -439,6 +523,7 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                 justifyContent: 'space-between',
                 flexWrap: 'wrap',
                 gap: 10,
+                minHeight: 30,
                 padding: '6px 10px',
                 borderRadius: 5,
                 background: 'var(--bg-canvas)',
@@ -447,25 +532,36 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                 color: 'var(--text-secondary)',
               }}
             >
-              <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
-                <span>
-                  Latency:{' '}
-                  <strong style={{ color: 'var(--accent-cyan)' }}>
-                    {result.stats.duration_ms.toFixed(1)} ms
-                  </strong>
-                </span>
-                <span>
-                  Rows scanned: <strong>{formatNumber(result.stats.rows_scanned, 0)}</strong> (
-                  {formatNumber(result.stats.hot_rows_scanned, 0)} HotRing)
-                </span>
-                  <span>
-                  Segments: <strong>{result.stats.segments_evaluated} evaluated</strong>,{' '}
-                  <strong style={{ color: 'var(--sev-ok)' }}>
-                    {result.stats.segments_pruned} pruned
-                  </strong>
-                </span>
-              </div>
-              <span>{displayedRows.length} rows</span>
+              {isInitialLoading ? (
+                <>
+                  <SkeletonBar width={320} height={12} />
+                  <SkeletonBar width={58} height={12} />
+                </>
+              ) : result?.stats ? (
+                <>
+                  <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
+                    <span>
+                      Latency:{' '}
+                      <strong style={{ color: 'var(--accent-cyan)' }}>
+                        {result.stats.duration_ms.toFixed(1)} ms
+                      </strong>
+                    </span>
+                    <span>
+                      Rows scanned: <strong>{formatNumber(result.stats.rows_scanned, 0)}</strong> (
+                      {formatNumber(result.stats.hot_rows_scanned, 0)} HotRing)
+                    </span>
+                    <span>
+                      Segments: <strong>{result.stats.segments_evaluated} evaluated</strong>,{' '}
+                      <strong style={{ color: 'var(--sev-ok)' }}>
+                        {result.stats.segments_pruned} pruned
+                      </strong>
+                    </span>
+                  </div>
+                  <span>{displayedRows.length} rows</span>
+                </>
+              ) : (
+                <span>Ready</span>
+              )}
             </div>
           )}
         </div>
@@ -473,9 +569,12 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
 
       {error && <div className="sbx-toast">{error}</div>}
 
-      {/* Interactive SVG Event-Volume Histogram */}
-      {histogram.bins.length > 0 && (
-        <div className="sbx-panel">
+      {/* Interactive SVG Event-Volume Histogram (reserves stable height during initial query) */}
+      {(isInitialLoading || histogram.bins.length > 0) && (
+        <div
+          className="sbx-panel sbx-section-dim"
+          data-refreshing={loading && result !== null ? 'true' : 'false'}
+        >
           <div className="sbx-panel-header">
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <span className="sbx-panel-title">Event volume</span>
@@ -485,7 +584,8 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                   <strong>{histogram.bins[hoverBinIdx].total}</strong> events
                   {histogram.bins[hoverBinIdx].errors > 0 && (
                     <span style={{ color: 'var(--sev-critical)' }}>
-                      {' '}({histogram.bins[hoverBinIdx].errors} err)
+                      {' '}
+                      ({histogram.bins[hoverBinIdx].errors} err)
                     </span>
                   )}
                 </span>
@@ -505,104 +605,130 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
             )}
           </div>
           <div
+            ref={histWrapRef}
             className="sbx-panel-body"
             style={{ padding: '10px 14px' }}
             onPointerUp={() => setIsDraggingBrush(false)}
             onMouseLeave={() => setHoverBinIdx(null)}
           >
-            <svg
-              viewBox="0 0 720 86"
-              style={{ width: '100%', height: 86, display: 'block', userSelect: 'none' }}
-              role="img"
-              aria-label="Event volume histogram"
-            >
-              {histogram.bins.map((b) => {
-                const barW = 720 / histogram.bins.length - 4;
-                const x = b.idx * (720 / histogram.bins.length) + 2;
-                const totalH = Math.max(b.total > 0 ? 4 : 1, (b.total / histogram.maxCount) * 62);
-                const errH = b.total > 0 ? (b.errors / histogram.maxCount) * 62 : 0;
-                const inBrush =
-                  brushStartBin !== null &&
-                  brushEndBin !== null &&
-                  b.idx >= Math.min(brushStartBin, brushEndBin) &&
-                  b.idx <= Math.max(brushStartBin, brushEndBin);
-                const isHovered = hoverBinIdx === b.idx;
+            {isInitialLoading ? (
+              <ChartSkeleton height={86} variant="bars" />
+            ) : (
+              <svg
+                viewBox={`0 0 ${histWidth} 86`}
+                style={{ width: '100%', height: 86, display: 'block', userSelect: 'none' }}
+                role="img"
+                aria-label="Event volume histogram"
+              >
+                {histogram.bins.map((b) => {
+                  const slotW = histWidth / histogram.bins.length;
+                  const barW = Math.max(3, slotW - 4);
+                  const x = b.idx * slotW + 2;
+                  const totalH = Math.max(
+                    b.total > 0 ? 4 : 1,
+                    (b.total / histogram.maxCount) * 62
+                  );
+                  const errH = b.total > 0 ? (b.errors / histogram.maxCount) * 62 : 0;
+                  const inBrush =
+                    brushStartBin !== null &&
+                    brushEndBin !== null &&
+                    b.idx >= Math.min(brushStartBin, brushEndBin) &&
+                    b.idx <= Math.max(brushStartBin, brushEndBin);
+                  const isHovered = hoverBinIdx === b.idx;
 
-                return (
-                  <g
-                    key={b.idx}
-                    style={{ cursor: 'crosshair' }}
-                    onPointerDown={() => {
-                      setBrushStartBin(b.idx);
-                      setBrushEndBin(b.idx);
-                      setIsDraggingBrush(true);
-                    }}
-                    onPointerEnter={() => {
-                      setHoverBinIdx(b.idx);
-                      if (isDraggingBrush) setBrushEndBin(b.idx);
-                    }}
-                  >
-                    <rect
-                      x={x}
-                      y={0}
-                      width={barW}
-                      height={66}
-                      fill={
-                        inBrush
-                          ? 'rgba(56, 189, 248, 0.16)'
-                          : isHovered
-                          ? 'rgba(255, 255, 255, 0.04)'
-                          : 'transparent'
-                      }
-                    />
-                    <rect
-                      x={x}
-                      y={66 - totalH}
-                      width={barW}
-                      height={totalH}
-                      rx={2}
-                      fill={isHovered ? 'var(--accent-cyan)' : 'rgba(56, 189, 248, 0.65)'}
-                    />
-                    {errH > 0 && (
+                  return (
+                    <g
+                      key={b.idx}
+                      style={{ cursor: 'crosshair' }}
+                      onPointerDown={() => {
+                        setBrushStartBin(b.idx);
+                        setBrushEndBin(b.idx);
+                        setIsDraggingBrush(true);
+                      }}
+                      onPointerEnter={() => {
+                        setHoverBinIdx(b.idx);
+                        if (isDraggingBrush) setBrushEndBin(b.idx);
+                      }}
+                    >
                       <rect
                         x={x}
-                        y={66 - errH}
+                        y={0}
                         width={barW}
-                        height={errH}
-                        rx={2}
-                        fill="var(--sev-critical)"
+                        height={66}
+                        fill={
+                          inBrush
+                            ? 'rgba(56, 189, 248, 0.16)'
+                            : isHovered
+                            ? 'rgba(255, 255, 255, 0.04)'
+                            : 'transparent'
+                        }
                       />
-                    )}
-                  </g>
-                );
-              })}
-              <line x1={0} y1={67} x2={720} y2={67} stroke="var(--border-hairline)" />
-              <text x={4} y={81} fill="var(--text-muted)" fontSize={10} fontFamily="var(--font-mono)">
-                {formatShortTime(histogram.minTs)}
-              </text>
-              <text
-                x={716}
-                y={81}
-                textAnchor="end"
-                fill="var(--text-muted)"
-                fontSize={10}
-                fontFamily="var(--font-mono)"
-              >
-                {formatShortTime(histogram.maxTs)}
-              </text>
-            </svg>
+                      <rect
+                        x={x}
+                        y={66 - totalH}
+                        width={barW}
+                        height={totalH}
+                        rx={2}
+                        fill={isHovered ? 'var(--accent-cyan)' : 'rgba(56, 189, 248, 0.65)'}
+                      />
+                      {errH > 0 && (
+                        <rect
+                          x={x}
+                          y={66 - errH}
+                          width={barW}
+                          height={errH}
+                          rx={2}
+                          fill="var(--sev-critical)"
+                        />
+                      )}
+                    </g>
+                  );
+                })}
+                <line x1={0} y1={67} x2={histWidth} y2={67} stroke="var(--border-hairline)" />
+                <text
+                  x={4}
+                  y={81}
+                  fill="var(--text-muted)"
+                  fontSize={10}
+                  fontFamily="var(--font-mono)"
+                >
+                  {formatShortTime(histogram.minTs)}
+                </text>
+                <text
+                  x={histWidth - 4}
+                  y={81}
+                  textAnchor="end"
+                  fill="var(--text-muted)"
+                  fontSize={10}
+                  fontFamily="var(--font-mono)"
+                >
+                  {formatShortTime(histogram.maxTs)}
+                </text>
+              </svg>
+            )}
           </div>
         </div>
       )}
 
       {/* Facet Sidebar + Results Table + Row Inspector */}
       <div className="sbx-explorer-grid">
-        <div className="sbx-panel">
+        <div
+          className="sbx-panel sbx-section-dim"
+          data-refreshing={loading && result !== null ? 'true' : 'false'}
+        >
           <div className="sbx-panel-header">
             <span className="sbx-panel-title">Field facets</span>
           </div>
-          <div className="sbx-panel-body" style={{ display: 'grid', gap: 12 }}>
-            {facets.length === 0 ? (
+          <div className="sbx-panel-body" style={{ display: 'grid', gap: 12, minHeight: 180 }}>
+            {isInitialLoading ? (
+              Array.from({ length: 3 }, (_, gIdx) => (
+                <div key={gIdx} style={{ display: 'grid', gap: 5 }}>
+                  <SkeletonBar width={74} height={11} />
+                  <SkeletonBar width="100%" height={24} radius={5} />
+                  <SkeletonBar width="100%" height={24} radius={5} />
+                </div>
+              ))
+            ) : facets.length === 0 ? (
               <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                 No facetable fields in current result set.
               </div>
@@ -644,9 +770,12 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
           </div>
         </div>
 
-        <div style={{ display: 'grid', gap: 12 }}>
-          <div className="sbx-panel">
-            <div className="sbx-table-wrap">
+        <div style={{ display: 'grid', gap: 12, minWidth: 0 }}>
+          <div
+            className="sbx-panel sbx-section-dim"
+            data-refreshing={loading && result !== null ? 'true' : 'false'}
+          >
+            <div className="sbx-table-wrap" style={{ minHeight: 220 }}>
               <table className="sbx-table">
                 <thead>
                   <tr>
@@ -656,13 +785,15 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                   </tr>
                 </thead>
                 <tbody>
-                  {displayedRows.length === 0 ? (
+                  {isInitialLoading ? (
+                    <TableSkeleton columns={columns.length} rows={6} />
+                  ) : displayedRows.length === 0 ? (
                     <tr>
                       <td
                         colSpan={columns.length}
                         style={{ textAlign: 'center', padding: 24, color: 'var(--text-muted)' }}
                       >
-                        No telemetry events matched query
+                        No telemetry events matched query.
                       </td>
                     </tr>
                   ) : (
@@ -694,7 +825,11 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                           if (col === 'timestamp') {
                             const tsVal = val ?? row.last_seen_ts;
                             return (
-                              <td key={col} className="mono" style={{ whiteSpace: 'nowrap', fontSize: 11.5 }}>
+                              <td
+                                key={col}
+                                className="mono"
+                                style={{ whiteSpace: 'nowrap', fontSize: 11.5 }}
+                              >
                                 {formatNsTimestamp(Number(tsVal))}
                               </td>
                             );
@@ -710,11 +845,48 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                             );
                           }
                           if (col === 'trace_id' && typeof val === 'string' && val) {
+                            const rowSpanId =
+                              typeof row.span_id === 'string' && row.span_id
+                                ? row.span_id
+                                : undefined;
                             return (
-                              <td key={col} className="mono">
-                                <span style={{ color: 'var(--accent-cyan)' }}>
+                              <td
+                                key={col}
+                                className="mono"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  className="sbx-link-btn"
+                                  aria-label={`Open trace ${val}`}
+                                  onClick={() => onJumpToTrace(val, rowSpanId)}
+                                >
                                   {val.slice(0, 12)}…
-                                </span>
+                                </button>
+                              </td>
+                            );
+                          }
+                          if (
+                            col === 'span_id' &&
+                            typeof val === 'string' &&
+                            val &&
+                            typeof row.trace_id === 'string' &&
+                            row.trace_id
+                          ) {
+                            return (
+                              <td
+                                key={col}
+                                className="mono"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  className="sbx-link-btn"
+                                  aria-label={`Open span ${val}`}
+                                  onClick={() => onJumpToTrace(String(row.trace_id), val)}
+                                >
+                                  {val}
+                                </button>
                               </td>
                             );
                           }
@@ -745,17 +917,30 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
 
           {/* Expandable JSON & Attribute Inspector Drawer */}
           {selectedRow && (
-            <div className="sbx-panel" data-testid="explorer-row-drawer">
+            <div
+              key={selectedRowIdx}
+              className="sbx-panel sbx-inspector-enter"
+              data-testid="explorer-row-drawer"
+            >
               <div className="sbx-panel-header">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <span className="sbx-panel-title">Record inspector</span>
                   {typeof selectedRow.trace_id === 'string' && selectedRow.trace_id && (
                     <button
                       type="button"
                       className="sbx-btn sbx-btn-primary sbx-btn-xs"
-                      onClick={() => onJumpToTrace(String(selectedRow.trace_id))}
+                      onClick={() =>
+                        onJumpToTrace(
+                          String(selectedRow.trace_id),
+                          typeof selectedRow.span_id === 'string' && selectedRow.span_id
+                            ? selectedRow.span_id
+                            : undefined
+                        )
+                      }
                     >
-                      Jump to Trace ({String(selectedRow.trace_id).slice(0, 8)}…)
+                      {typeof selectedRow.span_id === 'string' && selectedRow.span_id
+                        ? `Inspect Span (${selectedRow.span_id.slice(0, 8)}…)`
+                        : `Jump to Trace (${String(selectedRow.trace_id).slice(0, 8)}…)`}
                     </button>
                   )}
                 </div>
@@ -799,6 +984,7 @@ export function ExplorerView({ api, initialQuery, onJumpToTrace }: ExplorerViewP
                         'severity',
                         'host',
                         'trace_id',
+                        'span_id',
                         'scanner',
                         'category',
                         'rule_id',

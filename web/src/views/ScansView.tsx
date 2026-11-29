@@ -17,12 +17,34 @@ import { Select } from '../components/Select';
 import { SiqlEditor } from '../components/SiqlEditor';
 import { Modal } from '../components/Dialog';
 import { Tooltip } from '../components/Tooltip';
+import { SectionSpinner, SkeletonBar, TableSkeleton } from '../components/Skeleton';
+
+export interface ScansRouteSync {
+  tab?: ScansTabId;
+  status?: string;
+  severity?: string;
+  scanner?: string;
+  category?: string;
+  runtime?: boolean;
+  filter?: string;
+  findingId?: string | null;
+  replace?: boolean;
+}
 
 interface ScansViewProps {
   api: SiemboxApiClient;
+  initialTab?: ScansTabId;
+  initialStatus?: string;
+  initialSeverity?: string;
+  initialScanner?: string;
+  initialCategory?: string;
+  initialRuntime?: boolean;
+  initialFilter?: string;
+  initialFindingId?: string;
+  onSyncRoute?: (next: ScansRouteSync) => void;
   onPivotExplorer: (query: string) => void;
-  onJumpToTraces: (service?: string) => void;
-  onJumpToSiem: (opts: { tab: SiemTabId; severity?: string }) => void;
+  onJumpToTraces: (service?: string, mode?: 'waterfall' | 'topology') => void;
+  onJumpToSiem: (opts: { tab: SiemTabId; severity?: string; caseId?: string }) => void;
 }
 
 type CiSnippetTab = 'cli' | 'gitlab' | 'github' | 'curl';
@@ -37,27 +59,46 @@ const STATUS_BADGE_CLASS: Record<string, string> = {
 
 export function ScansView({
   api,
+  initialTab = 'findings',
+  initialStatus = 'open',
+  initialSeverity = 'all',
+  initialScanner = 'all',
+  initialCategory = 'all',
+  initialRuntime = false,
+  initialFilter = '',
+  initialFindingId,
+  onSyncRoute,
   onPivotExplorer,
   onJumpToTraces,
   onJumpToSiem,
 }: ScansViewProps) {
-  const [tab, setTab] = useState<ScansTabId>('findings');
+  const [tab, setTab] = useState<ScansTabId>(initialTab);
+  const [tabInstant, setTabInstant] = useState(false);
+
+  // 3 independent progressive section states
   const [summary, setSummary] = useState<ScanSummaryResponse | null>(null);
-  const [findings, setFindings] = useState<ScanFinding[]>([]);
-  const [runs, setRuns] = useState<ScanRun[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [summaryLoading, setSummaryLoading] = useState(true);
+
+  const [findings, setFindings] = useState<ScanFinding[] | null>(null);
+  const [findingsLoading, setFindingsLoading] = useState(true);
+
+  const [runs, setRuns] = useState<ScanRun[] | null>(null);
+  const [runsLoading, setRunsLoading] = useState(true);
+
   const [error, setError] = useState<string | null>(null);
 
   // Filters
-  const [statusFilter, setStatusFilter] = useState('open');
-  const [severityFilter, setSeverityFilter] = useState('all');
-  const [scannerFilter, setScannerFilter] = useState('all');
-  const [categoryFilter, setCategoryFilter] = useState('all');
-  const [runtimeOnly, setRuntimeOnly] = useState(false);
-  const [findingSiqlFilter, setFindingSiqlFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState(initialStatus);
+  const [severityFilter, setSeverityFilter] = useState(initialSeverity);
+  const [scannerFilter, setScannerFilter] = useState(initialScanner);
+  const [categoryFilter, setCategoryFilter] = useState(initialCategory);
+  const [runtimeOnly, setRuntimeOnly] = useState(initialRuntime);
+  const [findingSiqlFilter, setFindingSiqlFilter] = useState(initialFilter);
 
   // Inspector & Promote-to-Case modal
-  const [selectedFindingId, setSelectedFindingId] = useState<string | null>(null);
+  const [selectedFindingId, setSelectedFindingId] = useState<string | null>(
+    initialFindingId ?? null
+  );
   const [promoteFinding, setPromoteFinding] = useState<ScanFinding | null>(null);
   const [caseTitle, setCaseTitle] = useState('');
   const [caseDesc, setCaseDesc] = useState('');
@@ -67,51 +108,127 @@ export function ScansView({
   const [ciTab, setCiTab] = useState<CiSnippetTab>('cli');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  // Sync external URL route changes (Back/Forward or deep-link)
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(() => {
+    setStatusFilter(initialStatus || 'open');
+  }, [initialStatus]);
+
+  useEffect(() => {
+    setSeverityFilter(initialSeverity || 'all');
+  }, [initialSeverity]);
+
+  useEffect(() => {
+    setScannerFilter(initialScanner || 'all');
+  }, [initialScanner]);
+
+  useEffect(() => {
+    setCategoryFilter(initialCategory || 'all');
+  }, [initialCategory]);
+
+  useEffect(() => {
+    setRuntimeOnly(Boolean(initialRuntime));
+  }, [initialRuntime]);
+
+  useEffect(() => {
+    setFindingSiqlFilter(initialFilter ?? '');
+  }, [initialFilter]);
+
+  useEffect(() => {
+    if (initialFindingId !== undefined) {
+      setSelectedFindingId(initialFindingId ?? null);
+    }
+  }, [initialFindingId]);
+
+  // Section 1: Scan Posture Summary (independent)
+  const loadSummary = useCallback(async () => {
+    setSummaryLoading(true);
     try {
-      const [sumRes, findRes, runRes] = await Promise.all([
-        api.getScanSummary(),
-        api.listScanFindings({
-          status: statusFilter,
-          severity: severityFilter,
-          scanner: scannerFilter,
-          category: categoryFilter,
-          limit: 250,
-        }),
-        api.listScanRuns({
-          scanner: scannerFilter,
-          limit: 50,
-        }),
-      ]);
+      const sumRes = await api.getScanSummary();
       setSummary(sumRes);
-      setFindings(findRes.findings ?? []);
-      setRuns(runRes.runs ?? sumRes.recent_runs ?? []);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load scan posture.');
+      setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load scan posture.'));
     } finally {
-      setLoading(false);
+      setSummaryLoading(false);
+    }
+  }, [api]);
+
+  // Section 2: Deduplicated Findings (re-runs only when finding filters change)
+  const loadFindings = useCallback(async () => {
+    setFindingsLoading(true);
+    try {
+      const findRes = await api.listScanFindings({
+        status: statusFilter,
+        severity: severityFilter,
+        scanner: scannerFilter,
+        category: categoryFilter,
+        limit: 250,
+      });
+      setFindings(findRes.findings ?? []);
+    } catch (err) {
+      setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load findings.'));
+      setFindings((prev) => prev ?? []);
+    } finally {
+      setFindingsLoading(false);
     }
   }, [api, statusFilter, severityFilter, scannerFilter, categoryFilter]);
 
+  // Section 3: CI Scan Runs (re-runs only when scanner filter changes)
+  const loadRuns = useCallback(async () => {
+    setRunsLoading(true);
+    try {
+      const runRes = await api.listScanRuns({
+        scanner: scannerFilter,
+        limit: 50,
+      });
+      setRuns(runRes.runs ?? []);
+    } catch (err) {
+      setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load scan runs.'));
+      setRuns((prev) => prev ?? []);
+    } finally {
+      setRunsLoading(false);
+    }
+  }, [api, scannerFilter]);
+
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    void loadSummary();
+  }, [loadSummary]);
+
+  useEffect(() => {
+    void loadFindings();
+  }, [loadFindings]);
+
+  useEffect(() => {
+    void loadRuns();
+  }, [loadRuns]);
+
+  const refreshAll = () => {
+    setError(null);
+    void loadSummary();
+    void loadFindings();
+    void loadRuns();
+  };
+
+  const findingList = findings ?? [];
+  const runList = runs ?? [];
+  const anyLoading = summaryLoading || findingsLoading || runsLoading;
 
   const observedSchema = useMemo(
     () =>
       collectObservedSchema(
-        findings.map((f) => ({
+        findingList.map((f) => ({
           ...f,
           timestamp: f.last_seen_ts,
         })) as unknown as Array<Record<string, unknown>>
       ),
-    [findings]
+    [findingList]
   );
 
   const findingFilterState = useMemo(() => {
-    const base = runtimeOnly ? findings.filter((f) => Boolean(f.runtime_exposed)) : findings;
+    const base = runtimeOnly ? findingList.filter((f) => Boolean(f.runtime_exposed)) : findingList;
     if (!findingSiqlFilter.trim()) {
       return { rows: base, valid: true };
     }
@@ -126,7 +243,7 @@ export function ScansView({
       return res.ok;
     });
     return { rows, valid };
-  }, [findings, runtimeOnly, findingSiqlFilter]);
+  }, [findingList, runtimeOnly, findingSiqlFilter]);
 
   const visibleFindings = findingFilterState.rows;
 
@@ -140,7 +257,7 @@ export function ScansView({
     setError(null);
     const prevFindings = findings;
     setFindings((prev) =>
-      prev.map((f) => (f.id === findingId ? { ...f, status: nextStatus } : f))
+      (prev ?? []).map((f) => (f.id === findingId ? { ...f, status: nextStatus } : f))
     );
     try {
       await api.updateScanFindingStatus(findingId, nextStatus);
@@ -183,7 +300,7 @@ export function ScansView({
       if (promoteFinding.cve) iocs.push(`cve:${promoteFinding.cve}`);
       if (promoteFinding.service) iocs.push(`service:${promoteFinding.service}`);
       if (promoteFinding.repo) iocs.push(`repo:${promoteFinding.repo}`);
-      await api.createCase({
+      const created = await api.createCase({
         title: caseTitle,
         description: caseDesc,
         severity: promoteFinding.severity,
@@ -192,7 +309,7 @@ export function ScansView({
       });
       setPromoteFinding(null);
       toast.success('Created investigation case');
-      onJumpToSiem({ tab: 'cases' });
+      onJumpToSiem({ tab: 'cases', caseId: created.case?.id });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to create investigation case.';
       setError(msg);
@@ -298,13 +415,27 @@ siembox --url https://ingest.siembox.com scan upload \\
     return `findings${whereClause} | sort by timestamp desc | limit 200`;
   }, [statusFilter, severityFilter, scannerFilter, categoryFilter, runtimeOnly, findingSiqlFilter]);
 
+  const switchTab = (nextTab: ScansTabId, instant = false) => {
+    setTabInstant(instant);
+    setTab(nextTab);
+    onSyncRoute?.({ tab: nextTab, replace: false });
+  };
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-        <h1 style={{ margin: 0, fontSize: 16, fontWeight: 600, letterSpacing: '-0.015em' }}>
-          Scans
-        </h1>
-        <button type="button" className="sbx-btn" onClick={() => void loadAll()} disabled={loading}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <h1 style={{ margin: 0, fontSize: 16, fontWeight: 600, letterSpacing: '-0.015em' }}>
+            Scans
+          </h1>
+          {anyLoading && summary !== null && <SectionSpinner label="Refreshing" />}
+        </div>
+        <button
+          type="button"
+          className="sbx-btn"
+          onClick={refreshAll}
+          disabled={anyLoading}
+        >
           <IconRefresh size={12} /> Refresh
         </button>
       </div>
@@ -315,133 +446,209 @@ siembox --url https://ingest.siembox.com scan upload \\
         </div>
       )}
 
-      {/* Asymmetric Focal Posture Strip */}
-      <div className="sbx-posture-strip">
-        <div className="sbx-posture-primary">
+      {/* Section 1: Asymmetric Focal Posture Strip */}
+      <div
+        className="sbx-posture-strip sbx-section-dim"
+        data-refreshing={summaryLoading && summary !== null ? 'true' : 'false'}
+      >
+        <div className="sbx-posture-primary" style={{ minHeight: 112 }}>
           <span className="sbx-kpi-label">Open findings</span>
-          <div
-            className="sbx-kpi-hero-value"
-            data-testid="scans-open-hero"
-            style={{
-              color:
-                critOpen > 0
-                  ? 'var(--sev-critical)'
-                  : openTotal > 0
-                  ? 'var(--sev-high)'
-                  : 'var(--sev-ok)',
-            }}
-          >
-            {formatNumber(openTotal, 0)}
-          </div>
-          <div className="sbx-pill-row">
-            {(
-              [
-                { id: 'critical', count: summary?.critical_open ?? 0 },
-                { id: 'high', count: summary?.high_open ?? 0 },
-                { id: 'medium', count: summary?.medium_open ?? 0 },
-                { id: 'low', count: summary?.low_open ?? 0 },
-              ] as const
-            ).map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                className={`sbx-badge sbx-badge-${severityRank(s.id)}`}
+          {summary === null && summaryLoading ? (
+            <>
+              <SkeletonBar width={64} height={30} radius={5} />
+              <div className="sbx-pill-row">
+                <SkeletonBar width={38} height={18} radius={4} />
+                <SkeletonBar width={38} height={18} radius={4} />
+                <SkeletonBar width={38} height={18} radius={4} />
+                <SkeletonBar width={38} height={18} radius={4} />
+              </div>
+            </>
+          ) : (
+            <>
+              <div
+                className="sbx-kpi-hero-value sbx-fade-in"
+                data-testid="scans-open-hero"
                 style={{
-                  cursor: 'pointer',
-                  outline:
-                    severityFilter === s.id ? '1px solid var(--text-primary)' : undefined,
-                }}
-                onClick={() => {
-                  setTab('findings');
-                  setStatusFilter('open');
-                  setSeverityFilter((prev) => (prev === s.id ? 'all' : s.id));
+                  color:
+                    critOpen > 0
+                      ? 'var(--sev-critical)'
+                      : openTotal > 0
+                      ? 'var(--sev-high)'
+                      : 'var(--sev-ok)',
                 }}
               >
-                {s.id[0].toUpperCase()} {s.count}
-              </button>
-            ))}
-          </div>
+                {formatNumber(openTotal, 0)}
+              </div>
+              <div className="sbx-pill-row">
+                {(
+                  [
+                    { id: 'critical', count: summary?.critical_open ?? 0 },
+                    { id: 'high', count: summary?.high_open ?? 0 },
+                    { id: 'medium', count: summary?.medium_open ?? 0 },
+                    { id: 'low', count: summary?.low_open ?? 0 },
+                  ] as const
+                ).map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className={`sbx-badge sbx-badge-${severityRank(s.id)}`}
+                    style={{
+                      cursor: 'pointer',
+                      outline:
+                        severityFilter === s.id ? '1px solid var(--text-primary)' : undefined,
+                    }}
+                    onClick={() => {
+                      const nextSev = severityFilter === s.id ? 'all' : s.id;
+                      setTab('findings');
+                      setStatusFilter('open');
+                      setSeverityFilter(nextSev);
+                      onSyncRoute?.({
+                        tab: 'findings',
+                        status: 'open',
+                        severity: nextSev,
+                        replace: true,
+                      });
+                    }}
+                  >
+                    {s.id[0].toUpperCase()} {s.count}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
         </div>
 
-        <div className="sbx-posture-cell">
+        <div className="sbx-posture-cell" style={{ minHeight: 112 }}>
           <span className="sbx-kpi-label">Runtime exposed</span>
-          <div
-            className="sbx-kpi-value"
-            style={{
-              color:
-                (summary?.runtime_exposed_count ?? 0) > 0
-                  ? 'var(--sev-critical)'
-                  : 'var(--text-primary)',
-            }}
-          >
-            {summary ? formatNumber(summary.runtime_exposed_count, 0) : '—'}
-          </div>
-          <div className="sbx-kpi-sub">
-            <button
-              type="button"
-              className={`sbx-chip ${runtimeOnly ? 'active' : ''}`}
-              aria-pressed={runtimeOnly}
-              onClick={() => {
-                setTab('findings');
-                setRuntimeOnly((v) => !v);
-              }}
-            >
-              {runtimeOnly ? 'Showing live services' : 'Filter live services'}
-            </button>
-          </div>
+          {summary === null && summaryLoading ? (
+            <>
+              <SkeletonBar width={48} height={22} radius={5} />
+              <SkeletonBar width={116} height={24} radius={5} />
+            </>
+          ) : (
+            <>
+              <div
+                className="sbx-kpi-value sbx-fade-in"
+                style={{
+                  color:
+                    (summary?.runtime_exposed_count ?? 0) > 0
+                      ? 'var(--sev-critical)'
+                      : 'var(--text-primary)',
+                }}
+              >
+                {summary ? formatNumber(summary.runtime_exposed_count, 0) : '—'}
+              </div>
+              <div className="sbx-kpi-sub">
+                <button
+                  type="button"
+                  className={`sbx-chip ${runtimeOnly ? 'active' : ''}`}
+                  aria-pressed={runtimeOnly}
+                  onClick={() => {
+                    const next = !runtimeOnly;
+                    setTab('findings');
+                    setRuntimeOnly(next);
+                    onSyncRoute?.({ tab: 'findings', runtime: next, replace: true });
+                  }}
+                >
+                  {runtimeOnly ? 'Showing live services' : 'Filter live services'}
+                </button>
+              </div>
+            </>
+          )}
         </div>
 
-        <div className="sbx-posture-cell">
+        <div className="sbx-posture-cell" style={{ minHeight: 112 }}>
           <span className="sbx-kpi-label">Fixable &amp; secrets</span>
-          <div className="sbx-kpi-value">
-            {summary ? formatNumber(summary.fixable_open, 0) : '—'}{' '}
-            <span style={{ fontSize: 11.5, fontWeight: 400, color: 'var(--text-muted)' }}>
-              fixable
-            </span>
-          </div>
-          <div className="sbx-kpi-sub mono">
-            <button
-              type="button"
-              className="sbx-chip"
-              onClick={() => {
-                setTab('findings');
-                setStatusFilter('open');
-                setCategoryFilter((prev) => (prev === 'secret' ? 'all' : 'secret'));
-              }}
-            >
-              {summary?.secrets_open ?? 0} open secrets
-            </button>
-          </div>
+          {summary === null && summaryLoading ? (
+            <>
+              <SkeletonBar width={88} height={22} radius={5} />
+              <SkeletonBar width={96} height={24} radius={5} />
+            </>
+          ) : (
+            <>
+              <div className="sbx-kpi-value sbx-fade-in">
+                {summary ? formatNumber(summary.fixable_open, 0) : '—'}{' '}
+                <span style={{ fontSize: 11.5, fontWeight: 400, color: 'var(--text-muted)' }}>
+                  fixable
+                </span>
+              </div>
+              <div className="sbx-kpi-sub mono">
+                <button
+                  type="button"
+                  className="sbx-chip"
+                  onClick={() => {
+                    const nextCat = categoryFilter === 'secret' ? 'all' : 'secret';
+                    setTab('findings');
+                    setStatusFilter('open');
+                    setCategoryFilter(nextCat);
+                    onSyncRoute?.({
+                      tab: 'findings',
+                      status: 'open',
+                      category: nextCat,
+                      replace: true,
+                    });
+                  }}
+                >
+                  {summary?.secrets_open ?? 0} open secrets
+                </button>
+              </div>
+            </>
+          )}
         </div>
 
-        <div className="sbx-posture-cell">
+        <div className="sbx-posture-cell" style={{ minHeight: 112 }}>
           <span className="sbx-kpi-label">Resolved</span>
-          <div className="sbx-kpi-value" style={{ color: 'var(--sev-ok)' }}>
-            {summary ? formatNumber(summary.resolved_total, 0) : '—'}
-          </div>
-          <div className="sbx-kpi-sub">
-            <span className="mono">{summary?.repos_monitored ?? 0} repos</span>
-            <button
-              type="button"
-              className="sbx-btn sbx-btn-xs"
-              onClick={() => {
-                setTab('findings');
-                setStatusFilter((prev) => (prev === 'resolved' ? 'open' : 'resolved'));
-              }}
-            >
-              {statusFilter === 'resolved' ? 'Show open' : 'View resolved'}
-            </button>
-          </div>
+          {summary === null && summaryLoading ? (
+            <>
+              <SkeletonBar width={48} height={22} radius={5} />
+              <SkeletonBar width={110} height={24} radius={5} />
+            </>
+          ) : (
+            <>
+              <div className="sbx-kpi-value sbx-fade-in" style={{ color: 'var(--sev-ok)' }}>
+                {summary ? formatNumber(summary.resolved_total, 0) : '—'}
+              </div>
+              <div className="sbx-kpi-sub">
+                <span className="mono">{summary?.repos_monitored ?? 0} repos</span>
+                <button
+                  type="button"
+                  className="sbx-btn sbx-btn-xs"
+                  onClick={() => {
+                    const nextSt = statusFilter === 'resolved' ? 'open' : 'resolved';
+                    setTab('findings');
+                    setStatusFilter(nextSt);
+                    onSyncRoute?.({ tab: 'findings', status: nextSt, replace: true });
+                  }}
+                >
+                  {statusFilter === 'resolved' ? 'Show open' : 'View resolved'}
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </div>
 
       {/* Sub-navigation Tabs */}
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: 8,
+        }}
+      >
         <div className="sbx-tabs">
           {(
             [
-              { id: 'findings', label: `Findings (${visibleFindings.length})` },
-              { id: 'runs', label: `Scan runs (${runs.length})` },
+              {
+                id: 'findings',
+                label: `Findings (${findings === null && findingsLoading ? '…' : visibleFindings.length})`,
+              },
+              {
+                id: 'runs',
+                label: `Scan runs (${runs === null && runsLoading ? '…' : runList.length})`,
+              },
               { id: 'ci', label: 'CI integration' },
             ] as Array<{ id: ScansTabId; label: string }>
           ).map((t, idx, arr) => (
@@ -450,17 +657,17 @@ siembox --url https://ingest.siembox.com scan upload \\
               type="button"
               className={`sbx-tab ${tab === t.id ? 'active' : ''}`}
               aria-pressed={tab === t.id}
-              onClick={() => setTab(t.id)}
+              onClick={() => switchTab(t.id, false)}
               onKeyDown={(e) => {
                 if (e.key === 'ArrowRight') {
                   e.preventDefault();
                   const next = arr[(idx + 1) % arr.length];
-                  setTab(next.id);
+                  switchTab(next.id, true);
                   (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
                 } else if (e.key === 'ArrowLeft') {
                   e.preventDefault();
                   const prev = arr[(idx - 1 + arr.length) % arr.length];
-                  setTab(prev.id);
+                  switchTab(prev.id, true);
                   (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
                 }
               }}
@@ -481,8 +688,16 @@ siembox --url https://ingest.siembox.com scan upload \\
 
       {/* TAB 1: Deduplicated Findings */}
       {tab === 'findings' && (
-        <div style={{ display: 'grid', gap: 12 }}>
-          <div className="sbx-panel">
+        <div
+          key="findings"
+          className="sbx-tab-stage"
+          data-instant={tabInstant ? 'true' : 'false'}
+          style={{ display: 'grid', gap: 12, minWidth: 0 }}
+        >
+          <div
+            className="sbx-panel sbx-section-dim"
+            data-refreshing={findingsLoading && findings !== null ? 'true' : 'false'}
+          >
             <div
               className="sbx-panel-header"
               style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}
@@ -498,7 +713,10 @@ siembox --url https://ingest.siembox.com scan upload \\
                   { value: 'accepted_risk', label: 'accepted_risk' },
                   { value: 'false_positive', label: 'false_positive' },
                 ]}
-                onChange={setStatusFilter}
+                onChange={(val) => {
+                  setStatusFilter(val);
+                  onSyncRoute?.({ status: val, replace: true });
+                }}
               />
               <Select
                 ariaLabel="Filter Finding Severity"
@@ -510,7 +728,10 @@ siembox --url https://ingest.siembox.com scan upload \\
                   { value: 'medium', label: 'medium' },
                   { value: 'low', label: 'low' },
                 ]}
-                onChange={setSeverityFilter}
+                onChange={(val) => {
+                  setSeverityFilter(val);
+                  onSyncRoute?.({ severity: val, replace: true });
+                }}
               />
               <Select
                 ariaLabel="Filter Scanner"
@@ -523,7 +744,10 @@ siembox --url https://ingest.siembox.com scan upload \\
                   { value: 'gitleaks', label: 'gitleaks' },
                   { value: 'codeql', label: 'codeql' },
                 ]}
-                onChange={setScannerFilter}
+                onChange={(val) => {
+                  setScannerFilter(val);
+                  onSyncRoute?.({ scanner: val, replace: true });
+                }}
               />
               <Select
                 ariaLabel="Filter Category"
@@ -538,7 +762,10 @@ siembox --url https://ingest.siembox.com scan upload \\
                   { value: 'iac', label: 'iac' },
                   { value: 'license', label: 'license' },
                 ]}
-                onChange={setCategoryFilter}
+                onChange={(val) => {
+                  setCategoryFilter(val);
+                  onSyncRoute?.({ category: val, replace: true });
+                }}
               />
 
               <SiqlEditor
@@ -547,7 +774,10 @@ siembox --url https://ingest.siembox.com scan upload \\
                 compact
                 defaultSignal="findings"
                 value={findingSiqlFilter}
-                onChange={setFindingSiqlFilter}
+                onChange={(val) => {
+                  setFindingSiqlFilter(val);
+                  onSyncRoute?.({ filter: val, replace: true });
+                }}
                 onSubmit={() => onPivotExplorer(explorerPivotQuery)}
                 observedFields={observedSchema.fields}
                 observedValues={observedSchema.values}
@@ -570,6 +800,14 @@ siembox --url https://ingest.siembox.com scan upload \\
                     setSeverityFilter('all');
                     setScannerFilter('all');
                     setCategoryFilter('all');
+                    onSyncRoute?.({
+                      runtime: false,
+                      filter: '',
+                      severity: 'all',
+                      scanner: 'all',
+                      category: 'all',
+                      replace: true,
+                    });
                   }}
                 >
                   <IconClose size={11} /> Reset filters
@@ -577,7 +815,7 @@ siembox --url https://ingest.siembox.com scan upload \\
               )}
             </div>
 
-            <div className="sbx-table-wrap">
+            <div className="sbx-table-wrap" style={{ minHeight: 200 }}>
               <table className="sbx-table">
                 <thead>
                   <tr>
@@ -592,13 +830,15 @@ siembox --url https://ingest.siembox.com scan upload \\
                   </tr>
                 </thead>
                 <tbody>
-                  {visibleFindings.length === 0 ? (
+                  {findings === null && findingsLoading ? (
+                    <TableSkeleton columns={8} rows={5} />
+                  ) : visibleFindings.length === 0 ? (
                     <tr>
                       <td
                         colSpan={8}
                         style={{ textAlign: 'center', padding: 24, color: 'var(--text-muted)' }}
                       >
-                        No scan findings match active filters
+                        No scan findings match active filters.
                       </td>
                     </tr>
                   ) : (
@@ -612,18 +852,22 @@ siembox --url https://ingest.siembox.com scan upload \\
                         ? `${f.file_path}${f.start_line ? `:${f.start_line}` : ''}`
                         : f.target ?? '—';
 
+                      const toggleSelect = () => {
+                        const nextId = isSelected ? null : f.id;
+                        setSelectedFindingId(nextId);
+                        onSyncRoute?.({ findingId: nextId, replace: true });
+                      };
+
                       return (
                         <tr
                           key={f.id}
                           tabIndex={0}
                           className={`clickable ${isSelected ? 'selected' : ''}`}
-                          onClick={() =>
-                            setSelectedFindingId((prev) => (prev === f.id ? null : f.id))
-                          }
+                          onClick={toggleSelect}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault();
-                              setSelectedFindingId((prev) => (prev === f.id ? null : f.id));
+                              toggleSelect();
                             } else if (e.key === 'ArrowDown') {
                               const next = e.currentTarget.nextElementSibling as HTMLElement | null;
                               if (next) {
@@ -713,14 +957,17 @@ siembox --url https://ingest.siembox.com scan upload \\
                                   type="button"
                                   className="sbx-badge sbx-badge-critical"
                                   style={{ cursor: 'pointer' }}
-                                  onClick={() => onJumpToTraces(f.service)}
+                                  onClick={() => onJumpToTraces(f.service, 'waterfall')}
                                 >
                                   LIVE: {f.service}
                                   {f.runtime_signal_count ? ` (${f.runtime_signal_count})` : ''}
                                 </button>
                               </Tooltip>
                             ) : f.service ? (
-                              <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                              <span
+                                className="mono"
+                                style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}
+                              >
                                 {f.service}
                               </span>
                             ) : (
@@ -793,7 +1040,11 @@ siembox --url https://ingest.siembox.com scan upload \\
 
           {/* Expandable Finding Inspector Drawer */}
           {selectedFinding && (
-            <div className="sbx-panel" data-testid="finding-detail-drawer">
+            <div
+              key={selectedFinding.id}
+              className="sbx-panel sbx-inspector-enter"
+              data-testid="finding-detail-drawer"
+            >
               <div className="sbx-panel-header">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <span className="sbx-panel-title">Finding inspector</span>
@@ -816,7 +1067,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                       <button
                         type="button"
                         className="sbx-btn sbx-btn-xs"
-                        onClick={() => onJumpToTraces(selectedFinding.service)}
+                        onClick={() => onJumpToTraces(selectedFinding.service, 'waterfall')}
                       >
                         Service traces
                       </button>
@@ -837,7 +1088,10 @@ siembox --url https://ingest.siembox.com scan upload \\
                   <button
                     type="button"
                     className="sbx-btn sbx-btn-xs"
-                    onClick={() => setSelectedFindingId(null)}
+                    onClick={() => {
+                      setSelectedFindingId(null);
+                      onSyncRoute?.({ findingId: null, replace: true });
+                    }}
                   >
                     <IconClose size={12} /> Close
                   </button>
@@ -853,7 +1107,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                   }}
                 >
                   <div>
-                    <div className="sbx-kpi-label">Scanner / Category</div>
+                    <div className="sbx-kpi-label">Scanner / category</div>
                     <div className="mono" style={{ marginTop: 2 }}>
                       {selectedFinding.scanner} / {selectedFinding.category}
                     </div>
@@ -866,7 +1120,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                     </div>
                   </div>
                   <div>
-                    <div className="sbx-kpi-label">First / Last seen</div>
+                    <div className="sbx-kpi-label">First / last seen</div>
                     <div className="mono" style={{ marginTop: 2, fontSize: 11.5 }}>
                       {formatNsTimestamp(selectedFinding.first_seen_ts)} /{' '}
                       {formatNsTimestamp(selectedFinding.last_seen_ts)}
@@ -924,8 +1178,13 @@ siembox --url https://ingest.siembox.com scan upload \\
 
       {/* TAB 2: CI Scan Runs */}
       {tab === 'runs' && (
-        <div className="sbx-panel">
-          <div className="sbx-table-wrap">
+        <div
+          key="runs"
+          className="sbx-panel sbx-tab-stage sbx-section-dim"
+          data-instant={tabInstant ? 'true' : 'false'}
+          data-refreshing={runsLoading && runs !== null ? 'true' : 'false'}
+        >
+          <div className="sbx-table-wrap" style={{ minHeight: 180 }}>
             <table className="sbx-table">
               <thead>
                 <tr>
@@ -941,17 +1200,19 @@ siembox --url https://ingest.siembox.com scan upload \\
                 </tr>
               </thead>
               <tbody>
-                {runs.length === 0 ? (
+                {runs === null && runsLoading ? (
+                  <TableSkeleton columns={9} rows={4} />
+                ) : runList.length === 0 ? (
                   <tr>
                     <td
                       colSpan={9}
                       style={{ textAlign: 'center', padding: 24, color: 'var(--text-muted)' }}
                     >
-                      No CI scan runs ingested yet
+                      No CI scan runs ingested yet.
                     </td>
                   </tr>
                 ) : (
-                  runs.map((r) => (
+                  runList.map((r) => (
                     <tr key={r.id}>
                       <td className="mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
                         {formatNsTimestamp(r.timestamp)}
@@ -975,11 +1236,20 @@ siembox --url https://ingest.siembox.com scan upload \\
                         {r.service || r.target || '—'}
                       </td>
                       <td className="mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
-                        <span style={{ color: r.new_findings > 0 ? 'var(--sev-high)' : 'var(--text-muted)' }}>
+                        <span
+                          style={{
+                            color: r.new_findings > 0 ? 'var(--sev-high)' : 'var(--text-muted)',
+                          }}
+                        >
                           +{r.new_findings} new
                         </span>{' '}
                         /{' '}
-                        <span style={{ color: r.resolved_findings > 0 ? 'var(--sev-ok)' : 'var(--text-muted)' }}>
+                        <span
+                          style={{
+                            color:
+                              r.resolved_findings > 0 ? 'var(--sev-ok)' : 'var(--text-muted)',
+                          }}
+                        >
                           -{r.resolved_findings} fixed
                         </span>
                       </td>
@@ -1006,7 +1276,11 @@ siembox --url https://ingest.siembox.com scan upload \\
 
       {/* TAB 3: CI Integration Snippets */}
       {tab === 'ci' && (
-        <div className="sbx-panel">
+        <div
+          key="ci"
+          className="sbx-panel sbx-tab-stage"
+          data-instant={tabInstant ? 'true' : 'false'}
+        >
           <div className="sbx-panel-header">
             <div className="sbx-tabs">
               {(

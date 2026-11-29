@@ -672,8 +672,8 @@ func TestE2ERouteCoverageAuthAndIngestFormats(t *testing.T) {
 		t.Fatalf("POST /auth/login status=%d body=%s", resp.StatusCode, body)
 	}
 	var loginRes struct {
-		Token     string            `json:"token"`
-		Principal tenant.Principal  `json:"principal"`
+		Token     string           `json:"token"`
+		Principal tenant.Principal `json:"principal"`
 	}
 	if err := json.Unmarshal(body, &loginRes); err != nil || !strings.HasPrefix(loginRes.Token, "sbx_ses_") {
 		t.Fatalf("unexpected login response: %s (%v)", body, err)
@@ -980,5 +980,110 @@ func TestWebSocketOriginValidation(t *testing.T) {
 	_ = corsEvil.Body.Close()
 	if got := corsEvil.Header.Get("Access-Control-Allow-Origin"); got != "" {
 		t.Fatalf("expected empty Access-Control-Allow-Origin for evil origin, got %q", got)
+	}
+}
+
+func TestOverviewProgressiveSectionsAndSPADeepLinkRoutes(t *testing.T) {
+	dir := t.TempDir()
+	cfg := newTestConfig(dir)
+	coord, _, ts := startTestServer(t, cfg)
+	defer func() {
+		ts.Close()
+		_ = coord.Close()
+	}()
+
+	ctx := context.Background()
+	ten, err := coord.Tenants().CreateTenant(ctx, "sec-org", "Sec Org")
+	if err != nil {
+		t.Fatalf("CreateTenant: %v", err)
+	}
+	adminKey, _, err := coord.Tenants().CreateAPIKey(ctx, ten.ID, "sec-admin", tenant.ScopeAdmin)
+	if err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+	client := sdk.New(ts.URL, adminKey)
+
+	nowNS := time.Now().UTC().UnixNano()
+	if err := client.SendSpans(ctx, []model.SpanRecord{
+		{
+			Timestamp:    nowNS,
+			EndTimestamp: nowNS + int64(25*time.Millisecond),
+			DurationNS:   int64(25 * time.Millisecond),
+			TraceID:      "11112222333344445555666677778888",
+			SpanID:       "aaaa1111bbbb2222",
+			Service:      "checkout-api",
+			Operation:    "POST /pay",
+			Kind:         "SERVER",
+			StatusCode:   "ERROR",
+		},
+	}); err != nil {
+		t.Fatalf("SendSpans: %v", err)
+	}
+
+	// 1. Posture-only section skips expensive span topology calculation.
+	respPosture, bodyPosture := doJSON(t, http.MethodGet, ts.URL+"/api/v1/overview?section=posture", adminKey, nil)
+	if respPosture.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for section=posture, got %d (%s)", respPosture.StatusCode, string(bodyPosture))
+	}
+	var ovPosture struct {
+		QuotaBytes int64            `json:"quota_bytes"`
+		Services   []map[string]any `json:"services"`
+	}
+	if err := json.Unmarshal(bodyPosture, &ovPosture); err != nil {
+		t.Fatalf("unmarshal posture: %v", err)
+	}
+	if ovPosture.QuotaBytes <= 0 {
+		t.Fatalf("expected positive quota_bytes in posture section, got %d", ovPosture.QuotaBytes)
+	}
+	if len(ovPosture.Services) != 0 {
+		t.Fatalf("expected posture section to skip services scan, got %d services", len(ovPosture.Services))
+	}
+
+	// 2. Services-only section returns service RED metrics without computing posture quota.
+	respSvc, bodySvc := doJSON(t, http.MethodGet, ts.URL+"/api/v1/overview?section=services", adminKey, nil)
+	if respSvc.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for section=services, got %d", respSvc.StatusCode)
+	}
+	var ovSvc struct {
+		QuotaBytes int64 `json:"quota_bytes"`
+		Services   []struct {
+			Service string `json:"service"`
+		} `json:"services"`
+	}
+	if err := json.Unmarshal(bodySvc, &ovSvc); err != nil {
+		t.Fatalf("unmarshal services: %v", err)
+	}
+	if ovSvc.QuotaBytes != 0 {
+		t.Fatalf("expected services section to skip posture quota query, got %d", ovSvc.QuotaBytes)
+	}
+	if len(ovSvc.Services) != 1 || ovSvc.Services[0].Service != "checkout-api" {
+		t.Fatalf("expected checkout-api in services section, got %+v", ovSvc.Services)
+	}
+
+	// 3. Invalid section returns 400.
+	respBad, _ := doJSON(t, http.MethodGet, ts.URL+"/api/v1/overview?section=unknown", adminKey, nil)
+	if respBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid section, got %d", respBad.StatusCode)
+	}
+
+	// 4. Deep-linked SPA routes (/traces?trace=...&span=..., /siem/mitre?technique=T1190) serve index.html 200.
+	for _, route := range []string{
+		"/traces?trace=11112222333344445555666677778888&span=aaaa1111bbbb2222",
+		"/siem/mitre?technique=T1190",
+		"/explorer?q=logs+%7C+limit+50",
+		"/metrics?name=http.server.duration_ms&step=5m",
+		"/scans/runs",
+	} {
+		respRoute, err := http.Get(ts.URL + route)
+		if err != nil {
+			t.Fatalf("GET %s: %v", route, err)
+		}
+		_ = respRoute.Body.Close()
+		if respRoute.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 for SPA route %s, got %d", route, respRoute.StatusCode)
+		}
+		if ct := respRoute.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
+			t.Fatalf("expected text/html for SPA route %s, got %q", route, ct)
+		}
 	}
 }

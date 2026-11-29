@@ -146,8 +146,15 @@ export class SiemboxApiClient {
     }
   }
 
-  async getOverview(): Promise<OverviewResponse> {
-    return this.request<OverviewResponse>('/api/v1/overview');
+  async getOverview(params?: {
+    section?: 'posture' | 'entities' | 'services';
+    limit?: number;
+  }): Promise<OverviewResponse> {
+    const qs = new URLSearchParams();
+    if (params?.section) qs.set('section', params.section);
+    if (params?.limit && params.limit > 0) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request<OverviewResponse>(`/api/v1/overview${suffix}`);
   }
 
   async query(req: QueryRequest): Promise<QueryResult> {

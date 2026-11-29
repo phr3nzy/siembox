@@ -8,6 +8,11 @@ import type {
   SiemTabId,
 } from './types';
 import {
+  buildConsoleUrl,
+  parseConsoleUrl,
+  type ConsoleRouteState,
+} from './utils/router';
+import {
   IconExplorer,
   IconLock,
   IconMenu,
@@ -24,12 +29,13 @@ import { AuthModal } from './components/AuthModal';
 import { Drawer } from './components/Dialog';
 import { Tooltip } from './components/Tooltip';
 import { ToastHost, toast } from './components/ToastHost';
+import { WorkspaceSkeleton } from './components/Skeleton';
 import { OverviewView } from './views/OverviewView';
-import { ExplorerView } from './views/ExplorerView';
-import { TracesView } from './views/TracesView';
+import { ExplorerView, type ExplorerRouteSync } from './views/ExplorerView';
+import { TracesView, type TracesRouteSync } from './views/TracesView';
 import { MetricsView } from './views/MetricsView';
-import { SiemView } from './views/SiemView';
-import { ScansView } from './views/ScansView';
+import { SiemView, type SiemRouteSync } from './views/SiemView';
+import { ScansView, type ScansRouteSync } from './views/ScansView';
 import { OnboardingView } from './views/OnboardingView';
 import './styles/console.css';
 
@@ -45,16 +51,53 @@ export function App() {
   const [chordArmed, setChordArmed] = useState(false);
   const chordTimerRef = useRef<number | null>(null);
 
-  // Navigation & cross-view deep-link state
-  const [activeView, setActiveView] = useState<ConsoleViewId>('overview');
-  const [explorerQuery, setExplorerQuery] = useState<string | undefined>(undefined);
-  const [traceServiceFilter, setTraceServiceFilter] = useState<string | undefined>(undefined);
-  const [focusedTraceId, setFocusedTraceId] = useState<string | null>(null);
-  const [siemNav, setSiemNav] = useState<{
-    tab: SiemTabId;
-    severity?: string;
-    technique?: string;
-  }>({ tab: 'signals' });
+  // URL-driven stateful routing & transition trigger state
+  const [route, setRoute] = useState<ConsoleRouteState>(() =>
+    parseConsoleUrl(window.location.pathname, window.location.search)
+  );
+  const [stageInstant, setStageInstant] = useState(false);
+
+  const commitRoute = useCallback(
+    (
+      updater: ConsoleRouteState | ((prev: ConsoleRouteState) => ConsoleRouteState),
+      opts?: { replace?: boolean; instant?: boolean }
+    ) => {
+      if (opts?.instant !== undefined) {
+        setStageInstant(opts.instant);
+      }
+      setRoute((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        const targetUrl = buildConsoleUrl(next);
+        const currentUrl = `${window.location.pathname}${window.location.search}`;
+        if (targetUrl !== currentUrl) {
+          if (opts?.replace) {
+            window.history.replaceState(null, '', targetUrl);
+          } else {
+            window.history.pushState(null, '', targetUrl);
+          }
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  // Sync browser Back / Forward history navigation
+  useEffect(() => {
+    const onPopState = () => {
+      setStageInstant(false);
+      setRoute(parseConsoleUrl(window.location.pathname, window.location.search));
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const navigateView = useCallback(
+    (view: ConsoleViewId, instant = false) => {
+      commitRoute({ view }, { replace: false, instant });
+    },
+    [commitRoute]
+  );
 
   const bootstrapAuth = useCallback(async () => {
     setBooting(true);
@@ -85,7 +128,7 @@ export function App() {
   );
   const authRequiredGate = Boolean(!booting && !principal && !authStatus?.demo_enabled);
 
-  // Real Linear/Raycast keyboard router: Ctrl/Cmd+K, 1–6 views, G+O/E/T/M/S/K chords, / search, Escape
+  // Real Linear/Raycast keyboard router: Ctrl/Cmd+K, 1–7 views, G+O/E/T/M/S/C/K chords, / search, Escape
   useEffect(() => {
     const clearChord = () => {
       setChordArmed(false);
@@ -150,7 +193,7 @@ export function App() {
         const nextView = chordMap[key];
         if (nextView) {
           e.preventDefault();
-          setActiveView(nextView);
+          navigateView(nextView, true);
         }
         return;
       }
@@ -172,7 +215,7 @@ export function App() {
       };
       if (directView[key]) {
         e.preventDefault();
-        setActiveView(directView[key]);
+        navigateView(directView[key], true);
         return;
       }
 
@@ -190,7 +233,7 @@ export function App() {
       window.removeEventListener('keydown', onKeyDown);
       if (chordTimerRef.current !== null) window.clearTimeout(chordTimerRef.current);
     };
-  }, [paletteOpen, authModalOpen, authRequiredGate, mobileNavOpen, chordArmed, activeView]);
+  }, [paletteOpen, authModalOpen, authRequiredGate, mobileNavOpen, chordArmed, navigateView]);
 
   const handleLogin = async (req: LoginRequest) => {
     const res = await api.login(req);
@@ -205,28 +248,197 @@ export function App() {
     toast.info('Signed out');
   };
 
-  const jumpToTrace = useCallback((traceId: string) => {
-    setFocusedTraceId(traceId);
-    setActiveView('traces');
-  }, []);
+  // Cross-view stateful routed pivots (pushState so Back/Forward retraces steps)
+  const jumpToTrace = useCallback(
+    (traceId: string, spanId?: string) => {
+      commitRoute(
+        {
+          view: 'traces',
+          tracesMode: 'waterfall',
+          tracesTab: 'spans',
+          traceId,
+          spanId,
+        },
+        { replace: false, instant: false }
+      );
+    },
+    [commitRoute]
+  );
 
-  const jumpToTracesByService = useCallback((service?: string) => {
-    setFocusedTraceId(null);
-    setTraceServiceFilter(service);
-    setActiveView('traces');
-  }, []);
+  const jumpToTracesByService = useCallback(
+    (service?: string, mode: 'waterfall' | 'topology' = 'waterfall') => {
+      commitRoute(
+        {
+          view: 'traces',
+          tracesMode: mode,
+          traceService: service,
+        },
+        { replace: false, instant: false }
+      );
+    },
+    [commitRoute]
+  );
 
-  const pivotToExplorer = useCallback((query: string) => {
-    setExplorerQuery(query);
-    setActiveView('explorer');
-  }, []);
+  const pivotToExplorer = useCallback(
+    (query: string, instant = false) => {
+      commitRoute(
+        {
+          view: 'explorer',
+          explorerQuery: query,
+          explorerTail: false,
+        },
+        { replace: false, instant }
+      );
+    },
+    [commitRoute]
+  );
 
   const jumpToSiem = useCallback(
-    (opts: { tab: SiemTabId; severity?: string; technique?: string }) => {
-      setSiemNav(opts);
-      setActiveView('siem');
+    (
+      opts: { tab: SiemTabId; severity?: string; technique?: string; caseId?: string },
+      instant = false
+    ) => {
+      commitRoute(
+        {
+          view: 'siem',
+          siemTab: opts.tab,
+          siemSeverity: opts.severity,
+          siemTechnique: opts.technique,
+          siemCaseId: opts.caseId,
+        },
+        { replace: false, instant }
+      );
     },
-    []
+    [commitRoute]
+  );
+
+  // Per-view URL state synchronizers
+  const syncExplorerRoute = useCallback(
+    (next: ExplorerRouteSync) => {
+      commitRoute(
+        (prev) => ({
+          ...prev,
+          view: 'explorer',
+          explorerQuery: next.query !== undefined ? next.query : prev.explorerQuery,
+          explorerRange: next.range !== undefined ? next.range : prev.explorerRange,
+          explorerLimit: next.limit !== undefined ? next.limit : prev.explorerLimit,
+          explorerTail: next.tail !== undefined ? next.tail : prev.explorerTail,
+          explorerTailSignal:
+            next.tailSignal !== undefined ? next.tailSignal : prev.explorerTailSignal,
+          explorerTailFilter:
+            next.tailFilter !== undefined ? next.tailFilter : prev.explorerTailFilter,
+        }),
+        { replace: next.replace ?? true }
+      );
+    },
+    [commitRoute]
+  );
+
+  const syncTracesRoute = useCallback(
+    (next: TracesRouteSync) => {
+      commitRoute(
+        (prev) => ({
+          ...prev,
+          view: 'traces',
+          tracesMode: next.mode !== undefined ? next.mode : prev.tracesMode,
+          traceId:
+            next.traceId === null
+              ? undefined
+              : next.traceId !== undefined
+              ? next.traceId
+              : prev.traceId,
+          spanId:
+            next.spanId === null
+              ? undefined
+              : next.spanId !== undefined
+              ? next.spanId
+              : prev.spanId,
+          tracesTab: next.tab !== undefined ? next.tab : prev.tracesTab,
+          traceService: next.service !== undefined ? next.service : prev.traceService,
+          traceStatus: next.status !== undefined ? next.status : prev.traceStatus,
+          traceMinMs: next.minMs !== undefined ? next.minMs : prev.traceMinMs,
+        }),
+        { replace: next.replace ?? false }
+      );
+    },
+    [commitRoute]
+  );
+
+  const syncMetricsRoute = useCallback(
+    (next: { name: string; step: string; quantiles: boolean }) => {
+      commitRoute(
+        (prev) => ({
+          ...prev,
+          view: 'metrics',
+          metricName: next.name,
+          metricStep: next.step,
+          metricQuantiles: next.quantiles,
+        }),
+        { replace: true }
+      );
+    },
+    [commitRoute]
+  );
+
+  const syncSiemRoute = useCallback(
+    (next: SiemRouteSync) => {
+      commitRoute(
+        (prev) => ({
+          ...prev,
+          view: 'siem',
+          siemTab: next.tab !== undefined ? next.tab : prev.siemTab,
+          siemSeverity: next.severity !== undefined ? next.severity : prev.siemSeverity,
+          siemStatus: next.status !== undefined ? next.status : prev.siemStatus,
+          siemTechnique:
+            next.technique === null
+              ? undefined
+              : next.technique !== undefined
+              ? next.technique
+              : prev.siemTechnique,
+          siemFilter: next.filter !== undefined ? next.filter : prev.siemFilter,
+          siemCaseId:
+            next.caseId === null
+              ? undefined
+              : next.caseId !== undefined
+              ? next.caseId
+              : prev.siemCaseId,
+          siemRuleId:
+            next.ruleId === null
+              ? undefined
+              : next.ruleId !== undefined
+              ? next.ruleId
+              : prev.siemRuleId,
+        }),
+        { replace: next.replace ?? false }
+      );
+    },
+    [commitRoute]
+  );
+
+  const syncScansRoute = useCallback(
+    (next: ScansRouteSync) => {
+      commitRoute(
+        (prev) => ({
+          ...prev,
+          view: 'scans',
+          scansTab: next.tab !== undefined ? next.tab : prev.scansTab,
+          scansStatus: next.status !== undefined ? next.status : prev.scansStatus,
+          scansSeverity: next.severity !== undefined ? next.severity : prev.scansSeverity,
+          scansScanner: next.scanner !== undefined ? next.scanner : prev.scansScanner,
+          scansCategory: next.category !== undefined ? next.category : prev.scansCategory,
+          scansRuntime: next.runtime !== undefined ? next.runtime : prev.scansRuntime,
+          scansFilter: next.filter !== undefined ? next.filter : prev.scansFilter,
+          scansFindingId:
+            next.findingId === null
+              ? undefined
+              : next.findingId !== undefined
+              ? next.findingId
+              : prev.scansFindingId,
+        }),
+        { replace: next.replace ?? false }
+      );
+    },
+    [commitRoute]
   );
 
   const navItems: Array<{
@@ -244,6 +456,8 @@ export function App() {
     { id: 'onboarding', label: 'Onboarding', shortcut: '7', icon: <IconOnboarding /> },
   ];
 
+  const activeView = route.view;
+
   const renderNavBody = (onSelect?: () => void) => (
     <>
       <div className="sbx-brand">
@@ -251,7 +465,7 @@ export function App() {
           <span className="sbx-brand-mark">SB</span>
           <span>Siembox</span>
         </div>
-        <span className="sbx-version-tag">v1.3.1</span>
+        <span className="sbx-version-tag">v1.4.0</span>
       </div>
 
       <nav className="sbx-nav">
@@ -261,7 +475,7 @@ export function App() {
             type="button"
             className={`sbx-nav-btn ${activeView === item.id ? 'active' : ''}`}
             onClick={() => {
-              setActiveView(item.id);
+              navigateView(item.id, false);
               onSelect?.();
             }}
           >
@@ -329,7 +543,12 @@ export function App() {
           </div>
 
           <div className="sbx-topbar-right">
-            <Tooltip content="Search views, presets, and auth" shortcut="Ctrl+K" side="bottom" align="right">
+            <Tooltip
+              content="Search views, presets, and auth"
+              shortcut="Ctrl+K"
+              side="bottom"
+              align="right"
+            >
               <button
                 type="button"
                 className="sbx-btn"
@@ -353,7 +572,11 @@ export function App() {
                 <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
                   {principal.email ?? principal.scope}
                 </span>
-                <button type="button" className="sbx-btn sbx-btn-xs" onClick={() => void handleLogout()}>
+                <button
+                  type="button"
+                  className="sbx-btn sbx-btn-xs"
+                  onClick={() => void handleLogout()}
+                >
                   Sign out
                 </button>
               </div>
@@ -363,54 +586,89 @@ export function App() {
 
         <main className="sbx-content">
           {booting ? (
-            <div style={{ padding: 36, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, color: 'var(--text-muted)' }}>
-              <span className="sbx-spinner" aria-hidden="true" />
-              <span>Loading workspace…</span>
-            </div>
+            <WorkspaceSkeleton />
           ) : (
-            <>
+            <div
+              key={activeView}
+              data-testid={`view-stage-${activeView}`}
+              className="sbx-view-stage"
+              data-instant={stageInstant ? 'true' : 'false'}
+            >
               {activeView === 'overview' && (
                 <OverviewView
                   api={api}
-                  onJumpToSiem={jumpToSiem}
+                  onJumpToSiem={(opts) => jumpToSiem(opts, false)}
                   onJumpToTraces={jumpToTracesByService}
-                  onPivotExplorer={pivotToExplorer}
+                  onPivotExplorer={(q) => pivotToExplorer(q, false)}
                 />
               )}
               {activeView === 'explorer' && (
                 <ExplorerView
                   api={api}
-                  initialQuery={explorerQuery}
+                  initialQuery={route.explorerQuery}
+                  initialRange={route.explorerRange}
+                  initialLimit={route.explorerLimit}
+                  initialTail={route.explorerTail}
+                  initialTailSignal={route.explorerTailSignal}
+                  initialTailFilter={route.explorerTailFilter}
+                  onSyncRoute={syncExplorerRoute}
                   onJumpToTrace={jumpToTrace}
                 />
               )}
               {activeView === 'traces' && (
                 <TracesView
                   api={api}
-                  initialService={traceServiceFilter}
-                  focusedTraceId={focusedTraceId}
-                  onPivotExplorer={pivotToExplorer}
+                  initialMode={route.tracesMode}
+                  initialTab={route.tracesTab}
+                  initialService={route.traceService}
+                  initialStatus={route.traceStatus}
+                  initialMinMs={route.traceMinMs}
+                  focusedTraceId={route.traceId ?? null}
+                  focusedSpanId={route.spanId ?? null}
+                  onSyncRoute={syncTracesRoute}
+                  onPivotExplorer={(q) => pivotToExplorer(q, false)}
                 />
               )}
               {activeView === 'metrics' && (
-                <MetricsView api={api} onJumpToTrace={jumpToTrace} />
+                <MetricsView
+                  api={api}
+                  initialName={route.metricName}
+                  initialStep={route.metricStep}
+                  initialShowQuantiles={route.metricQuantiles}
+                  onSyncRoute={syncMetricsRoute}
+                  onJumpToTrace={jumpToTrace}
+                />
               )}
               {activeView === 'siem' && (
                 <SiemView
                   api={api}
-                  initialTab={siemNav.tab}
-                  initialSeverity={siemNav.severity}
-                  initialTechnique={siemNav.technique}
+                  initialTab={route.siemTab ?? 'signals'}
+                  initialSeverity={route.siemSeverity}
+                  initialStatus={route.siemStatus}
+                  initialTechnique={route.siemTechnique}
+                  initialFilter={route.siemFilter}
+                  initialCaseId={route.siemCaseId}
+                  initialRuleId={route.siemRuleId}
+                  onSyncRoute={syncSiemRoute}
                   onJumpToTrace={jumpToTrace}
-                  onPivotExplorer={pivotToExplorer}
+                  onPivotExplorer={(q) => pivotToExplorer(q, false)}
                 />
               )}
               {activeView === 'scans' && (
                 <ScansView
                   api={api}
-                  onPivotExplorer={pivotToExplorer}
+                  initialTab={route.scansTab}
+                  initialStatus={route.scansStatus}
+                  initialSeverity={route.scansSeverity}
+                  initialScanner={route.scansScanner}
+                  initialCategory={route.scansCategory}
+                  initialRuntime={route.scansRuntime}
+                  initialFilter={route.scansFilter}
+                  initialFindingId={route.scansFindingId}
+                  onSyncRoute={syncScansRoute}
+                  onPivotExplorer={(q) => pivotToExplorer(q, false)}
                   onJumpToTraces={jumpToTracesByService}
-                  onJumpToSiem={jumpToSiem}
+                  onJumpToSiem={(opts) => jumpToSiem(opts, false)}
                 />
               )}
               {activeView === 'onboarding' && (
@@ -418,10 +676,21 @@ export function App() {
                   api={api}
                   principal={principal}
                   isDemo={isDemoMode}
+                  initialSnippet={route.onboardingSnippet}
+                  onSyncRoute={(snippet) =>
+                    commitRoute(
+                      (prev) => ({
+                        ...prev,
+                        view: 'onboarding',
+                        onboardingSnippet: snippet,
+                      }),
+                      { replace: true }
+                    )
+                  }
                   onOpenAuthModal={() => setAuthModalOpen(true)}
                 />
               )}
-            </>
+            </div>
           )}
         </main>
       </div>
@@ -429,9 +698,9 @@ export function App() {
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
-        onNavigate={(view) => setActiveView(view)}
-        onNavigateSiem={(tab) => jumpToSiem({ tab })}
-        onRunSiqlPreset={(q) => pivotToExplorer(q)}
+        onNavigate={(view) => navigateView(view, true)}
+        onNavigateSiem={(tab) => jumpToSiem({ tab }, true)}
+        onRunSiqlPreset={(q) => pivotToExplorer(q, true)}
         onOpenAuthModal={() => setAuthModalOpen(true)}
       />
 
