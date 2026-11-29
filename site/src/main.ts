@@ -1,5 +1,6 @@
 import './styles.css';
 import { cloudflareConfig } from '../cloudflare.config';
+import { highlightAll } from './highlight';
 
 interface ArchStage {
   id: string;
@@ -384,7 +385,7 @@ function renderSite(): void {
                 </button>
               </div>
               <div class="panel-body">
-                <pre class="code-block" id="quickstart-code">${escapeHtml(quick.code)}</pre>
+                <pre class="code-block" id="quickstart-code" data-lang="${activeQuickTab === 'docker' ? 'yaml' : 'bash'}">${escapeHtml(quick.code)}</pre>
               </div>
             </div>
           </div>
@@ -415,7 +416,7 @@ function renderSite(): void {
               <div class="panel">
                 <div class="panel-head"><span class="mono">Production SiQL Examples</span></div>
                 <div class="panel-body">
-                  <pre class="code-block"># 1. Pruned trace lookup + error filter
+                  <pre class="code-block" data-lang="siql"># 1. Pruned trace lookup + error filter
 logs | where trace_id == "4bf92f3577b34da6a3ce929d0e0e4736" and severity == "ERROR"
 
 # 2. External CIDR SSH failures bucketed by 1m
@@ -452,7 +453,7 @@ spans | where kind == "SERVER"
                   <span class="pill pill-rose">sequence</span>
                 </div>
                 <div class="panel-body">
-                  <pre class="code-block">title: HTTP 500 SQLi Span Followed by Shell Egress
+                  <pre class="code-block" data-lang="yaml">title: HTTP 500 SQLi Span Followed by Shell Egress
 id: sb-seq-sqli-shell
 level: critical
 detection:
@@ -485,7 +486,7 @@ tags:
                   <span class="pill pill-cyan">stateful</span>
                 </div>
                 <div class="panel-body">
-                  <pre class="code-block"># Sliding-window brute-force / credential stuffing
+                  <pre class="code-block" data-lang="yaml"># Sliding-window brute-force / credential stuffing
 correlation:
   type: threshold
   group_by: [src_ip]
@@ -534,6 +535,8 @@ correlation:
         </div>
       </footer>
     `;
+
+    highlightAll(root);
 
     root.querySelectorAll<HTMLButtonElement>('[data-arch-idx]').forEach((btn) => {
       btn.addEventListener('click', () => {

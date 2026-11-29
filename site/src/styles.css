@@ -399,3 +399,19 @@ a {
     display: none;
   }
 }
+
+/* Syntax highlighting (highlight.ts) */
+.tok-comment { color: #64748b; font-style: italic; }
+.tok-string { color: #86efac; }
+.tok-keyword { color: #f472b6; }
+.tok-source { color: #38bdf8; font-weight: 700; }
+.tok-func { color: #fbbf24; }
+.tok-field { color: #c4b5fd; }
+.tok-number { color: #fb923c; }
+.tok-op { color: #94a3b8; }
+.tok-key { color: #38bdf8; }
+.tok-bool { color: #f472b6; }
+.tok-cmd { color: #38bdf8; font-weight: 700; }
+.tok-flag { color: #c4b5fd; }
+.tok-var { color: #fbbf24; }
+.tok-url { color: #7dd3fc; text-decoration: underline; text-decoration-color: #38bdf855; }
