@@ -1,0 +1,650 @@
+package hotring
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/phr3nzy/siembox/internal/model"
+)
+
+const (
+	defaultGlobalCapBytes = 256 << 20
+	defaultTenantCapBytes = 64 << 20
+	subscriberBufferSize  = 256
+	baseRecordOverhead    = 64
+)
+
+// Predicate evaluates a telemetry event in live-tail or ring filtering contexts.
+type Predicate func(tenantID string, signal model.SignalType, ts int64, record any) bool
+
+// RingStats reports live memory occupancy and active WebSocket/tail subscribers.
+type RingStats struct {
+	GlobalBytes int64            `json:"global_bytes"`
+	TenantBytes map[string]int64 `json:"tenant_bytes"`
+	Subscribers int              `json:"subscribers"`
+}
+
+type entryNode struct {
+	tenantID string
+	signal   model.SignalType
+	seq      uint64
+	ts       int64
+	size     int64
+
+	log    model.LogRecord
+	span   model.SpanRecord
+	metric model.MetricPoint
+	secSig model.SecuritySignal
+
+	globalPrev *entryNode
+	globalNext *entryNode
+	tenantPrev *entryNode
+	tenantNext *entryNode
+}
+
+type tenantBucket struct {
+	bytes int64
+	head  *entryNode
+	tail  *entryNode
+}
+
+type subscriber struct {
+	id       uint64
+	tenantID string
+	signal   model.SignalType
+	filter   func(any) bool
+	ch       chan any
+	done     chan struct{}
+
+	mu     sync.Mutex
+	closed bool
+	once   sync.Once
+}
+
+func (s *subscriber) deliver(item any) {
+	if s.filter != nil && !s.filter(item) {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+
+	select {
+	case s.ch <- item:
+	default:
+		// Drop oldest buffered event so a slow subscriber never blocks ingest.
+		select {
+		case <-s.ch:
+		default:
+		}
+		select {
+		case s.ch <- item:
+		default:
+		}
+	}
+}
+
+// Ring is a multi-tenant, byte-bounded in-memory ring buffer with non-blocking pub/sub live tail.
+type Ring struct {
+	globalCapBytes int64
+	tenantCapBytes int64
+
+	mu          sync.RWMutex
+	globalBytes int64
+	globalHead  *entryNode
+	globalTail  *entryNode
+	tenants     map[string]*tenantBucket
+	subs        map[uint64]*subscriber
+	nextSubID   atomic.Uint64
+}
+
+// New creates a bounded Ring enforcing both per-tenant and global byte limits.
+func New(globalCapBytes, tenantCapBytes int64) *Ring {
+	if globalCapBytes <= 0 {
+		globalCapBytes = defaultGlobalCapBytes
+	}
+	if tenantCapBytes <= 0 {
+		tenantCapBytes = defaultTenantCapBytes
+	}
+	if tenantCapBytes > globalCapBytes {
+		tenantCapBytes = globalCapBytes
+	}
+	return &Ring{
+		globalCapBytes: globalCapBytes,
+		tenantCapBytes: tenantCapBytes,
+		tenants:        make(map[string]*tenantBucket),
+		subs:           make(map[uint64]*subscriber),
+	}
+}
+
+// PushLogs appends normalized log records for tenantID, enforcing byte caps and fanning out to subscribers.
+func (r *Ring) PushLogs(tenantID string, rows []model.LogRecord) {
+	if tenantID == "" || len(rows) == 0 {
+		return
+	}
+
+	nodes := make([]*entryNode, 0, len(rows))
+	for i := range rows {
+		cp := cloneLog(tenantID, rows[i])
+		nodes = append(nodes, &entryNode{
+			tenantID: tenantID,
+			signal:   model.SignalLogs,
+			seq:      cp.Seq,
+			ts:       cp.Timestamp,
+			size:     estimateLogBytes(&cp),
+			log:      cp,
+		})
+	}
+
+	subs := r.insertNodesAndMatchingSubs(tenantID, model.SignalLogs, nodes)
+	if len(subs) > 0 {
+		for _, n := range nodes {
+			for _, sub := range subs {
+				if sub.tenantID == tenantID {
+					sub.deliver(cloneLog(tenantID, n.log))
+				}
+			}
+		}
+	}
+}
+
+// PushSpans appends normalized trace spans for tenantID, enforcing byte caps and fanning out to subscribers.
+func (r *Ring) PushSpans(tenantID string, rows []model.SpanRecord) {
+	if tenantID == "" || len(rows) == 0 {
+		return
+	}
+
+	nodes := make([]*entryNode, 0, len(rows))
+	for i := range rows {
+		cp := cloneSpan(tenantID, rows[i])
+		nodes = append(nodes, &entryNode{
+			tenantID: tenantID,
+			signal:   model.SignalSpans,
+			seq:      cp.Seq,
+			ts:       cp.Timestamp,
+			size:     estimateSpanBytes(&cp),
+			span:     cp,
+		})
+	}
+
+	subs := r.insertNodesAndMatchingSubs(tenantID, model.SignalSpans, nodes)
+	if len(subs) > 0 {
+		for _, n := range nodes {
+			for _, sub := range subs {
+				if sub.tenantID == tenantID {
+					sub.deliver(cloneSpan(tenantID, n.span))
+				}
+			}
+		}
+	}
+}
+
+// PushMetrics appends normalized metric points for tenantID, enforcing byte caps and fanning out to subscribers.
+func (r *Ring) PushMetrics(tenantID string, rows []model.MetricPoint) {
+	if tenantID == "" || len(rows) == 0 {
+		return
+	}
+
+	nodes := make([]*entryNode, 0, len(rows))
+	for i := range rows {
+		cp := cloneMetric(tenantID, rows[i])
+		nodes = append(nodes, &entryNode{
+			tenantID: tenantID,
+			signal:   model.SignalMetrics,
+			seq:      cp.Seq,
+			ts:       cp.Timestamp,
+			size:     estimateMetricBytes(&cp),
+			metric:   cp,
+		})
+	}
+
+	subs := r.insertNodesAndMatchingSubs(tenantID, model.SignalMetrics, nodes)
+	if len(subs) > 0 {
+		for _, n := range nodes {
+			for _, sub := range subs {
+				if sub.tenantID == tenantID {
+					sub.deliver(cloneMetric(tenantID, n.metric))
+				}
+			}
+		}
+	}
+}
+
+// PushSignals appends security signals for tenantID, enforcing byte caps and fanning out to subscribers.
+func (r *Ring) PushSignals(tenantID string, rows []model.SecuritySignal) {
+	if tenantID == "" || len(rows) == 0 {
+		return
+	}
+
+	nodes := make([]*entryNode, 0, len(rows))
+	for i := range rows {
+		cp := cloneSignal(tenantID, rows[i])
+		nodes = append(nodes, &entryNode{
+			tenantID: tenantID,
+			signal:   model.SignalSecurity,
+			ts:       cp.Timestamp,
+			size:     estimateSignalBytes(&cp),
+			secSig:   cp,
+		})
+	}
+
+	subs := r.insertNodesAndMatchingSubs(tenantID, model.SignalSecurity, nodes)
+	if len(subs) > 0 {
+		for _, n := range nodes {
+			for _, sub := range subs {
+				if sub.tenantID == tenantID {
+					sub.deliver(cloneSignal(tenantID, n.secSig))
+				}
+			}
+		}
+	}
+}
+
+// SnapshotLogs returns deep copies of buffered logs strictly matching tenantID,
+// row.Seq > afterSeq, and minTS <= row.Timestamp <= maxTS.
+func (r *Ring) SnapshotLogs(tenantID string, minTS, maxTS int64, afterSeq uint64) []model.LogRecord {
+	if tenantID == "" || maxTS < minTS {
+		return nil
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	tb := r.tenants[tenantID]
+	if tb == nil {
+		return nil
+	}
+
+	var out []model.LogRecord
+	for cur := tb.head; cur != nil; cur = cur.tenantNext {
+		if cur.signal != model.SignalLogs || cur.tenantID != tenantID {
+			continue
+		}
+		if cur.seq > afterSeq && cur.ts >= minTS && cur.ts <= maxTS {
+			out = append(out, cloneLog(tenantID, cur.log))
+		}
+	}
+	return out
+}
+
+// SnapshotSpans returns deep copies of buffered spans strictly matching tenantID,
+// row.Seq > afterSeq, and minTS <= row.Timestamp <= maxTS.
+func (r *Ring) SnapshotSpans(tenantID string, minTS, maxTS int64, afterSeq uint64) []model.SpanRecord {
+	if tenantID == "" || maxTS < minTS {
+		return nil
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	tb := r.tenants[tenantID]
+	if tb == nil {
+		return nil
+	}
+
+	var out []model.SpanRecord
+	for cur := tb.head; cur != nil; cur = cur.tenantNext {
+		if cur.signal != model.SignalSpans || cur.tenantID != tenantID {
+			continue
+		}
+		if cur.seq > afterSeq && cur.ts >= minTS && cur.ts <= maxTS {
+			out = append(out, cloneSpan(tenantID, cur.span))
+		}
+	}
+	return out
+}
+
+// SnapshotMetrics returns deep copies of buffered metrics strictly matching tenantID,
+// row.Seq > afterSeq, and minTS <= row.Timestamp <= maxTS.
+func (r *Ring) SnapshotMetrics(tenantID string, minTS, maxTS int64, afterSeq uint64) []model.MetricPoint {
+	if tenantID == "" || maxTS < minTS {
+		return nil
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	tb := r.tenants[tenantID]
+	if tb == nil {
+		return nil
+	}
+
+	var out []model.MetricPoint
+	for cur := tb.head; cur != nil; cur = cur.tenantNext {
+		if cur.signal != model.SignalMetrics || cur.tenantID != tenantID {
+			continue
+		}
+		if cur.seq > afterSeq && cur.ts >= minTS && cur.ts <= maxTS {
+			out = append(out, cloneMetric(tenantID, cur.metric))
+		}
+	}
+	return out
+}
+
+// SnapshotSignals returns deep copies of buffered security signals strictly matching tenantID and [minTS, maxTS].
+func (r *Ring) SnapshotSignals(tenantID string, minTS, maxTS int64) []model.SecuritySignal {
+	if tenantID == "" || maxTS < minTS {
+		return nil
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	tb := r.tenants[tenantID]
+	if tb == nil {
+		return nil
+	}
+
+	var out []model.SecuritySignal
+	for cur := tb.head; cur != nil; cur = cur.tenantNext {
+		if cur.signal != model.SignalSecurity || cur.tenantID != tenantID {
+			continue
+		}
+		if cur.ts >= minTS && cur.ts <= maxTS {
+			out = append(out, cloneSignal(tenantID, cur.secSig))
+		}
+	}
+	return out
+}
+
+// Subscribe registers a non-blocking, drop-oldest live-tail subscription strictly isolated to tenantID.
+func (r *Ring) Subscribe(ctx context.Context, tenantID string, signal model.SignalType, filter func(any) bool) (<-chan any, func()) {
+	if strings.TrimSpace(tenantID) == "" || (ctx != nil && ctx.Err() != nil) {
+		closedCh := make(chan any)
+		close(closedCh)
+		return closedCh, func() {}
+	}
+
+	id := r.nextSubID.Add(1)
+	sub := &subscriber{
+		id:       id,
+		tenantID: tenantID,
+		signal:   signal,
+		filter:   filter,
+		ch:       make(chan any, subscriberBufferSize),
+		done:     make(chan struct{}),
+	}
+
+	r.mu.Lock()
+	r.subs[id] = sub
+	r.mu.Unlock()
+
+	unsub := func() {
+		sub.once.Do(func() {
+			close(sub.done)
+
+			r.mu.Lock()
+			delete(r.subs, id)
+			r.mu.Unlock()
+
+			sub.mu.Lock()
+			sub.closed = true
+			close(sub.ch)
+			sub.mu.Unlock()
+		})
+	}
+
+	if ctx != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				unsub()
+			case <-sub.done:
+			}
+		}()
+	}
+
+	return sub.ch, unsub
+}
+
+// Stats returns a point-in-time snapshot of global and per-tenant byte usage and active subscribers.
+func (r *Ring) Stats() RingStats {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	tbMap := make(map[string]int64, len(r.tenants))
+	for k, tb := range r.tenants {
+		if tb.bytes > 0 {
+			tbMap[k] = tb.bytes
+		}
+	}
+	return RingStats{
+		GlobalBytes: r.globalBytes,
+		TenantBytes: tbMap,
+		Subscribers: len(r.subs),
+	}
+}
+
+func (r *Ring) insertNodesAndMatchingSubs(tenantID string, signal model.SignalType, nodes []*entryNode) []*subscriber {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	tb := r.tenants[tenantID]
+	if tb == nil {
+		tb = &tenantBucket{}
+		r.tenants[tenantID] = tb
+	}
+
+	for _, n := range nodes {
+		// Single oversized entry exceeding the entire cap is not buffered to preserve strict byte invariants.
+		if n.size > r.tenantCapBytes || n.size > r.globalCapBytes {
+			continue
+		}
+
+		for tb.bytes+n.size > r.tenantCapBytes && tb.head != nil {
+			r.removeNodeLocked(tb.head)
+		}
+		for r.globalBytes+n.size > r.globalCapBytes && r.globalHead != nil {
+			r.removeNodeLocked(r.globalHead)
+		}
+
+		// Append to tenant list.
+		n.tenantPrev = tb.tail
+		n.tenantNext = nil
+		if tb.tail != nil {
+			tb.tail.tenantNext = n
+		} else {
+			tb.head = n
+		}
+		tb.tail = n
+		tb.bytes += n.size
+
+		// Append to global list.
+		n.globalPrev = r.globalTail
+		n.globalNext = nil
+		if r.globalTail != nil {
+			r.globalTail.globalNext = n
+		} else {
+			r.globalHead = n
+		}
+		r.globalTail = n
+		r.globalBytes += n.size
+	}
+
+	if tb.bytes == 0 && tb.head == nil {
+		delete(r.tenants, tenantID)
+	}
+
+	var matched []*subscriber
+	for _, sub := range r.subs {
+		if sub.tenantID == tenantID && (sub.signal == "" || sub.signal == signal) {
+			matched = append(matched, sub)
+		}
+	}
+	return matched
+}
+
+func (r *Ring) removeNodeLocked(n *entryNode) {
+	tb := r.tenants[n.tenantID]
+	if tb != nil {
+		if n.tenantPrev != nil {
+			n.tenantPrev.tenantNext = n.tenantNext
+		} else {
+			tb.head = n.tenantNext
+		}
+		if n.tenantNext != nil {
+			n.tenantNext.tenantPrev = n.tenantPrev
+		} else {
+			tb.tail = n.tenantPrev
+		}
+		tb.bytes -= n.size
+		if tb.bytes <= 0 || tb.head == nil {
+			tb.bytes = 0
+			if tb.head == nil {
+				delete(r.tenants, n.tenantID)
+			}
+		}
+	}
+
+	if n.globalPrev != nil {
+		n.globalPrev.globalNext = n.globalNext
+	} else {
+		r.globalHead = n.globalNext
+	}
+	if n.globalNext != nil {
+		n.globalNext.globalPrev = n.globalPrev
+	} else {
+		r.globalTail = n.globalPrev
+	}
+	r.globalBytes -= n.size
+	if r.globalBytes < 0 || r.globalHead == nil {
+		r.globalBytes = 0
+	}
+
+	n.tenantPrev = nil
+	n.tenantNext = nil
+	n.globalPrev = nil
+	n.globalNext = nil
+}
+
+func cloneMap(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func cloneLog(tenantID string, r model.LogRecord) model.LogRecord {
+	r.TenantID = tenantID
+	r.Attrs = cloneMap(r.Attrs)
+	return r
+}
+
+func cloneSpan(tenantID string, r model.SpanRecord) model.SpanRecord {
+	r.TenantID = tenantID
+	r.Attrs = cloneMap(r.Attrs)
+	if len(r.Events) > 0 {
+		evs := make([]model.SpanEvent, len(r.Events))
+		for i, ev := range r.Events {
+			ev.Attrs = cloneMap(ev.Attrs)
+			evs[i] = ev
+		}
+		r.Events = evs
+	} else {
+		r.Events = nil
+	}
+	return r
+}
+
+func cloneMetric(tenantID string, r model.MetricPoint) model.MetricPoint {
+	r.TenantID = tenantID
+	r.Attrs = cloneMap(r.Attrs)
+	if len(r.Buckets) > 0 {
+		r.Buckets = append([]float64(nil), r.Buckets...)
+	} else {
+		r.Buckets = nil
+	}
+	if len(r.BucketCounts) > 0 {
+		r.BucketCounts = append([]uint64(nil), r.BucketCounts...)
+	} else {
+		r.BucketCounts = nil
+	}
+	return r
+}
+
+func cloneSignal(tenantID string, r model.SecuritySignal) model.SecuritySignal {
+	r.TenantID = tenantID
+	r.Attrs = cloneMap(r.Attrs)
+	if len(r.MITRETactics) > 0 {
+		r.MITRETactics = append([]string(nil), r.MITRETactics...)
+	} else {
+		r.MITRETactics = nil
+	}
+	if len(r.MITRETechniques) > 0 {
+		r.MITRETechniques = append([]string(nil), r.MITRETechniques...)
+	} else {
+		r.MITRETechniques = nil
+	}
+	if len(r.MatchedLogSeqs) > 0 {
+		r.MatchedLogSeqs = append([]uint64(nil), r.MatchedLogSeqs...)
+	} else {
+		r.MatchedLogSeqs = nil
+	}
+	if len(r.MatchedTraceIDs) > 0 {
+		r.MatchedTraceIDs = append([]string(nil), r.MatchedTraceIDs...)
+	} else {
+		r.MatchedTraceIDs = nil
+	}
+	return r
+}
+
+func mapBytes(m map[string]string) int64 {
+	var n int64
+	for k, v := range m {
+		n += int64(len(k) + len(v) + 16)
+	}
+	return n
+}
+
+func estimateLogBytes(r *model.LogRecord) int64 {
+	return baseRecordOverhead +
+		int64(len(r.TenantID)+len(r.TraceID)+len(r.SpanID)+len(r.Severity)+len(r.Service)+len(r.Host)+len(r.Body)) +
+		mapBytes(r.Attrs)
+}
+
+func estimateSpanBytes(r *model.SpanRecord) int64 {
+	n := int64(baseRecordOverhead +
+		len(r.TenantID) + len(r.TraceID) + len(r.SpanID) + len(r.ParentSpanID) +
+		len(r.Service) + len(r.Operation) + len(r.Kind) + len(r.StatusCode) + len(r.StatusMsg) + len(r.Host))
+	n += mapBytes(r.Attrs)
+	for i := range r.Events {
+		n += int64(24+len(r.Events[i].Name)) + mapBytes(r.Events[i].Attrs)
+	}
+	return n
+}
+
+func estimateMetricBytes(r *model.MetricPoint) int64 {
+	return int64(baseRecordOverhead+
+		len(r.TenantID)+len(r.Name)+len(r.Kind)+len(r.Service)+len(r.Host)+
+		len(r.ExemplarTraceID)+len(r.ExemplarSpanID)+
+		len(r.Buckets)*8+len(r.BucketCounts)*8) +
+		mapBytes(r.Attrs)
+}
+
+func estimateSignalBytes(r *model.SecuritySignal) int64 {
+	n := int64(baseRecordOverhead +
+		len(r.ID) + len(r.TenantID) + len(r.RuleID) + len(r.RuleTitle) +
+		len(r.Severity) + len(r.DedupKey) + len(r.Status) +
+		len(r.EntityType) + len(r.EntityID) + len(r.Summary) +
+		len(r.MatchedLogSeqs)*8)
+	for _, s := range r.MITRETactics {
+		n += int64(len(s) + 8)
+	}
+	for _, s := range r.MITRETechniques {
+		n += int64(len(s) + 8)
+	}
+	for _, s := range r.MatchedTraceIDs {
+		n += int64(len(s) + 8)
+	}
+	n += mapBytes(r.Attrs)
+	return n
+}
