@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import type { SiemboxApiClient } from '../api/client';
 import type { APIKeyRecord, KeyScope, Principal } from '../types';
 import { formatNsTimestamp } from '../utils/format';
+import { highlightCode } from '../utils/highlight';
+import { toast } from '../components/ToastHost';
 import { IconCheck, IconCopy } from '../components/Icons';
 
 interface OnboardingViewProps {
@@ -67,15 +69,17 @@ export function OnboardingView({
       void navigator.clipboard.writeText(text);
     }
     setCopiedId(id);
+    toast.success('Copied to clipboard');
     setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1800);
   };
 
   const tokenPlaceholder = mintedPlainKey ?? 'sbx_ing_YOUR_SCOPED_INGEST_KEY';
 
-  const snippets: Record<SnippetTab, { title: string; code: string }> = useMemo(
+  const snippets: Record<SnippetTab, { title: string; lang: string; code: string }> = useMemo(
     () => ({
       otel: {
-        title: 'OpenTelemetry Collector (otel-collector-config.yaml)',
+        title: 'otel-collector-config.yaml',
+        lang: 'yaml',
         code: `exporters:
   otlphttp/siembox:
     endpoint: https://ingest.siembox.com
@@ -99,7 +103,8 @@ service:
       exporters: [otlphttp/siembox]`,
       },
       sdk: {
-        title: 'Go & Node.js Native OTLP Environment Configuration',
+        title: 'OpenTelemetry SDK environment',
+        lang: 'bash',
         code: `# Standard OpenTelemetry SDK environment variables (Go, Node.js, Python, Rust)
 export OTEL_SERVICE_NAME="checkout-api"
 export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
@@ -111,14 +116,16 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${tokenPlaceholder}"
 # cli := sdk.New("https://ingest.siembox.com", "${tokenPlaceholder}")`,
       },
       curl: {
-        title: 'cURL NDJSON & Cloudflare Logpush Smoke Test',
+        title: 'NDJSON HTTP ingest',
+        lang: 'bash',
         code: `curl -fsSL -X POST "https://ingest.siembox.com/api/v1/ingest/ndjson" \\
   -H "Authorization: Bearer ${tokenPlaceholder}" \\
   -H "Content-Type: application/x-ndjson" \\
   --data-binary $'{"service":"edge-waf","severity":"WARN","body":"Blocked SQLi probe","src_ip":"198.51.100.7"}\\n'`,
       },
       vector: {
-        title: 'Vector (vector.toml) High-Throughput HTTP Sink',
+        title: 'vector.toml',
+        lang: 'toml',
         code: `[sinks.siembox]
 type = "http"
 inputs = ["host_logs", "kubernetes_logs"]
@@ -129,7 +136,8 @@ compression = "gzip"
 request.headers.Authorization = "Bearer ${tokenPlaceholder}"`,
       },
       rsyslog: {
-        title: 'Linux rsyslog RFC5424 / CEF Forwarding (/etc/rsyslog.d/60-siembox.conf)',
+        title: '/etc/rsyslog.d/60-siembox.conf',
+        lang: 'bash',
         code: `module(load="omhttp")
 
 action(
@@ -353,10 +361,15 @@ action(
         </div>
 
         <div className="sbx-panel-body">
-          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>
+          <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginBottom: 8 }}>
             {snippets[snippetTab].title}
           </div>
-          <pre className="sbx-pre">{snippets[snippetTab].code}</pre>
+          <pre
+            className="sbx-pre"
+            dangerouslySetInnerHTML={{
+              __html: highlightCode(snippets[snippetTab].lang, snippets[snippetTab].code),
+            }}
+          />
         </div>
       </div>
     </div>

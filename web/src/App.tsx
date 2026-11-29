@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SiemboxApiClient } from './api/client';
 import type {
   AuthStatusResponse,
@@ -19,6 +19,7 @@ import {
 } from './components/Icons';
 import { CommandPalette } from './components/CommandPalette';
 import { AuthModal } from './components/AuthModal';
+import { ToastHost, toast } from './components/ToastHost';
 import { OverviewView } from './views/OverviewView';
 import { ExplorerView } from './views/ExplorerView';
 import { TracesView } from './views/TracesView';
@@ -35,6 +36,8 @@ export function App() {
   const [principal, setPrincipal] = useState<Principal | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [chordArmed, setChordArmed] = useState(false);
+  const chordTimerRef = useRef<number | null>(null);
 
   // Navigation & cross-view deep-link state
   const [activeView, setActiveView] = useState<ConsoleViewId>('overview');
@@ -58,7 +61,6 @@ export function App() {
         setAuthModalOpen(true);
       }
     } catch {
-      // Allow graceful offline/demo fallback
       api.configureDemo(true);
       setAuthStatus({ demo_enabled: true, single_org: true, principal: null });
     } finally {
@@ -70,27 +72,127 @@ export function App() {
     void bootstrapAuth();
   }, [bootstrapAuth]);
 
-  // Global Cmd+K / Ctrl+K shortcut
+  const isDemoMode = Boolean(
+    principal?.is_demo ||
+      principal?.scope === 'readonly_demo' ||
+      (!principal && authStatus?.demo_enabled)
+  );
+  const authRequiredGate = Boolean(!booting && !principal && !authStatus?.demo_enabled);
+
+  // Real Linear/Raycast keyboard router: Ctrl/Cmd+K, 1–6 views, G+O/E/T/M/S/K chords, / search, Escape
   useEffect(() => {
+    const clearChord = () => {
+      setChordArmed(false);
+      if (chordTimerRef.current !== null) {
+        window.clearTimeout(chordTimerRef.current);
+        chordTimerRef.current = null;
+      }
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        clearChord();
         setPaletteOpen((prev) => !prev);
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        clearChord();
+        if (paletteOpen) {
+          e.preventDefault();
+          setPaletteOpen(false);
+          return;
+        }
+        if (authModalOpen && !authRequiredGate) {
+          e.preventDefault();
+          setAuthModalOpen(false);
+          return;
+        }
+      }
+
+      if (paletteOpen || authModalOpen || authRequiredGate) return;
+
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        if (e.key === 'Escape') target.blur();
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const key = e.key.toLowerCase();
+      if (chordArmed) {
+        const chordMap: Record<string, ConsoleViewId> = {
+          o: 'overview',
+          e: 'explorer',
+          t: 'traces',
+          m: 'metrics',
+          s: 'siem',
+          k: 'onboarding',
+        };
+        clearChord();
+        const nextView = chordMap[key];
+        if (nextView) {
+          e.preventDefault();
+          setActiveView(nextView);
+        }
+        return;
+      }
+
+      if (key === 'g') {
+        setChordArmed(true);
+        chordTimerRef.current = window.setTimeout(clearChord, 650);
+        return;
+      }
+
+      const directView: Record<string, ConsoleViewId> = {
+        '1': 'overview',
+        '2': 'explorer',
+        '3': 'traces',
+        '4': 'metrics',
+        '5': 'siem',
+        '6': 'onboarding',
+      };
+      if (directView[key]) {
+        e.preventDefault();
+        setActiveView(directView[key]);
+        return;
+      }
+
+      if (e.key === '/' && activeView === 'explorer') {
+        const input = document.querySelector<HTMLInputElement>('input[aria-label="SiQL Query"]');
+        if (input) {
+          e.preventDefault();
+          input.focus();
+        }
       }
     };
+
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      if (chordTimerRef.current !== null) window.clearTimeout(chordTimerRef.current);
+    };
+  }, [paletteOpen, authModalOpen, authRequiredGate, chordArmed, activeView]);
 
   const handleLogin = async (req: LoginRequest) => {
     const res = await api.login(req);
     setPrincipal(res.principal);
     setAuthModalOpen(false);
+    toast.success(`Signed in to ${res.principal.tenant_id}`);
   };
 
   const handleLogout = async () => {
     await api.logout();
     await bootstrapAuth();
+    toast.info('Signed out');
   };
 
   const jumpToTrace = useCallback((traceId: string) => {
@@ -117,13 +219,6 @@ export function App() {
     []
   );
 
-  const isDemoMode = Boolean(
-    principal?.is_demo ||
-      principal?.scope === 'readonly_demo' ||
-      (!principal && authStatus?.demo_enabled)
-  );
-  const authRequiredGate = Boolean(!booting && !principal && !authStatus?.demo_enabled);
-
   const navItems: Array<{
     id: ConsoleViewId;
     label: string;
@@ -140,7 +235,6 @@ export function App() {
 
   return (
     <div className="sbx-shell">
-      {/* Left Navigation Rail */}
       <aside className="sbx-rail" aria-label="Primary Navigation">
         <div className="sbx-brand">
           <div className="sbx-brand-logo">
@@ -168,26 +262,31 @@ export function App() {
         </nav>
 
         <div className="sbx-rail-footer">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-            <span className="sbx-dot-live" />
-            <span className="mono">WAL + HotRing Ready</span>
+          <div className="sbx-shortcut-row">
+            <span>Switch view</span>
+            <span className="sbx-kbd">1–6</span>
           </div>
-          <div className="mono" style={{ fontSize: 10.5 }}>
-            Single-binary Go O11y + SIEM
+          <div className="sbx-shortcut-row">
+            <span>Jump chord</span>
+            <span className="sbx-kbd">G + key</span>
+          </div>
+          <div className="sbx-shortcut-row">
+            <span>Commands</span>
+            <span className="sbx-kbd">Ctrl+K</span>
           </div>
         </div>
       </aside>
 
-      {/* Main Console Viewport */}
       <div className="sbx-main">
         <header className="sbx-topbar">
           <div className="sbx-topbar-left">
             <span className="sbx-tenant-pill">
-              tenant: <strong>{principal?.tenant_id ?? 'demo'}</strong>
+              <strong>{principal?.tenant_id ?? 'demo'}</strong>
             </span>
-            {isDemoMode && (
-              <span className="sbx-demo-banner">
-                READ-ONLY DEMO WORKSPACE
+            {isDemoMode && <span className="sbx-demo-banner">READ-ONLY DEMO</span>}
+            {chordArmed && (
+              <span className="sbx-chord-pill" role="status">
+                G … (O / E / T / M / S / K)
               </span>
             )}
           </div>
@@ -199,7 +298,7 @@ export function App() {
               onClick={() => setPaletteOpen(true)}
               aria-label="Open Command Palette"
             >
-              <IconSearch size={13} /> Command Palette <span className="sbx-kbd">Ctrl+K</span>
+              <IconSearch size={13} /> Commands <span className="sbx-kbd">Ctrl+K</span>
             </button>
 
             {isDemoMode || !principal ? (
@@ -208,7 +307,7 @@ export function App() {
                 className="sbx-btn sbx-btn-primary"
                 onClick={() => setAuthModalOpen(true)}
               >
-                <IconLock size={13} /> Sign In
+                <IconLock size={12} /> Sign in
               </button>
             ) : (
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -216,7 +315,7 @@ export function App() {
                   {principal.email ?? principal.scope}
                 </span>
                 <button type="button" className="sbx-btn sbx-btn-xs" onClick={() => void handleLogout()}>
-                  Sign Out
+                  Sign out
                 </button>
               </div>
             )}
@@ -225,8 +324,9 @@ export function App() {
 
         <main className="sbx-content">
           {booting ? (
-            <div style={{ padding: 36, textAlign: 'center', color: 'var(--text-muted)' }}>
-              Initializing Siembox Operator Console...
+            <div style={{ padding: 36, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, color: 'var(--text-muted)' }}>
+              <span className="sbx-spinner" aria-hidden="true" />
+              <span>Loading workspace…</span>
             </div>
           ) : (
             <>
@@ -294,6 +394,8 @@ export function App() {
         onClose={() => setAuthModalOpen(false)}
         onLogin={handleLogin}
       />
+
+      <ToastHost />
     </div>
   );
 }

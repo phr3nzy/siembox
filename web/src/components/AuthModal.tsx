@@ -31,7 +31,7 @@ export function AuthModal({ open, required, onClose, onLogin }: AuthModalProps) 
       }
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed');
+      setError(err instanceof Error ? err.message : 'Sign-in failed.');
     } finally {
       setSubmitting(false);
     }
@@ -46,20 +46,25 @@ export function AuthModal({ open, required, onClose, onLogin }: AuthModalProps) 
     >
       <div
         className="sbx-modal"
-        style={{ width: 'min(440px, 92vw)' }}
+        style={{ width: 'min(420px, 92vw)' }}
         role="dialog"
         aria-modal="true"
-        aria-label="Operator Sign In"
+        aria-label="Sign in"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="sbx-panel-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <IconLock size={15} />
-            <span className="sbx-panel-title">Siembox Operator Sign In</span>
+            <IconLock size={14} />
+            <span className="sbx-panel-title">Sign in</span>
           </div>
           {!required && (
-            <button type="button" className="sbx-btn sbx-btn-xs" onClick={onClose}>
-              <IconClose size={13} />
+            <button
+              type="button"
+              className="sbx-btn sbx-btn-xs"
+              aria-label="Close sign-in dialog"
+              onClick={onClose}
+            >
+              <IconClose size={12} />
             </button>
           )}
         </div>
@@ -71,48 +76,54 @@ export function AuthModal({ open, required, onClose, onLogin }: AuthModalProps) 
               className={`sbx-tab ${mode === 'credentials' ? 'active' : ''}`}
               onClick={() => setMode('credentials')}
             >
-              Email & Password
+              Email &amp; password
             </button>
             <button
               type="button"
               className={`sbx-tab ${mode === 'apikey' ? 'active' : ''}`}
               onClick={() => setMode('apikey')}
             >
-              Scoped API Key
+              API key
             </button>
           </div>
 
           {mode === 'credentials' ? (
             <>
-              <label style={{ display: 'grid', gap: 5 }}>
-                <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>Operator Email</span>
+              <div style={{ display: 'grid', gap: 4 }}>
+                <label htmlFor="sbx-auth-email" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                  Email
+                </label>
                 <input
+                  id="sbx-auth-email"
                   className="sbx-input"
                   type="email"
                   required
-                  placeholder="soc@organization.io"
+                  placeholder="soc@acme.io"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                 />
-              </label>
-              <label style={{ display: 'grid', gap: 5 }}>
-                <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>Password</span>
+              </div>
+              <div style={{ display: 'grid', gap: 4 }}>
+                <label htmlFor="sbx-auth-password" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                  Password
+                </label>
                 <input
+                  id="sbx-auth-password"
                   className="sbx-input"
                   type="password"
                   required
-                  placeholder="••••••••••••"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                 />
-              </label>
+              </div>
             </>
           ) : (
-            <label style={{ display: 'grid', gap: 5 }}>
-              <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                Bearer API Key (sbx_adm_... / sbx_qry_...)
-              </span>
+            <div style={{ display: 'grid', gap: 4 }}>
+              <label htmlFor="sbx-auth-key" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                API key
+              </label>
               <input
+                id="sbx-auth-key"
                 className="sbx-input mono"
                 type="password"
                 required
@@ -120,19 +131,19 @@ export function AuthModal({ open, required, onClose, onLogin }: AuthModalProps) 
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}
               />
-            </label>
+            </div>
           )}
 
-          {error && <div className="sbx-toast">{error}</div>}
+          {error && <div className="sbx-toast" role="alert">{error}</div>}
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
             {!required && (
               <button type="button" className="sbx-btn" onClick={onClose}>
-                Continue in Read-Only Demo
+                Continue in demo
               </button>
             )}
             <button type="submit" className="sbx-btn sbx-btn-primary" disabled={submitting}>
-              {submitting ? 'Authenticating...' : 'Authenticate Session'}
+              {submitting ? 'Signing in…' : 'Sign in'}
             </button>
           </div>
         </form>

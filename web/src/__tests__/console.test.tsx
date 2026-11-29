@@ -641,4 +641,26 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     expect(ingestMentions.length).toBeGreaterThanOrEqual(1);
     expect(await screen.findByText('prod-otel-collector')).toBeInTheDocument();
   });
+
+  it('supports instant single-key (1-6), G+key chord navigation, and / SiQL focus', async () => {
+    render(<App />);
+    await screen.findByText(/READ-ONLY DEMO/i);
+
+    // Direct key '2' jumps to Explorer without animation delay
+    fireEvent.keyDown(window, { key: '2' });
+    const siqlInput = await screen.findByLabelText(/SiQL Query/i);
+    expect(siqlInput).toBeInTheDocument();
+
+    // '/' focuses SiQL input when not inside an input
+    siqlInput.blur();
+    fireEvent.keyDown(window, { key: '/' });
+    expect(document.activeElement).toBe(siqlInput);
+
+    // Blur input, then G -> T chord jumps straight to Traces
+    siqlInput.blur();
+    fireEvent.keyDown(window, { key: 'g' });
+    expect(await screen.findByText(/G …/i)).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 't' });
+    expect(await screen.findByText('POST /checkout')).toBeInTheDocument();
+  });
 });

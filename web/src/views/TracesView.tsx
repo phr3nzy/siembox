@@ -13,6 +13,7 @@ import {
   formatNumber,
   severityRank,
 } from '../utils/format';
+import { highlightCode } from '../utils/highlight';
 import { IconRefresh } from '../components/Icons';
 
 interface TracesViewProps {
@@ -326,9 +327,7 @@ export function TracesView({
       {mode === 'topology' ? (
         <div className="sbx-panel">
           <div className="sbx-panel-header">
-            <span className="sbx-panel-title">
-              Directed Service Dependency Graph (Click a service node to inspect traces)
-            </span>
+            <span className="sbx-panel-title">Service dependency graph</span>
           </div>
           <div className="sbx-panel-body" style={{ overflowX: 'auto' }}>
             <svg
@@ -683,9 +682,12 @@ export function TracesView({
                             Status: {activeSpan.status_msg}
                           </div>
                         )}
-                        <pre className="sbx-pre">
-                          {JSON.stringify(activeSpan.attrs ?? {}, null, 2)}
-                        </pre>
+                        <pre
+                          className="sbx-pre"
+                          dangerouslySetInnerHTML={{
+                            __html: highlightCode('json', JSON.stringify(activeSpan.attrs ?? {}, null, 2)),
+                          }}
+                        />
                       </div>
                     )}
                   </div>

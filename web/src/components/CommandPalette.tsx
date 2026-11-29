@@ -4,7 +4,7 @@ import { IconClose, IconSearch } from './Icons';
 
 export interface PaletteCommand {
   id: string;
-  group: 'Navigation' | 'SIEM Modules' | 'Quick SiQL Queries' | 'Session';
+  group: 'Views' | 'SIEM' | 'SiQL presets' | 'Session';
   label: string;
   hint: string;
   action: () => void;
@@ -35,79 +35,79 @@ export function CommandPalette({
     () => [
       {
         id: 'nav-overview',
-        group: 'Navigation',
-        label: 'Command Deck (Overview)',
+        group: 'Views',
+        label: 'Overview',
         hint: 'G O',
         action: () => onNavigate('overview'),
       },
       {
         id: 'nav-explorer',
-        group: 'Navigation',
-        label: 'Unified Explorer & Live Tail',
+        group: 'Views',
+        label: 'Explorer & Live Tail',
         hint: 'G E',
         action: () => onNavigate('explorer'),
       },
       {
         id: 'nav-traces',
-        group: 'Navigation',
-        label: 'Traces & Service Dependency Map',
+        group: 'Views',
+        label: 'Traces & Service Map',
         hint: 'G T',
         action: () => onNavigate('traces'),
       },
       {
         id: 'nav-metrics',
-        group: 'Navigation',
-        label: 'Metrics Studio & Exemplars',
+        group: 'Views',
+        label: 'Metrics & Exemplars',
         hint: 'G M',
         action: () => onNavigate('metrics'),
       },
       {
         id: 'nav-siem',
-        group: 'Navigation',
-        label: 'SIEM Command Center',
+        group: 'Views',
+        label: 'SIEM Detections',
         hint: 'G S',
         action: () => onNavigate('siem'),
       },
       {
         id: 'nav-onboarding',
-        group: 'Navigation',
+        group: 'Views',
         label: 'Settings & Onboarding',
         hint: 'G K',
         action: () => onNavigate('onboarding'),
       },
       {
         id: 'siem-mitre',
-        group: 'SIEM Modules',
-        label: 'SIEM: MITRE ATT&CK Coverage Matrix',
+        group: 'SIEM',
+        label: 'MITRE ATT&CK Matrix',
         hint: 'Matrix',
         action: () => onNavigateSiem('mitre'),
       },
       {
         id: 'siem-replay',
-        group: 'SIEM Modules',
-        label: 'SIEM: Rule Studio & Live Replay Sandbox',
+        group: 'SIEM',
+        label: 'Rule Studio & Replay',
         hint: 'Sigma',
         action: () => onNavigateSiem('rules'),
       },
       {
         id: 'siem-cases',
-        group: 'SIEM Modules',
-        label: 'SIEM: Investigation Caseboard',
+        group: 'SIEM',
+        label: 'Caseboard',
         hint: 'Cases',
         action: () => onNavigateSiem('cases'),
       },
       {
         id: 'siql-errors',
-        group: 'Quick SiQL Queries',
-        label: 'Query: Error Logs Across All Services',
+        group: 'SiQL presets',
+        label: 'Error logs across services',
         hint: 'SiQL',
         action: () =>
           onRunSiqlPreset('logs | where severity == "ERROR" | sort by timestamp desc | limit 200'),
       },
       {
         id: 'siql-slow-spans',
-        group: 'Quick SiQL Queries',
-        label: 'Query: Slow Spans > 100ms or Status ERROR',
+        group: 'SiQL presets',
+        label: 'Slow spans > 100ms or ERROR',
         hint: 'SiQL',
         action: () =>
           onRunSiqlPreset(
@@ -117,7 +117,7 @@ export function CommandPalette({
       {
         id: 'session-login',
         group: 'Session',
-        label: 'Authenticate Operator Session / API Key',
+        label: 'Sign in with credentials or API key',
         hint: 'Auth',
         action: () => onOpenAuthModal(),
       },
@@ -140,7 +140,7 @@ export function CommandPalette({
     if (open) {
       setSearch('');
       setActiveIdx(0);
-      setTimeout(() => inputRef.current?.focus(), 0);
+      inputRef.current?.focus();
     }
   }, [open]);
 
@@ -185,13 +185,14 @@ export function CommandPalette({
             display: 'flex',
             alignItems: 'center',
             gap: 10,
-            padding: '11px 14px',
+            padding: '10px 14px',
             borderBottom: '1px solid var(--border-hairline)',
           }}
         >
-          <IconSearch size={16} />
+          <IconSearch size={15} />
           <input
             ref={inputRef}
+            autoFocus
             type="text"
             value={search}
             onChange={(e) => {
@@ -205,7 +206,7 @@ export function CommandPalette({
               background: 'transparent',
               border: 'none',
               outline: 'none',
-              fontSize: 13.5,
+              fontSize: 13,
             }}
           />
           <button
@@ -214,18 +215,18 @@ export function CommandPalette({
             onClick={onClose}
             aria-label="Close Command Palette"
           >
-            <IconClose size={13} /> ESC
+            <IconClose size={12} /> Esc
           </button>
         </div>
 
         <div
           role="listbox"
           aria-label="Available Commands"
-          style={{ maxHeight: 360, overflowY: 'auto' }}
+          style={{ maxHeight: 352, overflowY: 'auto' }}
         >
           {filtered.length === 0 ? (
-            <div style={{ padding: 18, color: 'var(--text-muted)', textAlign: 'center' }}>
-              No matching commands for "{search}"
+            <div style={{ padding: 16, color: 'var(--text-muted)', textAlign: 'center' }}>
+              No commands matching "{search}".
             </div>
           ) : (
             filtered.map((cmd, idx) => (
@@ -237,9 +238,9 @@ export function CommandPalette({
                 onMouseEnter={() => setActiveIdx(idx)}
                 onClick={() => execute(cmd)}
               >
-                <div>
-                  <div style={{ fontWeight: 500 }}>{cmd.label}</div>
-                  <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{cmd.group}</div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span style={{ fontWeight: 500 }}>{cmd.label}</span>
+                  <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{cmd.group}</span>
                 </div>
                 <span className="sbx-kbd">{cmd.hint}</span>
               </div>
