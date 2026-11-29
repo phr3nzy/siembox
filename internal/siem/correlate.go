@@ -247,6 +247,19 @@ type rawSignalMatch struct {
 }
 
 func evaluateRuleOnEvent(rule *CompiledRule, rc *ruleCorrelator, ev eventAccessor, nowNS int64) *rawSignalMatch {
+	switch rule.Correlation.Type {
+	case CorrelationStateless, "", CorrelationThreshold, CorrelationFirstSeen, CorrelationAnomaly:
+		if !rule.matchesEvent(ev) {
+			return nil
+		}
+		return evaluateMatchedStatefulRuleOnEvent(rule, rc, ev, nowNS)
+	case CorrelationSequence:
+		return evaluateMatchedStatefulRuleOnEvent(rule, rc, ev, nowNS)
+	}
+	return nil
+}
+
+func evaluateMatchedStatefulRuleOnEvent(rule *CompiledRule, rc *ruleCorrelator, ev eventAccessor, nowNS int64) *rawSignalMatch {
 	evTS := ev.timestamp()
 	if evTS <= 0 {
 		evTS = nowNS
@@ -254,9 +267,6 @@ func evaluateRuleOnEvent(rule *CompiledRule, rc *ruleCorrelator, ev eventAccesso
 
 	switch rule.Correlation.Type {
 	case CorrelationStateless, "":
-		if !rule.matchesEvent(ev) {
-			return nil
-		}
 		if rc != nil {
 			rc.rawHits++
 		}
@@ -286,9 +296,6 @@ func evaluateRuleOnEvent(rule *CompiledRule, rc *ruleCorrelator, ev eventAccesso
 		}
 
 	case CorrelationThreshold:
-		if !rule.matchesEvent(ev) {
-			return nil
-		}
 		rc.rawHits++
 		keys := extractCandidateGroupKeys(rule.Correlation, ev)
 		if len(keys) == 0 {
@@ -384,11 +391,14 @@ func evaluateRuleOnEvent(rule *CompiledRule, rc *ruleCorrelator, ev eventAccesso
 		return nil
 
 	case CorrelationSequence:
+		steps := rule.Correlation.Steps
+		if rc.sequence.Len() == 0 && (len(steps) == 0 || !steps[0].Match(ev)) {
+			return nil
+		}
 		keys := extractCandidateGroupKeys(rule.Correlation, ev)
 		if len(keys) == 0 {
 			return nil
 		}
-		steps := rule.Correlation.Steps
 		windowNS := int64(rule.Correlation.Window)
 
 		for _, gk := range keys {
@@ -457,9 +467,6 @@ func evaluateRuleOnEvent(rule *CompiledRule, rc *ruleCorrelator, ev eventAccesso
 		return nil
 
 	case CorrelationFirstSeen:
-		if !rule.matchesEvent(ev) {
-			return nil
-		}
 		rc.rawHits++
 		entityVal := ev.firstFieldValue(rule.Correlation.EntityField)
 		observedVal := ev.firstFieldValue(rule.Correlation.ValueField)
@@ -509,9 +516,6 @@ func evaluateRuleOnEvent(rule *CompiledRule, rc *ruleCorrelator, ev eventAccesso
 		return nil
 
 	case CorrelationAnomaly:
-		if !rule.matchesEvent(ev) {
-			return nil
-		}
 		rc.rawHits++
 		rawMetric := ev.firstFieldValue(rule.Correlation.MetricField)
 		val, err := strconv.ParseFloat(strings.TrimSpace(rawMetric), 64)
@@ -590,6 +594,14 @@ func extractCandidateGroupKeys(corr CorrelationSpec, ev eventAccessor) []string 
 	}
 	if len(corr.GroupBy) == 0 {
 		return []string{"__global__"}
+	}
+	if len(corr.GroupBy) == 1 {
+		f := corr.GroupBy[0]
+		v := ev.firstFieldValue(f)
+		if v == "" {
+			return nil
+		}
+		return []string{f + "=" + v}
 	}
 	parts := make([]string, 0, len(corr.GroupBy))
 	for _, f := range corr.GroupBy {

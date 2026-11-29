@@ -18,6 +18,11 @@ detection:
       - "/dev/tcp/"
       - "/dev/udp/"
   sel_netcat_exec:
+    body|contains:
+      - "nc"
+      - "netcat"
+    body|contains|all:
+      - "sh"
     body|re: "(?i)\\b(nc|ncat|netcat)\\b.*\\s-(e|c)\\s+(/bin/)?(ba)?sh"
   sel_mkfifo:
     body|contains|all:

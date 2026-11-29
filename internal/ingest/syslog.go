@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -40,14 +41,23 @@ func (h *OTLPHTTPHandler) HandleSyslogHTTP(w http.ResponseWriter, r *http.Reques
 	}
 
 	now := time.Now().UTC()
-	lines := strings.Split(string(payload), "\n")
-	rows := make([]model.LogRecord, 0, len(lines))
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(strings.TrimRight(line, "\r"))
-		if trimmed == "" {
+	lineHint := bytes.Count(payload, []byte{'\n'}) + 1
+	rows := make([]model.LogRecord, 0, lineHint)
+	rem := payload
+	for len(rem) > 0 {
+		var rawLine []byte
+		if idx := bytes.IndexByte(rem, '\n'); idx >= 0 {
+			rawLine = rem[:idx]
+			rem = rem[idx+1:]
+		} else {
+			rawLine = rem
+			rem = nil
+		}
+		trimmed := bytes.TrimSpace(bytes.TrimRight(rawLine, "\r"))
+		if len(trimmed) == 0 {
 			continue
 		}
-		rows = append(rows, ParseSyslog(tenantID, trimmed, now))
+		rows = append(rows, ParseSyslog(tenantID, string(trimmed), now))
 	}
 
 	if len(rows) > 0 && h.sink != nil {
@@ -60,6 +70,13 @@ func (h *OTLPHTTPHandler) HandleSyslogHTTP(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]int{"ingested": len(rows)})
+}
+
+func setRecAttr(rec *model.LogRecord, k, v string) {
+	if rec.Attrs == nil {
+		rec.Attrs = make(map[string]string, 4)
+	}
+	rec.Attrs[k] = v
 }
 
 // ParseSyslog parses RFC5424, RFC3164, and ArcSight CEF log lines into a normalized LogRecord.
@@ -78,10 +95,8 @@ func ParseSyslog(tenantID string, line string, now time.Time) model.LogRecord {
 		SeverityNum: 9,
 		Service:     "syslog",
 		Body:        raw,
-		Attrs:       make(map[string]string),
 	}
 	if raw == "" {
-		rec.Attrs = nil
 		return rec
 	}
 
@@ -91,7 +106,7 @@ func ParseSyslog(tenantID string, line string, now time.Time) model.LogRecord {
 			if pri, err := strconv.Atoi(rest[1:end]); err == nil && pri >= 0 {
 				facility := pri / 8
 				sevCode := pri % 8
-				rec.Attrs["syslog.facility"] = strconv.Itoa(facility)
+				setRecAttr(&rec, "syslog.facility", strconv.Itoa(facility))
 				rec.Severity, rec.SeverityNum = mapSyslogSeverity(sevCode)
 				rest = strings.TrimLeft(rest[end+1:], " ")
 			}
@@ -159,7 +174,7 @@ func parseRFC5424(rec *model.LogRecord, s string, now time.Time) bool {
 		return false
 	}
 	if procTok != "-" {
-		rec.Attrs["syslog.procid"] = procTok
+		setRecAttr(rec, "syslog.procid", procTok)
 	}
 
 	msgIDTok, rest, ok := nextSpaceTokenAllowEnd(rest)
@@ -167,7 +182,7 @@ func parseRFC5424(rec *model.LogRecord, s string, now time.Time) bool {
 		return false
 	}
 	if msgIDTok != "-" {
-		rec.Attrs["syslog.msgid"] = msgIDTok
+		setRecAttr(rec, "syslog.msgid", msgIDTok)
 	}
 
 	rest = strings.TrimLeft(rest, " ")
@@ -176,6 +191,9 @@ func parseRFC5424(rec *model.LogRecord, s string, now time.Time) bool {
 	} else if rest == "-" {
 		rest = ""
 	} else if strings.HasPrefix(rest, "[") {
+		if rec.Attrs == nil {
+			rec.Attrs = make(map[string]string, 4)
+		}
 		rest = parseRFC5424StructuredData(rec.Attrs, rest)
 	}
 
@@ -283,7 +301,7 @@ func parseRFC3164(rec *model.LogRecord, s string, now time.Time) {
 			msg := strings.TrimLeft(rest[colonIdx+1:], " ")
 			if brOpen := strings.IndexByte(tagPart, '['); brOpen > 0 && strings.HasSuffix(tagPart, "]") {
 				rec.Service = tagPart[:brOpen]
-				rec.Attrs["syslog.pid"] = tagPart[brOpen+1 : len(tagPart)-1]
+				setRecAttr(rec, "syslog.pid", tagPart[brOpen+1:len(tagPart)-1])
 			} else {
 				rec.Service = tagPart
 			}
@@ -308,7 +326,7 @@ func applyCEF(rec *model.LogRecord, cefRaw string) {
 		ext = fields[7]
 	}
 
-	rec.Attrs["cef.version"] = version
+	setRecAttr(rec, "cef.version", version)
 	if vendor != "" {
 		rec.Attrs["cef.vendor"] = vendor
 	}

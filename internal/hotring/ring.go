@@ -128,25 +128,25 @@ func (r *Ring) PushLogs(tenantID string, rows []model.LogRecord) {
 		return
 	}
 
-	nodes := make([]*entryNode, 0, len(rows))
+	slab := make([]entryNode, len(rows))
 	for i := range rows {
 		cp := cloneLog(tenantID, rows[i])
-		nodes = append(nodes, &entryNode{
+		slab[i] = entryNode{
 			tenantID: tenantID,
 			signal:   model.SignalLogs,
 			seq:      cp.Seq,
 			ts:       cp.Timestamp,
 			size:     estimateLogBytes(&cp),
 			log:      cp,
-		})
+		}
 	}
 
-	subs := r.insertNodesAndMatchingSubs(tenantID, model.SignalLogs, nodes)
+	subs := r.insertSlabAndMatchingSubs(tenantID, model.SignalLogs, slab)
 	if len(subs) > 0 {
-		for _, n := range nodes {
+		for i := range slab {
 			for _, sub := range subs {
 				if sub.tenantID == tenantID {
-					sub.deliver(cloneLog(tenantID, n.log))
+					sub.deliver(cloneLog(tenantID, slab[i].log))
 				}
 			}
 		}
@@ -159,25 +159,25 @@ func (r *Ring) PushSpans(tenantID string, rows []model.SpanRecord) {
 		return
 	}
 
-	nodes := make([]*entryNode, 0, len(rows))
+	slab := make([]entryNode, len(rows))
 	for i := range rows {
 		cp := cloneSpan(tenantID, rows[i])
-		nodes = append(nodes, &entryNode{
+		slab[i] = entryNode{
 			tenantID: tenantID,
 			signal:   model.SignalSpans,
 			seq:      cp.Seq,
 			ts:       cp.Timestamp,
 			size:     estimateSpanBytes(&cp),
 			span:     cp,
-		})
+		}
 	}
 
-	subs := r.insertNodesAndMatchingSubs(tenantID, model.SignalSpans, nodes)
+	subs := r.insertSlabAndMatchingSubs(tenantID, model.SignalSpans, slab)
 	if len(subs) > 0 {
-		for _, n := range nodes {
+		for i := range slab {
 			for _, sub := range subs {
 				if sub.tenantID == tenantID {
-					sub.deliver(cloneSpan(tenantID, n.span))
+					sub.deliver(cloneSpan(tenantID, slab[i].span))
 				}
 			}
 		}
@@ -190,25 +190,25 @@ func (r *Ring) PushMetrics(tenantID string, rows []model.MetricPoint) {
 		return
 	}
 
-	nodes := make([]*entryNode, 0, len(rows))
+	slab := make([]entryNode, len(rows))
 	for i := range rows {
 		cp := cloneMetric(tenantID, rows[i])
-		nodes = append(nodes, &entryNode{
+		slab[i] = entryNode{
 			tenantID: tenantID,
 			signal:   model.SignalMetrics,
 			seq:      cp.Seq,
 			ts:       cp.Timestamp,
 			size:     estimateMetricBytes(&cp),
 			metric:   cp,
-		})
+		}
 	}
 
-	subs := r.insertNodesAndMatchingSubs(tenantID, model.SignalMetrics, nodes)
+	subs := r.insertSlabAndMatchingSubs(tenantID, model.SignalMetrics, slab)
 	if len(subs) > 0 {
-		for _, n := range nodes {
+		for i := range slab {
 			for _, sub := range subs {
 				if sub.tenantID == tenantID {
-					sub.deliver(cloneMetric(tenantID, n.metric))
+					sub.deliver(cloneMetric(tenantID, slab[i].metric))
 				}
 			}
 		}
@@ -221,24 +221,24 @@ func (r *Ring) PushSignals(tenantID string, rows []model.SecuritySignal) {
 		return
 	}
 
-	nodes := make([]*entryNode, 0, len(rows))
+	slab := make([]entryNode, len(rows))
 	for i := range rows {
 		cp := cloneSignal(tenantID, rows[i])
-		nodes = append(nodes, &entryNode{
+		slab[i] = entryNode{
 			tenantID: tenantID,
 			signal:   model.SignalSecurity,
 			ts:       cp.Timestamp,
 			size:     estimateSignalBytes(&cp),
 			secSig:   cp,
-		})
+		}
 	}
 
-	subs := r.insertNodesAndMatchingSubs(tenantID, model.SignalSecurity, nodes)
+	subs := r.insertSlabAndMatchingSubs(tenantID, model.SignalSecurity, slab)
 	if len(subs) > 0 {
-		for _, n := range nodes {
+		for i := range slab {
 			for _, sub := range subs {
 				if sub.tenantID == tenantID {
-					sub.deliver(cloneSignal(tenantID, n.secSig))
+					sub.deliver(cloneSignal(tenantID, slab[i].secSig))
 				}
 			}
 		}
@@ -420,7 +420,7 @@ func (r *Ring) Stats() RingStats {
 	}
 }
 
-func (r *Ring) insertNodesAndMatchingSubs(tenantID string, signal model.SignalType, nodes []*entryNode) []*subscriber {
+func (r *Ring) insertSlabAndMatchingSubs(tenantID string, signal model.SignalType, slab []entryNode) []*subscriber {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -430,7 +430,8 @@ func (r *Ring) insertNodesAndMatchingSubs(tenantID string, signal model.SignalTy
 		r.tenants[tenantID] = tb
 	}
 
-	for _, n := range nodes {
+	for i := range slab {
+		n := &slab[i]
 		// Single oversized entry exceeding the entire cap is not buffered to preserve strict byte invariants.
 		if n.size > r.tenantCapBytes || n.size > r.globalCapBytes {
 			continue
@@ -470,6 +471,9 @@ func (r *Ring) insertNodesAndMatchingSubs(tenantID string, signal model.SignalTy
 		delete(r.tenants, tenantID)
 	}
 
+	if len(r.subs) == 0 {
+		return nil
+	}
 	var matched []*subscriber
 	for _, sub := range r.subs {
 		if sub.tenantID == tenantID && (sub.signal == "" || sub.signal == signal) {
@@ -520,6 +524,10 @@ func (r *Ring) removeNodeLocked(n *entryNode) {
 	n.tenantNext = nil
 	n.globalPrev = nil
 	n.globalNext = nil
+	n.log = model.LogRecord{}
+	n.span = model.SpanRecord{}
+	n.metric = model.MetricPoint{}
+	n.secSig = model.SecuritySignal{}
 }
 
 func cloneMap(src map[string]string) map[string]string {

@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -48,8 +49,19 @@ type compiledTenantRule struct {
 }
 
 type tenantRuntime struct {
-	mu          sync.Mutex
-	correlators map[string]*ruleCorrelator
+	mu                 sync.Mutex
+	correlators        map[string]*ruleCorrelator
+	hasActiveSequences atomic.Bool
+}
+
+func (tr *tenantRuntime) refreshActiveSequencesLocked() {
+	for _, rc := range tr.correlators {
+		if rc.corrType == CorrelationSequence && rc.activeKeyCount() > 0 {
+			tr.hasActiveSequences.Store(true)
+			return
+		}
+	}
+	tr.hasActiveSequences.Store(false)
 }
 
 func (tr *tenantRuntime) getOrCreate(rule *CompiledRule, maxKeys int) *ruleCorrelator {
@@ -70,13 +82,14 @@ type Engine struct {
 	cfg     *config.Config
 	webhook *WebhookDispatcher
 
-	mu           sync.RWMutex
-	nowFn        func() time.Time
-	builtinRules []*CompiledRule
-	tenantLoaded map[string]bool
-	tenantRules  map[string]map[string]compiledTenantRule
-	runtimes     map[string]*tenantRuntime
-	webhooks     map[string][]WebhookTarget
+	mu                sync.RWMutex
+	nowFn             func() time.Time
+	builtinRules      []*CompiledRule
+	tenantLoaded      map[string]bool
+	tenantRules       map[string]map[string]compiledTenantRule
+	tenantActiveRules map[string][]*CompiledRule
+	runtimes          map[string]*tenantRuntime
+	webhooks          map[string][]WebhookTarget
 }
 
 // New constructs a SIEM Engine using the default SSRF-safe WebhookDispatcher.
@@ -96,14 +109,15 @@ func NewEngine(metaStore *meta.Store, cfg *config.Config, webhook *WebhookDispat
 		webhook = NewSafeWebhookClient(cfg.AllowPrivateWebhooks, 5*time.Second)
 	}
 	return &Engine{
-		meta:         metaStore,
-		cfg:          cfg,
-		webhook:      webhook,
-		nowFn:        time.Now,
-		tenantLoaded: make(map[string]bool),
-		tenantRules:  make(map[string]map[string]compiledTenantRule),
-		runtimes:     make(map[string]*tenantRuntime),
-		webhooks:     make(map[string][]WebhookTarget),
+		meta:              metaStore,
+		cfg:               cfg,
+		webhook:           webhook,
+		nowFn:             time.Now,
+		tenantLoaded:      make(map[string]bool),
+		tenantRules:       make(map[string]map[string]compiledTenantRule),
+		tenantActiveRules: make(map[string][]*CompiledRule),
+		runtimes:          make(map[string]*tenantRuntime),
+		webhooks:          make(map[string][]WebhookTarget),
 	}, nil
 }
 
@@ -142,6 +156,7 @@ func (e *Engine) LoadBuiltinRules() error {
 	}
 	e.mu.Lock()
 	e.builtinRules = pack
+	clear(e.tenantActiveRules)
 	e.mu.Unlock()
 	return nil
 }
@@ -181,9 +196,11 @@ func (e *Engine) UpsertTenantRule(ctx context.Context, tenantID string, yamlByte
 		record:   rec,
 		compiled: compiled,
 	}
+	delete(e.tenantActiveRules, tenantID)
 	if rt := e.runtimes[tenantID]; rt != nil {
 		rt.mu.Lock()
 		delete(rt.correlators, compiled.ID)
+		rt.refreshActiveSequencesLocked()
 		rt.mu.Unlock()
 	}
 	e.mu.Unlock()
@@ -201,9 +218,11 @@ func (e *Engine) DeleteTenantRule(ctx context.Context, tenantID, ruleID string) 
 	if m := e.tenantRules[tenantID]; m != nil {
 		delete(m, ruleID)
 	}
+	delete(e.tenantActiveRules, tenantID)
 	if rt := e.runtimes[tenantID]; rt != nil {
 		rt.mu.Lock()
 		delete(rt.correlators, ruleID)
+		rt.refreshActiveSequencesLocked()
 		rt.mu.Unlock()
 	}
 	e.mu.Unlock()
@@ -309,6 +328,7 @@ func (e *Engine) RestoreCheckpoints(ctx context.Context, tenantID string) error 
 			return fmt.Errorf("siem: restore checkpoint %s/%s: %w", tenantID, ruleID, err)
 		}
 	}
+	rt.refreshActiveSequencesLocked()
 	return nil
 }
 
@@ -381,11 +401,12 @@ func (e *Engine) ProcessLogs(ctx context.Context, tenantID string, rows []model.
 	if len(rows) == 0 {
 		return nil, nil
 	}
+	views := make([]logEventView, len(rows))
 	evs := make([]eventAccessor, len(rows))
 	for i := range rows {
-		r := rows[i]
-		r.TenantID = tenantID
-		evs[i] = logEventView{rec: r}
+		views[i].rec = rows[i]
+		views[i].rec.TenantID = tenantID
+		evs[i] = &views[i]
 	}
 	return e.processEvents(ctx, tenantID, evs)
 }
@@ -398,11 +419,12 @@ func (e *Engine) ProcessSpans(ctx context.Context, tenantID string, rows []model
 	if len(rows) == 0 {
 		return nil, nil
 	}
+	views := make([]spanEventView, len(rows))
 	evs := make([]eventAccessor, len(rows))
 	for i := range rows {
-		r := rows[i]
-		r.TenantID = tenantID
-		evs[i] = spanEventView{rec: r}
+		views[i].rec = rows[i]
+		views[i].rec.TenantID = tenantID
+		evs[i] = &views[i]
 	}
 	return e.processEvents(ctx, tenantID, evs)
 }
@@ -410,6 +432,11 @@ func (e *Engine) ProcessSpans(ctx context.Context, tenantID string, rows []model
 type pendingSignal struct {
 	rule *CompiledRule
 	sig  model.SecuritySignal
+}
+
+type statefulCandidate struct {
+	ev   eventAccessor
+	rule *CompiledRule
 }
 
 func (e *Engine) processEvents(ctx context.Context, tenantID string, evs []eventAccessor) ([]model.SecuritySignal, error) {
@@ -423,22 +450,55 @@ func (e *Engine) processEvents(ctx context.Context, tenantID string, evs []event
 	nowNS := nowTime.UnixNano()
 
 	var pending []pendingSignal
-	rt.mu.Lock()
+	var stateful []statefulCandidate
+	hasActiveSeq := rt.hasActiveSequences.Load()
+
+	// Phase 1: Lock-free stateless evaluation and stateful pre-filtering.
 	for _, ev := range evs {
 		for _, rule := range rules {
-			var rc *ruleCorrelator
-			if rule.Correlation.Type != CorrelationStateless {
-				rc = rt.getOrCreate(rule, maxKeys)
+			switch rule.Correlation.Type {
+			case CorrelationStateless, "":
+				if hit := evaluateRuleOnEvent(rule, nil, ev, nowNS); hit != nil {
+					pending = append(pending, pendingSignal{
+						rule: rule,
+						sig:  buildSecuritySignal(tenantID, rule, hit),
+					})
+				}
+			case CorrelationSequence:
+				if hasActiveSeq || (len(rule.Correlation.Steps) > 0 && rule.Correlation.Steps[0].Match(ev)) {
+					stateful = append(stateful, statefulCandidate{ev: ev, rule: rule})
+				}
+			default:
+				// Threshold, FirstSeen, Anomaly all require rule.matchesEvent(ev) before mutating state.
+				if rule.matchesEvent(ev) {
+					stateful = append(stateful, statefulCandidate{ev: ev, rule: rule})
+				}
 			}
-			hit := evaluateRuleOnEvent(rule, rc, ev, nowNS)
-			if hit == nil {
-				continue
-			}
-			sig := buildSecuritySignal(tenantID, rule, hit)
-			pending = append(pending, pendingSignal{rule: rule, sig: sig})
 		}
 	}
-	rt.mu.Unlock()
+
+	// Phase 2: Acquire rt.mu ONLY for events/rules that actually touch stateful correlation state.
+	if len(stateful) > 0 {
+		rt.mu.Lock()
+		for _, item := range stateful {
+			rc := rt.getOrCreate(item.rule, maxKeys)
+			var hit *rawSignalMatch
+			switch item.rule.Correlation.Type {
+			case CorrelationThreshold, CorrelationFirstSeen, CorrelationAnomaly:
+				hit = evaluateMatchedStatefulRuleOnEvent(item.rule, rc, item.ev, nowNS)
+			default:
+				hit = evaluateRuleOnEvent(item.rule, rc, item.ev, nowNS)
+			}
+			if hit != nil {
+				pending = append(pending, pendingSignal{
+					rule: item.rule,
+					sig:  buildSecuritySignal(tenantID, item.rule, hit),
+				})
+			}
+		}
+		rt.refreshActiveSequencesLocked()
+		rt.mu.Unlock()
+	}
 
 	if len(pending) == 0 {
 		return nil, nil
@@ -807,6 +867,7 @@ func (e *Engine) ensureTenantRulesLoaded(ctx context.Context, tenantID string) e
 	if !e.tenantLoaded[tenantID] {
 		e.tenantRules[tenantID] = compiledMap
 		e.tenantLoaded[tenantID] = true
+		delete(e.tenantActiveRules, tenantID)
 	}
 	e.mu.Unlock()
 	return nil
@@ -817,46 +878,73 @@ func (e *Engine) prepareEvalContext(ctx context.Context, tenantID string) ([]*Co
 		return nil, nil, 0, nil, time.Time{}, err
 	}
 
+	e.mu.RLock()
+	rt := e.runtimes[tenantID]
+	active := e.tenantActiveRules[tenantID]
+	if rt != nil && active != nil {
+		maxKeys := defaultMaxGroupKeys
+		if e.cfg != nil && e.cfg.RuleMaxGroupKeys > 0 {
+			maxKeys = e.cfg.RuleMaxGroupKeys
+		}
+		var hooks []WebhookTarget
+		if hs := e.webhooks[tenantID]; len(hs) > 0 {
+			hooks = append([]WebhookTarget(nil), hs...)
+		}
+		now := e.nowFn()
+		e.mu.RUnlock()
+		return active, rt, maxKeys, hooks, now, nil
+	}
+	e.mu.RUnlock()
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	rt := e.runtimes[tenantID]
+	rt = e.runtimes[tenantID]
 	if rt == nil {
 		rt = &tenantRuntime{correlators: make(map[string]*ruleCorrelator)}
 		e.runtimes[tenantID] = rt
 	}
 
-	customMap := e.tenantRules[tenantID]
-	var active []*CompiledRule
-	overridden := make(map[string]bool)
+	active = e.tenantActiveRules[tenantID]
+	if active == nil {
+		customMap := e.tenantRules[tenantID]
+		active = make([]*CompiledRule, 0, len(e.builtinRules)+len(customMap))
+		overridden := make(map[string]bool, len(customMap))
 
-	for _, b := range e.builtinRules {
-		if custom, ok := customMap[b.ID]; ok {
-			overridden[b.ID] = true
-			if custom.record.Enabled {
-				active = append(active, custom.compiled)
+		for _, b := range e.builtinRules {
+			if custom, ok := customMap[b.ID]; ok {
+				overridden[b.ID] = true
+				if custom.record.Enabled {
+					active = append(active, custom.compiled)
+				}
+				continue
 			}
-			continue
+			active = append(active, b)
 		}
-		active = append(active, b)
-	}
 
-	var extraIDs []string
-	for id, custom := range customMap {
-		if !overridden[id] && custom.record.Enabled {
-			extraIDs = append(extraIDs, id)
+		if len(customMap) > len(overridden) {
+			extraIDs := make([]string, 0, len(customMap)-len(overridden))
+			for id, custom := range customMap {
+				if !overridden[id] && custom.record.Enabled {
+					extraIDs = append(extraIDs, id)
+				}
+			}
+			sort.Strings(extraIDs)
+			for _, id := range extraIDs {
+				active = append(active, customMap[id].compiled)
+			}
 		}
-	}
-	sort.Strings(extraIDs)
-	for _, id := range extraIDs {
-		active = append(active, customMap[id].compiled)
+		e.tenantActiveRules[tenantID] = active
 	}
 
 	maxKeys := defaultMaxGroupKeys
 	if e.cfg != nil && e.cfg.RuleMaxGroupKeys > 0 {
 		maxKeys = e.cfg.RuleMaxGroupKeys
 	}
-	hooks := append([]WebhookTarget(nil), e.webhooks[tenantID]...)
+	var hooks []WebhookTarget
+	if hs := e.webhooks[tenantID]; len(hs) > 0 {
+		hooks = append([]WebhookTarget(nil), hs...)
+	}
 	return active, rt, maxKeys, hooks, e.nowFn(), nil
 }
 
