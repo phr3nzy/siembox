@@ -1,0 +1,39 @@
+title: AWS CloudTrail Security Logging Disabled or KMS Key Destruction
+id: siembox-builtin-027-aws-logging-kms-tamper
+status: stable
+description: Detects cloud defense evasion and cryptographic sabotage including CloudTrail StopLogging/DeleteTrail, VPC Flow Log deletion, GuardDuty disablement, or KMS ScheduleKeyDeletion/DisableKey.
+level: critical
+tags:
+  - attack.defense_evasion
+  - attack.impact
+  - attack.t1562.008
+  - attack.t1485
+logsource:
+  product: aws
+  service: cloudtrail
+  signal: logs
+detection:
+  sel_logging_disabled:
+    cloud.event_name:
+      - StopLogging
+      - DeleteTrail
+      - PutEventSelectors
+      - PutInsightSelectors
+      - DeleteFlowLogs
+      - DeleteDetector
+      - StopConfigurationRecorder
+  sel_kms_sabotage:
+    cloud.event_name:
+      - DisableKey
+      - ScheduleKeyDeletion
+      - DeleteImportedKeyMaterial
+  sel_falco_rules:
+    falco.rule:
+      - CloudTrail Logging Disabled
+      - Increo Security Logging Modified
+      - Increo KMS Key Disable Or Delete
+  filter_denied:
+    cloud.error_code|contains:
+      - AccessDenied
+      - UnauthorizedOperation
+  condition: (1 of sel_*) and not filter_denied

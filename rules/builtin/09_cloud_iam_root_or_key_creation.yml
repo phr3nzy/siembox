@@ -1,7 +1,7 @@
-title: Cloud IAM Root Activity or Access Key Persistence Creation
+title: Cloud IAM Root Activity, Console No-MFA, or Access Key Persistence
 id: siembox-builtin-009-cloud-iam-escalation
 status: stable
-description: Detects cloud IAM privilege escalation and persistence actions such as CreateAccessKey, CreateLoginProfile, AdministratorAccess attachment, or Root console sign-in without MFA.
+description: Detects cloud IAM privilege escalation and persistence actions including Root account activity, Console sign-in without MFA, CreateAccessKey, CreateUser, role trust modification, or AdministratorAccess attachment across CloudTrail and Falco CloudTrail streams.
 level: high
 tags:
   - attack.persistence
@@ -16,16 +16,38 @@ detection:
   sel_iam_key_or_profile:
     cloud.event_name:
       - CreateAccessKey
+      - CreateUser
       - CreateLoginProfile
       - UpdateAssumeRolePolicy
+      - SetDefaultPolicyVersion
+      - CreatePolicyVersion
   sel_admin_policy:
     cloud.event_name:
       - AttachUserPolicy
       - AttachRolePolicy
+      - AttachGroupPolicy
       - PutUserPolicy
-    body|contains: AdministratorAccess
-  sel_root_no_mfa:
+      - PutRolePolicy
+    body|contains:
+      - AdministratorAccess
+      - PowerUserAccess
+      - '"Action":"*"'
+  sel_console_no_mfa:
     cloud.event_name: ConsoleLogin
-    user.type: Root
     cloud.mfa_used: "No"
-  condition: 1 of sel_*
+  sel_root_activity:
+    user.type: Root
+  sel_falco_cloudtrail:
+    falco.rule:
+      - Increo Root AWS Activity
+      - Console Login Without MFA
+      - Console Root Login Without MFA
+      - Create AWS user
+      - Increo Access Key Created
+      - Increo IAM Policy Or Trust Modified
+  filter_cloud_error:
+    cloud.error_code|contains:
+      - AccessDenied
+      - UnauthorizedOperation
+      - FailedAuthentication
+  condition: (1 of sel_*) and not filter_cloud_error

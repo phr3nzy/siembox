@@ -1,0 +1,36 @@
+title: Ransomware Backup/Snapshot Destruction or Mass Encryption Activity
+id: siembox-builtin-039-ransomware-backup-wipe
+status: stable
+description: Detects inhibit-system-recovery and ransomware destructive actions including AWS RDS/EBS/Backup snapshot deletion (DeleteDBSnapshot, DeleteSnapshot, DeleteRecoveryPoint), shadow/LVM snapshot wiping, or ransom note creation.
+level: critical
+tags:
+  - attack.impact
+  - attack.t1490
+  - attack.t1486
+logsource:
+  category: cloud_and_host
+  signal: logs
+detection:
+  sel_cloud_snapshot_delete:
+    cloud.event_name:
+      - DeleteDBSnapshot
+      - DeleteDBClusterSnapshot
+      - DeleteSnapshot
+      - DeleteRecoveryPoint
+      - DeleteBackupVault
+  sel_host_shadow_wipe:
+    body|contains:
+      - "vssadmin delete shadows"
+      - "wbadmin delete catalog"
+      - "bcdedit /set {default} recoveryenabled no"
+      - "lvremove -f"
+  sel_ransom_note:
+    body|contains:
+      - "README_RESTORE_FILES"
+      - "HOW_TO_DECRYPT"
+      - "YOUR_FILES_ARE_ENCRYPTED"
+  filter_denied:
+    cloud.error_code|contains:
+      - AccessDenied
+      - UnauthorizedOperation
+  condition: (1 of sel_*) and not filter_denied

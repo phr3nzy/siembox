@@ -1,0 +1,32 @@
+title: Next.js Middleware Auth Bypass, Internal Image SSRF, or Dotfile Exposure Probe
+id: siembox-builtin-023-nextjs-middleware-ssrf
+status: stable
+description: Detects CVE-2025-29927 x-middleware-subrequest header spoofing, /_next/image internal network SSRF probes, and unauthorized .env or .git/config secret harvesting requests.
+level: critical
+tags:
+  - attack.initial_access
+  - attack.credential_access
+  - attack.t1190
+  - attack.t1552.001
+logsource:
+  category: webserver
+  signal: any
+detection:
+  sel_middleware_bypass:
+    body|contains: "x-middleware-subrequest"
+  sel_middleware_header:
+    http.request.header.x_middleware_subrequest|contains:
+      - "middleware"
+      - "src/middleware"
+      - "pages/_middleware"
+  sel_next_image_ssrf:
+    http.target|startswith: "/_next/image"
+    http.target|re: "(?i)url=(https?|%68%74%74%70)(://|%3a%2f%2f)(127\\.0\\.0\\.1|localhost|169\\.254\\.169\\.254|10\\.|172\\.(1[6-9]|2[0-9]|3[0-1])\\.|192\\.168\\.|metadata\\.google)"
+  sel_dotfile_secret_probe:
+    http.target|contains:
+      - "/.env"
+      - "/.env.local"
+      - "/.env.production"
+      - "/.git/config"
+      - "/.aws/credentials"
+  condition: 1 of sel_*

@@ -1,0 +1,35 @@
+title: Payment Card-Testing Velocity or Anomalous Refund Burst
+id: siembox-builtin-035-payment-fraud-burst
+status: stable
+description: Detects rapid payment authorization failures (card-testing / BIN enumeration) or anomalous refund bursts across payment/subscription services within 5 minutes.
+level: high
+tags:
+  - attack.impact
+  - attack.t1657
+  - attack.t1499
+logsource:
+  category: application
+  signal: logs
+detection:
+  sel_payment_events:
+    activity_name:
+      - payment_failed
+      - payment_refunded
+      - refund_failed
+      - card_declined
+  sel_stripe_decline:
+    body|contains:
+      - "card_declined"
+      - "fraudulent"
+      - "stolen_card"
+      - "do_not_honor"
+    event.category: payment
+  condition: sel_payment_events or sel_stripe_decline
+correlation:
+  type: threshold
+  group_by_any:
+    - merchant_id
+    - src_ip
+    - service
+  window: 5m
+  count: 6

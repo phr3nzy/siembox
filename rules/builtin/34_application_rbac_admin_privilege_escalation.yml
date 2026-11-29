@@ -1,0 +1,32 @@
+title: Application RBAC Administrative Role Escalation
+id: siembox-builtin-034-app-admin-role-escalation
+status: stable
+description: Detects application-layer RBAC privilege elevation granting ADMIN, OWNER, or SUPERADMIN roles (including NestJS SecurityAuditListener merchant_member_updated events).
+level: high
+tags:
+  - attack.privilege_escalation
+  - attack.persistence
+  - attack.t1098
+  - attack.t1078
+logsource:
+  category: application
+  signal: logs
+detection:
+  sel_audit_activity:
+    activity_name:
+      - merchant_member_updated
+      - user_role_updated
+      - member_role_escalated
+      - admin_role_granted
+    role:
+      - ADMIN
+      - OWNER
+      - SUPERADMIN
+      - SUPER_ADMIN
+  filter_already_admin:
+    previous_role:
+      - ADMIN
+      - OWNER
+      - SUPERADMIN
+      - SUPER_ADMIN
+  condition: sel_audit_activity and not filter_already_admin
