@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/phr3nzy/siembox/internal/model"
@@ -24,8 +25,11 @@ type SignalFilter = model.SignalFilter
 
 // Store manages Siembox control-plane and SIEM state in pure-Go SQLite (WAL mode).
 type Store struct {
-	db      *sql.DB
-	writeMu sync.Mutex
+	db             *sql.DB
+	writeMu        sync.Mutex
+	storageBytesMu sync.RWMutex
+	storageBytes   map[string]int64
+	apiKeyEpoch    atomic.Uint64
 }
 
 // Open opens or initializes the SQLite metadata database at dbPath with WAL,
@@ -73,7 +77,18 @@ func Open(dbPath string) (*Store, error) {
 		return nil, err
 	}
 
-	return &Store{db: db}, nil
+	return &Store{
+		db:           db,
+		storageBytes: make(map[string]int64),
+	}, nil
+}
+
+// APIKeyEpoch returns a monotonic counter incremented whenever an API key is revoked.
+func (s *Store) APIKeyEpoch() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.apiKeyEpoch.Load()
 }
 
 // Close closes the underlying SQLite connection pool.
@@ -244,6 +259,10 @@ CREATE TABLE IF NOT EXISTS rule_checkpoints (
 }
 
 func (s *Store) withWriteTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	return s.withWriteTxPost(ctx, fn, nil)
+}
+
+func (s *Store) withWriteTxPost(ctx context.Context, fn func(tx *sql.Tx) error, onCommit func()) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -255,7 +274,13 @@ func (s *Store) withWriteTx(ctx context.Context, fn func(tx *sql.Tx) error) erro
 		_ = tx.Rollback()
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if onCommit != nil {
+		onCommit()
+	}
+	return nil
 }
 
 func (s *Store) execWrite(ctx context.Context, query string, args ...any) (sql.Result, error) {
@@ -451,6 +476,7 @@ func (s *Store) RevokeAPIKey(ctx context.Context, tenantID, keyID string) error 
 	if n == 0 {
 		return ErrNotFound
 	}
+	s.apiKeyEpoch.Add(1)
 	return nil
 }
 
@@ -487,13 +513,24 @@ func (s *Store) RegisterSegment(ctx context.Context, seg model.SegmentMeta) erro
 	if seg.ID == "" || seg.TenantID == "" || seg.Signal == "" {
 		return errors.New("meta: segment id, tenant_id, and signal are required")
 	}
-	_, err := s.execWrite(ctx,
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO segments (id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, object_key, index_key, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		seg.ID, seg.TenantID, string(seg.Signal), seg.Level, seg.MinTS, seg.MaxTS,
 		int64(seg.MinSeq), int64(seg.MaxSeq), seg.RowCount, seg.SizeBytes, seg.ObjectKey, seg.IndexKey, time.Now().UnixNano(),
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	s.storageBytesMu.Lock()
+	if cur, ok := s.storageBytes[seg.TenantID]; ok {
+		s.storageBytes[seg.TenantID] = cur + seg.SizeBytes
+	}
+	s.storageBytesMu.Unlock()
+	return nil
 }
 
 func (s *Store) ListSegments(ctx context.Context, tenantID string, signal model.SignalType, minTS, maxTS int64) ([]model.SegmentMeta, error) {
@@ -542,7 +579,7 @@ func (s *Store) ReplaceCompactedSegments(ctx context.Context, tenantID string, o
 	if newSeg.TenantID != tenantID {
 		return fmt.Errorf("meta: new segment tenant_id %q does not match %q", newSeg.TenantID, tenantID)
 	}
-	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+	return s.withWriteTxPost(ctx, func(tx *sql.Tx) error {
 		for _, oldID := range oldIDs {
 			res, err := tx.ExecContext(ctx, `DELETE FROM segments WHERE tenant_id = ? AND id = ?`, tenantID, oldID)
 			if err != nil {
@@ -563,6 +600,10 @@ func (s *Store) ReplaceCompactedSegments(ctx context.Context, tenantID string, o
 			int64(newSeg.MinSeq), int64(newSeg.MaxSeq), newSeg.RowCount, newSeg.SizeBytes, newSeg.ObjectKey, newSeg.IndexKey, time.Now().UnixNano(),
 		)
 		return err
+	}, func() {
+		s.storageBytesMu.Lock()
+		delete(s.storageBytes, tenantID)
+		s.storageBytesMu.Unlock()
 	})
 }
 
@@ -570,13 +611,17 @@ func (s *Store) DeleteSegments(ctx context.Context, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+	return s.withWriteTxPost(ctx, func(tx *sql.Tx) error {
 		for _, id := range ids {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM segments WHERE id = ?`, id); err != nil {
 				return err
 			}
 		}
 		return nil
+	}, func() {
+		s.storageBytesMu.Lock()
+		clear(s.storageBytes)
+		s.storageBytesMu.Unlock()
 	})
 }
 
@@ -616,12 +661,35 @@ func (s *Store) TenantStorageBytes(ctx context.Context, tenantID string) (int64,
 	if tenantID == "" {
 		return 0, errors.New("meta: tenant_id is required")
 	}
+	s.storageBytesMu.RLock()
+	if cached, ok := s.storageBytes[tenantID]; ok {
+		s.storageBytesMu.RUnlock()
+		return cached, nil
+	}
+	s.storageBytesMu.RUnlock()
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	s.storageBytesMu.RLock()
+	if cached, ok := s.storageBytes[tenantID]; ok {
+		s.storageBytesMu.RUnlock()
+		return cached, nil
+	}
+	s.storageBytesMu.RUnlock()
+
 	var total int64
 	err := s.db.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(size_bytes), 0) FROM segments WHERE tenant_id = ?`,
 		tenantID,
 	).Scan(&total)
-	return total, err
+	if err != nil {
+		return 0, err
+	}
+	s.storageBytesMu.Lock()
+	s.storageBytes[tenantID] = total
+	s.storageBytesMu.Unlock()
+	return total, nil
 }
 
 func scanSegments(rows *sql.Rows) ([]model.SegmentMeta, error) {

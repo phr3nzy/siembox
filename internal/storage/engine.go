@@ -155,7 +155,7 @@ func (e *Engine) writeLogSegmentBlobs(ctx context.Context, tenantID string, leve
 		}
 	}
 
-	pBytes, iBytes, err := encodeLogSegmentData(sorted, int(e.rowsPerRowGroup.Load()))
+	pBytes, iBytes, err := encodeLogSegmentData(sorted, int(e.rowsPerRowGroup.Load()), level)
 	if err != nil {
 		return nil, err
 	}
@@ -208,7 +208,7 @@ func (e *Engine) writeSpanSegmentBlobs(ctx context.Context, tenantID string, lev
 		}
 	}
 
-	pBytes, iBytes, err := encodeSpanSegmentData(sorted, int(e.rowsPerRowGroup.Load()))
+	pBytes, iBytes, err := encodeSpanSegmentData(sorted, int(e.rowsPerRowGroup.Load()), level)
 	if err != nil {
 		return nil, err
 	}
@@ -264,7 +264,7 @@ func (e *Engine) writeMetricSegmentBlobs(ctx context.Context, tenantID string, l
 		}
 	}
 
-	pBytes, iBytes, err := encodeMetricSegmentData(sorted, int(e.rowsPerRowGroup.Load()))
+	pBytes, iBytes, err := encodeMetricSegmentData(sorted, int(e.rowsPerRowGroup.Load()), level)
 	if err != nil {
 		return nil, err
 	}
@@ -629,6 +629,9 @@ func (e *Engine) evaluateIndexPruning(ctx context.Context, seg model.SegmentMeta
 			return nil, true
 		}
 	}
+	if len(opts.BloomEquals) == 0 && len(opts.SearchTokens) == 0 {
+		return nil, false
+	}
 
 	idx, ok := e.loadSegmentIndex(ctx, seg.IndexKey)
 	if !ok {
@@ -786,12 +789,8 @@ func matchesLogPredicates(r *model.LogRecord, opts ScanOptions, reqTokens []stri
 		}
 	}
 	if len(reqTokens) > 0 {
-		tokSet := collectTokens(r.TraceID, r.SpanID, r.Severity, r.Service, r.Host, r.Body)
-		addMapTokens(tokSet, r.Attrs)
-		for _, t := range reqTokens {
-			if _, ok := tokSet[t]; !ok {
-				return false
-			}
+		if !logHasAllTokens(r, reqTokens) {
+			return false
 		}
 	}
 	return true
@@ -830,18 +829,8 @@ func matchesSpanPredicates(r *model.SpanRecord, opts ScanOptions, reqTokens []st
 		}
 	}
 	if len(reqTokens) > 0 {
-		tokSet := collectTokens(r.TraceID, r.SpanID, r.ParentSpanID, r.Service, r.Operation, r.Kind, r.StatusCode, r.StatusMsg, r.Host)
-		addMapTokens(tokSet, r.Attrs)
-		for i := range r.Events {
-			for _, t := range Tokenize(r.Events[i].Name) {
-				tokSet[t] = struct{}{}
-			}
-			addMapTokens(tokSet, r.Events[i].Attrs)
-		}
-		for _, t := range reqTokens {
-			if _, ok := tokSet[t]; !ok {
-				return false
-			}
+		if !spanHasAllTokens(r, reqTokens) {
+			return false
 		}
 	}
 	return true
@@ -880,12 +869,154 @@ func matchesMetricPredicates(r *model.MetricPoint, opts ScanOptions, reqTokens [
 		}
 	}
 	if len(reqTokens) > 0 {
-		tokSet := collectTokens(r.Name, r.Kind, r.Service, r.Host, r.ExemplarTraceID, r.ExemplarSpanID)
-		addMapTokens(tokSet, r.Attrs)
-		for _, t := range reqTokens {
-			if _, ok := tokSet[t]; !ok {
-				return false
+		if !metricHasAllTokens(r, reqTokens) {
+			return false
+		}
+	}
+	return true
+}
+
+func logHasAllTokens(r *model.LogRecord, reqTokens []string) bool {
+	if len(reqTokens) <= 64 {
+		var mask uint64
+		want := ^uint64(0)
+		if len(reqTokens) < 64 {
+			want = (uint64(1) << len(reqTokens)) - 1
+		}
+		check := func(s string) bool {
+			if s == "" {
+				return mask == want
 			}
+			forEachTokenBytes(s, func(tok []byte) {
+				if mask == want {
+					return
+				}
+				for i, rt := range reqTokens {
+					if (mask&(uint64(1)<<i)) == 0 && string(tok) == rt {
+						mask |= uint64(1) << i
+					}
+				}
+			})
+			return mask == want
+		}
+		if check(r.Body) || check(r.Service) || check(r.Host) || check(r.Severity) || check(r.TraceID) || check(r.SpanID) {
+			return true
+		}
+		for k, v := range r.Attrs {
+			if check(k) || check(v) {
+				return true
+			}
+		}
+		return mask == want
+	}
+	tokSet := collectTokens(r.TraceID, r.SpanID, r.Severity, r.Service, r.Host, r.Body)
+	addMapTokens(tokSet, r.Attrs)
+	for _, t := range reqTokens {
+		if _, ok := tokSet[t]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func spanHasAllTokens(r *model.SpanRecord, reqTokens []string) bool {
+	if len(reqTokens) <= 64 {
+		var mask uint64
+		want := ^uint64(0)
+		if len(reqTokens) < 64 {
+			want = (uint64(1) << len(reqTokens)) - 1
+		}
+		check := func(s string) bool {
+			if s == "" {
+				return mask == want
+			}
+			forEachTokenBytes(s, func(tok []byte) {
+				if mask == want {
+					return
+				}
+				for i, rt := range reqTokens {
+					if (mask&(uint64(1)<<i)) == 0 && string(tok) == rt {
+						mask |= uint64(1) << i
+					}
+				}
+			})
+			return mask == want
+		}
+		if check(r.Operation) || check(r.Service) || check(r.StatusMsg) || check(r.StatusCode) ||
+			check(r.Kind) || check(r.Host) || check(r.TraceID) || check(r.SpanID) || check(r.ParentSpanID) {
+			return true
+		}
+		for k, v := range r.Attrs {
+			if check(k) || check(v) {
+				return true
+			}
+		}
+		for i := range r.Events {
+			if check(r.Events[i].Name) {
+				return true
+			}
+			for k, v := range r.Events[i].Attrs {
+				if check(k) || check(v) {
+					return true
+				}
+			}
+		}
+		return mask == want
+	}
+	tokSet := collectTokens(r.TraceID, r.SpanID, r.ParentSpanID, r.Service, r.Operation, r.Kind, r.StatusCode, r.StatusMsg, r.Host)
+	addMapTokens(tokSet, r.Attrs)
+	for i := range r.Events {
+		for _, t := range Tokenize(r.Events[i].Name) {
+			tokSet[t] = struct{}{}
+		}
+		addMapTokens(tokSet, r.Events[i].Attrs)
+	}
+	for _, t := range reqTokens {
+		if _, ok := tokSet[t]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func metricHasAllTokens(r *model.MetricPoint, reqTokens []string) bool {
+	if len(reqTokens) <= 64 {
+		var mask uint64
+		want := ^uint64(0)
+		if len(reqTokens) < 64 {
+			want = (uint64(1) << len(reqTokens)) - 1
+		}
+		check := func(s string) bool {
+			if s == "" {
+				return mask == want
+			}
+			forEachTokenBytes(s, func(tok []byte) {
+				if mask == want {
+					return
+				}
+				for i, rt := range reqTokens {
+					if (mask&(uint64(1)<<i)) == 0 && string(tok) == rt {
+						mask |= uint64(1) << i
+					}
+				}
+			})
+			return mask == want
+		}
+		if check(r.Name) || check(r.Kind) || check(r.Service) || check(r.Host) || check(r.ExemplarTraceID) || check(r.ExemplarSpanID) {
+			return true
+		}
+		for k, v := range r.Attrs {
+			if check(k) || check(v) {
+				return true
+			}
+		}
+		return mask == want
+	}
+	tokSet := collectTokens(r.Name, r.Kind, r.Service, r.Host, r.ExemplarTraceID, r.ExemplarSpanID)
+	addMapTokens(tokSet, r.Attrs)
+	for _, t := range reqTokens {
+		if _, ok := tokSet[t]; !ok {
+			return false
 		}
 	}
 	return true

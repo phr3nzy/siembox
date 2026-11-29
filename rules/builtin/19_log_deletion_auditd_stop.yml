@@ -20,5 +20,9 @@ detection:
       - "auditctl -D"
       - "auditctl -e 0"
   sel_log_wipe:
+    body|contains:
+      - "/var/log/"
+      - "wtmp"
+      - "btmp"
     body|re: "(?i)(rm\\s+-rf?\\s+/var/log/|shred\\s+.*(/var/log/|wtmp|btmp)|truncate\\s+-s\\s*0\\s+/var/log/)"
   condition: sel_auditd_stop or sel_log_wipe

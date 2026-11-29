@@ -658,3 +658,53 @@ func TestSyslogAndNDJSONHTTPIncludingCloudflareLogpush(t *testing.T) {
 		t.Fatalf("Cloudflare Logpush semantic mapping mismatch: %+v", cfLog.Attrs)
 	}
 }
+
+func TestOTLPJSONHexIDEdgeCases(t *testing.T) {
+	fix := setupIngestAuth(t, nil)
+	sink := &memSink{}
+	h := ingest.NewOTLPHTTPHandler(sink, fix.tenants, fix.meta)
+
+	// Trace with whitespace around colon, escaped inner "traceId" inside attribute string, and hex spanId/parentSpanId.
+	traceHex := "4bf92f3577b34da6a3ce929d0e0e4736"
+	spanHex := "00f067aa0ba902b7"
+	parentHex := "1111222233334444"
+	payload := fmt.Sprintf(`{
+		"resourceSpans": [{
+			"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "edge-gw"}}]},
+			"scopeSpans": [{
+				"spans": [{
+					"traceId" : %q,
+					"spanId": %q,
+					"parentSpanId" : %q,
+					"name": "GET /edge",
+					"kind": 2,
+					"startTimeUnixNano": "1700000000000000000",
+					"endTimeUnixNano": "1700000000010000000",
+					"attributes": [
+						{"key": "raw_snippet", "value": {"stringValue": "{\"traceId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"}}
+					]
+				}]
+			}]
+		}]
+	}`, traceHex, spanHex, parentHex)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/traces", strings.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer "+fix.ingestKey)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.HandleTraces(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("HandleTraces status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	_, spans, _ := sink.snapshot()
+	if len(spans) != 1 {
+		t.Fatalf("expected 1 span, got %d", len(spans))
+	}
+	if spans[0].TraceID != traceHex || spans[0].SpanID != spanHex || spans[0].ParentSpanID != parentHex {
+		t.Fatalf("ID mismatch: got (%q, %q, %q)", spans[0].TraceID, spans[0].SpanID, spans[0].ParentSpanID)
+	}
+	if spans[0].Attrs["raw_snippet"] != `{"traceId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}` {
+		t.Fatalf("escaped inner string mutated: %q", spans[0].Attrs["raw_snippet"])
+	}
+}

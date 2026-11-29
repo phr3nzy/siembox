@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -96,12 +97,25 @@ type BootstrapResult struct {
 	Created      bool   `json:"created"`
 }
 
+const (
+	apiKeyCacheTTL     = 5 * time.Second
+	apiKeyCacheMaxSize = 4096
+)
+
+type cachedAPIKey struct {
+	principal   Principal
+	epoch       uint64
+	expiresAtNS int64
+}
+
 // Service manages multi-tenant workspaces, Argon2id operator accounts, scoped API keys,
 // per-tenant token-bucket rate limits, and storage byte quotas.
 type Service struct {
-	store   *meta.Store
-	cfg     *config.Config
-	limiter *RateLimiter
+	store      *meta.Store
+	cfg        *config.Config
+	limiter    *RateLimiter
+	keyCacheMu sync.RWMutex
+	keyCache   map[[sha256.Size]byte]cachedAPIKey
 }
 
 // NewService constructs a multi-tenant authentication and quota service.
@@ -110,9 +124,10 @@ func NewService(store *meta.Store, cfg *config.Config) *Service {
 		cfg = config.Default()
 	}
 	return &Service{
-		store:   store,
-		cfg:     cfg,
-		limiter: NewRateLimiter(cfg.TenantIngestBytesPerSec, cfg.TenantIngestBurstBytes),
+		store:    store,
+		cfg:      cfg,
+		limiter:  NewRateLimiter(cfg.TenantIngestBytesPerSec, cfg.TenantIngestBurstBytes),
+		keyCache: make(map[[sha256.Size]byte]cachedAPIKey),
 	}
 }
 
@@ -304,7 +319,8 @@ func (s *Service) registerPlainAPIKey(ctx context.Context, keyID, tenantID, name
 	return plainKey, rec, nil
 }
 
-// VerifyAPIKey validates a scoped API key using SHA-256 + subtle.ConstantTimeCompare.
+// VerifyAPIKey validates a scoped API key using SHA-256 + subtle.ConstantTimeCompare,
+// backed by a short-TTL in-memory cache invalidated immediately on key revocation.
 func (s *Service) VerifyAPIKey(ctx context.Context, bearerToken string) (*Principal, error) {
 	tok := stripBearer(bearerToken)
 	if len(tok) < 12 {
@@ -312,13 +328,24 @@ func (s *Service) VerifyAPIKey(ctx context.Context, bearerToken string) (*Princi
 		return nil, ErrUnauthorized
 	}
 
+	gotSum := sha256.Sum256([]byte(tok))
+	epoch := s.store.APIKeyEpoch()
+	nowNS := time.Now().UnixNano()
+
+	s.keyCacheMu.RLock()
+	if ent, ok := s.keyCache[gotSum]; ok && ent.epoch == epoch && nowNS < ent.expiresAtNS {
+		p := ent.principal
+		s.keyCacheMu.RUnlock()
+		return &p, nil
+	}
+	s.keyCacheMu.RUnlock()
+
 	prefix := keyLookupPrefix(tok)
 	candidates, err := s.store.ListAPIKeyRecordsByPrefix(ctx, prefix)
 	if err != nil {
 		return nil, err
 	}
 
-	gotSum := sha256.Sum256([]byte(tok))
 	if len(candidates) == 0 {
 		_ = subtle.ConstantTimeCompare(gotSum[:], dummySHA256)
 		return nil, ErrUnauthorized
@@ -351,12 +378,25 @@ func (s *Service) VerifyAPIKey(ctx context.Context, bearerToken string) (*Princi
 	if ten.IsDemo {
 		scope = ScopeReadOnlyDemo
 	}
-	return &Principal{
+	p := Principal{
 		TenantID: ten.ID,
 		Scope:    scope,
 		KeyID:    matched.ID,
 		IsDemo:   ten.IsDemo,
-	}, nil
+	}
+
+	s.keyCacheMu.Lock()
+	if len(s.keyCache) >= apiKeyCacheMaxSize {
+		clear(s.keyCache)
+	}
+	s.keyCache[gotSum] = cachedAPIKey{
+		principal:   p,
+		epoch:       epoch,
+		expiresAtNS: nowNS + int64(apiKeyCacheTTL),
+	}
+	s.keyCacheMu.Unlock()
+
+	return &p, nil
 }
 
 // VerifyToken authenticates either a session token (sbx_ses_...) or an API key.

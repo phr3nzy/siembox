@@ -23,5 +23,8 @@ detection:
       - "release_agent"
       - "notify_on_release"
   sel_host_disk_mount:
+    body|contains|all:
+      - "mount"
+      - "/dev/"
     body|re: "(?i)\\bmount\\b.*(/dev/(sd[a-z]|nvme\\d+n\\d+|xvda))"
   condition: 1 of sel_*

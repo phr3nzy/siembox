@@ -52,6 +52,7 @@ type WAL struct {
 	closed          bool
 	stopCh          chan struct{}
 	doneCh          chan struct{}
+	frameScratch    []byte
 }
 
 // Open opens or initializes a segmented CRC32C WAL in dir.
@@ -135,7 +136,8 @@ func (w *WAL) Append(tenantID string, signal model.SignalType, payload []byte, f
 
 	seq := w.lastSeq + 1
 	ts := time.Now().UnixNano()
-	frame := encodeFrame(seq, ts, signal, tenantID, payload)
+	frame := encodeFrameInto(w.frameScratch, seq, ts, signal, tenantID, payload)
+	w.frameScratch = frame
 
 	if len(w.segments) == 0 {
 		if err := w.openNewSegmentLocked(seq); err != nil {
@@ -536,10 +538,16 @@ func (w *WAL) rewriteSegmentFromLocked(seg *segmentInfo, minKeepSeq uint64) (*se
 	}, nil
 }
 
-func encodeFrame(seq uint64, ts int64, signal model.SignalType, tenantID string, payload []byte) []byte {
+func encodeFrameInto(dst []byte, seq uint64, ts int64, signal model.SignalType, tenantID string, payload []byte) []byte {
 	tLen := len(tenantID)
 	pLen := len(payload)
-	buf := make([]byte, frameHeaderSize+tLen+pLen)
+	need := frameHeaderSize + tLen + pLen
+	var buf []byte
+	if cap(dst) >= need {
+		buf = dst[:need]
+	} else {
+		buf = make([]byte, need)
+	}
 	copy(buf[0:4], frameMagic)
 	binary.BigEndian.PutUint64(buf[8:16], seq)
 	binary.BigEndian.PutUint64(buf[16:24], uint64(ts))

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -227,6 +228,51 @@ func (h *OTLPHTTPHandler) authenticateAndReadBody(w http.ResponseWriter, r *http
 	return tenantID, payload, true
 }
 
+var (
+	gzipReaderPool sync.Pool
+	zstdReaderPool sync.Pool
+)
+
+func readBoundedStream(r io.Reader, hint int64, limit int) ([]byte, error) {
+	initCap := 512
+	if hint > 0 {
+		if hint >= int64(limit) {
+			initCap = limit + 1
+		} else if int(hint)+1 > initCap {
+			initCap = int(hint) + 1
+		}
+	}
+	buf := make([]byte, 0, initCap)
+	for {
+		if len(buf) == cap(buf) {
+			if len(buf) > limit {
+				return nil, errPayloadTooLarge
+			}
+			newCap := cap(buf) * 2
+			if newCap > limit+1 {
+				newCap = limit + 1
+			}
+			if newCap <= cap(buf) {
+				newCap = cap(buf) + 1
+			}
+			nb := make([]byte, len(buf), newCap)
+			copy(nb, buf)
+			buf = nb
+		}
+		n, err := r.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if len(buf) > limit {
+			return nil, errPayloadTooLarge
+		}
+		if err == io.EOF {
+			return buf, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", errMalformedEncoding, err)
+		}
+	}
+}
+
 func readBoundedBody(r *http.Request) ([]byte, error) {
 	if r.Body == nil {
 		return nil, nil
@@ -237,12 +283,9 @@ func readBoundedBody(r *http.Request) ([]byte, error) {
 		return nil, errPayloadTooLarge
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(r.Body, MaxIngestBodyBytes+1))
+	raw, err := readBoundedStream(r.Body, r.ContentLength, MaxIngestBodyBytes)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", errMalformedEncoding, err)
-	}
-	if len(raw) > MaxIngestBodyBytes {
-		return nil, errPayloadTooLarge
+		return nil, err
 	}
 
 	enc := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
@@ -250,37 +293,47 @@ func readBoundedBody(r *http.Request) ([]byte, error) {
 	case "", "identity":
 		return raw, nil
 	case "gzip", "x-gzip":
-		gz, err := gzip.NewReader(bytes.NewReader(raw))
+		br := bytes.NewReader(raw)
+		var gz *gzip.Reader
+		if pooled := gzipReaderPool.Get(); pooled != nil {
+			gz = pooled.(*gzip.Reader)
+			err = gz.Reset(br)
+		} else {
+			gz, err = gzip.NewReader(br)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", errMalformedEncoding, err)
 		}
-		defer func() { _ = gz.Close() }()
 
-		decoded, err := io.ReadAll(io.LimitReader(gz, MaxIngestBodyBytes+1))
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", errMalformedEncoding, err)
-		}
-		if len(decoded) > MaxIngestBodyBytes {
-			return nil, errPayloadTooLarge
+		decoded, decErr := readBoundedStream(gz, int64(len(raw))*3, MaxIngestBodyBytes)
+		_ = gz.Close()
+		gzipReaderPool.Put(gz)
+		if decErr != nil {
+			return nil, decErr
 		}
 		return decoded, nil
 	case "zstd":
-		zr, err := zstd.NewReader(
-			bytes.NewReader(raw),
-			zstd.WithDecoderConcurrency(1),
-			zstd.WithDecoderMaxMemory(64<<20),
-		)
+		br := bytes.NewReader(raw)
+		var zr *zstd.Decoder
+		if pooled := zstdReaderPool.Get(); pooled != nil {
+			zr = pooled.(*zstd.Decoder)
+			err = zr.Reset(br)
+		} else {
+			zr, err = zstd.NewReader(
+				br,
+				zstd.WithDecoderConcurrency(1),
+				zstd.WithDecoderMaxMemory(64<<20),
+			)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", errMalformedEncoding, err)
 		}
-		defer zr.Close()
 
-		decoded, err := io.ReadAll(io.LimitReader(zr, MaxIngestBodyBytes+1))
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", errMalformedEncoding, err)
-		}
-		if len(decoded) > MaxIngestBodyBytes {
-			return nil, errPayloadTooLarge
+		decoded, decErr := readBoundedStream(zr, int64(len(raw))*3, MaxIngestBodyBytes)
+		_ = zr.Reset(nil)
+		zstdReaderPool.Put(zr)
+		if decErr != nil {
+			return nil, decErr
 		}
 		return decoded, nil
 	default:
@@ -310,42 +363,103 @@ func normalizeOTLPJSONHexIDs(payload []byte) ([]byte, error) {
 	if !bytes.Contains(payload, []byte("Id")) && !bytes.Contains(payload, []byte("_id")) {
 		return payload, nil
 	}
-	dec := json.NewDecoder(bytes.NewReader(payload))
-	dec.UseNumber()
-	var root any
-	if err := dec.Decode(&root); err != nil {
-		return nil, err
-	}
-	rewriteHexIDFields(root)
-	return json.Marshal(root)
-}
 
-func rewriteHexIDFields(v any) {
-	switch node := v.(type) {
-	case map[string]any:
-		for k, val := range node {
-			switch k {
+	var out []byte
+	lastCopy := 0
+	n := len(payload)
+
+	for i := 0; i < n; i++ {
+		if payload[i] != '"' {
+			continue
+		}
+		strStart := i + 1
+		hasEscape := false
+		j := strStart
+		for j < n {
+			c := payload[j]
+			if c == '\\' {
+				hasEscape = true
+				j += 2
+				continue
+			}
+			if c == '"' {
+				break
+			}
+			j++
+		}
+		if j >= n {
+			break
+		}
+		strEnd := j
+
+		wantHexLen := 0
+		if !hasEscape {
+			key := payload[strStart:strEnd]
+			switch string(key) {
 			case "traceId", "trace_id":
-				if s, ok := val.(string); ok && len(s) == 32 {
-					if raw, err := hex.DecodeString(s); err == nil && len(raw) == 16 {
-						node[k] = base64.StdEncoding.EncodeToString(raw)
-					}
-				}
+				wantHexLen = 32
 			case "spanId", "span_id", "parentSpanId", "parent_span_id":
-				if s, ok := val.(string); ok && len(s) == 16 {
-					if raw, err := hex.DecodeString(s); err == nil && len(raw) == 8 {
-						node[k] = base64.StdEncoding.EncodeToString(raw)
-					}
-				}
-			default:
-				rewriteHexIDFields(val)
+				wantHexLen = 16
 			}
 		}
-	case []any:
-		for _, elem := range node {
-			rewriteHexIDFields(elem)
+
+		if wantHexLen > 0 {
+			k := strEnd + 1
+			for k < n && (payload[k] == ' ' || payload[k] == '\t' || payload[k] == '\r' || payload[k] == '\n') {
+				k++
+			}
+			if k < n && payload[k] == ':' {
+				k++
+				for k < n && (payload[k] == ' ' || payload[k] == '\t' || payload[k] == '\r' || payload[k] == '\n') {
+					k++
+				}
+				if k < n && payload[k] == '"' {
+					valStart := k + 1
+					valHasEscape := false
+					v := valStart
+					for v < n {
+						c := payload[v]
+						if c == '\\' {
+							valHasEscape = true
+							v += 2
+							continue
+						}
+						if c == '"' {
+							break
+						}
+						v++
+					}
+					if v < n {
+						if !valHasEscape && v-valStart == wantHexLen {
+							var rawBuf [16]byte
+							rawLen := wantHexLen / 2
+							if _, err := hex.Decode(rawBuf[:rawLen], payload[valStart:v]); err == nil {
+								var b64Buf [24]byte
+								b64Len := base64.StdEncoding.EncodedLen(rawLen)
+								base64.StdEncoding.Encode(b64Buf[:b64Len], rawBuf[:rawLen])
+								if out == nil {
+									out = make([]byte, 0, n)
+								}
+								out = append(out, payload[lastCopy:valStart]...)
+								out = append(out, b64Buf[:b64Len]...)
+								lastCopy = v
+							}
+						}
+						i = v
+						continue
+					}
+				}
+			}
 		}
+
+		i = strEnd
 	}
+
+	if out == nil {
+		return payload, nil
+	}
+	out = append(out, payload[lastCopy:]...)
+	return out, nil
 }
 
 func writeOTLPResponse(w http.ResponseWriter, isJSON bool, msg proto.Message) {
@@ -382,16 +496,27 @@ func ConvertOTLPLogs(tenantID string, req *collogspb.ExportLogsServiceRequest, n
 		return nil
 	}
 	ingestNS := now.UnixNano()
-	var out []model.LogRecord
+	rls := req.GetResourceLogs()
+	total := 0
+	for _, rl := range rls {
+		for _, sl := range rl.GetScopeLogs() {
+			total += len(sl.GetLogRecords())
+		}
+	}
+	if total == 0 {
+		return nil
+	}
+	out := make([]model.LogRecord, 0, total)
 
-	for _, rl := range req.GetResourceLogs() {
-		resAttrs := kvSliceToMap(rl.GetResource().GetAttributes())
+	for _, rl := range rls {
+		resAttrs, resSvc, resHost := splitResourceAttrs(rl.GetResource().GetAttributes())
 		for _, sl := range rl.GetScopeLogs() {
 			scope := sl.GetScope()
 			scopeAttrs := kvSliceToMap(scope.GetAttributes())
+			scopeName := scope.GetName()
+			scopeVer := scope.GetVersion()
 			for _, lr := range sl.GetLogRecords() {
-				attrs := mergeAttrs(resAttrs, scopeAttrs, scope.GetName(), scope.GetVersion(), lr.GetAttributes())
-				svc, host := promoteServiceAndHost(attrs)
+				attrs, svc, host := mergeAttrsWithResource(resAttrs, resSvc, resHost, scopeAttrs, scopeName, scopeVer, lr.GetAttributes())
 
 				ts := int64(lr.GetTimeUnixNano())
 				if ts <= 0 {
@@ -441,16 +566,27 @@ func ConvertOTLPTraces(tenantID string, req *coltracepb.ExportTraceServiceReques
 		return nil
 	}
 	fallbackNS := now.UnixNano()
-	var out []model.SpanRecord
+	rss := req.GetResourceSpans()
+	total := 0
+	for _, rs := range rss {
+		for _, ss := range rs.GetScopeSpans() {
+			total += len(ss.GetSpans())
+		}
+	}
+	if total == 0 {
+		return nil
+	}
+	out := make([]model.SpanRecord, 0, total)
 
-	for _, rs := range req.GetResourceSpans() {
-		resAttrs := kvSliceToMap(rs.GetResource().GetAttributes())
+	for _, rs := range rss {
+		resAttrs, resSvc, resHost := splitResourceAttrs(rs.GetResource().GetAttributes())
 		for _, ss := range rs.GetScopeSpans() {
 			scope := ss.GetScope()
 			scopeAttrs := kvSliceToMap(scope.GetAttributes())
+			scopeName := scope.GetName()
+			scopeVer := scope.GetVersion()
 			for _, sp := range ss.GetSpans() {
-				attrs := mergeAttrs(resAttrs, scopeAttrs, scope.GetName(), scope.GetVersion(), sp.GetAttributes())
-				svc, host := promoteServiceAndHost(attrs)
+				attrs, svc, host := mergeAttrsWithResource(resAttrs, resSvc, resHost, scopeAttrs, scopeName, scopeVer, sp.GetAttributes())
 
 				startNS := int64(sp.GetStartTimeUnixNano())
 				if startNS <= 0 {
@@ -514,10 +650,12 @@ func ConvertOTLPMetrics(tenantID string, req *colmetricspb.ExportMetricsServiceR
 	var out []model.MetricPoint
 
 	for _, rm := range req.GetResourceMetrics() {
-		resAttrs := kvSliceToMap(rm.GetResource().GetAttributes())
+		resAttrs, resSvc, resHost := splitResourceAttrs(rm.GetResource().GetAttributes())
 		for _, sm := range rm.GetScopeMetrics() {
 			scope := sm.GetScope()
 			scopeAttrs := kvSliceToMap(scope.GetAttributes())
+			scopeName := scope.GetName()
+			scopeVer := scope.GetVersion()
 			for _, m := range sm.GetMetrics() {
 				name := strings.TrimSpace(m.GetName())
 				if name == "" {
@@ -526,16 +664,15 @@ func ConvertOTLPMetrics(tenantID string, req *colmetricspb.ExportMetricsServiceR
 				switch data := m.GetData().(type) {
 				case *metricspb.Metric_Gauge:
 					for _, dp := range data.Gauge.GetDataPoints() {
-						out = append(out, convertNumberPoint(tenantID, name, model.MetricKindGauge, resAttrs, scopeAttrs, scope, dp, fallbackNS))
+						out = append(out, convertNumberPoint(tenantID, name, model.MetricKindGauge, resAttrs, resSvc, resHost, scopeAttrs, scopeName, scopeVer, dp, fallbackNS))
 					}
 				case *metricspb.Metric_Sum:
 					for _, dp := range data.Sum.GetDataPoints() {
-						out = append(out, convertNumberPoint(tenantID, name, model.MetricKindCounter, resAttrs, scopeAttrs, scope, dp, fallbackNS))
+						out = append(out, convertNumberPoint(tenantID, name, model.MetricKindCounter, resAttrs, resSvc, resHost, scopeAttrs, scopeName, scopeVer, dp, fallbackNS))
 					}
 				case *metricspb.Metric_Histogram:
 					for _, dp := range data.Histogram.GetDataPoints() {
-						attrs := mergeAttrs(resAttrs, scopeAttrs, scope.GetName(), scope.GetVersion(), dp.GetAttributes())
-						svc, host := promoteServiceAndHost(attrs)
+						attrs, svc, host := mergeAttrsWithResource(resAttrs, resSvc, resHost, scopeAttrs, scopeName, scopeVer, dp.GetAttributes())
 						ts := int64(dp.GetTimeUnixNano())
 						if ts <= 0 {
 							ts = fallbackNS
@@ -566,8 +703,7 @@ func ConvertOTLPMetrics(tenantID string, req *colmetricspb.ExportMetricsServiceR
 					}
 				case *metricspb.Metric_Summary:
 					for _, dp := range data.Summary.GetDataPoints() {
-						attrs := mergeAttrs(resAttrs, scopeAttrs, scope.GetName(), scope.GetVersion(), dp.GetAttributes())
-						svc, host := promoteServiceAndHost(attrs)
+						attrs, svc, host := mergeAttrsWithResource(resAttrs, resSvc, resHost, scopeAttrs, scopeName, scopeVer, dp.GetAttributes())
 						ts := int64(dp.GetTimeUnixNano())
 						if ts <= 0 {
 							ts = fallbackNS
@@ -600,13 +736,14 @@ func ConvertOTLPMetrics(tenantID string, req *colmetricspb.ExportMetricsServiceR
 
 func convertNumberPoint(
 	tenantID, name, kind string,
-	resAttrs, scopeAttrs map[string]string,
-	scope *commonpb.InstrumentationScope,
+	resAttrs map[string]string,
+	resSvc, resHost string,
+	scopeAttrs map[string]string,
+	scopeName, scopeVer string,
 	dp *metricspb.NumberDataPoint,
 	fallbackNS int64,
 ) model.MetricPoint {
-	attrs := mergeAttrs(resAttrs, scopeAttrs, scope.GetName(), scope.GetVersion(), dp.GetAttributes())
-	svc, host := promoteServiceAndHost(attrs)
+	attrs, svc, host := mergeAttrsWithResource(resAttrs, resSvc, resHost, scopeAttrs, scopeName, scopeVer, dp.GetAttributes())
 	ts := int64(dp.GetTimeUnixNano())
 	if ts <= 0 {
 		ts = fallbackNS
@@ -682,12 +819,41 @@ func encodeOTLPID(b []byte, expectedLen int) string {
 	if len(b) == expectedLen {
 		return hex.EncodeToString(b)
 	}
+	if len(b) < expectedLen && expectedLen <= 16 {
+		var padded [16]byte
+		copy(padded[expectedLen-len(b):expectedLen], b)
+		return hex.EncodeToString(padded[:expectedLen])
+	}
 	if len(b) < expectedLen {
 		padded := make([]byte, expectedLen)
 		copy(padded[expectedLen-len(b):], b)
 		return hex.EncodeToString(padded)
 	}
 	return hex.EncodeToString(b[:expectedLen])
+}
+
+func splitResourceAttrs(kvs []*commonpb.KeyValue) (attrs map[string]string, service string, host string) {
+	if len(kvs) == 0 {
+		return nil, "", ""
+	}
+	for _, kv := range kvs {
+		if kv == nil || kv.Key == "" {
+			continue
+		}
+		if kv.Key == "service.name" {
+			service = strings.TrimSpace(anyValueToString(kv.Value))
+			continue
+		}
+		if kv.Key == "host.name" {
+			host = strings.TrimSpace(anyValueToString(kv.Value))
+			continue
+		}
+		if attrs == nil {
+			attrs = make(map[string]string, len(kvs))
+		}
+		attrs[kv.Key] = anyValueToString(kv.Value)
+	}
+	return attrs, service, host
 }
 
 func kvSliceToMap(kvs []*commonpb.KeyValue) map[string]string {
@@ -704,7 +870,16 @@ func kvSliceToMap(kvs []*commonpb.KeyValue) map[string]string {
 	return m
 }
 
-func mergeAttrs(resAttrs, scopeAttrs map[string]string, scopeName, scopeVersion string, recKVs []*commonpb.KeyValue) map[string]string {
+func mergeAttrsWithResource(
+	resAttrs map[string]string,
+	resSvc, resHost string,
+	scopeAttrs map[string]string,
+	scopeName, scopeVersion string,
+	recKVs []*commonpb.KeyValue,
+) (map[string]string, string, string) {
+	svc := resSvc
+	host := resHost
+
 	total := len(resAttrs) + len(scopeAttrs) + len(recKVs)
 	if scopeName != "" {
 		total++
@@ -712,42 +887,57 @@ func mergeAttrs(resAttrs, scopeAttrs map[string]string, scopeName, scopeVersion 
 	if scopeVersion != "" {
 		total++
 	}
-	if total == 0 {
-		return nil
-	}
-	out := make(map[string]string, total)
-	for k, v := range resAttrs {
-		out[k] = v
-	}
-	if scopeName != "" {
-		out["otel.scope.name"] = scopeName
-	}
-	if scopeVersion != "" {
-		out["otel.scope.version"] = scopeVersion
-	}
-	for k, v := range scopeAttrs {
-		out[k] = v
-	}
-	for _, kv := range recKVs {
-		if kv == nil || kv.Key == "" {
-			continue
+	var out map[string]string
+	if total > 0 {
+		out = make(map[string]string, total)
+		for k, v := range resAttrs {
+			out[k] = v
 		}
-		out[kv.Key] = anyValueToString(kv.Value)
+		if scopeName != "" {
+			out["otel.scope.name"] = scopeName
+		}
+		if scopeVersion != "" {
+			out["otel.scope.version"] = scopeVersion
+		}
+		for k, v := range scopeAttrs {
+			if k == "service.name" {
+				if s := strings.TrimSpace(v); s != "" {
+					svc = s
+				}
+				continue
+			}
+			if k == "host.name" {
+				if h := strings.TrimSpace(v); h != "" {
+					host = h
+				}
+				continue
+			}
+			out[k] = v
+		}
+		for _, kv := range recKVs {
+			if kv == nil || kv.Key == "" {
+				continue
+			}
+			val := anyValueToString(kv.Value)
+			if kv.Key == "service.name" {
+				if s := strings.TrimSpace(val); s != "" {
+					svc = s
+				}
+				continue
+			}
+			if kv.Key == "host.name" {
+				if h := strings.TrimSpace(val); h != "" {
+					host = h
+				}
+				continue
+			}
+			out[kv.Key] = val
+		}
 	}
-	return out
-}
-
-func promoteServiceAndHost(attrs map[string]string) (service string, host string) {
-	if attrs != nil {
-		service = strings.TrimSpace(attrs["service.name"])
-		delete(attrs, "service.name")
-		host = strings.TrimSpace(attrs["host.name"])
-		delete(attrs, "host.name")
+	if svc == "" {
+		svc = "unknown"
 	}
-	if service == "" {
-		service = "unknown"
-	}
-	return service, host
+	return out, svc, host
 }
 
 func nilIfEmpty(m map[string]string) map[string]string {

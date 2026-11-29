@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -75,8 +76,8 @@ type Coordinator struct {
 	demo      *demo.Generator
 	bootstrap *tenant.BootstrapResult
 
-	nextSeq atomic.Uint64
-	seqMu   sync.Mutex
+	nextSeq     atomic.Uint64
+	tenantLocks sync.Map // map[string]*sync.Mutex
 
 	l0Mu    sync.Mutex
 	l0      map[tenantSignalKey]*l0Buffer
@@ -274,6 +275,15 @@ func (c *Coordinator) SIEM() *siem.Engine                { return c.siem }
 func (c *Coordinator) Metrics() *metrics.Aggregator      { return c.metrics }
 func (c *Coordinator) BootstrapResult() *tenant.BootstrapResult { return c.bootstrap }
 
+func (c *Coordinator) lockTenant(tenantID string) *sync.Mutex {
+	if v, ok := c.tenantLocks.Load(tenantID); ok {
+		return v.(*sync.Mutex)
+	}
+	mu := &sync.Mutex{}
+	actual, _ := c.tenantLocks.LoadOrStore(tenantID, mu)
+	return actual.(*sync.Mutex)
+}
+
 // IngestLogs durability-logs, hot-buffers, SIEM-evaluates, and L0-queues normalized logs.
 func (c *Coordinator) IngestLogs(ctx context.Context, tenantID string, rows []model.LogRecord) error {
 	if tenantID == "" {
@@ -289,8 +299,6 @@ func (c *Coordinator) IngestLogs(ctx context.Context, tenantID string, rows []mo
 	nowNS := time.Now().UTC().UnixNano()
 	batch := make([]model.LogRecord, len(rows))
 	var approxBytes int64
-
-	c.seqMu.Lock()
 	for i := range rows {
 		r := rows[i]
 		r.TenantID = tenantID
@@ -303,25 +311,30 @@ func (c *Coordinator) IngestLogs(ctx context.Context, tenantID string, rows []mo
 		if r.Severity == "" {
 			r.Severity = "INFO"
 		}
-		r.Seq = c.nextSeq.Add(1)
 		batch[i] = r
 		approxBytes += estimateLogSize(&r)
 	}
-	payload, err := json.Marshal(walBatch{Logs: batch})
-	if err != nil {
-		c.seqMu.Unlock()
-		return err
+
+	bufPtr := walBatchBufPool.Get().(*[]byte)
+	tmu := c.lockTenant(tenantID)
+	tmu.Lock()
+	for i := range batch {
+		batch[i].Seq = c.nextSeq.Add(1)
 	}
+	payload := encodeWALLogs((*bufPtr)[:0], batch)
+	*bufPtr = payload
 	walSeq, err := c.wal.Append(tenantID, model.SignalLogs, payload, false)
+	payloadLen := int64(len(payload))
+	walBatchBufPool.Put(bufPtr)
 	if err != nil {
-		c.seqMu.Unlock()
+		tmu.Unlock()
 		return err
 	}
 	c.ring.PushLogs(tenantID, batch)
 	shouldFlush := c.appendLogsL0(tenantID, batch, approxBytes, walSeq)
-	c.seqMu.Unlock()
+	tmu.Unlock()
 
-	c.observeIngest(tenantID, int64(len(batch)), int64(len(payload)))
+	c.observeIngest(tenantID, int64(len(batch)), payloadLen)
 
 	if sigs, err := c.siem.ProcessLogs(ctx, tenantID, batch); err == nil && len(sigs) > 0 {
 		c.ring.PushSignals(tenantID, sigs)
@@ -347,8 +360,6 @@ func (c *Coordinator) IngestSpans(ctx context.Context, tenantID string, rows []m
 	nowNS := time.Now().UTC().UnixNano()
 	batch := make([]model.SpanRecord, len(rows))
 	var approxBytes int64
-
-	c.seqMu.Lock()
 	for i := range rows {
 		r := rows[i]
 		r.TenantID = tenantID
@@ -365,25 +376,30 @@ func (c *Coordinator) IngestSpans(ctx context.Context, tenantID string, rows []m
 		if r.DurationNS == 0 && r.EndTimestamp > r.Timestamp {
 			r.DurationNS = r.EndTimestamp - r.Timestamp
 		}
-		r.Seq = c.nextSeq.Add(1)
 		batch[i] = r
 		approxBytes += estimateSpanSize(&r)
 	}
-	payload, err := json.Marshal(walBatch{Spans: batch})
-	if err != nil {
-		c.seqMu.Unlock()
-		return err
+
+	bufPtr := walBatchBufPool.Get().(*[]byte)
+	tmu := c.lockTenant(tenantID)
+	tmu.Lock()
+	for i := range batch {
+		batch[i].Seq = c.nextSeq.Add(1)
 	}
+	payload := encodeWALSpans((*bufPtr)[:0], batch)
+	*bufPtr = payload
 	walSeq, err := c.wal.Append(tenantID, model.SignalSpans, payload, false)
+	payloadLen := int64(len(payload))
+	walBatchBufPool.Put(bufPtr)
 	if err != nil {
-		c.seqMu.Unlock()
+		tmu.Unlock()
 		return err
 	}
 	c.ring.PushSpans(tenantID, batch)
 	shouldFlush := c.appendSpansL0(tenantID, batch, approxBytes, walSeq)
-	c.seqMu.Unlock()
+	tmu.Unlock()
 
-	c.observeIngest(tenantID, int64(len(batch)), int64(len(payload)))
+	c.observeIngest(tenantID, int64(len(batch)), payloadLen)
 
 	if redPts := traces.DeriveREDMetrics(batch); len(redPts) > 0 {
 		c.metrics.Record(tenantID, redPts)
@@ -412,8 +428,6 @@ func (c *Coordinator) IngestMetrics(ctx context.Context, tenantID string, rows [
 	nowNS := time.Now().UTC().UnixNano()
 	batch := make([]model.MetricPoint, len(rows))
 	var approxBytes int64
-
-	c.seqMu.Lock()
 	for i := range rows {
 		r := rows[i]
 		r.TenantID = tenantID
@@ -423,25 +437,30 @@ func (c *Coordinator) IngestMetrics(ctx context.Context, tenantID string, rows [
 		if r.Kind == "" {
 			r.Kind = model.MetricKindGauge
 		}
-		r.Seq = c.nextSeq.Add(1)
 		batch[i] = r
 		approxBytes += estimateMetricSize(&r)
 	}
-	payload, err := json.Marshal(walBatch{Metrics: batch})
-	if err != nil {
-		c.seqMu.Unlock()
-		return err
+
+	bufPtr := walBatchBufPool.Get().(*[]byte)
+	tmu := c.lockTenant(tenantID)
+	tmu.Lock()
+	for i := range batch {
+		batch[i].Seq = c.nextSeq.Add(1)
 	}
+	payload := encodeWALMetrics((*bufPtr)[:0], batch)
+	*bufPtr = payload
 	walSeq, err := c.wal.Append(tenantID, model.SignalMetrics, payload, false)
+	payloadLen := int64(len(payload))
+	walBatchBufPool.Put(bufPtr)
 	if err != nil {
-		c.seqMu.Unlock()
+		tmu.Unlock()
 		return err
 	}
 	c.ring.PushMetrics(tenantID, batch)
 	shouldFlush := c.appendMetricsL0(tenantID, batch, approxBytes, walSeq)
-	c.seqMu.Unlock()
+	tmu.Unlock()
 
-	c.observeIngest(tenantID, int64(len(batch)), int64(len(payload)))
+	c.observeIngest(tenantID, int64(len(batch)), payloadLen)
 	c.metrics.Record(tenantID, batch)
 
 	if shouldFlush {
@@ -732,8 +751,8 @@ func (c *Coordinator) replayWAL(ctx context.Context) error {
 	}
 
 	err = c.wal.Replay(func(walSeq uint64, tenantID string, signal model.SignalType, payload []byte) error {
-		var b walBatch
-		if err := json.Unmarshal(payload, &b); err != nil {
+		b, err := decodeWALBatch(payload)
+		if err != nil {
 			return nil
 		}
 		flushedSeq := maxFlushed[tenantSignalKey{tenantID: tenantID, signal: signal}]
@@ -965,4 +984,372 @@ func maxUint64(a, b uint64) uint64 {
 		return a
 	}
 	return b
+}
+
+const (
+	walBatchMagic      = "SBWB"
+	walBatchVersion    = byte(1)
+	walBatchKindLogs   = byte(1)
+	walBatchKindSpans  = byte(2)
+	walBatchKindMetric = byte(3)
+)
+
+var walBatchBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 8192)
+		return &b
+	},
+}
+
+func appendWALStr(dst []byte, s string) []byte {
+	dst = binary.AppendUvarint(dst, uint64(len(s)))
+	return append(dst, s...)
+}
+
+func appendWALMap(dst []byte, m map[string]string) []byte {
+	dst = binary.AppendUvarint(dst, uint64(len(m)))
+	for k, v := range m {
+		dst = appendWALStr(dst, k)
+		dst = appendWALStr(dst, v)
+	}
+	return dst
+}
+
+func encodeWALLogs(dst []byte, rows []model.LogRecord) []byte {
+	dst = append(dst, walBatchMagic...)
+	dst = append(dst, walBatchVersion, walBatchKindLogs)
+	dst = binary.AppendUvarint(dst, uint64(len(rows)))
+	for i := range rows {
+		r := &rows[i]
+		dst = binary.AppendUvarint(dst, r.Seq)
+		dst = binary.AppendVarint(dst, r.Timestamp)
+		dst = binary.AppendVarint(dst, r.IngestTS)
+		dst = appendWALStr(dst, r.TraceID)
+		dst = appendWALStr(dst, r.SpanID)
+		dst = appendWALStr(dst, r.Severity)
+		dst = binary.AppendVarint(dst, int64(r.SeverityNum))
+		dst = appendWALStr(dst, r.Service)
+		dst = appendWALStr(dst, r.Host)
+		dst = appendWALStr(dst, r.Body)
+		dst = appendWALMap(dst, r.Attrs)
+	}
+	return dst
+}
+
+func encodeWALSpans(dst []byte, rows []model.SpanRecord) []byte {
+	dst = append(dst, walBatchMagic...)
+	dst = append(dst, walBatchVersion, walBatchKindSpans)
+	dst = binary.AppendUvarint(dst, uint64(len(rows)))
+	for i := range rows {
+		r := &rows[i]
+		dst = binary.AppendUvarint(dst, r.Seq)
+		dst = binary.AppendVarint(dst, r.Timestamp)
+		dst = binary.AppendVarint(dst, r.EndTimestamp)
+		dst = binary.AppendVarint(dst, r.DurationNS)
+		dst = appendWALStr(dst, r.TraceID)
+		dst = appendWALStr(dst, r.SpanID)
+		dst = appendWALStr(dst, r.ParentSpanID)
+		dst = appendWALStr(dst, r.Service)
+		dst = appendWALStr(dst, r.Operation)
+		dst = appendWALStr(dst, r.Kind)
+		dst = appendWALStr(dst, r.StatusCode)
+		dst = appendWALStr(dst, r.StatusMsg)
+		dst = appendWALStr(dst, r.Host)
+		dst = appendWALMap(dst, r.Attrs)
+		dst = binary.AppendUvarint(dst, uint64(len(r.Events)))
+		for j := range r.Events {
+			ev := &r.Events[j]
+			dst = binary.AppendVarint(dst, ev.Timestamp)
+			dst = appendWALStr(dst, ev.Name)
+			dst = appendWALMap(dst, ev.Attrs)
+		}
+	}
+	return dst
+}
+
+func encodeWALMetrics(dst []byte, rows []model.MetricPoint) []byte {
+	dst = append(dst, walBatchMagic...)
+	dst = append(dst, walBatchVersion, walBatchKindMetric)
+	dst = binary.AppendUvarint(dst, uint64(len(rows)))
+	for i := range rows {
+		r := &rows[i]
+		dst = binary.AppendUvarint(dst, r.Seq)
+		dst = binary.AppendVarint(dst, r.Timestamp)
+		dst = appendWALStr(dst, r.Name)
+		dst = appendWALStr(dst, r.Kind)
+		dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(r.Value))
+		dst = binary.AppendUvarint(dst, r.Count)
+		dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(r.Sum))
+		dst = binary.AppendUvarint(dst, uint64(len(r.Buckets)))
+		for _, b := range r.Buckets {
+			dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(b))
+		}
+		dst = binary.AppendUvarint(dst, uint64(len(r.BucketCounts)))
+		for _, c := range r.BucketCounts {
+			dst = binary.AppendUvarint(dst, c)
+		}
+		dst = appendWALStr(dst, r.Service)
+		dst = appendWALStr(dst, r.Host)
+		dst = appendWALMap(dst, r.Attrs)
+		dst = appendWALStr(dst, r.ExemplarTraceID)
+		dst = appendWALStr(dst, r.ExemplarSpanID)
+	}
+	return dst
+}
+
+type walReader struct {
+	b   []byte
+	off int
+}
+
+func (r *walReader) readUvarint() (uint64, bool) {
+	v, n := binary.Uvarint(r.b[r.off:])
+	if n <= 0 {
+		return 0, false
+	}
+	r.off += n
+	return v, true
+}
+
+func (r *walReader) readVarint() (int64, bool) {
+	v, n := binary.Varint(r.b[r.off:])
+	if n <= 0 {
+		return 0, false
+	}
+	r.off += n
+	return v, true
+}
+
+func (r *walReader) readUint64() (uint64, bool) {
+	if r.off+8 > len(r.b) {
+		return 0, false
+	}
+	v := binary.LittleEndian.Uint64(r.b[r.off : r.off+8])
+	r.off += 8
+	return v, true
+}
+
+func (r *walReader) readStr() (string, bool) {
+	l, ok := r.readUvarint()
+	if !ok || l > uint64(len(r.b)-r.off) {
+		return "", false
+	}
+	if l == 0 {
+		return "", true
+	}
+	s := string(r.b[r.off : r.off+int(l)])
+	r.off += int(l)
+	return s, true
+}
+
+func (r *walReader) readMap() (map[string]string, bool) {
+	n, ok := r.readUvarint()
+	if !ok {
+		return nil, false
+	}
+	if n == 0 {
+		return nil, true
+	}
+	if n > uint64(len(r.b)-r.off) {
+		return nil, false
+	}
+	m := make(map[string]string, int(n))
+	for i := uint64(0); i < n; i++ {
+		k, ok1 := r.readStr()
+		v, ok2 := r.readStr()
+		if !ok1 || !ok2 {
+			return nil, false
+		}
+		m[k] = v
+	}
+	return m, true
+}
+
+func decodeWALBatch(payload []byte) (walBatch, error) {
+	var out walBatch
+	if len(payload) > 0 && payload[0] == '{' {
+		if err := json.Unmarshal(payload, &out); err != nil {
+			return walBatch{}, err
+		}
+		return out, nil
+	}
+	if len(payload) < 7 || string(payload[0:4]) != walBatchMagic || payload[4] != walBatchVersion {
+		return walBatch{}, errors.New("engine: invalid binary wal batch header")
+	}
+	kind := payload[5]
+	rd := walReader{b: payload, off: 6}
+	count, ok := rd.readUvarint()
+	if !ok || count > uint64(len(payload)) {
+		return walBatch{}, errors.New("engine: invalid wal batch count")
+	}
+
+	switch kind {
+	case walBatchKindLogs:
+		rows := make([]model.LogRecord, int(count))
+		for i := range rows {
+			seq, ok1 := rd.readUvarint()
+			ts, ok2 := rd.readVarint()
+			ingTS, ok3 := rd.readVarint()
+			tr, ok4 := rd.readStr()
+			sp, ok5 := rd.readStr()
+			sev, ok6 := rd.readStr()
+			sevNum, ok7 := rd.readVarint()
+			svc, ok8 := rd.readStr()
+			host, ok9 := rd.readStr()
+			body, ok10 := rd.readStr()
+			attrs, ok11 := rd.readMap()
+			if !(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11) {
+				return walBatch{}, errors.New("engine: truncated binary wal log record")
+			}
+			rows[i] = model.LogRecord{
+				Seq:         seq,
+				Timestamp:   ts,
+				IngestTS:    ingTS,
+				TraceID:     tr,
+				SpanID:      sp,
+				Severity:    sev,
+				SeverityNum: int32(sevNum),
+				Service:     svc,
+				Host:        host,
+				Body:        body,
+				Attrs:       attrs,
+			}
+		}
+		out.Logs = rows
+		return out, nil
+
+	case walBatchKindSpans:
+		rows := make([]model.SpanRecord, int(count))
+		for i := range rows {
+			seq, ok1 := rd.readUvarint()
+			ts, ok2 := rd.readVarint()
+			endTS, ok3 := rd.readVarint()
+			dur, ok4 := rd.readVarint()
+			tr, ok5 := rd.readStr()
+			sp, ok6 := rd.readStr()
+			psp, ok7 := rd.readStr()
+			svc, ok8 := rd.readStr()
+			op, ok9 := rd.readStr()
+			k, ok10 := rd.readStr()
+			sc, ok11 := rd.readStr()
+			sm, ok12 := rd.readStr()
+			host, ok13 := rd.readStr()
+			attrs, ok14 := rd.readMap()
+			evCount, ok15 := rd.readUvarint()
+			if !(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok12 && ok13 && ok14 && ok15) {
+				return walBatch{}, errors.New("engine: truncated binary wal span record")
+			}
+			var events []model.SpanEvent
+			if evCount > 0 {
+				if evCount > uint64(len(payload)-rd.off) {
+					return walBatch{}, errors.New("engine: invalid binary wal span event count")
+				}
+				events = make([]model.SpanEvent, int(evCount))
+				for j := range events {
+					ets, eok1 := rd.readVarint()
+					ename, eok2 := rd.readStr()
+					eattrs, eok3 := rd.readMap()
+					if !(eok1 && eok2 && eok3) {
+						return walBatch{}, errors.New("engine: truncated binary wal span event")
+					}
+					events[j] = model.SpanEvent{Timestamp: ets, Name: ename, Attrs: eattrs}
+				}
+			}
+			rows[i] = model.SpanRecord{
+				Seq:          seq,
+				Timestamp:    ts,
+				EndTimestamp: endTS,
+				DurationNS:   dur,
+				TraceID:      tr,
+				SpanID:       sp,
+				ParentSpanID: psp,
+				Service:      svc,
+				Operation:    op,
+				Kind:         k,
+				StatusCode:   sc,
+				StatusMsg:    sm,
+				Host:         host,
+				Attrs:        attrs,
+				Events:       events,
+			}
+		}
+		out.Spans = rows
+		return out, nil
+
+	case walBatchKindMetric:
+		rows := make([]model.MetricPoint, int(count))
+		for i := range rows {
+			seq, ok1 := rd.readUvarint()
+			ts, ok2 := rd.readVarint()
+			name, ok3 := rd.readStr()
+			k, ok4 := rd.readStr()
+			valBits, ok5 := rd.readUint64()
+			cnt, ok6 := rd.readUvarint()
+			sumBits, ok7 := rd.readUint64()
+			bLen, ok8 := rd.readUvarint()
+			if !(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8) {
+				return walBatch{}, errors.New("engine: truncated binary wal metric record")
+			}
+			var buckets []float64
+			if bLen > 0 {
+				if bLen > uint64(len(payload)-rd.off)/8 {
+					return walBatch{}, errors.New("engine: invalid binary wal metric buckets")
+				}
+				buckets = make([]float64, int(bLen))
+				for j := range buckets {
+					bits, bok := rd.readUint64()
+					if !bok {
+						return walBatch{}, errors.New("engine: truncated binary wal metric bucket")
+					}
+					buckets[j] = math.Float64frombits(bits)
+				}
+			}
+			bcLen, ok9 := rd.readUvarint()
+			if !ok9 {
+				return walBatch{}, errors.New("engine: truncated binary wal metric bucket counts")
+			}
+			var bucketCounts []uint64
+			if bcLen > 0 {
+				if bcLen > uint64(len(payload)-rd.off) {
+					return walBatch{}, errors.New("engine: invalid binary wal metric bucket counts")
+				}
+				bucketCounts = make([]uint64, int(bcLen))
+				for j := range bucketCounts {
+					c, cok := rd.readUvarint()
+					if !cok {
+						return walBatch{}, errors.New("engine: truncated binary wal metric bucket count")
+					}
+					bucketCounts[j] = c
+				}
+			}
+			svc, ok10 := rd.readStr()
+			host, ok11 := rd.readStr()
+			attrs, ok12 := rd.readMap()
+			exTr, ok13 := rd.readStr()
+			exSp, ok14 := rd.readStr()
+			if !(ok10 && ok11 && ok12 && ok13 && ok14) {
+				return walBatch{}, errors.New("engine: truncated binary wal metric tail")
+			}
+			rows[i] = model.MetricPoint{
+				Seq:             seq,
+				Timestamp:       ts,
+				Name:            name,
+				Kind:            k,
+				Value:           math.Float64frombits(valBits),
+				Count:           cnt,
+				Sum:             math.Float64frombits(sumBits),
+				Buckets:         buckets,
+				BucketCounts:    bucketCounts,
+				Service:         svc,
+				Host:            host,
+				Attrs:           attrs,
+				ExemplarTraceID: exTr,
+				ExemplarSpanID:  exSp,
+			}
+		}
+		out.Metrics = rows
+		return out, nil
+	default:
+		return walBatch{}, fmt.Errorf("engine: unknown wal batch kind %d", kind)
+	}
 }

@@ -42,16 +42,27 @@ func (h *OTLPHTTPHandler) HandleNDJSONHTTP(w http.ResponseWriter, r *http.Reques
 	}
 
 	now := time.Now().UTC()
-	lines := bytes.Split(payload, []byte("\n"))
-	rows := make([]model.LogRecord, 0, len(lines))
-	for i, rawLine := range lines {
+	lineHint := bytes.Count(payload, []byte{'\n'}) + 1
+	rows := make([]model.LogRecord, 0, lineHint)
+	rem := payload
+	lineNum := 0
+	for len(rem) > 0 {
+		lineNum++
+		var rawLine []byte
+		if idx := bytes.IndexByte(rem, '\n'); idx >= 0 {
+			rawLine = rem[:idx]
+			rem = rem[idx+1:]
+		} else {
+			rawLine = rem
+			rem = nil
+		}
 		trimmed := bytes.TrimSpace(rawLine)
 		if len(trimmed) == 0 {
 			continue
 		}
 		rec, err := ParseNDJSONLine(tenantID, trimmed, now)
 		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid NDJSON on line %d: %v", i+1, err))
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid NDJSON on line %d: %v", lineNum, err))
 			return
 		}
 		rows = append(rows, rec)

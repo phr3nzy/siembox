@@ -2,15 +2,35 @@ package storage
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"sort"
 
 	"github.com/parquet-go/parquet-go"
+	"github.com/parquet-go/parquet-go/compress"
+	pzstd "github.com/parquet-go/parquet-go/compress/zstd"
 	"github.com/phr3nzy/siembox/internal/model"
 )
 
-const DefaultRowsPerRowGroup = 4096
+const (
+	DefaultRowsPerRowGroup = 4096
+	attrsBinMagic          = byte(0x01)
+)
+
+var (
+	parquetZstdL0 = &pzstd.Codec{Level: pzstd.SpeedFastest}
+	parquetZstdL1 = &parquet.Zstd
+)
+
+func parquetCodecForLevel(level int) compress.Codec {
+	if level == 0 {
+		return parquetZstdL0
+	}
+	return parquetZstdL1
+}
 
 type parquetLogRow struct {
 	TenantID    string `parquet:"tenant_id"`
@@ -75,21 +95,86 @@ func firstAttr(attrs map[string]string, keys []string) string {
 	return ""
 }
 
-func encodeAttrsJSON(m map[string]string) (string, error) {
+func encodeAttrsBinary(m map[string]string, keys *[]string, scratch *[]byte) string {
 	if len(m) == 0 {
-		return "", nil
+		return ""
 	}
-	// encoding/json sorts map keys deterministically in lexicographical order.
-	b, err := json.Marshal(m)
-	if err != nil {
-		return "", err
+	ks := (*keys)[:0]
+	for k := range m {
+		ks = append(ks, k)
 	}
-	return string(b), nil
+	if len(ks) > 1 {
+		sort.Strings(ks)
+	}
+	*keys = ks
+
+	buf := (*scratch)[:0]
+	buf = append(buf, attrsBinMagic)
+	buf = binary.AppendUvarint(buf, uint64(len(ks)))
+	for _, k := range ks {
+		v := m[k]
+		buf = binary.AppendUvarint(buf, uint64(len(k)))
+		buf = append(buf, k...)
+		buf = binary.AppendUvarint(buf, uint64(len(v)))
+		buf = append(buf, v...)
+	}
+	*scratch = buf
+	return string(buf)
 }
 
-func decodeAttrsJSON(raw string) (map[string]string, error) {
+func readUvarintString(s string, off int) (uint64, int, bool) {
+	var x uint64
+	var shift uint
+	for i := 0; i < binary.MaxVarintLen64 && off+i < len(s); i++ {
+		b := s[off+i]
+		if b < 0x80 {
+			if i == binary.MaxVarintLen64-1 && b > 1 {
+				return 0, 0, false
+			}
+			return x | uint64(b)<<shift, off + i + 1, true
+		}
+		x |= uint64(b&0x7f) << shift
+		shift += 7
+	}
+	return 0, 0, false
+}
+
+func decodeAttrs(raw string) (map[string]string, error) {
 	if raw == "" {
 		return nil, nil
+	}
+	if raw[0] == attrsBinMagic {
+		count, off, ok := readUvarintString(raw, 1)
+		if !ok {
+			return nil, errors.New("storage: corrupt binary attrs count")
+		}
+		if count == 0 {
+			return nil, nil
+		}
+		if count > uint64(len(raw)) {
+			return nil, errors.New("storage: invalid binary attrs count")
+		}
+		m := make(map[string]string, int(count))
+		for i := uint64(0); i < count; i++ {
+			kLen, nextOff, ok := readUvarintString(raw, off)
+			if !ok || kLen > uint64(len(raw)-nextOff) {
+				return nil, errors.New("storage: corrupt binary attrs key")
+			}
+			off = nextOff
+			k := raw[off : off+int(kLen)]
+			off += int(kLen)
+
+			vLen, nextOff, ok := readUvarintString(raw, off)
+			if !ok || vLen > uint64(len(raw)-nextOff) {
+				return nil, errors.New("storage: corrupt binary attrs value")
+			}
+			off = nextOff
+			v := raw[off : off+int(vLen)]
+			off += int(vLen)
+
+			m[k] = v
+		}
+		return m, nil
 	}
 	var m map[string]string
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
@@ -101,7 +186,7 @@ func decodeAttrsJSON(raw string) (map[string]string, error) {
 	return m, nil
 }
 
-func encodeLogSegmentData(rows []model.LogRecord, rowsPerRG int) ([]byte, []byte, error) {
+func encodeLogSegmentData(rows []model.LogRecord, rowsPerRG, level int) ([]byte, []byte, error) {
 	if rowsPerRG <= 0 {
 		rowsPerRG = DefaultRowsPerRowGroup
 	}
@@ -109,13 +194,17 @@ func encodeLogSegmentData(rows []model.LogRecord, rowsPerRG int) ([]byte, []byte
 	ib := newIndexBuilder(numRG)
 
 	var buf bytes.Buffer
+	buf.Grow(max(4096, len(rows)*48))
 	pw := parquet.NewGenericWriter[parquetLogRow](
 		&buf,
-		parquet.Compression(&parquet.Zstd),
+		parquet.Compression(parquetCodecForLevel(level)),
 		parquet.MaxRowsPerRowGroup(int64(rowsPerRG)),
 	)
 
-	chunk := make([]parquetLogRow, 0, rowsPerRG)
+	chunkCap := min(len(rows), rowsPerRG)
+	chunk := make([]parquetLogRow, 0, chunkCap)
+	var keysScratch []string
+	var attrsScratch []byte
 	for start := 0; start < len(rows); start += rowsPerRG {
 		end := start + rowsPerRG
 		if end > len(rows) {
@@ -126,11 +215,7 @@ func encodeLogSegmentData(rows []model.LogRecord, rowsPerRG int) ([]byte, []byte
 		for i := start; i < end; i++ {
 			r := &rows[i]
 			ib.addLog(rgIdx, r)
-			attrsStr, err := encodeAttrsJSON(r.Attrs)
-			if err != nil {
-				_ = pw.Close()
-				return nil, nil, err
-			}
+			attrsStr := encodeAttrsBinary(r.Attrs, &keysScratch, &attrsScratch)
 			chunk = append(chunk, parquetLogRow{
 				TenantID:    r.TenantID,
 				Seq:         r.Seq,
@@ -169,7 +254,7 @@ func encodeLogSegmentData(rows []model.LogRecord, rowsPerRG int) ([]byte, []byte
 }
 
 func fromParquetLogRow(pr *parquetLogRow) (model.LogRecord, error) {
-	attrs, err := decodeAttrsJSON(pr.AttrsJSON)
+	attrs, err := decodeAttrs(pr.AttrsJSON)
 	if err != nil {
 		return model.LogRecord{}, err
 	}
@@ -189,7 +274,7 @@ func fromParquetLogRow(pr *parquetLogRow) (model.LogRecord, error) {
 	}, nil
 }
 
-func encodeSpanSegmentData(rows []model.SpanRecord, rowsPerRG int) ([]byte, []byte, error) {
+func encodeSpanSegmentData(rows []model.SpanRecord, rowsPerRG, level int) ([]byte, []byte, error) {
 	if rowsPerRG <= 0 {
 		rowsPerRG = DefaultRowsPerRowGroup
 	}
@@ -197,13 +282,17 @@ func encodeSpanSegmentData(rows []model.SpanRecord, rowsPerRG int) ([]byte, []by
 	ib := newIndexBuilder(numRG)
 
 	var buf bytes.Buffer
+	buf.Grow(max(4096, len(rows)*48))
 	pw := parquet.NewGenericWriter[parquetSpanRow](
 		&buf,
-		parquet.Compression(&parquet.Zstd),
+		parquet.Compression(parquetCodecForLevel(level)),
 		parquet.MaxRowsPerRowGroup(int64(rowsPerRG)),
 	)
 
-	chunk := make([]parquetSpanRow, 0, rowsPerRG)
+	chunkCap := min(len(rows), rowsPerRG)
+	chunk := make([]parquetSpanRow, 0, chunkCap)
+	var keysScratch []string
+	var attrsScratch []byte
 	for start := 0; start < len(rows); start += rowsPerRG {
 		end := start + rowsPerRG
 		if end > len(rows) {
@@ -214,11 +303,7 @@ func encodeSpanSegmentData(rows []model.SpanRecord, rowsPerRG int) ([]byte, []by
 		for i := start; i < end; i++ {
 			r := &rows[i]
 			ib.addSpan(rgIdx, r)
-			attrsStr, err := encodeAttrsJSON(r.Attrs)
-			if err != nil {
-				_ = pw.Close()
-				return nil, nil, err
-			}
+			attrsStr := encodeAttrsBinary(r.Attrs, &keysScratch, &attrsScratch)
 			var eventsStr string
 			if len(r.Events) > 0 {
 				eb, err := json.Marshal(r.Events)
@@ -268,7 +353,7 @@ func encodeSpanSegmentData(rows []model.SpanRecord, rowsPerRG int) ([]byte, []by
 }
 
 func fromParquetSpanRow(pr *parquetSpanRow) (model.SpanRecord, error) {
-	attrs, err := decodeAttrsJSON(pr.AttrsJSON)
+	attrs, err := decodeAttrs(pr.AttrsJSON)
 	if err != nil {
 		return model.SpanRecord{}, err
 	}
@@ -298,7 +383,7 @@ func fromParquetSpanRow(pr *parquetSpanRow) (model.SpanRecord, error) {
 	}, nil
 }
 
-func encodeMetricSegmentData(rows []model.MetricPoint, rowsPerRG int) ([]byte, []byte, error) {
+func encodeMetricSegmentData(rows []model.MetricPoint, rowsPerRG, level int) ([]byte, []byte, error) {
 	if rowsPerRG <= 0 {
 		rowsPerRG = DefaultRowsPerRowGroup
 	}
@@ -306,13 +391,17 @@ func encodeMetricSegmentData(rows []model.MetricPoint, rowsPerRG int) ([]byte, [
 	ib := newIndexBuilder(numRG)
 
 	var buf bytes.Buffer
+	buf.Grow(max(4096, len(rows)*48))
 	pw := parquet.NewGenericWriter[parquetMetricRow](
 		&buf,
-		parquet.Compression(&parquet.Zstd),
+		parquet.Compression(parquetCodecForLevel(level)),
 		parquet.MaxRowsPerRowGroup(int64(rowsPerRG)),
 	)
 
-	chunk := make([]parquetMetricRow, 0, rowsPerRG)
+	chunkCap := min(len(rows), rowsPerRG)
+	chunk := make([]parquetMetricRow, 0, chunkCap)
+	var keysScratch []string
+	var attrsScratch []byte
 	for start := 0; start < len(rows); start += rowsPerRG {
 		end := start + rowsPerRG
 		if end > len(rows) {
@@ -323,11 +412,7 @@ func encodeMetricSegmentData(rows []model.MetricPoint, rowsPerRG int) ([]byte, [
 		for i := start; i < end; i++ {
 			r := &rows[i]
 			ib.addMetric(rgIdx, r)
-			attrsStr, err := encodeAttrsJSON(r.Attrs)
-			if err != nil {
-				_ = pw.Close()
-				return nil, nil, err
-			}
+			attrsStr := encodeAttrsBinary(r.Attrs, &keysScratch, &attrsScratch)
 			var bucketsStr, countsStr string
 			if len(r.Buckets) > 0 {
 				bb, err := json.Marshal(r.Buckets)
@@ -384,7 +469,7 @@ func encodeMetricSegmentData(rows []model.MetricPoint, rowsPerRG int) ([]byte, [
 }
 
 func fromParquetMetricRow(pr *parquetMetricRow) (model.MetricPoint, error) {
-	attrs, err := decodeAttrsJSON(pr.AttrsJSON)
+	attrs, err := decodeAttrs(pr.AttrsJSON)
 	if err != nil {
 		return model.MetricPoint{}, err
 	}

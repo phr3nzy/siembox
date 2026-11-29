@@ -569,15 +569,19 @@ func compileSelection(name string, raw any) (selectionMatcher, error) {
 				return false
 			}, nil
 		}
-		var keywords []string
+		keywords := make([]string, 0, len(v))
+		keywordsASCII := make([]bool, 0, len(v))
 		for _, item := range v {
-			keywords = append(keywords, strings.ToLower(scalarToString(item)))
+			kw := strings.ToLower(scalarToString(item))
+			keywords = append(keywords, kw)
+			keywordsASCII = append(keywordsASCII, isASCII(kw))
 		}
 		return func(ev eventAccessor) bool {
 			haystack := ev.allStrings()
-			for _, kw := range keywords {
+			for idx, kw := range keywords {
+				kwASCII := keywordsASCII[idx]
 				for _, h := range haystack {
-					if strings.Contains(strings.ToLower(h), kw) {
+					if containsFold(h, kw, kwASCII) {
 						return true
 					}
 				}
@@ -688,34 +692,42 @@ func compileFieldClause(spec string, rawVal any) (selectionMatcher, error) {
 		preds = append(preds, p)
 	}
 
+	normField := normalizeFieldKey(field)
+	if !requireAll {
+		return func(ev eventAccessor) bool {
+			return ev.matchAnyFieldValue(normField, preds)
+		}, nil
+	}
+
 	return func(ev eventAccessor) bool {
-		candidates := ev.fieldValues(field)
-		if len(candidates) == 0 {
-			return false
-		}
-		if requireAll {
+		if single, hasValue, isSingle := ev.singleFieldValue(normField); isSingle {
+			if !hasValue {
+				return false
+			}
 			for _, p := range preds {
-				matched := false
-				for _, c := range candidates {
-					if p(c) {
-						matched = true
-						break
-					}
-				}
-				if !matched {
+				if !p(single) {
 					return false
 				}
 			}
 			return true
 		}
+		candidates := ev.fieldValues(normField)
+		if len(candidates) == 0 {
+			return false
+		}
 		for _, p := range preds {
+			matched := false
 			for _, c := range candidates {
 				if p(c) {
-					return true
+					matched = true
+					break
 				}
 			}
+			if !matched {
+				return false
+			}
 		}
-		return false
+		return true
 	}, nil
 }
 
@@ -749,7 +761,8 @@ func compileSingleValuePredicate(mode matchMode, caseSensitive bool, raw any) (f
 			return func(actual string) bool { return strings.Contains(actual, needle) }, nil
 		}
 		needle := strings.ToLower(strVal)
-		return func(actual string) bool { return strings.Contains(strings.ToLower(actual), needle) }, nil
+		needleASCII := isASCII(needle)
+		return func(actual string) bool { return containsFold(actual, needle, needleASCII) }, nil
 
 	case modeStartsWith:
 		if caseSensitive {
@@ -757,7 +770,8 @@ func compileSingleValuePredicate(mode matchMode, caseSensitive bool, raw any) (f
 			return func(actual string) bool { return strings.HasPrefix(actual, prefix) }, nil
 		}
 		prefix := strings.ToLower(strVal)
-		return func(actual string) bool { return strings.HasPrefix(strings.ToLower(actual), prefix) }, nil
+		prefixASCII := isASCII(prefix)
+		return func(actual string) bool { return hasPrefixFold(actual, prefix, prefixASCII) }, nil
 
 	case modeEndsWith:
 		if caseSensitive {
@@ -765,7 +779,8 @@ func compileSingleValuePredicate(mode matchMode, caseSensitive bool, raw any) (f
 			return func(actual string) bool { return strings.HasSuffix(actual, suffix) }, nil
 		}
 		suffix := strings.ToLower(strVal)
-		return func(actual string) bool { return strings.HasSuffix(strings.ToLower(actual), suffix) }, nil
+		suffixASCII := isASCII(suffix)
+		return func(actual string) bool { return hasSuffixFold(actual, suffix, suffixASCII) }, nil
 
 	case modeRegex:
 		if len(strVal) > maxRegexPatternLen {
@@ -1139,6 +1154,8 @@ type eventAccessor interface {
 	summaryText() string
 	fieldValues(field string) []string
 	firstFieldValue(field string) string
+	singleFieldValue(field string) (val string, hasVal bool, isSingle bool)
+	matchAnyFieldValue(field string, preds []func(string) bool) bool
 	allStrings() []string
 	snapshotAttrs() map[string]string
 }
@@ -1150,47 +1167,78 @@ type logEventView struct {
 func (v logEventView) signalType() model.SignalType { return model.SignalLogs }
 func (v logEventView) timestamp() int64             { return v.rec.Timestamp }
 func (v logEventView) seq() uint64                  { return v.rec.Seq }
-func (v logEventView) service() string              { return firstNonEmpty(v.rec.Service, v.rec.Attrs["service.name"], v.rec.Attrs["service"]) }
-func (v logEventView) host() string                 { return firstNonEmpty(v.rec.Host, v.rec.Attrs["host.name"], v.rec.Attrs["host"]) }
+func (v logEventView) service() string              { return firstNonEmpty3(v.rec.Service, v.rec.Attrs["service.name"], v.rec.Attrs["service"]) }
+func (v logEventView) host() string                 { return firstNonEmpty3(v.rec.Host, v.rec.Attrs["host.name"], v.rec.Attrs["host"]) }
 func (v logEventView) summaryText() string          { return v.rec.Body }
 
 func (v logEventView) traceID() string {
-	return firstNonEmpty(v.rec.TraceID, v.rec.Attrs["trace_id"], v.rec.Attrs["traceId"])
+	return firstNonEmpty3(v.rec.TraceID, v.rec.Attrs["trace_id"], v.rec.Attrs["traceId"])
+}
+
+func (v logEventView) resolveSingle(key string) (string, bool) {
+	switch key {
+	case "tenant_id":
+		return v.rec.TenantID, v.rec.TenantID != ""
+	case "seq":
+		return strconv.FormatUint(v.rec.Seq, 10), true
+	case "timestamp", "ts":
+		return strconv.FormatInt(v.rec.Timestamp, 10), true
+	case "trace_id", "traceId":
+		s := v.traceID()
+		return s, s != ""
+	case "span_id", "spanId":
+		s := firstNonEmpty2(v.rec.SpanID, v.rec.Attrs["span_id"])
+		return s, s != ""
+	case "severity", "level":
+		s := firstNonEmpty2(v.rec.Severity, v.rec.Attrs["severity"])
+		return s, s != ""
+	case "severity_num":
+		return strconv.FormatInt(int64(v.rec.SeverityNum), 10), true
+	case "service", "service.name":
+		s := v.service()
+		return s, s != ""
+	case "host", "host.name", "hostname":
+		s := v.host()
+		return s, s != ""
+	case "body", "message", "msg":
+		s := firstNonEmpty3(v.rec.Body, v.rec.Attrs["body"], v.rec.Attrs["message"])
+		return s, s != ""
+	}
+	return lookupAttrWithAliasesSingle(v.rec.Attrs, key)
 }
 
 func (v logEventView) firstFieldValue(field string) string {
-	vals := v.fieldValues(field)
-	if len(vals) == 0 {
+	val, ok := v.resolveSingle(normalizeFieldKey(field))
+	if !ok {
 		return ""
 	}
-	return vals[0]
+	return val
+}
+
+func (v logEventView) singleFieldValue(field string) (string, bool, bool) {
+	val, ok := v.resolveSingle(normalizeFieldKey(field))
+	return val, ok, true
+}
+
+func (v logEventView) matchAnyFieldValue(field string, preds []func(string) bool) bool {
+	val, ok := v.resolveSingle(normalizeFieldKey(field))
+	if !ok {
+		return false
+	}
+	for _, p := range preds {
+		if p(val) {
+			return true
+		}
+	}
+	return false
 }
 
 func (v logEventView) fieldValues(field string) []string {
-	key := strings.TrimPrefix(strings.TrimSpace(field), "attrs.")
-	switch key {
-	case "tenant_id":
-		return nonEmptySlice(v.rec.TenantID)
-	case "seq":
-		return []string{strconv.FormatUint(v.rec.Seq, 10)}
-	case "timestamp", "ts":
-		return []string{strconv.FormatInt(v.rec.Timestamp, 10)}
-	case "trace_id", "traceId":
-		return nonEmptySlice(v.traceID())
-	case "span_id", "spanId":
-		return nonEmptySlice(firstNonEmpty(v.rec.SpanID, v.rec.Attrs["span_id"]))
-	case "severity", "level":
-		return nonEmptySlice(firstNonEmpty(v.rec.Severity, v.rec.Attrs["severity"]))
-	case "severity_num":
-		return []string{strconv.FormatInt(int64(v.rec.SeverityNum), 10)}
-	case "service", "service.name":
-		return nonEmptySlice(v.service())
-	case "host", "host.name", "hostname":
-		return nonEmptySlice(v.host())
-	case "body", "message", "msg":
-		return nonEmptySlice(firstNonEmpty(v.rec.Body, v.rec.Attrs["body"], v.rec.Attrs["message"]))
+	val, ok := v.resolveSingle(normalizeFieldKey(field))
+	if !ok {
+		return nil
 	}
-	return lookupAttrWithAliases(v.rec.Attrs, key)
+	return []string{val}
 }
 
 func (v logEventView) allStrings() []string {
@@ -1239,9 +1287,9 @@ type spanEventView struct {
 func (v spanEventView) signalType() model.SignalType { return model.SignalSpans }
 func (v spanEventView) timestamp() int64             { return v.rec.Timestamp }
 func (v spanEventView) seq() uint64                  { return v.rec.Seq }
-func (v spanEventView) traceID() string              { return firstNonEmpty(v.rec.TraceID, v.rec.Attrs["trace_id"]) }
-func (v spanEventView) service() string              { return firstNonEmpty(v.rec.Service, v.rec.Attrs["service.name"], v.rec.Attrs["service"]) }
-func (v spanEventView) host() string                 { return firstNonEmpty(v.rec.Host, v.rec.Attrs["host.name"], v.rec.Attrs["host"]) }
+func (v spanEventView) traceID() string { return firstNonEmpty2(v.rec.TraceID, v.rec.Attrs["trace_id"]) }
+func (v spanEventView) service() string { return firstNonEmpty3(v.rec.Service, v.rec.Attrs["service.name"], v.rec.Attrs["service"]) }
+func (v spanEventView) host() string    { return firstNonEmpty3(v.rec.Host, v.rec.Attrs["host.name"], v.rec.Attrs["host"]) }
 
 func (v spanEventView) summaryText() string {
 	if v.rec.StatusMsg != "" {
@@ -1250,49 +1298,160 @@ func (v spanEventView) summaryText() string {
 	return v.rec.Operation
 }
 
+func (v spanEventView) resolveBuiltIn(key string) (val string, hasVal bool, handled bool) {
+	switch key {
+	case "tenant_id":
+		return v.rec.TenantID, v.rec.TenantID != "", true
+	case "seq":
+		return strconv.FormatUint(v.rec.Seq, 10), true, true
+	case "timestamp", "ts":
+		return strconv.FormatInt(v.rec.Timestamp, 10), true, true
+	case "end_timestamp":
+		return strconv.FormatInt(v.rec.EndTimestamp, 10), true, true
+	case "duration_ns":
+		return strconv.FormatInt(v.rec.DurationNS, 10), true, true
+	case "duration_ms":
+		ms := float64(v.rec.DurationNS) / 1e6
+		return strconv.FormatFloat(ms, 'f', -1, 64), true, true
+	case "trace_id", "traceId":
+		s := v.traceID()
+		return s, s != "", true
+	case "span_id", "spanId":
+		return v.rec.SpanID, v.rec.SpanID != "", true
+	case "parent_span_id":
+		return v.rec.ParentSpanID, v.rec.ParentSpanID != "", true
+	case "service", "service.name":
+		s := v.service()
+		return s, s != "", true
+	case "operation", "name", "span.name":
+		return v.rec.Operation, v.rec.Operation != "", true
+	case "kind", "span.kind":
+		return v.rec.Kind, v.rec.Kind != "", true
+	case "status_code", "status":
+		s := firstNonEmpty2(v.rec.StatusCode, v.rec.Attrs["status_code"])
+		return s, s != "", true
+	case "status_msg", "status.message":
+		s := firstNonEmpty2(v.rec.StatusMsg, v.rec.Attrs["status_msg"])
+		return s, s != "", true
+	case "host", "host.name", "hostname":
+		s := v.host()
+		return s, s != "", true
+	}
+	return "", false, false
+}
+
 func (v spanEventView) firstFieldValue(field string) string {
-	vals := v.fieldValues(field)
-	if len(vals) == 0 {
+	key := normalizeFieldKey(field)
+	if val, ok, handled := v.resolveBuiltIn(key); handled {
+		if ok {
+			return val
+		}
 		return ""
 	}
-	return vals[0]
+	if key == "events.name" || key == "event.name" {
+		for _, ev := range v.rec.Events {
+			if ev.Name != "" {
+				return ev.Name
+			}
+		}
+		return ""
+	}
+	if val, ok := lookupAttrWithAliasesSingle(v.rec.Attrs, key); ok {
+		return val
+	}
+	if key == "db.error" && v.rec.StatusMsg != "" {
+		return v.rec.StatusMsg
+	}
+	for _, ev := range v.rec.Events {
+		if evVal, ok := ev.Attrs[key]; ok && evVal != "" {
+			return evVal
+		}
+	}
+	return ""
+}
+
+func (v spanEventView) singleFieldValue(field string) (string, bool, bool) {
+	key := normalizeFieldKey(field)
+	if val, ok, handled := v.resolveBuiltIn(key); handled {
+		return val, ok, true
+	}
+	if len(v.rec.Events) == 0 {
+		if key == "events.name" || key == "event.name" {
+			return "", false, true
+		}
+		if val, ok := lookupAttrWithAliasesSingle(v.rec.Attrs, key); ok {
+			return val, true, true
+		}
+		if key == "db.error" && v.rec.StatusMsg != "" {
+			return v.rec.StatusMsg, true, true
+		}
+		return "", false, true
+	}
+	return "", false, false
+}
+
+func (v spanEventView) matchAnyFieldValue(field string, preds []func(string) bool) bool {
+	key := normalizeFieldKey(field)
+	if val, ok, handled := v.resolveBuiltIn(key); handled {
+		if !ok {
+			return false
+		}
+		for _, p := range preds {
+			if p(val) {
+				return true
+			}
+		}
+		return false
+	}
+	if key == "events.name" || key == "event.name" {
+		for _, ev := range v.rec.Events {
+			if ev.Name != "" {
+				for _, p := range preds {
+					if p(ev.Name) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	hasAttr := false
+	if val, ok := lookupAttrWithAliasesSingle(v.rec.Attrs, key); ok {
+		hasAttr = true
+		for _, p := range preds {
+			if p(val) {
+				return true
+			}
+		}
+	}
+	if !hasAttr && key == "db.error" && v.rec.StatusMsg != "" {
+		for _, p := range preds {
+			if p(v.rec.StatusMsg) {
+				return true
+			}
+		}
+	}
+	for _, ev := range v.rec.Events {
+		if evVal, ok := ev.Attrs[key]; ok && evVal != "" {
+			for _, p := range preds {
+				if p(evVal) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (v spanEventView) fieldValues(field string) []string {
-	key := strings.TrimPrefix(strings.TrimSpace(field), "attrs.")
-	switch key {
-	case "tenant_id":
-		return nonEmptySlice(v.rec.TenantID)
-	case "seq":
-		return []string{strconv.FormatUint(v.rec.Seq, 10)}
-	case "timestamp", "ts":
-		return []string{strconv.FormatInt(v.rec.Timestamp, 10)}
-	case "end_timestamp":
-		return []string{strconv.FormatInt(v.rec.EndTimestamp, 10)}
-	case "duration_ns":
-		return []string{strconv.FormatInt(v.rec.DurationNS, 10)}
-	case "duration_ms":
-		ms := float64(v.rec.DurationNS) / 1e6
-		return []string{strconv.FormatFloat(ms, 'f', -1, 64)}
-	case "trace_id", "traceId":
-		return nonEmptySlice(v.traceID())
-	case "span_id", "spanId":
-		return nonEmptySlice(v.rec.SpanID)
-	case "parent_span_id":
-		return nonEmptySlice(v.rec.ParentSpanID)
-	case "service", "service.name":
-		return nonEmptySlice(v.service())
-	case "operation", "name", "span.name":
-		return nonEmptySlice(v.rec.Operation)
-	case "kind", "span.kind":
-		return nonEmptySlice(v.rec.Kind)
-	case "status_code", "status":
-		return nonEmptySlice(firstNonEmpty(v.rec.StatusCode, v.rec.Attrs["status_code"]))
-	case "status_msg", "status.message":
-		return nonEmptySlice(firstNonEmpty(v.rec.StatusMsg, v.rec.Attrs["status_msg"]))
-	case "host", "host.name", "hostname":
-		return nonEmptySlice(v.host())
-	case "events.name", "event.name":
+	key := normalizeFieldKey(field)
+	if val, ok, handled := v.resolveBuiltIn(key); handled {
+		if !ok {
+			return nil
+		}
+		return []string{val}
+	}
+	if key == "events.name" || key == "event.name" {
 		var out []string
 		for _, ev := range v.rec.Events {
 			if ev.Name != "" {
@@ -1302,7 +1461,10 @@ func (v spanEventView) fieldValues(field string) []string {
 		return out
 	}
 
-	vals := lookupAttrWithAliases(v.rec.Attrs, key)
+	var vals []string
+	if val, ok := lookupAttrWithAliasesSingle(v.rec.Attrs, key); ok {
+		vals = []string{val}
+	}
 	if len(vals) == 0 && key == "db.error" && v.rec.StatusMsg != "" {
 		return []string{v.rec.StatusMsg}
 	}
@@ -1366,34 +1528,76 @@ func (v spanEventView) snapshotAttrs() map[string]string {
 	return out
 }
 
-func lookupAttrWithAliases(attrs map[string]string, key string) []string {
+func normalizeFieldKey(field string) string {
+	field = strings.TrimSpace(field)
+	return strings.TrimPrefix(field, "attrs.")
+}
+
+func lookupAttrWithAliasesSingle(attrs map[string]string, key string) (string, bool) {
 	if len(attrs) == 0 {
-		return nil
+		return "", false
 	}
 	if v, ok := attrs[key]; ok && v != "" {
-		return []string{v}
+		return v, true
 	}
+	var v string
 	switch key {
 	case "src_ip":
-		return nonEmptySlice(firstNonEmpty(attrs["client.address"], attrs["http.client_ip"], attrs["source.ip"], attrs["src"], attrs["ClientIP"]))
+		v = firstNonEmpty5(attrs["client.address"], attrs["http.client_ip"], attrs["source.ip"], attrs["src"], attrs["ClientIP"])
 	case "dst_ip":
-		return nonEmptySlice(firstNonEmpty(attrs["destination.ip"], attrs["server.address"], attrs["dst"]))
+		v = firstNonEmpty3(attrs["destination.ip"], attrs["server.address"], attrs["dst"])
 	case "user.name", "user":
-		return nonEmptySlice(firstNonEmpty(attrs["user.name"], attrs["user"], attrs["suser"], attrs["duser"], attrs["username"]))
+		v = firstNonEmpty5(attrs["user.name"], attrs["user"], attrs["suser"], attrs["duser"], attrs["username"])
 	case "http.target", "url.path":
-		return nonEmptySlice(firstNonEmpty(attrs["http.target"], attrs["url.path"], attrs["http.url"], attrs["url.full"], attrs["ClientRequestURI"]))
+		v = firstNonEmpty5(attrs["http.target"], attrs["url.path"], attrs["http.url"], attrs["url.full"], attrs["ClientRequestURI"])
 	case "http.status_code":
-		return nonEmptySlice(firstNonEmpty(attrs["http.status_code"], attrs["http.response.status_code"], attrs["EdgeResponseStatus"]))
+		v = firstNonEmpty3(attrs["http.status_code"], attrs["http.response.status_code"], attrs["EdgeResponseStatus"])
 	case "db.statement":
-		return nonEmptySlice(firstNonEmpty(attrs["db.statement"], attrs["db.query.text"]))
+		v = firstNonEmpty2(attrs["db.statement"], attrs["db.query.text"])
 	case "db.error":
-		return nonEmptySlice(firstNonEmpty(attrs["db.error"], attrs["error.message"], attrs["exception.message"]))
+		v = firstNonEmpty3(attrs["db.error"], attrs["error.message"], attrs["exception.message"])
 	case "process.command_line":
-		return nonEmptySlice(firstNonEmpty(attrs["process.command_line"], attrs["cmdline"], attrs["command"]))
+		v = firstNonEmpty3(attrs["process.command_line"], attrs["cmdline"], attrs["command"])
 	case "cf.waf_action":
-		return nonEmptySlice(firstNonEmpty(attrs["cf.waf_action"], attrs["WAFAction"]))
+		v = firstNonEmpty2(attrs["cf.waf_action"], attrs["WAFAction"])
 	}
-	return nil
+	if v == "" {
+		return "", false
+	}
+	return v, true
+}
+
+func firstNonEmpty2(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+func firstNonEmpty3(a, b, c string) string {
+	if a != "" {
+		return a
+	}
+	if b != "" {
+		return b
+	}
+	return c
+}
+
+func firstNonEmpty5(a, b, c, d, e string) string {
+	if a != "" {
+		return a
+	}
+	if b != "" {
+		return b
+	}
+	if c != "" {
+		return c
+	}
+	if d != "" {
+		return d
+	}
+	return e
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -1405,9 +1609,96 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-func nonEmptySlice(s string) []string {
-	if s == "" {
-		return nil
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
 	}
-	return []string{s}
+	return true
+}
+
+func containsFold(s, lowerNeedle string, needleASCII bool) bool {
+	if lowerNeedle == "" {
+		return true
+	}
+	if !needleASCII || !isASCII(s) {
+		return strings.Contains(strings.ToLower(s), lowerNeedle)
+	}
+	n := len(lowerNeedle)
+	if len(s) < n {
+		return false
+	}
+	c0 := lowerNeedle[0]
+	for i := 0; i <= len(s)-n; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != c0 {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			cj := s[i+j]
+			if cj >= 'A' && cj <= 'Z' {
+				cj += 'a' - 'A'
+			}
+			if cj != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPrefixFold(s, lowerPrefix string, prefixASCII bool) bool {
+	if !prefixASCII {
+		return strings.HasPrefix(strings.ToLower(s), lowerPrefix)
+	}
+	n := len(lowerPrefix)
+	if len(s) < n {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return strings.HasPrefix(strings.ToLower(s), lowerPrefix)
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasSuffixFold(s, lowerSuffix string, suffixASCII bool) bool {
+	if !suffixASCII {
+		return strings.HasSuffix(strings.ToLower(s), lowerSuffix)
+	}
+	n := len(lowerSuffix)
+	if len(s) < n {
+		return false
+	}
+	off := len(s) - n
+	for i := 0; i < n; i++ {
+		c := s[off+i]
+		if c >= 0x80 {
+			return strings.HasSuffix(strings.ToLower(s), lowerSuffix)
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerSuffix[i] {
+			return false
+		}
+	}
+	return true
 }
