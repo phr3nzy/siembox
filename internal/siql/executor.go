@@ -209,6 +209,9 @@ func (e *Engine) scanSource(
 	if source == model.SignalFindings {
 		return e.scanFindings(ctx, tenantID, plan, stats, emit)
 	}
+	if source == model.SignalStories {
+		return e.scanStories(ctx, tenantID, plan, stats, emit)
+	}
 
 	var (
 		maxFlushedSeq uint64
@@ -464,6 +467,37 @@ func (e *Engine) scanFindings(
 			f.RuntimeSignalCount = signalsBySvc[svcKey]
 		}
 		if !emit(findingToEvalRow(f)) {
+			return nil
+		}
+	}
+	return nil
+}
+
+func (e *Engine) scanStories(
+	ctx context.Context,
+	tenantID string,
+	plan *Plan,
+	stats *model.QueryStats,
+	emit func(*evalRow) bool,
+) error {
+	if plan.Impossible || e.meta == nil {
+		return nil
+	}
+	rows, err := e.meta.ListAttackStories(ctx, tenantID, model.StoryFilter{
+		MinTS: plan.MinTS,
+		MaxTS: plan.MaxTS,
+		Limit: 5000,
+	})
+	if err != nil {
+		return err
+	}
+	stats.RowsScanned += int64(len(rows))
+	for i := range rows {
+		st := &rows[i]
+		if st.TenantID != tenantID {
+			continue
+		}
+		if !emit(storyToEvalRow(st)) {
 			return nil
 		}
 	}
@@ -746,6 +780,10 @@ func findingToEvalRow(r *model.ScanFinding) *evalRow {
 			"file_path":            r.FilePath,
 			"start_line":           r.StartLine,
 			"end_line":             r.EndLine,
+			"endpoint_url":         r.EndpointURL,
+			"resource_id":          r.ResourceID,
+			"remediation":          r.Remediation,
+			"has_snippet":          strings.TrimSpace(r.CodeSnippet) != "",
 			"repo":                 r.Repo,
 			"branch":               r.Branch,
 			"commit_sha":           r.CommitSHA,
@@ -757,6 +795,34 @@ func findingToEvalRow(r *model.ScanFinding) *evalRow {
 			"runtime_exposed":      r.RuntimeExposed,
 			"runtime_signal_count": r.RuntimeSignalCount,
 			"attrs":                attrs,
+		},
+	}
+}
+
+func storyToEvalRow(r *model.AttackStory) *evalRow {
+	ts := r.LastSeenTS
+	if ts <= 0 {
+		ts = r.FirstSeenTS
+	}
+	return &evalRow{
+		primaryText: strings.TrimSpace(r.Title + " " + r.PrimaryActor + " " + strings.Join(r.AffectedServices, " ") + " " + strings.Join(r.MITRETactics, " ")),
+		fields: map[string]any{
+			"id":                r.ID,
+			"tenant_id":         r.TenantID,
+			"timestamp":         ts,
+			"first_seen_ts":     r.FirstSeenTS,
+			"last_seen_ts":      r.LastSeenTS,
+			"title":             r.Title,
+			"severity":          r.Severity,
+			"status":            r.Status,
+			"primary_actor":     r.PrimaryActor,
+			"affected_services": strings.Join(r.AffectedServices, ", "),
+			"affected_assets":   strings.Join(r.AffectedAssets, ", "),
+			"mitre_tactics":     strings.Join(r.MITRETactics, ", "),
+			"mitre_techniques":  strings.Join(r.MITRETechniques, ", "),
+			"signal_count":      r.SignalCount,
+			"case_id":           r.CaseID,
+			"cluster_key":       r.ClusterKey,
 		},
 	}
 }
@@ -812,6 +878,16 @@ func recordToEvalMap(signal model.SignalType, rec any) (*evalRow, bool) {
 				return nil, false
 			}
 			return findingToEvalRow(v), true
+		}
+	case model.SignalStories:
+		switch v := rec.(type) {
+		case model.AttackStory:
+			return storyToEvalRow(&v), true
+		case *model.AttackStory:
+			if v == nil {
+				return nil, false
+			}
+			return storyToEvalRow(v), true
 		}
 	}
 	return nil, false
@@ -1690,7 +1766,9 @@ func defaultColumns(source model.SignalType, extra map[string]struct{}) []string
 	case model.SignalSecurity:
 		base = []string{"timestamp", "id", "rule_id", "rule_title", "severity", "status", "entity_type", "entity_id", "summary", "attrs"}
 	case model.SignalFindings:
-		base = []string{"timestamp", "severity", "status", "scanner", "category", "rule_id", "title", "package", "fixed_version", "file_path", "repo", "branch", "service", "runtime_exposed", "attrs"}
+		base = []string{"timestamp", "severity", "status", "scanner", "category", "rule_id", "title", "package", "fixed_version", "file_path", "endpoint_url", "resource_id", "has_snippet", "repo", "branch", "service", "runtime_exposed", "attrs"}
+	case model.SignalStories:
+		base = []string{"timestamp", "id", "severity", "status", "title", "primary_actor", "signal_count", "affected_services", "mitre_tactics", "case_id"}
 	}
 	if len(extra) > 0 {
 		extras := make([]string, 0, len(extra))

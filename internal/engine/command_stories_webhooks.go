@@ -135,3 +135,40 @@ func (c *Coordinator) correlateSignalsAndDispatch(ctx context.Context, tenantID 
 		}
 	}
 }
+
+// EnsureDemoCommandBootstrap idempotently seeds v1.6.0 demo asset_mappings and pre-warmed baselines.
+// Returns alreadySeededV160=true when the workspace has already been upgraded to v1.6.0 demo state.
+func (c *Coordinator) EnsureDemoCommandBootstrap(
+	ctx context.Context,
+	tenantID string,
+	mappings []model.AssetMapping,
+	baselines []model.TenantBaseline,
+) (bool, error) {
+	if c == nil || c.meta == nil {
+		return false, nil
+	}
+	existingMaps, _ := c.meta.ListAssetMappings(ctx, tenantID)
+	hasMarkerMap := false
+	for _, m := range existingMaps {
+		if m.Pattern == "arn:aws:rds:eu-west-1:123456789012:db:twig-prod" {
+			hasMarkerMap = true
+			break
+		}
+	}
+	prowlerRuns, _ := c.meta.ListScanRuns(ctx, tenantID, "", "prowler", 1)
+	if hasMarkerMap && len(prowlerRuns) > 0 {
+		return true, nil
+	}
+
+	for _, m := range mappings {
+		if _, err := c.meta.UpsertAssetMapping(ctx, m); err != nil {
+			return false, err
+		}
+	}
+	for _, b := range baselines {
+		if _, err := c.meta.UpsertBaseline(ctx, b); err != nil {
+			return false, err
+		}
+	}
+	return false, nil
+}

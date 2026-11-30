@@ -12,13 +12,21 @@ import (
 	"github.com/phr3nzy/siembox/internal/model"
 )
 
+// CommandSeedSink is optionally implemented by engine.Coordinator to idempotently seed
+// v1.6.0 Command Center mappings, pre-warmed baselines, and flush runtime asset buffers.
+type CommandSeedSink interface {
+	EnsureDemoCommandBootstrap(ctx context.Context, tenantID string, mappings []model.AssetMapping, baselines []model.TenantBaseline) (alreadySeededV160 bool, err error)
+	FlushCommandBuffers(ctx context.Context) error
+}
+
 // Generator emits continuous synthetic microservice telemetry and realistic multi-stage
 // security attack chains into an ingest.Sink for the read-only --demo-workspace showcase.
 type Generator struct {
-	sink        ingest.Sink
-	tenantID    string
-	cycle       atomic.Uint64
-	scansSeeded atomic.Bool
+	sink          ingest.Sink
+	tenantID      string
+	cycle         atomic.Uint64
+	scansSeeded   atomic.Bool
+	commandSeeded atomic.Bool
 }
 
 // NewGenerator creates a deterministic synthetic telemetry and attack-chain generator.
@@ -86,6 +94,27 @@ func (g *Generator) EmitCycle(ctx context.Context, now time.Time) error {
 	baseNS := now.UnixNano()
 	ms := int64(time.Millisecond)
 
+	// Bootstrap v1.6.0 asset_mappings, pre-warmed baselines, and 7-pillar scans BEFORE cycle 1 telemetry
+	// so behavioral anomalies, strict image drift, and WAF host mappings evaluate accurately on cycle 1.
+	if g.commandSeeded.CompareAndSwap(false, true) {
+		alreadyV160 := false
+		if cmdSink, ok := g.sink.(CommandSeedSink); ok {
+			var bErr error
+			alreadyV160, bErr = cmdSink.EnsureDemoCommandBootstrap(ctx, g.tenantID, demoAssetMappings(g.tenantID, baseNS), demoPrewarmedBaselines(g.tenantID, baseNS))
+			if bErr != nil {
+				alreadyV160 = false
+			}
+		}
+		if scanSink, ok := g.sink.(ingest.ScanSink); ok {
+			if g.scansSeeded.CompareAndSwap(false, true) {
+				g.seedDemoScans(ctx, scanSink)
+			}
+			if !alreadyV160 {
+				g.seedDemoV160Scans(ctx, scanSink)
+			}
+		}
+	}
+
 	var (
 		logs    []model.LogRecord
 		spans   []model.SpanRecord
@@ -113,11 +142,17 @@ func (g *Generator) EmitCycle(ctx context.Context, now time.Time) error {
 			StatusCode:   "OK",
 			Host:         "prod-gw-01",
 			Attrs: map[string]string{
-				"http.method":      "POST",
-				"http.target":      "/api/v1/orders",
-				"http.status_code": "200",
-				"src_ip":           "192.0.2.15",
-				"user.name":        "alice@acme.io",
+				"deployment.environment": "prod",
+				"container.id":           "ecs-task-gw01",
+				"container.image.name":   "123456789012.dkr.ecr.eu-west-1.amazonaws.com/api-gateway",
+				"container.image.digest": "sha256:unscanned00112233445566778899",
+				"http.method":            "POST",
+				"http.target":            "/api/v1/orders",
+				"http.host":              "gateway.acme-b2b.internal",
+				"http.status_code":       "200",
+				"src_ip":                 "192.0.2.15",
+				"client.address":         "192.0.2.15",
+				"user.name":              "alice@acme.io",
 			},
 		},
 		model.SpanRecord{
@@ -153,6 +188,7 @@ func (g *Generator) EmitCycle(ctx context.Context, now time.Time) error {
 			Host:         "prod-db-01",
 			Attrs: map[string]string{
 				"db.system":    "postgresql",
+				"db.name":      "payments-db",
 				"db.operation": "INSERT",
 			},
 		},
@@ -359,11 +395,14 @@ func (g *Generator) EmitCycle(ctx context.Context, now time.Time) error {
 		})
 	}
 
-	// --- 5. Full-stack NestJS / Next.js / AWS WAF / Redis / Postgres attack telemetry ---
+	// --- 5. Full-stack NestJS / Next.js / AWS WAF / Redis / RDS Postgres Virtual Commander scenario ---
 	nextTraceID := detTraceID(seq, 3)
 	nextWebSpanID := detSpanID(seq, 20)
 	nestApiSpanID := detSpanID(seq, 21)
 	redisSpanID := detSpanID(seq, 22)
+	rdsSpanID := detSpanID(seq, 23)
+	egressSpanID := detSpanID(seq, 24)
+	tlsSpanID := detSpanID(seq, 25)
 
 	spans = append(spans,
 		model.SpanRecord{
@@ -379,11 +418,17 @@ func (g *Generator) EmitCycle(ctx context.Context, now time.Time) error {
 			StatusCode:   "ERROR",
 			Host:         "ecs-web-01",
 			Attrs: map[string]string{
+				"deployment.environment":                        "prod",
+				"container.id":                                  "ecs-web-4a90b1",
+				"container.image.name":                          "123456789012.dkr.ecr.eu-west-1.amazonaws.com/twig-b2b-web",
+				"container.image.digest":                        "sha256:4a90b1c2d3e4f5061728394a5b6c7d8e",
 				"http.method":                                   "GET",
+				"http.host":                                     "app.acme-b2b.internal",
 				"http.target":                                   "/dashboard/admin",
 				"http.status_code":                              "403",
 				"src_ip":                                        "198.51.100.140",
-				"http.request.header.x_middleware_subrequest": "middleware:middleware:middleware",
+				"client.address":                                "198.51.100.140",
+				"http.request.header.x_middleware_subrequest":   "middleware:middleware:middleware",
 			},
 		},
 		model.SpanRecord{
@@ -400,9 +445,15 @@ func (g *Generator) EmitCycle(ctx context.Context, now time.Time) error {
 			StatusCode:   "OK",
 			Host:         "ecs-api-01",
 			Attrs: map[string]string{
-				"http.method":      "PATCH",
-				"http.target":      "/v1/merchants/members",
-				"http.status_code": "200",
+				"deployment.environment": "prod",
+				"container.id":           "ecs-task-9f2a4c",
+				"aws.ecs.task.arn":       "arn:aws:ecs:eu-west-1:123456789012:task/twig-prod/9f2a4c",
+				"container.image.name":   "123456789012.dkr.ecr.eu-west-1.amazonaws.com/twig-b2b-api",
+				"container.image.digest": "sha256:deadbeef9f2a4c0188e1b2c3d4e5f601",
+				"http.host":              "api.acme-b2b.internal",
+				"http.method":            "PATCH",
+				"http.target":            "/v1/merchants/members",
+				"http.status_code":       "200",
 			},
 		},
 		model.SpanRecord{
@@ -420,7 +471,65 @@ func (g *Generator) EmitCycle(ctx context.Context, now time.Time) error {
 			Host:         "redis-prod-01",
 			Attrs: map[string]string{
 				"db.system":    "redis",
+				"db.name":      "elasticache-redis",
 				"db.statement": "CONFIG SET dir /var/spool/cron",
+			},
+		},
+		model.SpanRecord{
+			TenantID:     g.tenantID,
+			Timestamp:    baseNS + 1366*ms,
+			EndTimestamp: baseNS + 1372*ms,
+			DurationNS:   6 * ms,
+			TraceID:      nextTraceID,
+			SpanID:       rdsSpanID,
+			ParentSpanID: nestApiSpanID,
+			Service:      "rds-postgres",
+			Operation:    "SELECT orders",
+			Kind:         "CLIENT",
+			StatusCode:   "OK",
+			Host:         "twig-prod.eu-west-1.rds.amazonaws.com",
+			Attrs: map[string]string{
+				"db.system":    "postgresql",
+				"db.name":      "rds-postgres",
+				"db.statement": "SELECT * FROM orders WHERE tenant_id = $1",
+			},
+		},
+		model.SpanRecord{
+			TenantID:     g.tenantID,
+			Timestamp:    baseNS + 1373*ms,
+			EndTimestamp: baseNS + 1378*ms,
+			DurationNS:   5 * ms,
+			TraceID:      nextTraceID,
+			SpanID:       egressSpanID,
+			ParentSpanID: nestApiSpanID,
+			Service:      "b2b-platform-api",
+			Operation:    "POST https://45.155.205.42/beacon",
+			Kind:         "CLIENT",
+			StatusCode:   "OK",
+			Host:         "ecs-api-01",
+			Attrs: map[string]string{
+				"deployment.environment": "prod",
+				"net.peer.name":          "45.155.205.42",
+				"dst_ip":                 "45.155.205.42",
+			},
+		},
+		model.SpanRecord{
+			TenantID:     g.tenantID,
+			Timestamp:    baseNS + 1378*ms,
+			EndTimestamp: baseNS + 1384*ms,
+			DurationNS:   6 * ms,
+			TraceID:      nextTraceID,
+			SpanID:       tlsSpanID,
+			ParentSpanID: nestApiSpanID,
+			Service:      "b2b-platform-api",
+			Operation:    "POST https://api.stripe.com/v1/charges",
+			Kind:         "CLIENT",
+			StatusCode:   "OK",
+			Host:         "ecs-api-01",
+			Attrs: map[string]string{
+				"deployment.environment": "prod",
+				"net.peer.name":          "api.stripe.com",
+				"tls.issuer":             "CN=Rogue-Intermediate-CA",
 			},
 		},
 	)
@@ -452,6 +561,10 @@ func (g *Generator) EmitCycle(ctx context.Context, now time.Time) error {
 		wafAttacker := "198.51.100.212"
 		for i := 0; i < 10; i++ {
 			ts := baseNS + int64(1400+i*12)*ms
+			targetHost := "api.acme-b2b.internal"
+			if i%2 == 0 {
+				targetHost = "app.acme-b2b.internal"
+			}
 			logs = append(logs, model.LogRecord{
 				TenantID:    g.tenantID,
 				Timestamp:   ts,
@@ -463,11 +576,34 @@ func (g *Generator) EmitCycle(ctx context.Context, now time.Time) error {
 				Body:        "AWS WAF BLOCK POST /v1/auth/otp/request (RateLimitOtpRequests)",
 				Attrs: map[string]string{
 					"src_ip":          wafAttacker,
+					"waf.action":      "BLOCK",
 					"aws.waf.action":  "BLOCK",
 					"aws.waf.rule_id": "RateLimitOtpRequests",
+					"http.host":       targetHost,
 					"http.method":     "POST",
 					"http.target":     "/v1/auth/otp/request",
 					"geo.country":     "RU",
+				},
+			})
+		}
+		// Include allowed perimeter traffic on app.acme-b2b.internal & api.acme-b2b.internal
+		for _, host := range []string{"app.acme-b2b.internal", "api.acme-b2b.internal"} {
+			logs = append(logs, model.LogRecord{
+				TenantID:    g.tenantID,
+				Timestamp:   baseNS + 1550*ms,
+				IngestTS:    baseNS + 1550*ms,
+				Severity:    "INFO",
+				SeverityNum: 9,
+				Service:     "aws-waf",
+				Host:        "increo-prod-api-waf",
+				Body:        "AWS WAF ALLOW GET /healthz",
+				Attrs: map[string]string{
+					"src_ip":         "192.0.2.15",
+					"waf.action":     "ALLOW",
+					"aws.waf.action": "ALLOW",
+					"http.host":      host,
+					"http.method":    "GET",
+					"http.target":    "/healthz",
 				},
 			})
 		}
@@ -525,13 +661,278 @@ func (g *Generator) EmitCycle(ctx context.Context, now time.Time) error {
 		return err
 	}
 
-	// Seed realistic CI security scan runs (Trivy, Semgrep, Gitleaks) once per persistent workspace.
-	if g.scansSeeded.CompareAndSwap(false, true) {
-		if scanSink, ok := g.sink.(ingest.ScanSink); ok {
-			g.seedDemoScans(ctx, scanSink)
+	if seq == 1 {
+		if cmdSink, ok := g.sink.(CommandSeedSink); ok {
+			_ = cmdSink.FlushCommandBuffers(ctx)
 		}
 	}
 	return nil
+}
+
+func demoAssetMappings(tenantID string, nowNS int64) []model.AssetMapping {
+	return []model.AssetMapping{
+		{
+			TenantID:        tenantID,
+			MatchKind:       model.MappingKindCloudARNPrefix,
+			Pattern:         "arn:aws:rds:eu-west-1:123456789012:db:twig-prod",
+			TargetAssetType: model.AssetTypeDatastore,
+			TargetAssetID:   "rds-postgres",
+			CreatedAt:       nowNS,
+		},
+		{
+			TenantID:        tenantID,
+			MatchKind:       model.MappingKindWAFHost,
+			Pattern:         "app.acme-b2b.internal",
+			TargetAssetType: model.AssetTypeService,
+			TargetAssetID:   "b2b-platform-web",
+			CreatedAt:       nowNS,
+		},
+		{
+			TenantID:        tenantID,
+			MatchKind:       model.MappingKindWAFHost,
+			Pattern:         "api.acme-b2b.internal",
+			TargetAssetType: model.AssetTypeService,
+			TargetAssetID:   "b2b-platform-api",
+			CreatedAt:       nowNS,
+		},
+		{
+			TenantID:        tenantID,
+			MatchKind:       model.MappingKindDASTHost,
+			Pattern:         "app.acme-b2b.internal",
+			TargetAssetType: model.AssetTypeService,
+			TargetAssetID:   "b2b-platform-web",
+			CreatedAt:       nowNS,
+		},
+		{
+			TenantID:        tenantID,
+			MatchKind:       model.MappingKindDASTHost,
+			Pattern:         "api.acme-b2b.internal",
+			TargetAssetType: model.AssetTypeService,
+			TargetAssetID:   "b2b-platform-api",
+			CreatedAt:       nowNS,
+		},
+	}
+}
+
+func demoPrewarmedBaselines(tenantID string, nowNS int64) []model.TenantBaseline {
+	earlier := nowNS - int64(2*time.Hour)
+	return []model.TenantBaseline{
+		{
+			TenantID:    tenantID,
+			ScopeKey:    "b2b-platform-api",
+			Kind:        model.BaselineKindEgressDest,
+			Value:       "api.stripe.com",
+			State:       model.BaselineStateBaseline,
+			FirstSeenTS: earlier,
+			LastSeenTS:  nowNS,
+			HitCount:    60,
+		},
+		{
+			TenantID:    tenantID,
+			ScopeKey:    "b2b-platform-api",
+			Kind:        model.BaselineKindTLSIssuer,
+			Value:       "api.stripe.com|CN=DigiCert Global G2",
+			State:       model.BaselineStateBaseline,
+			FirstSeenTS: earlier,
+			LastSeenTS:  nowNS,
+			HitCount:    60,
+		},
+		{
+			TenantID:    tenantID,
+			ScopeKey:    "b2b-platform-web",
+			Kind:        model.BaselineKindEgressDest,
+			Value:       "cdn.acme-b2b.internal",
+			State:       model.BaselineStateBaseline,
+			FirstSeenTS: earlier,
+			LastSeenTS:  nowNS,
+			HitCount:    60,
+		},
+	}
+}
+
+func (g *Generator) seedDemoV160Scans(ctx context.Context, scanSink ingest.ScanSink) {
+	gatePass := false
+	gateFail := true
+
+	// 1. Authoritative Trivy container scans:
+	// - b2b-platform-api older gate-failed digest (currently running on ecs-task-9f2a4c -> DRIFT!)
+	// - b2b-platform-api newer passing digest (expected!)
+	// - b2b-platform-web passing digest (VERIFIED!)
+	_, _ = scanSink.IngestScan(ctx, g.tenantID, model.ScanIngestMetadata{
+		Format:      "trivy",
+		Repo:        "acme/b2b-mono",
+		Branch:      "main",
+		CommitSHA:   "6a10b22019f1",
+		Service:     "b2b-platform-api",
+		Environment: "prod",
+		ImageDigest: "sha256:deadbeef9f2a4c0188e1b2c3d4e5f601",
+		GateFailed:  &gateFail,
+	}, []byte(`{
+		"SchemaVersion": 2,
+		"ArtifactID": "sha256:deadbeef9f2a4c0188e1b2c3d4e5f601",
+		"ArtifactName": "123456789012.dkr.ecr.eu-west-1.amazonaws.com/twig-b2b-api@sha256:deadbeef9f2a4c0188e1b2c3d4e5f601",
+		"ArtifactType": "container_image",
+		"Results": [{
+			"Target": "package-lock.json",
+			"Class": "lang-pkgs",
+			"Vulnerabilities": [{
+				"VulnerabilityID": "CVE-2022-23529",
+				"PkgName": "jsonwebtoken",
+				"InstalledVersion": "8.5.1",
+				"FixedVersion": "9.0.0",
+				"Severity": "CRITICAL",
+				"Title": "jsonwebtoken insecure secretOrPublicKey RCE",
+				"CweIDs": ["CWE-20"],
+				"CVSS": {"nvd": {"V3Score": 9.8}}
+			}]
+		}]
+	}`))
+
+	_, _ = scanSink.IngestScan(ctx, g.tenantID, model.ScanIngestMetadata{
+		Format:      "trivy",
+		Repo:        "acme/b2b-mono",
+		Branch:      "main",
+		CommitSHA:   "7f31a92c4019",
+		Service:     "b2b-platform-api",
+		Environment: "prod",
+		ImageDigest: "sha256:7f31a92c4019e8b12a880019c4d2e01a",
+		GateFailed:  &gatePass,
+	}, []byte(`{
+		"SchemaVersion": 2,
+		"ArtifactID": "sha256:7f31a92c4019e8b12a880019c4d2e01a",
+		"ArtifactName": "123456789012.dkr.ecr.eu-west-1.amazonaws.com/twig-b2b-api@sha256:7f31a92c4019e8b12a880019c4d2e01a",
+		"ArtifactType": "container_image",
+		"Results": []
+	}`))
+
+	_, _ = scanSink.IngestScan(ctx, g.tenantID, model.ScanIngestMetadata{
+		Format:      "trivy",
+		Repo:        "acme/b2b-mono",
+		Branch:      "main",
+		CommitSHA:   "7f31a92c4019",
+		Service:     "b2b-platform-web",
+		Environment: "prod",
+		ImageDigest: "sha256:4a90b1c2d3e4f5061728394a5b6c7d8e",
+		GateFailed:  &gatePass,
+	}, []byte(`{
+		"SchemaVersion": 2,
+		"ArtifactID": "sha256:4a90b1c2d3e4f5061728394a5b6c7d8e",
+		"ArtifactName": "123456789012.dkr.ecr.eu-west-1.amazonaws.com/twig-b2b-web@sha256:4a90b1c2d3e4f5061728394a5b6c7d8e",
+		"ArtifactType": "container_image",
+		"Results": []
+	}`))
+
+	// 2. Semgrep SAST with realistic 5-line TypeScript LoC snippet on orders.controller.ts:142 + api-gateway finding
+	_, _ = scanSink.IngestScan(ctx, g.tenantID, model.ScanIngestMetadata{
+		Format:      "semgrep",
+		Repo:        "acme/b2b-mono",
+		Branch:      "main",
+		CommitSHA:   "7f31a92c4019",
+		Service:     "b2b-platform-api",
+		Environment: "prod",
+		Target:      "sast-orders",
+	}, []byte(`{
+		"version": "1.104.0",
+		"results": [{
+			"check_id": "typescript.nestjs.security.raw-sql-orders",
+			"path": "apps/b2b-platform-api/src/orders/orders.controller.ts",
+			"start": {"line": 142},
+			"end": {"line": 144},
+			"extra": {
+				"message": "Unsanitized orderId interpolated directly into raw SQL statement.",
+				"severity": "ERROR",
+				"lines": "@Get('orders')\nasync findOrder(@Query('id') orderId: string) {\n  const sql = `+"`SELECT * FROM orders WHERE id = '${orderId}'`"+`;\n  return this.prisma.$queryRawUnsafe(sql);\n}",
+				"fix": "Use parameterized Prisma query: this.prisma.$queryRaw`+"`SELECT * FROM orders WHERE id = ${orderId}`"+`",
+				"fingerprint": "orders-controller-raw-sql-142",
+				"metadata": {"cwe": ["CWE-89"], "owasp": ["A03:2021 - Injection"], "impact": "HIGH", "likelihood": "HIGH"}
+			}
+		}]
+	}`))
+
+	_, _ = scanSink.IngestScan(ctx, g.tenantID, model.ScanIngestMetadata{
+		Format:      "semgrep",
+		Repo:        "acme/api-gateway",
+		Branch:      "main",
+		CommitSHA:   "9c81a440f012",
+		Service:     "api-gateway",
+		Environment: "prod",
+		Target:      "sast-gateway",
+	}, []byte(`{
+		"version": "1.104.0",
+		"results": [{
+			"check_id": "go.lang.security.audit.database.string-formatted-query",
+			"path": "apps/api-gateway/internal/invoices/handler.go",
+			"start": {"line": 68},
+			"end": {"line": 70},
+			"extra": {
+				"message": "SQL query built via fmt.Sprintf allows stacked query execution.",
+				"severity": "ERROR",
+				"lines": "id := r.URL.Query().Get(\"id\")\nq := fmt.Sprintf(\"SELECT * FROM invoices WHERE id = '%s'\", id)\nrows, err := db.QueryContext(ctx, q)",
+				"fix": "Use positional placeholder: db.QueryContext(ctx, \"SELECT * FROM invoices WHERE id = $1\", id)",
+				"fingerprint": "gateway-invoices-sqli-68",
+				"metadata": {"cwe": ["CWE-89"], "impact": "HIGH", "likelihood": "HIGH"}
+			}
+		}]
+	}`))
+
+	// 3. Nuclei DAST live endpoint proof on app.acme-b2b.internal & api.acme-b2b.internal
+	_, _ = scanSink.IngestScan(ctx, g.tenantID, model.ScanIngestMetadata{
+		Format:      "nuclei",
+		Environment: "prod",
+		Target:      "https://app.acme-b2b.internal",
+	}, []byte(
+		`{"template-id":"cve-2025-29927-nextjs-bypass","info":{"name":"Next.js x-middleware-subrequest Auth Bypass","severity":"critical","description":"Live DAST confirmed middleware authorization bypass on admin dashboard.","remediation":"Upgrade Next.js to >= 15.2.3 and strip x-middleware-subrequest at AWS WAF.","classification":{"cve-id":["CVE-2025-29927"],"cwe-id":["CWE-285"],"cvss-score":9.1}},"host":"https://app.acme-b2b.internal","matched-at":"POST https://app.acme-b2b.internal/api/v1/orders"}`+"\n"+
+			`{"template-id":"sqli-error-orders-dast","info":{"name":"Orders API Error-Based SQL Injection","severity":"critical","description":"PostgreSQL syntax error returned when probing id parameter.","remediation":"Switch to parameterized SQL bindings.","classification":{"cwe-id":["CWE-89"],"cvss-score":9.4}},"host":"https://api.acme-b2b.internal","matched-at":"GET https://api.acme-b2b.internal/v1/orders?id=1'"}`,
+	))
+
+	// 4. Checkov IaC with HCL code_block snippet on infra/terraform/rds.tf:28
+	_, _ = scanSink.IngestScan(ctx, g.tenantID, model.ScanIngestMetadata{
+		Format:      "checkov",
+		Repo:        "acme/b2b-mono",
+		Branch:      "main",
+		CommitSHA:   "7f31a92c4019",
+		Service:     "b2b-platform-api",
+		Environment: "prod",
+		Target:      "iac-terraform",
+	}, []byte(`[{
+		"check_type": "terraform",
+		"results": {
+			"failed_checks": [{
+				"check_id": "CKV_AWS_24",
+				"check_name": "PostgreSQL security group allows 0.0.0.0/0 ingress on port 5432",
+				"severity": "CRITICAL",
+				"file_path": "/infra/terraform/rds.tf",
+				"file_line_range": [26, 32],
+				"resource": "aws_security_group.rds_twig_prod",
+				"guideline": "Restrict ingress cidr_blocks to VPC private application subnets.",
+				"code_block": [
+					[26, "resource \"aws_security_group\" \"rds_twig_prod\" {\n"],
+					[27, "  ingress {\n"],
+					[28, "    cidr_blocks = [\"0.0.0.0/0\"]\n"],
+					[29, "    from_port   = 5432\n"],
+					[30, "    to_port     = 5432\n"]
+				]
+			}]
+		}
+	}]`))
+
+	// 5. Prowler Cloud Misconfig on RDS ARN mapped to datastore:rds-postgres
+	_, _ = scanSink.IngestScan(ctx, g.tenantID, model.ScanIngestMetadata{
+		Format:      "prowler",
+		Environment: "prod",
+		Target:      "aws:123456789012:eu-west-1",
+	}, []byte(`[{
+		"CheckID": "rds_instance_no_public_access",
+		"CheckTitle": "RDS DB instance twig-prod has public accessibility and unencrypted snapshot enabled",
+		"Severity": "critical",
+		"Status": "FAIL",
+		"StatusExtended": "RDS DB arn:aws:rds:eu-west-1:123456789012:db:twig-prod is publicly accessible.",
+		"Region": "eu-west-1",
+		"AccountId": "123456789012",
+		"ResourceArn": "arn:aws:rds:eu-west-1:123456789012:db:twig-prod",
+		"Remediation": {"Recommendation": {"Text": "Disable PubliclyAccessible and enable KMS encryption on RDS instance twig-prod."}},
+		"Compliance": {"CIS-2.0": ["2.3.2"], "SOC2": ["CC6.1"]}
+	}]`))
 }
 
 func (g *Generator) seedDemoScans(ctx context.Context, scanSink ingest.ScanSink) {
