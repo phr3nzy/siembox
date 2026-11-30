@@ -289,7 +289,6 @@ func TestCoordinatorVaultAndK2SupervisorLifecycle(t *testing.T) {
 
 	var (
 		mu             sync.Mutex
-		servedBatch    bool
 		ackedCount     int
 		producedHeader string
 		producedCount  int
@@ -301,12 +300,11 @@ func TestCoordinatorVaultAndK2SupervisorLifecycle(t *testing.T) {
 			_, _ = w.Write([]byte(`{"result":{"id":"sub-coord-1"},"success":true,"errors":[],"messages":[]}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/subscriptions/sub-coord-1/consume":
 			mu.Lock()
-			if servedBatch {
+			if ackedCount > 0 {
 				mu.Unlock()
 				_, _ = w.Write([]byte(`{"result":{"batch_id":null,"leased_until_ms":null,"records":[]},"success":true,"errors":[],"messages":[]}`))
 				return
 			}
-			servedBatch = true
 			mu.Unlock()
 			resp := map[string]any{
 				"result": map[string]any{
