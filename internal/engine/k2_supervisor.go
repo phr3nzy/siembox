@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/phr3nzy/siembox/internal/ingest"
 )
 
 type k2ConsumerHandle struct {
 	cancel   context.CancelFunc
+	done     chan struct{}
 	consumer *ingest.K2Consumer
 }
 
@@ -28,6 +30,21 @@ func (c *Coordinator) StartK2Consumer(key string, cfg ingest.K2Config) error {
 		return err
 	}
 
+	// Cancel any prior consumer for this key and wait briefly for it to exit before starting
+	// the replacement so two workers do not contend on the same subscription during hot-reload.
+	c.k2Mu.Lock()
+	prev := c.k2Consumers[key]
+	if prev != nil {
+		prev.cancel()
+	}
+	c.k2Mu.Unlock()
+	if prev != nil && prev.done != nil {
+		select {
+		case <-prev.done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+
 	c.mu.Lock()
 	if c.closed || c.bgCtx == nil {
 		c.mu.Unlock()
@@ -36,12 +53,14 @@ func (c *Coordinator) StartK2Consumer(key string, cfg ingest.K2Config) error {
 	parentCtx := c.bgCtx
 
 	c.k2Mu.Lock()
-	if prev, ok := c.k2Consumers[key]; ok && prev != nil {
-		prev.cancel()
+	if cur, ok := c.k2Consumers[key]; ok && cur != nil && cur != prev {
+		cur.cancel()
 	}
 	subCtx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
 	c.k2Consumers[key] = &k2ConsumerHandle{
 		cancel:   cancel,
+		done:     done,
 		consumer: consumer,
 	}
 	c.k2Mu.Unlock()
@@ -50,6 +69,7 @@ func (c *Coordinator) StartK2Consumer(key string, cfg ingest.K2Config) error {
 	c.mu.Unlock()
 
 	go func() {
+		defer close(done)
 		defer c.bgWG.Done()
 		_ = consumer.Run(subCtx)
 	}()
