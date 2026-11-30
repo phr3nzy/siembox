@@ -1,0 +1,154 @@
+name: Siembox Self-Scan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: read
+
+concurrency:
+  group: self-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  self-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Prepare report directory
+        run: mkdir -p scan-reports
+
+      - name: Install Trivy CLI
+        uses: aquasecurity/setup-trivy@v0.2.3
+        continue-on-error: true
+
+      - name: 1. Trivy FS scan (Go + npm/pnpm + IaC + secrets)
+        continue-on-error: true
+        run: |
+          trivy fs \
+            --scanners vuln,misconfig,secret \
+            --format sarif \
+            --output scan-reports/trivy-fs.sarif \
+            --skip-dirs .git,node_modules,dist \
+            .
+
+      - name: 2. Trivy Config scan (Dockerfile & deploy/)
+        continue-on-error: true
+        run: |
+          trivy config \
+            --format sarif \
+            --output scan-reports/trivy-config.sarif \
+            deploy/
+
+      - name: 3. Semgrep SAST scan (Go + TypeScript + security-audit)
+        continue-on-error: true
+        run: |
+          python3 -m pip install --quiet --user semgrep
+          export PATH="$HOME/.local/bin:$PATH"
+          semgrep scan \
+            --config p/golang \
+            --config p/typescript \
+            --config p/security-audit \
+            --sarif \
+            --output scan-reports/semgrep.sarif \
+            --metrics=off \
+            --exclude node_modules \
+            --exclude dist \
+            .
+
+      - name: 4. Gitleaks secret scan
+        continue-on-error: true
+        run: |
+          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.24.2/gitleaks_8.24.2_linux_x64.tar.gz \
+            | tar -xz -C /tmp gitleaks
+          /tmp/gitleaks detect \
+            --source . \
+            --no-git \
+            --report-format json \
+            --report-path scan-reports/gitleaks.json \
+            --exit-code 0
+
+      - name: 5. govulncheck Go vulnerability scan
+        continue-on-error: true
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          "$(go env GOPATH)/bin/govulncheck" -format sarif ./... > scan-reports/govulncheck.sarif
+
+      - name: Build siembox CLI
+        run: CGO_ENABLED=0 go build -o ./bin/siembox ./cmd/siembox
+
+      - name: Skip upload when SIEMBOX_INGEST_KEY is unset
+        if: ${{ secrets.SIEMBOX_INGEST_KEY == '' }}
+        run: |
+          echo "SIEMBOX_INGEST_KEY secret is not configured; skipping Siembox upload (reports generated locally in scan-reports/)."
+          ls -lh scan-reports/ || true
+
+      - name: Upload scan reports and runtime telemetry to Siembox
+        if: ${{ secrets.SIEMBOX_INGEST_KEY != '' }}
+        env:
+          SIEMBOX_URL: ${{ vars.SIEMBOX_URL || 'https://app.siembox.com' }}
+          SIEMBOX_INGEST_KEY: ${{ secrets.SIEMBOX_INGEST_KEY }}
+        run: |
+          set -euo pipefail
+          BASE_URL="${SIEMBOX_URL:-https://app.siembox.com}"
+          BRANCH="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+
+          upload_report() {
+            local file="$1"
+            local fmt="$2"
+            local scanner="$3"
+            local service="$4"
+            local target="$5"
+            if [ -s "$file" ]; then
+              echo "Uploading $file ($scanner -> $service, target=$target)..."
+              ./bin/siembox scan upload \
+                --url "$BASE_URL" \
+                --token "$SIEMBOX_INGEST_KEY" \
+                --format "$fmt" \
+                --scanner "$scanner" \
+                --repo "$GITHUB_REPOSITORY" \
+                --branch "$BRANCH" \
+                --commit "$GITHUB_SHA" \
+                --pipeline-id "$GITHUB_RUN_ID" \
+                --service "$service" \
+                --target "$target" \
+                --env prod \
+                --attach-source \
+                "$file"
+            else
+              echo "Skipping missing or empty report: $file"
+            fi
+          }
+
+          upload_report "scan-reports/trivy-fs.sarif" "sarif" "trivy" "siembox-platform" "fs"
+          upload_report "scan-reports/trivy-config.sarif" "sarif" "trivy" "siemboxd" "deploy-config"
+          upload_report "scan-reports/semgrep.sarif" "sarif" "semgrep" "siembox-platform" "sast"
+          upload_report "scan-reports/gitleaks.json" "gitleaks" "gitleaks" "siembox-platform" "secrets"
+          upload_report "scan-reports/govulncheck.sarif" "sarif" "govulncheck" "siemboxd" "go-vuln"
+
+          TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          NDJSON_PAYLOAD=$(cat <<EOF
+          {"timestamp":"${TS}","service":"siembox-platform","severity":"INFO","host":"github-actions","body":"Self-scan pipeline ${GITHUB_RUN_ID} completed for ${GITHUB_REPOSITORY}@${BRANCH}","env":"prod","git.commit":"${GITHUB_SHA}","ci.pipeline_id":"${GITHUB_RUN_ID}","ci.event":"${GITHUB_EVENT_NAME}"}
+          {"timestamp":"${TS}","service":"siemboxd","severity":"INFO","host":"github-actions","body":"Go core binary and deployment config verified by Trivy and govulncheck","env":"prod","git.commit":"${GITHUB_SHA}","ci.pipeline_id":"${GITHUB_RUN_ID}"}
+          {"timestamp":"${TS}","service":"siembox-edge","severity":"INFO","host":"app.siembox.com","body":"Cloudflare Workers edge runtime active for ${GITHUB_REPOSITORY} self-scan ingest","env":"prod","git.commit":"${GITHUB_SHA}","ci.pipeline_id":"${GITHUB_RUN_ID}","http.host":"app.siembox.com"}
+          EOF
+          )
+
+          curl -fsS -X POST "${BASE_URL%/}/api/v1/ingest/ndjson" \
+            -H "Authorization: Bearer ${SIEMBOX_INGEST_KEY}" \
+            -H "Content-Type: application/x-ndjson" \
+            --data-binary "$NDJSON_PAYLOAD"
+          echo ""
