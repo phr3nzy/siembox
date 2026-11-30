@@ -16,6 +16,7 @@ import (
 	"github.com/phr3nzy/siembox/internal/config"
 	"github.com/phr3nzy/siembox/internal/engine"
 	"github.com/phr3nzy/siembox/internal/ingest"
+	"github.com/phr3nzy/siembox/internal/integrations"
 	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/tenant"
 	"golang.org/x/sync/singleflight"
@@ -28,6 +29,7 @@ type Server struct {
 	coord        *engine.Coordinator
 	cfg          *config.Config
 	router       chi.Router
+	discoverer   *integrations.Discoverer
 	httpRequests atomic.Uint64
 	fleetCacheMu sync.RWMutex
 	fleetCache   map[fleetCacheKey]fleetCacheEntry
@@ -46,6 +48,7 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 	s := &Server{
 		coord:      coord,
 		cfg:        cfg,
+		discoverer: integrations.NewDiscoverer(cfg.AllowPrivateWebhooks, 0),
 		fleetCache: make(map[fleetCacheKey]fleetCacheEntry, 16),
 	}
 
@@ -160,6 +163,18 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 			// SRE / Operator routes (owner, admin, operator)
 			authed.With(requireOperate).Post("/command/mappings", s.handleUpsertCommandMapping)
 			authed.With(requireOperate).Delete("/command/mappings/{id}", s.handleDeleteCommandMapping)
+			authed.With(requireOperate).Post("/settings/cleanup", s.handleSettingsCleanup)
+
+			// Native Integrations Hub (GET & POST .../discover also support read-only demo showcase / synthetic preview)
+			authed.Get("/integrations", s.handleListIntegrations)
+			authed.With(requireAdmin).Post("/integrations", s.handleCreateIntegration)
+			authed.With(requireAdmin).Patch("/integrations/{id}", s.handleUpdateIntegration)
+			authed.With(requireAdmin).Delete("/integrations/{id}", s.handleDeleteIntegration)
+			authed.Post("/integrations/{id}/discover", s.handleDiscoverIntegration)
+
+			// Tenant & Instance Settings Persistence
+			authed.With(requireQuery).Get("/settings", s.handleGetSettings)
+			authed.With(requireAdmin).Patch("/settings", s.handlePatchSettings)
 
 			// Admin routes (owner, admin; strictly 403 for demo)
 			authed.With(requireAdmin).Post("/siem/rules", s.handleSaveRule)
@@ -206,6 +221,13 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 // Handler returns the underlying HTTP handler.
 func (s *Server) Handler() http.Handler {
 	return s.router
+}
+
+// SetDiscoverer overrides the outbound provider discovery client (primarily for deterministic testing).
+func (s *Server) SetDiscoverer(d *integrations.Discoverer) {
+	if s != nil && d != nil {
+		s.discoverer = d
+	}
 }
 
 func (s *Server) authMiddleware(next http.Handler) http.Handler {

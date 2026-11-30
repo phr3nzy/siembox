@@ -181,6 +181,14 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		if retentionMetricsDays <= 0 {
 			retentionMetricsDays = 90
 		}
+		if ts, tErr := s.coord.Meta().GetTenantSettings(ctx, p.TenantID); tErr == nil && ts != nil {
+			if ts.RetentionLogsDays > 0 {
+				retentionLogsDays = ts.RetentionLogsDays
+			}
+			if ts.RetentionMetricsDays > 0 {
+				retentionMetricsDays = ts.RetentionMetricsDays
+			}
+		}
 
 		segSum, _ := s.coord.Meta().GetTenantStorageSummary(ctx, p.TenantID)
 		if segSum != nil {

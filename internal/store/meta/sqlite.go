@@ -606,6 +606,56 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_ts ON audit_logs(tenant_id, timestamp DESC, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_actor ON audit_logs(tenant_id, actor_type, actor_id, seq DESC);
+
+CREATE TABLE IF NOT EXISTS integrations (
+	id              TEXT NOT NULL,
+	tenant_id       TEXT NOT NULL,
+	provider        TEXT NOT NULL,
+	name            TEXT NOT NULL,
+	config_json     TEXT NOT NULL DEFAULT '{}',
+	secret_enc      TEXT NOT NULL DEFAULT '',
+	status          TEXT NOT NULL DEFAULT 'pending',
+	last_sync_ts    INTEGER NOT NULL DEFAULT 0,
+	last_error      TEXT NOT NULL DEFAULT '',
+	discovered_json TEXT NOT NULL DEFAULT '[]',
+	selected_json   TEXT NOT NULL DEFAULT '[]',
+	created_at      INTEGER NOT NULL,
+	updated_at      INTEGER NOT NULL,
+	PRIMARY KEY (tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_integrations_tenant_provider ON integrations(tenant_id, provider);
+
+CREATE TABLE IF NOT EXISTS tenant_settings (
+	tenant_id              TEXT PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+	retention_logs_days    INTEGER NOT NULL DEFAULT 30,
+	retention_spans_days   INTEGER NOT NULL DEFAULT 30,
+	retention_metrics_days INTEGER NOT NULL DEFAULT 90,
+	onboarding_completed   INTEGER NOT NULL DEFAULT 0,
+	k2_consume_enabled     INTEGER NOT NULL DEFAULT 0,
+	k2_stream_id           TEXT NOT NULL DEFAULT '',
+	k2_endpoint            TEXT NOT NULL DEFAULT '',
+	k2_subscription        TEXT NOT NULL DEFAULT '',
+	k2_start_at            TEXT NOT NULL DEFAULT 'latest',
+	k2_token_enc           TEXT NOT NULL DEFAULT '',
+	k2_produce_enabled     INTEGER NOT NULL DEFAULT 0,
+	k2_mirror_signals_json TEXT NOT NULL DEFAULT '["signals","stories"]',
+	updated_at             INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS instance_settings (
+	id                  INTEGER PRIMARY KEY CHECK (id = 1),
+	storage_backend     TEXT NOT NULL DEFAULT 'local',
+	s3_endpoint         TEXT NOT NULL DEFAULT '',
+	s3_region           TEXT NOT NULL DEFAULT 'auto',
+	s3_bucket           TEXT NOT NULL DEFAULT '',
+	s3_prefix           TEXT NOT NULL DEFAULT '',
+	s3_access_key_enc   TEXT NOT NULL DEFAULT '',
+	s3_secret_key_enc   TEXT NOT NULL DEFAULT '',
+	s3_session_tok_enc  TEXT NOT NULL DEFAULT '',
+	s3_path_style       INTEGER,
+	object_cache_bytes  INTEGER NOT NULL DEFAULT 1073741824,
+	updated_at          INTEGER NOT NULL DEFAULT 0
+);
 `
 	if _, err := db.Exec(schema); err != nil {
 		return fmt.Errorf("meta: migrate schema: %w", err)

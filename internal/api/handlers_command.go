@@ -105,6 +105,7 @@ type commandAssetDossier struct {
 	RecentSignals      []model.SecuritySignal       `json:"recent_signals"`
 	RecentTraces       []commandTraceSummary        `json:"recent_traces"`
 	Mappings           []model.AssetMapping         `json:"mappings"`
+	LinkedRepos        []string                     `json:"linked_repos,omitempty"`
 }
 
 // --- Range parsing ---
@@ -370,6 +371,11 @@ func (s *Server) buildCommandFleetUncached(ctx context.Context, tenantID, rangeL
 			posture[cat]++
 		}
 		svcKey := strings.ToLower(strings.TrimSpace(f.Service))
+		if svcKey == "" && f.Repo != "" {
+			if mappedType, mappedID, ok := meta.MatchAssetMapping(mappings, model.MappingKindRepo, f.Repo); ok && mappedType == model.AssetTypeService {
+				svcKey = strings.ToLower(mappedID)
+			}
+		}
 		if svcKey == "" && f.EndpointURL != "" {
 			h := extractHostFromEndpoint(f.EndpointURL)
 			if mappedType, mappedID, ok := meta.MatchAssetMapping(mappings, model.MappingKindDASTHost, h); ok && mappedType == model.AssetTypeService {
@@ -1305,6 +1311,9 @@ func (s *Server) handleCommandAssetDossier(w http.ResponseWriter, r *http.Reques
 		if (strings.EqualFold(m.TargetAssetType, effectiveType) && strings.EqualFold(m.TargetAssetID, effectiveID)) ||
 			strings.EqualFold(m.Pattern, rawID) {
 			dossier.Mappings = append(dossier.Mappings, m)
+			if m.MatchKind == model.MappingKindRepo && m.Pattern != "" {
+				dossier.LinkedRepos = appendUniqueStrSlice(dossier.LinkedRepos, m.Pattern)
+			}
 		}
 	}
 
@@ -1487,11 +1496,16 @@ func (s *Server) handleCommandAssetDossier(w http.ResponseWriter, r *http.Reques
 		case model.AssetTypeService:
 			if strings.EqualFold(f.Service, effectiveID) {
 				matched = true
-			} else if f.ImageDigest != "" && ctrDigests[strings.ToLower(f.ImageDigest)] {
+			} else if f.Repo != "" {
+				if mt, mid, ok := meta.MatchAssetMapping(snap.mappings, model.MappingKindRepo, f.Repo); ok && mt == model.AssetTypeService && strings.EqualFold(mid, effectiveID) {
+					matched = true
+				}
+			}
+			if !matched && f.ImageDigest != "" && ctrDigests[strings.ToLower(f.ImageDigest)] {
 				matched = true
-			} else if f.CommitSHA != "" && commitSHAs[strings.ToLower(f.CommitSHA)] && f.Service == "" {
+			} else if !matched && f.CommitSHA != "" && commitSHAs[strings.ToLower(f.CommitSHA)] && f.Service == "" {
 				matched = true
-			} else if f.ResourceID != "" {
+			} else if !matched && f.ResourceID != "" {
 				if mt, mid, ok := meta.MatchAssetMapping(snap.mappings, model.MappingKindCloudARNPrefix, f.ResourceID); ok && mt == model.AssetTypeService && strings.EqualFold(mid, effectiveID) {
 					matched = true
 				}

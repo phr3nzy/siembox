@@ -137,6 +137,9 @@ type Coordinator struct {
 	k2Producer   atomic.Pointer[ingest.K2Producer]
 	k2ProdCancel context.CancelFunc
 
+	cleanupTokMu sync.Mutex
+	cleanupToks  map[string]cleanupConfirmRecord
+
 	flushNotify chan struct{}
 	webhookCh   chan webhookDispatchJob
 	bgCtx       context.Context
@@ -189,32 +192,55 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 	storEngine := storage.NewEngine(localBlob, metaStore, cfg)
 
 	var activeBlob storage.BlobStore = localBlob
-	if (cfg.StorageBackend == "s3" || cfg.StorageBackend == "r2") &&
-		strings.TrimSpace(cfg.S3Endpoint) != "" && strings.TrimSpace(cfg.S3Bucket) != "" {
-		s3Cfg := storage.S3Config{
-			Endpoint:     cfg.S3Endpoint,
-			Region:       cfg.S3Region,
-			Bucket:       cfg.S3Bucket,
-			Prefix:       cfg.S3Prefix,
-			AccessKey:    cfg.S3AccessKey,
-			SecretKey:    cfg.S3SecretKey,
-			SessionToken: cfg.S3SessionToken,
-			UsePathStyle: cfg.S3PathStyle,
+	effectiveBackend := cfg.StorageBackend
+	effectiveS3Cfg := storage.S3Config{
+		Endpoint:     cfg.S3Endpoint,
+		Region:       cfg.S3Region,
+		Bucket:       cfg.S3Bucket,
+		Prefix:       cfg.S3Prefix,
+		AccessKey:    cfg.S3AccessKey,
+		SecretKey:    cfg.S3SecretKey,
+		SessionToken: cfg.S3SessionToken,
+		UsePathStyle: cfg.S3PathStyle,
+	}
+	effectiveCacheBytes := cfg.ObjectCacheBytes
+	if effectiveBackend == "local" && strings.TrimSpace(effectiveS3Cfg.Endpoint) == "" && strings.TrimSpace(effectiveS3Cfg.Bucket) == "" {
+		if savedIS, sErr := metaStore.GetInstanceSettings(context.Background()); sErr == nil && savedIS != nil {
+			if (savedIS.StorageBackend == "s3" || savedIS.StorageBackend == "r2") &&
+				strings.TrimSpace(savedIS.S3Endpoint) != "" && strings.TrimSpace(savedIS.S3Bucket) != "" {
+				effectiveBackend = savedIS.StorageBackend
+				effectiveS3Cfg = storage.S3Config{
+					Endpoint:     savedIS.S3Endpoint,
+					Region:       savedIS.S3Region,
+					Bucket:       savedIS.S3Bucket,
+					Prefix:       savedIS.S3Prefix,
+					AccessKey:    savedIS.S3AccessKey,
+					SecretKey:    savedIS.S3SecretKey,
+					SessionToken: savedIS.S3SessionToken,
+					UsePathStyle: savedIS.S3PathStyle,
+				}
+				if savedIS.ObjectCacheBytes > 0 {
+					effectiveCacheBytes = savedIS.ObjectCacheBytes
+				}
+			}
 		}
-		s3Store, sErr := storage.NewS3StoreWithConfig(s3Cfg)
+	}
+	if (effectiveBackend == "s3" || effectiveBackend == "r2") &&
+		strings.TrimSpace(effectiveS3Cfg.Endpoint) != "" && strings.TrimSpace(effectiveS3Cfg.Bucket) != "" {
+		s3Store, sErr := storage.NewS3StoreWithConfig(effectiveS3Cfg)
 		if sErr != nil {
 			_ = w.Close()
 			_ = metaStore.Close()
 			return nil, sErr
 		}
-		cacheDir := filepath.Join(cfg.DataDir, "cache", "blobs", blobCacheNamespace(cfg.StorageBackend, s3Cfg))
-		cached, cErr := storage.NewCachedBlobStore(s3Store, cacheDir, cfg.ObjectCacheBytes)
+		cacheDir := filepath.Join(cfg.DataDir, "cache", "blobs", blobCacheNamespace(effectiveBackend, effectiveS3Cfg))
+		cached, cErr := storage.NewCachedBlobStore(s3Store, cacheDir, effectiveCacheBytes)
 		if cErr != nil {
 			_ = w.Close()
 			_ = metaStore.Close()
 			return nil, cErr
 		}
-		if err := storEngine.SwitchBackend(cfg.StorageBackend, cached); err != nil {
+		if err := storEngine.SwitchBackend(effectiveBackend, cached); err != nil {
 			_ = w.Close()
 			_ = metaStore.Close()
 			return nil, err
@@ -257,6 +283,7 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 		pendingAssets: make(map[runtimeAssetKey]*model.RuntimeAsset),
 		pendingWAF:    make(map[pendingWAFKey]*pendingWAFCounts),
 		k2Consumers:   make(map[string]*k2ConsumerHandle),
+		cleanupToks:   make(map[string]cleanupConfirmRecord),
 		flushNotify:   make(chan struct{}, 1),
 		webhookCh:     make(chan webhookDispatchJob, 256),
 		startedAt:     time.Now().UTC(),

@@ -320,3 +320,39 @@ func (c *Coordinator) EnsureDemoCommandBootstrap(
 	}
 	return false, nil
 }
+
+// EnsureDemoEnterpriseShowcase idempotently seeds read-only demo showcase integrations,
+// multi-role team roster, tenant settings, and a valid SHA-256 hash-chained AI-agent audit trail.
+func (c *Coordinator) EnsureDemoEnterpriseShowcase(
+	ctx context.Context,
+	tenantID string,
+	integrations []model.Integration,
+	users []model.User,
+	auditEntries []model.AuditLog,
+	settings model.TenantSettings,
+) error {
+	if c == nil || c.meta == nil || tenantID == "" {
+		return nil
+	}
+
+	if existingInts, err := c.meta.ListIntegrations(ctx, tenantID); err == nil && len(existingInts) == 0 {
+		for _, it := range integrations {
+			_, _ = c.meta.CreateIntegration(ctx, it)
+		}
+	}
+	if userCnt, err := c.meta.CountUsers(ctx, tenantID); err == nil && userCnt == 0 {
+		for _, u := range users {
+			_ = c.meta.CreateUser(ctx, u)
+		}
+	}
+	if auditCnt, err := c.meta.CountAuditLogs(ctx, tenantID); err == nil && auditCnt == 0 {
+		for _, entry := range auditEntries {
+			_, _ = c.meta.AppendAuditLog(ctx, entry)
+		}
+	}
+	if _, err := c.meta.GetTenantSettings(ctx, tenantID); err != nil {
+		settings.TenantID = tenantID
+		_, _ = c.meta.UpsertTenantSettings(ctx, settings)
+	}
+	return nil
+}

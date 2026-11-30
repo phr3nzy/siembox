@@ -146,26 +146,40 @@ func (e *Engine) mergeSegmentBatch(ctx context.Context, tenantID string, sig mod
 	return nil
 }
 
-// EnforceRetention deletes segments older than configured retention policies for tenantID (or all tenants if empty).
-func (e *Engine) EnforceRetention(ctx context.Context, tenantID string, now time.Time) (int, error) {
-	e.compactMu.Lock()
-	defer e.compactMu.Unlock()
-
-	tenants, err := e.resolveTargetTenants(ctx, tenantID)
-	if err != nil {
-		return 0, err
-	}
-
-	logsDays := e.cfg.RetentionLogsDays
+// ResolveTenantRetentionDays returns effective (logsDays, spansDays, metricsDays) for tenantID,
+// preferring persisted tenant_settings and falling back to instance Config defaults.
+func (e *Engine) ResolveTenantRetentionDays(ctx context.Context, tenantID string) (logsDays, spansDays, metricsDays int) {
+	logsDays = e.cfg.RetentionLogsDays
 	if logsDays <= 0 {
 		logsDays = 30
 	}
-	metricsDays := e.cfg.RetentionMetricsDays
+	spansDays = logsDays
+	metricsDays = e.cfg.RetentionMetricsDays
 	if metricsDays <= 0 {
 		metricsDays = 90
 	}
+	if e.meta != nil && tenantID != "" {
+		if ts, err := e.meta.GetTenantSettings(ctx, tenantID); err == nil && ts != nil {
+			if ts.RetentionLogsDays > 0 {
+				logsDays = ts.RetentionLogsDays
+			}
+			if ts.RetentionSpansDays > 0 {
+				spansDays = ts.RetentionSpansDays
+			}
+			if ts.RetentionMetricsDays > 0 {
+				metricsDays = ts.RetentionMetricsDays
+			}
+		}
+	}
+	return logsDays, spansDays, metricsDays
+}
 
+// ListExpiredTenantSegments enumerates expired segments for tenantID according to effective per-signal retention
+// along with the count of L0 segments eligible for compaction.
+func (e *Engine) ListExpiredTenantSegments(ctx context.Context, tenantID string, now time.Time) ([]model.SegmentMeta, int, error) {
+	logsDays, spansDays, metricsDays := e.ResolveTenantRetentionDays(ctx, tenantID)
 	logsCutoff := now.Add(-time.Duration(logsDays) * 24 * time.Hour).UnixNano()
+	spansCutoff := now.Add(-time.Duration(spansDays) * 24 * time.Hour).UnixNano()
 	metricsCutoff := now.Add(-time.Duration(metricsDays) * 24 * time.Hour).UnixNano()
 
 	type cutoffRule struct {
@@ -174,47 +188,91 @@ func (e *Engine) EnforceRetention(ctx context.Context, tenantID string, now time
 	}
 	rules := []cutoffRule{
 		{signal: model.SignalLogs, before: logsCutoff},
-		{signal: model.SignalSpans, before: logsCutoff},
+		{signal: model.SignalSpans, before: spansCutoff},
 		{signal: model.SignalMetrics, before: metricsCutoff},
 		{signal: model.SignalSecurity, before: metricsCutoff},
 	}
 
-	var deletedTotal int
-	for _, tID := range tenants {
-		for _, rule := range rules {
-			expired, err := e.meta.ListExpiredSegments(ctx, tID, rule.signal, rule.before)
-			if err != nil {
-				return deletedTotal, err
+	var expiredAll []model.SegmentMeta
+	for _, rule := range rules {
+		expired, err := e.meta.ListExpiredSegments(ctx, tenantID, rule.signal, rule.before)
+		if err != nil {
+			return nil, 0, err
+		}
+		for _, seg := range expired {
+			if seg.TenantID == tenantID {
+				expiredAll = append(expiredAll, seg)
 			}
-			if len(expired) == 0 {
-				continue
-			}
-
-			ids := make([]string, 0, len(expired))
-			for _, seg := range expired {
-				if seg.TenantID != tID {
-					continue
-				}
-				ids = append(ids, seg.ID)
-			}
-			if len(ids) == 0 {
-				continue
-			}
-
-			if err := e.meta.DeleteSegments(ctx, ids); err != nil {
-				return deletedTotal, err
-			}
-			for _, seg := range expired {
-				if seg.TenantID != tID {
-					continue
-				}
-				e.DeleteSegmentBlobs(ctx, seg)
-			}
-			deletedTotal += len(ids)
 		}
 	}
 
-	return deletedTotal, nil
+	var l0Compactable int
+	for _, sig := range []model.SignalType{model.SignalLogs, model.SignalSpans, model.SignalMetrics} {
+		segs, err := e.meta.ListSegments(ctx, tenantID, sig, 0, math.MaxInt64)
+		if err != nil {
+			return expiredAll, 0, err
+		}
+		l0Cnt := 0
+		for _, s := range segs {
+			if s.Level == 0 && s.TenantID == tenantID {
+				l0Cnt++
+			}
+		}
+		if l0Cnt >= 2 {
+			l0Compactable += l0Cnt
+		}
+	}
+	return expiredAll, l0Compactable, nil
+}
+
+// EnforceRetentionWithBytes deletes expired segments for tenantID (or all tenants if empty)
+// and returns both deleted segment count and total freed compressed bytes.
+func (e *Engine) EnforceRetentionWithBytes(ctx context.Context, tenantID string, now time.Time) (deletedCount int, freedBytes int64, err error) {
+	e.compactMu.Lock()
+	defer e.compactMu.Unlock()
+
+	tenants, err := e.resolveTargetTenants(ctx, tenantID)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	for _, tID := range tenants {
+		expired, _, err := e.ListExpiredTenantSegments(ctx, tID, now)
+		if err != nil {
+			return deletedCount, freedBytes, err
+		}
+		if len(expired) == 0 {
+			continue
+		}
+		ids := make([]string, 0, len(expired))
+		for _, seg := range expired {
+			if seg.TenantID != tID {
+				continue
+			}
+			ids = append(ids, seg.ID)
+		}
+		if len(ids) == 0 {
+			continue
+		}
+		if err := e.meta.DeleteSegments(ctx, ids); err != nil {
+			return deletedCount, freedBytes, err
+		}
+		for _, seg := range expired {
+			if seg.TenantID != tID {
+				continue
+			}
+			e.DeleteSegmentBlobs(ctx, seg)
+			freedBytes += seg.SizeBytes
+		}
+		deletedCount += len(ids)
+	}
+	return deletedCount, freedBytes, nil
+}
+
+// EnforceRetention deletes segments older than configured retention policies for tenantID (or all tenants if empty).
+func (e *Engine) EnforceRetention(ctx context.Context, tenantID string, now time.Time) (int, error) {
+	deleted, _, err := e.EnforceRetentionWithBytes(ctx, tenantID, now)
+	return deleted, err
 }
 
 func (e *Engine) resolveTargetTenants(ctx context.Context, tenantID string) ([]string, error) {
