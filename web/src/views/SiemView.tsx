@@ -11,6 +11,7 @@ import type {
   MITRETechniqueCell,
   ReplayResponse,
   SecuritySignal,
+  SettingsSectionId,
   SiemRule,
   SiemTabId,
   SignalStatus,
@@ -55,6 +56,7 @@ interface SiemViewProps {
   onSyncRoute?: (next: SiemRouteSync) => void;
   onJumpToTrace: (traceId: string, spanId?: string) => void;
   onPivotExplorer: (query: string) => void;
+  onOpenSettings?: (section?: SettingsSectionId) => void;
 }
 
 const SAMPLE_SEQUENCE_RULE_YAML = `title: HTTP 500 SQLi Span Followed by Shell Egress
@@ -131,6 +133,7 @@ export function SiemView({
   onSyncRoute,
   onJumpToTrace,
   onPivotExplorer,
+  onOpenSettings,
 }: SiemViewProps) {
   const [tab, setTab] = useState<SiemTabId>(initialTab);
   const [tabInstant, setTabInstant] = useState(false);
@@ -1771,9 +1774,20 @@ export function SiemView({
         >
           <div className="sbx-panel-header">
             <span className="sbx-panel-title">Outbound Alert Webhooks</span>
-            <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-              Slack · Discord · PagerDuty · Generic HMAC-SHA256
-            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                Slack · Discord · PagerDuty · Generic HMAC-SHA256
+              </span>
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  className="sbx-btn sbx-btn-xs"
+                  onClick={() => onOpenSettings('alerts')}
+                >
+                  Open in Settings
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="sbx-panel-body" style={{ display: 'grid', gap: 14 }}>
