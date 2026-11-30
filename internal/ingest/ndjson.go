@@ -280,7 +280,7 @@ func popAttr(attrs map[string]string, key string) (string, bool) {
 }
 
 // enrichStructuredLogAttrs promotes AWS WAFv2, AWS CloudTrail, Falco CloudTrail,
-// AWS EventBridge ECS, NestJS Pino / SecurityAuditListener, and CloudWatch log-group
+// AWS EventBridge ECS, structured AuthAuditHook JSON, and CloudWatch log-group
 // attributes into canonical Siembox semantic fields without dropping source evidence.
 func enrichStructuredLogAttrs(
 	attrs map[string]string,

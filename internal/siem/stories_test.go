@@ -32,11 +32,11 @@ func TestStoryClusteringFusesTraceAndAnomaliesNeverMergesDistinctActors(t *testi
 		EntityType:      "ip",
 		EntityID:        "198.51.100.140",
 		MatchedTraceIDs: []string{"tr-chain-1"},
-		Attrs:           map[string]string{"service": "b2b-platform-web", "src_ip": "198.51.100.140"},
+		Attrs:           map[string]string{"service": "storefront-web", "src_ip": "198.51.100.140"},
 	}
 	_ = st.InsertSignal(ctx, sig1)
 	story1, escalated, err := corr.IngestSignal(ctx, sig1, []model.ScanFinding{
-		{ID: "fnd-sqli", RuleID: "ts.raw-sql", Title: "SQL Injection", Severity: "critical", FilePath: "apps/b2b-platform-api/src/orders.ts", StartLine: 142},
+		{ID: "fnd-sqli", RuleID: "ts.raw-sql", Title: "SQL Injection", Severity: "critical", FilePath: "apps/checkout-api/src/orders.ts", StartLine: 142},
 	}, []model.StoryEvent{
 		{Timestamp: now.Add(-5 * time.Second).UnixNano(), Kind: "waf", Label: "AWS WAF BLOCK", Service: "aws-waf", Entity: "198.51.100.140"},
 	}, []string{"rds-postgres"})
@@ -57,7 +57,7 @@ func TestStoryClusteringFusesTraceAndAnomaliesNeverMergesDistinctActors(t *testi
 		EntityType:      "user",
 		EntityID:        "usr_compromised_09",
 		MatchedTraceIDs: []string{"tr-chain-1"},
-		Attrs:           map[string]string{"service": "b2b-platform-api", "user.name": "usr_compromised_09"},
+		Attrs:           map[string]string{"service": "checkout-api", "user.name": "usr_compromised_09"},
 	}
 	_ = st.InsertSignal(ctx, sig2)
 	story2, escalated2, err := corr.IngestSignal(ctx, sig2, nil, nil, nil)
@@ -86,23 +86,23 @@ func TestStoryClusteringFusesTraceAndAnomaliesNeverMergesDistinctActors(t *testi
 		t.Fatalf("expected sig3 to fuse into story1, got %+v (err=%v)", story3, err)
 	}
 
-	// 2. Actor-less behavioral anomaly (egress_first_seen, TA0011) on b2b-platform-api -> MUST attach to story1!
+	// 2. Actor-less behavioral anomaly (egress_first_seen, TA0011) on checkout-api -> MUST attach to story1!
 	sigAnom := model.SecuritySignal{
 		ID:              "sig-anom-1",
 		TenantID:        "t1",
 		Timestamp:       now.Add(20 * time.Second).UnixNano(),
 		RuleID:          siem.RuleAnomalyEgressFirstSeen,
-		RuleTitle:       "First-Seen Outbound Egress (b2b-platform-api -> 45.155.205.42)",
+		RuleTitle:       "First-Seen Outbound Egress (checkout-api -> 45.155.205.42)",
 		Severity:        "high",
 		Status:          model.SignalStatusOpen,
 		MITRETactics:    []string{"TA0011"},
 		MITRETechniques: []string{"T1071"},
 		EntityType:      "service",
-		EntityID:        "b2b-platform-api",
+		EntityID:        "checkout-api",
 		Attrs: map[string]string{
 			"signal_origin":  "behavioral_anomaly",
-			"service":        "b2b-platform-api",
-			"baseline_scope": "b2b-platform-api",
+			"service":        "checkout-api",
+			"baseline_scope": "checkout-api",
 			"baseline_kind":  model.BaselineKindEgressDest,
 			"baseline_value": "45.155.205.42",
 		},
@@ -110,7 +110,7 @@ func TestStoryClusteringFusesTraceAndAnomaliesNeverMergesDistinctActors(t *testi
 	_ = st.InsertSignal(ctx, sigAnom)
 	storyAnom, _, err := corr.IngestSignal(ctx, sigAnom, nil, nil, nil)
 	if err != nil || storyAnom == nil || storyAnom.ID != story1.ID {
-		t.Fatalf("expected actor-less anomaly on b2b-platform-api to attach to story1, got %+v (err=%v)", storyAnom, err)
+		t.Fatalf("expected actor-less anomaly on checkout-api to attach to story1, got %+v (err=%v)", storyAnom, err)
 	}
 	if storyAnom.SignalCount != 4 || len(storyAnom.AffectedServices) < 3 {
 		t.Fatalf("expected 4 fused signals across >=3 services, got count=%d services=%+v", storyAnom.SignalCount, storyAnom.AffectedServices)
@@ -136,14 +136,14 @@ func TestStoryClusteringFusesTraceAndAnomaliesNeverMergesDistinctActors(t *testi
 		RuleTitle: "CI Scan Gate Failed",
 		Severity:  "critical",
 		Status:    model.SignalStatusOpen,
-		Attrs:     map[string]string{"activity_name": "ci_security_scan", "service": "b2b-platform-api"},
+		Attrs:     map[string]string{"activity_name": "ci_security_scan", "service": "checkout-api"},
 	}
 	ciStory, ciEsc, err := corr.IngestSignal(ctx, sigCI, nil, nil, nil)
 	if err != nil || ciStory != nil || ciEsc {
 		t.Fatalf("expected static ci_security_scan to be excluded, got story=%+v esc=%v err=%v", ciStory, ciEsc, err)
 	}
 
-	// 4. Distinct external attacker IP (203.0.113.99) hitting the same b2b-platform-web -> MUST create separate 2nd story!
+	// 4. Distinct external attacker IP (203.0.113.99) hitting the same storefront-web -> MUST create separate 2nd story!
 	sigOther := model.SecuritySignal{
 		ID:              "sig-other-ip",
 		TenantID:        "t1",
@@ -157,7 +157,7 @@ func TestStoryClusteringFusesTraceAndAnomaliesNeverMergesDistinctActors(t *testi
 		EntityType:      "ip",
 		EntityID:        "203.0.113.99",
 		MatchedTraceIDs: []string{"tr-unrelated-2"},
-		Attrs:           map[string]string{"service": "b2b-platform-web", "src_ip": "203.0.113.99"},
+		Attrs:           map[string]string{"service": "storefront-web", "src_ip": "203.0.113.99"},
 	}
 	_ = st.InsertSignal(ctx, sigOther)
 	storyOther, _, err := corr.IngestSignal(ctx, sigOther, nil, nil, nil)

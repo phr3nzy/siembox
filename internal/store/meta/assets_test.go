@@ -16,7 +16,7 @@ func TestAssetMappingsPrecedenceAndLookup(t *testing.T) {
 	if _, err := st.UpsertAssetMapping(ctx, model.AssetMapping{
 		TenantID:        "t1",
 		MatchKind:       model.MappingKindCloudARNPrefix,
-		Pattern:         "arn:aws:rds:eu-west-1:123456789012:db:twig-*",
+		Pattern:         "arn:aws:rds:eu-west-1:123456789012:db:orders-*",
 		TargetAssetType: model.AssetTypeDatastore,
 		TargetAssetID:   "rds-fallback",
 	}); err != nil {
@@ -25,7 +25,7 @@ func TestAssetMappingsPrecedenceAndLookup(t *testing.T) {
 	exactMap, err := st.UpsertAssetMapping(ctx, model.AssetMapping{
 		TenantID:        "t1",
 		MatchKind:       model.MappingKindCloudARNPrefix,
-		Pattern:         "arn:aws:rds:eu-west-1:123456789012:db:twig-prod",
+		Pattern:         "arn:aws:rds:eu-west-1:123456789012:db:orders-prod",
 		TargetAssetType: model.AssetTypeDatastore,
 		TargetAssetID:   "rds-postgres",
 	})
@@ -35,40 +35,40 @@ func TestAssetMappingsPrecedenceAndLookup(t *testing.T) {
 	if _, err := st.UpsertAssetMapping(ctx, model.AssetMapping{
 		TenantID:        "t1",
 		MatchKind:       model.MappingKindWAFHost,
-		Pattern:         "api.twig.app",
+		Pattern:         "api.acme-shop.app",
 		TargetAssetType: model.AssetTypeService,
-		TargetAssetID:   "b2b-platform-api",
+		TargetAssetID:   "checkout-api",
 	}); err != nil {
 		t.Fatalf("UpsertAssetMapping waf_host: %v", err)
 	}
 	if _, err := st.UpsertAssetMapping(ctx, model.AssetMapping{
 		TenantID:        "t1",
 		MatchKind:       model.MappingKindDASTHost,
-		Pattern:         "*.twig.app",
+		Pattern:         "*.acme.app",
 		TargetAssetType: model.AssetTypeService,
-		TargetAssetID:   "b2b-platform-web",
+		TargetAssetID:   "storefront-web",
 	}); err != nil {
 		t.Fatalf("UpsertAssetMapping dast_host: %v", err)
 	}
 
-	at, aid, ok := st.ResolveMappedAsset(ctx, "t1", model.MappingKindCloudARNPrefix, "arn:aws:rds:eu-west-1:123456789012:db:twig-prod")
+	at, aid, ok := st.ResolveMappedAsset(ctx, "t1", model.MappingKindCloudARNPrefix, "arn:aws:rds:eu-west-1:123456789012:db:orders-prod")
 	if !ok || at != model.AssetTypeDatastore || aid != "rds-postgres" {
 		t.Fatalf("expected exact ARN mapping rds-postgres, got (%q, %q, %v)", at, aid, ok)
 	}
-	at, aid, ok = st.ResolveMappedAsset(ctx, "t1", model.MappingKindCloudARNPrefix, "arn:aws:rds:eu-west-1:123456789012:db:twig-analytics")
+	at, aid, ok = st.ResolveMappedAsset(ctx, "t1", model.MappingKindCloudARNPrefix, "arn:aws:rds:eu-west-1:123456789012:db:orders-analytics")
 	if !ok || at != model.AssetTypeDatastore || aid != "rds-fallback" {
 		t.Fatalf("expected prefix ARN mapping rds-fallback, got (%q, %q, %v)", at, aid, ok)
 	}
-	at, aid, ok = st.ResolveMappedAsset(ctx, "t1", model.MappingKindWAFHost, "API.TWIG.APP")
-	if !ok || at != model.AssetTypeService || aid != "b2b-platform-api" {
-		t.Fatalf("expected waf_host mapping b2b-platform-api, got (%q, %q, %v)", at, aid, ok)
+	at, aid, ok = st.ResolveMappedAsset(ctx, "t1", model.MappingKindWAFHost, "API.ACME-SHOP.APP")
+	if !ok || at != model.AssetTypeService || aid != "checkout-api" {
+		t.Fatalf("expected waf_host mapping checkout-api, got (%q, %q, %v)", at, aid, ok)
 	}
-	at, aid, ok = st.ResolveMappedAsset(ctx, "t1", model.MappingKindDASTHost, "portal.twig.app")
-	if !ok || at != model.AssetTypeService || aid != "b2b-platform-web" {
-		t.Fatalf("expected glob dast_host mapping b2b-platform-web, got (%q, %q, %v)", at, aid, ok)
+	at, aid, ok = st.ResolveMappedAsset(ctx, "t1", model.MappingKindDASTHost, "portal.acme.app")
+	if !ok || at != model.AssetTypeService || aid != "storefront-web" {
+		t.Fatalf("expected glob dast_host mapping storefront-web, got (%q, %q, %v)", at, aid, ok)
 	}
 	// Tenant isolation: t2 must see nothing.
-	if _, _, ok := st.ResolveMappedAsset(ctx, "t2", model.MappingKindWAFHost, "api.twig.app"); ok {
+	if _, _, ok := st.ResolveMappedAsset(ctx, "t2", model.MappingKindWAFHost, "api.acme-shop.app"); ok {
 		t.Fatalf("tenant isolation breach on asset_mappings")
 	}
 	if err := st.DeleteAssetMapping(ctx, "t1", exactMap.ID); err != nil {
@@ -96,7 +96,7 @@ func TestStrictImageDriftIgnoresDrainedContainersAndPRScans(t *testing.T) {
 		Scanner:      "trivy",
 		Format:       "trivy",
 		ArtifactType: "container",
-		Service:      "b2b-platform-api",
+		Service:      "checkout-api",
 		Environment:  "prod",
 		Branch:       "main",
 		ImageDigest:  "sha256:oldpassed0001",
@@ -108,7 +108,7 @@ func TestStrictImageDriftIgnoresDrainedContainersAndPRScans(t *testing.T) {
 		Scanner:      "trivy",
 		Format:       "trivy",
 		ArtifactType: "container",
-		Service:      "b2b-platform-api",
+		Service:      "checkout-api",
 		Environment:  "prod",
 		Branch:       "main",
 		ImageDigest:  "sha256:latestpassed0002",
@@ -120,7 +120,7 @@ func TestStrictImageDriftIgnoresDrainedContainersAndPRScans(t *testing.T) {
 		Scanner:      "trivy",
 		Format:       "trivy",
 		ArtifactType: "container",
-		Service:      "b2b-platform-api",
+		Service:      "checkout-api",
 		Environment:  "prod",
 		Branch:       "feat/wip-experiment",
 		ImageDigest:  "sha256:featurebranch9999",
@@ -132,7 +132,7 @@ func TestStrictImageDriftIgnoresDrainedContainersAndPRScans(t *testing.T) {
 		Scanner:      "trivy",
 		Format:       "trivy",
 		ArtifactType: "container",
-		Service:      "b2b-platform-api",
+		Service:      "checkout-api",
 		Environment:  "prod",
 		Branch:       "main",
 		ImageDigest:  "sha256:gatefailed0003",
@@ -146,7 +146,7 @@ func TestStrictImageDriftIgnoresDrainedContainersAndPRScans(t *testing.T) {
 			TenantID:    "t1",
 			AssetType:   model.AssetTypeContainer,
 			AssetID:     "ecs-task-active",
-			Service:     "b2b-platform-api",
+			Service:     "checkout-api",
 			Environment: "prod",
 			ImageDigest: "sha256:latestpassed0002",
 			FirstSeenTS: now.Add(-10 * time.Minute).UnixNano(),
@@ -156,7 +156,7 @@ func TestStrictImageDriftIgnoresDrainedContainersAndPRScans(t *testing.T) {
 			TenantID:    "t1",
 			AssetType:   model.AssetTypeContainer,
 			AssetID:     "ecs-task-drained",
-			Service:     "b2b-platform-api",
+			Service:     "checkout-api",
 			Environment: "prod",
 			ImageDigest: "sha256:drainedunscanned777",
 			FirstSeenTS: now.Add(-40 * time.Minute).UnixNano(),
@@ -166,7 +166,7 @@ func TestStrictImageDriftIgnoresDrainedContainersAndPRScans(t *testing.T) {
 		t.Fatalf("UpsertRuntimeAssetsBatch (1): %v", err)
 	}
 
-	verdict, err := st.ComputeServiceDrift(ctx, "t1", "b2b-platform-api", nowNS)
+	verdict, err := st.ComputeServiceDrift(ctx, "t1", "checkout-api", nowNS)
 	if err != nil {
 		t.Fatalf("ComputeServiceDrift verified: %v", err)
 	}
@@ -179,14 +179,14 @@ func TestStrictImageDriftIgnoresDrainedContainersAndPRScans(t *testing.T) {
 		TenantID:    "t1",
 		AssetType:   model.AssetTypeContainer,
 		AssetID:     "ecs-task-active",
-		Service:     "b2b-platform-api",
+		Service:     "checkout-api",
 		Environment: "prod",
 		ImageDigest: "sha256:gatefailed0003",
 		LastSeenTS:  now.Add(-1 * time.Minute).UnixNano(),
 	}}); err != nil {
 		t.Fatalf("UpsertRuntimeAssetsBatch gate_failed: %v", err)
 	}
-	verdict, err = st.ComputeServiceDrift(ctx, "t1", "b2b-platform-api", nowNS)
+	verdict, err = st.ComputeServiceDrift(ctx, "t1", "checkout-api", nowNS)
 	if err != nil || verdict.Status != model.DriftStatusDrifted {
 		t.Fatalf("expected drifted for gate_failed digest, got %+v (err=%v)", verdict, err)
 	}
@@ -196,14 +196,14 @@ func TestStrictImageDriftIgnoresDrainedContainersAndPRScans(t *testing.T) {
 		TenantID:    "t1",
 		AssetType:   model.AssetTypeContainer,
 		AssetID:     "ecs-task-active",
-		Service:     "b2b-platform-api",
+		Service:     "checkout-api",
 		Environment: "prod",
 		ImageDigest: "sha256:oldpassed0001",
 		LastSeenTS:  now.Add(-30 * time.Second).UnixNano(),
 	}}); err != nil {
 		t.Fatalf("UpsertRuntimeAssetsBatch rollback: %v", err)
 	}
-	verdict, err = st.ComputeServiceDrift(ctx, "t1", "b2b-platform-api", nowNS)
+	verdict, err = st.ComputeServiceDrift(ctx, "t1", "checkout-api", nowNS)
 	if err != nil || verdict.Status != model.DriftStatusDrifted {
 		t.Fatalf("expected drifted for superseded rollback digest, got %+v (err=%v)", verdict, err)
 	}
@@ -213,14 +213,14 @@ func TestStrictImageDriftIgnoresDrainedContainersAndPRScans(t *testing.T) {
 		TenantID:    "t1",
 		AssetType:   model.AssetTypeContainer,
 		AssetID:     "ecs-task-active",
-		Service:     "b2b-platform-api",
+		Service:     "checkout-api",
 		Environment: "prod",
 		ImageDigest: "sha256:neverscanneddeadbeef",
 		LastSeenTS:  nowNS,
 	}}); err != nil {
 		t.Fatalf("UpsertRuntimeAssetsBatch unscanned: %v", err)
 	}
-	verdict, err = st.ComputeServiceDrift(ctx, "t1", "b2b-platform-api", nowNS)
+	verdict, err = st.ComputeServiceDrift(ctx, "t1", "checkout-api", nowNS)
 	if err != nil || verdict.Status != model.DriftStatusUnscanned {
 		t.Fatalf("expected unscanned for unknown digest, got %+v (err=%v)", verdict, err)
 	}
@@ -279,7 +279,7 @@ func TestQueryWAFStatsWindowIncludesContainingHourFor1hRange(t *testing.T) {
 		TenantID:     "t1",
 		HourTS:       eventHour,
 		WAFID:        "aws-waf",
-		Service:      "b2b-platform-api",
+		Service:      "checkout-api",
 		BlockedCount: 17,
 		AllowedCount: 40,
 	}}); err != nil {

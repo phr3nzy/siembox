@@ -39,12 +39,12 @@ detection:
     user.type: Root
   sel_falco_cloudtrail:
     falco.rule:
-      - Increo Root AWS Activity
+      - AWS Root Activity
       - Console Login Without MFA
       - Console Root Login Without MFA
       - Create AWS user
-      - Increo Access Key Created
-      - Increo IAM Policy Or Trust Modified
+      - AWS Access Key Created
+      - AWS IAM Policy Or Trust Modified
   filter_cloud_error:
     cloud.error_code|contains:
       - AccessDenied

@@ -203,7 +203,7 @@ func (s *Server) buildCommandFleet(ctx context.Context, tenantID, rawRange strin
 		if datastores[ln] {
 			continue
 		}
-		if strings.Contains(ln, "postgres") || strings.Contains(ln, "redis") || strings.HasSuffix(ln, "-db") || strings.HasPrefix(ln, "rds-") {
+		if strings.Contains(ln, "postgres") || strings.Contains(ln, "redis") || strings.HasSuffix(ln, "-db") || strings.HasSuffix(ln, "-cache") || strings.HasPrefix(ln, "rds-") {
 			datastores[ln] = true
 			if canonicalName[ln] == "" {
 				canonicalName[ln] = n.Service
@@ -687,7 +687,7 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 	}
 	for _, n := range snap.topo.Nodes {
 		ln := strings.ToLower(n.Service)
-		if strings.Contains(ln, "postgres") || strings.Contains(ln, "redis") || strings.HasSuffix(ln, "-db") || strings.HasPrefix(ln, "rds-") {
+		if strings.Contains(ln, "postgres") || strings.Contains(ln, "redis") || strings.HasSuffix(ln, "-db") || strings.HasSuffix(ln, "-cache") || strings.HasPrefix(ln, "rds-") {
 			datastores[ln] = true
 		}
 	}

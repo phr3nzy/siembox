@@ -283,15 +283,15 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     expect(buildConsoleUrl(mitreRoute)).toBe('/siem/mitre?technique=T1190');
 
     // Command Center routes including slash-bearing ARNs, story deep-links, and /siem/webhooks
-    const cmdSvcRoute = parseConsoleUrl('/command', '?asset=service:b2b-platform-api&range=24h');
+    const cmdSvcRoute = parseConsoleUrl('/command', '?asset=service:checkout-api&range=24h');
     expect(cmdSvcRoute).toMatchObject({
       view: 'command',
-      commandAsset: 'service:b2b-platform-api',
+      commandAsset: 'service:checkout-api',
       commandRange: '24h',
     });
-    expect(buildConsoleUrl(cmdSvcRoute)).toBe('/command?asset=service%3Ab2b-platform-api');
+    expect(buildConsoleUrl(cmdSvcRoute)).toBe('/command?asset=service%3Acheckout-api');
 
-    const arnAsset = 'datastore:arn:aws:rds:eu-west-1:123456789012:db:twig-prod/primary';
+    const arnAsset = 'datastore:arn:aws:rds:eu-west-1:123456789012:db:orders-prod/primary';
     const cmdArnRoute = parseConsoleUrl(
       '/command',
       `?asset=${encodeURIComponent(arnAsset)}&range=7d&focus=toxic`
@@ -1251,7 +1251,7 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
                   timestamp: 1764350040000000000,
                   scanner: 'trivy',
                   format: 'trivy',
-                  repo: 'acme/b2b-mono',
+                  repo: 'acme/commerce-mono',
                   branch: 'main',
                   commit_sha: '7f31a92c4019',
                   total_findings: 3,

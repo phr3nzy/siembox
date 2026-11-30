@@ -432,7 +432,7 @@ func TestScanMigrationAndNativeASFFResolution(t *testing.T) {
 			CodeSnippet:      "publicly_accessible = true",
 			SnippetStartLine: 28,
 			EndpointURL:      "https://rds.eu-west-1.amazonaws.com",
-			ResourceID:       "arn:aws:rds:eu-west-1:123456789012:db:twig-prod",
+			ResourceID:       "arn:aws:rds:eu-west-1:123456789012:db:orders-prod",
 			Remediation:      "Set publicly_accessible = false on RDS DB instance.",
 		},
 		{
@@ -442,7 +442,7 @@ func TestScanMigrationAndNativeASFFResolution(t *testing.T) {
 			RuleID:      "S3.1",
 			Title:       "S3 Block Public Access should be enabled",
 			Severity:    "high",
-			ResourceID:  "arn:aws:s3:::twig-backups",
+			ResourceID:  "arn:aws:s3:::acme-backups",
 		},
 		{
 			Fingerprint: "fp-asff-keep",
@@ -468,7 +468,7 @@ func TestScanMigrationAndNativeASFFResolution(t *testing.T) {
 	if got.CodeSnippet != "publicly_accessible = true" ||
 		got.SnippetStartLine != 28 ||
 		got.EndpointURL != "https://rds.eu-west-1.amazonaws.com" ||
-		got.ResourceID != "arn:aws:rds:eu-west-1:123456789012:db:twig-prod" ||
+		got.ResourceID != "arn:aws:rds:eu-west-1:123456789012:db:orders-prod" ||
 		got.Remediation != "Set publicly_accessible = false on RDS DB instance." {
 		t.Fatalf("new finding columns did not round-trip: %+v", got)
 	}

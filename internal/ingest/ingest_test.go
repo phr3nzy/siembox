@@ -715,14 +715,14 @@ func TestStructuredNormalizationAWSWafECSCloudTrailAndNestJSPino(t *testing.T) {
 	h := ingest.NewOTLPHTTPHandler(sink, fix.tenants, fix.meta)
 
 	ndjsonLines := strings.Join([]string{
-		// 1. NestJS Pino error (level=50) from SecurityAuditListener
-		`{"level":50,"time":1764350000123,"pid":1,"hostname":"ecs-api-1","traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7","context":"SecurityAuditListener","securityAudit":true,"eventCategory":"identity","activityName":"merchant_member_updated","actorId":"usr_42","merchantId":"merch_7","role":"ADMIN","msg":"Admin role granted"}`,
+		// 1. NestJS Pino error (level=50) from AuthAuditHook
+		`{"level":50,"time":1764350000123,"pid":1,"hostname":"ecs-api-1","traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7","context":"AuthAuditHook","securityAudit":true,"eventCategory":"identity","activityName":"org_role_updated","actorId":"usr_42","merchantId":"merch_7","role":"ADMIN","msg":"Admin role granted"}`,
 		// 2. AWS WAFv2 Regional JSON
-		`{"timestamp":1764350001000,"action":"BLOCK","terminatingRuleId":"RateLimitOtpRequests","terminatingRuleType":"RATE_BASED","webaclId":"arn:aws:wafv2:eu-west-1:123:regional/webacl/increo-prod-api-waf/1","httpRequest":{"clientIp":"198.51.100.77","country":"DE","uri":"/v1/auth/otp/request","httpMethod":"POST"}}`,
+		`{"timestamp":1764350001000,"action":"BLOCK","terminatingRuleId":"RateLimitAuthBurst","terminatingRuleType":"RATE_BASED","webaclId":"arn:aws:wafv2:eu-west-1:123:regional/webacl/prod-api-waf/1","httpRequest":{"clientIp":"198.51.100.77","country":"DE","uri":"/v1/auth/otp/request","httpMethod":"POST"}}`,
 		// 3. AWS EventBridge ECS Task State Change
-		`{"source":"aws.ecs","detail-type":"ECS Task State Change","detail":{"clusterArn":"arn:aws:ecs:eu-west-1:123:cluster/increo-prod","group":"service:increo-prod-api","lastStatus":"STOPPED","stopCode":"EssentialContainerExited","stoppedReason":"Essential container in task exited"}}`,
+		`{"source":"aws.ecs","detail-type":"ECS Task State Change","detail":{"clusterArn":"arn:aws:ecs:eu-west-1:123:cluster/acme-prod","group":"service:checkout-api","lastStatus":"STOPPED","stopCode":"EssentialContainerExited","stoppedReason":"Essential container in task exited"}}`,
 		// 4. Falco CloudTrail JSON
-		`{"rule":"Increo KMS Key Disable Or Delete","priority":"CRITICAL","source":"aws_cloudtrail","output":"KMS key disabled (event=DisableKey user=ops source_ip=203.0.113.5)","output_fields":{"ct.name":"DisableKey","ct.srcip":"203.0.113.5","ct.user":"ops"}}`,
+		`{"rule":"AWS KMS Key Disable Or Delete","priority":"CRITICAL","source":"aws_cloudtrail","output":"KMS key disabled (event=DisableKey user=ops source_ip=203.0.113.5)","output_fields":{"ct.name":"DisableKey","ct.srcip":"203.0.113.5","ct.user":"ops"}}`,
 	}, "\n")
 
 	reqND := httptest.NewRequest(http.MethodPost, "/api/v1/ingest/ndjson", strings.NewReader(ndjsonLines))
@@ -736,7 +736,7 @@ func TestStructuredNormalizationAWSWafECSCloudTrailAndNestJSPino(t *testing.T) {
 	// 5. OTLP CloudWatch JSON body (no resource service.name, derived from cloudwatch.log.group.name)
 	otlpCW := `{
 		"resourceLogs": [{
-			"resource": {"attributes": [{"key": "cloudwatch.log.group.name", "value": {"stringValue": "/aws/ecs/increo-prod-api"}}]},
+			"resource": {"attributes": [{"key": "cloudwatch.log.group.name", "value": {"stringValue": "/aws/ecs/checkout-api"}}]},
 			"scopeLogs": [{
 				"logRecords": [{
 					"timeUnixNano": "1764350005000000000",
@@ -759,36 +759,36 @@ func TestStructuredNormalizationAWSWafECSCloudTrailAndNestJSPino(t *testing.T) {
 		t.Fatalf("expected 5 normalized logs, got %d", len(logs))
 	}
 
-	// Verify Pino numeric level 50 -> ERROR and SecurityAuditListener promotions
+	// Verify Pino numeric level 50 -> ERROR and AuthAuditHook promotions
 	if logs[0].Severity != "ERROR" || logs[0].TraceID != "4bf92f3577b34da6a3ce929d0e0e4736" ||
-		logs[0].Attrs["activity_name"] != "merchant_member_updated" || logs[0].Attrs["user.name"] != "usr_42" {
+		logs[0].Attrs["activity_name"] != "org_role_updated" || logs[0].Attrs["user.name"] != "usr_42" {
 		t.Fatalf("Pino audit normalization mismatch: %+v", logs[0])
 	}
 	// Verify AWS WAFv2 promotions
 	if logs[1].Service != "aws-waf" || logs[1].Severity != "WARN" ||
 		logs[1].Attrs["src_ip"] != "198.51.100.77" || logs[1].Attrs["aws.waf.action"] != "BLOCK" ||
-		logs[1].Attrs["aws.waf.rule_id"] != "RateLimitOtpRequests" || logs[1].Attrs["http.target"] != "/v1/auth/otp/request" {
+		logs[1].Attrs["aws.waf.rule_id"] != "RateLimitAuthBurst" || logs[1].Attrs["http.target"] != "/v1/auth/otp/request" {
 		t.Fatalf("AWS WAF normalization mismatch: %+v", logs[1])
 	}
 	// Verify ECS EventBridge promotions
-	if logs[2].Service != "increo-prod-api" || logs[2].Severity != "ERROR" ||
+	if logs[2].Service != "checkout-api" || logs[2].Severity != "ERROR" ||
 		logs[2].Attrs["ecs.stop_code"] != "EssentialContainerExited" {
 		t.Fatalf("ECS normalization mismatch: %+v", logs[2])
 	}
 	// Verify Falco CloudTrail promotions
 	if logs[3].Service != "falco-cloudtrail" || logs[3].Severity != "FATAL" ||
 		logs[3].Attrs["cloud.event_name"] != "DisableKey" || logs[3].Attrs["src_ip"] != "203.0.113.5" ||
-		logs[3].Attrs["falco.rule"] != "Increo KMS Key Disable Or Delete" {
+		logs[3].Attrs["falco.rule"] != "AWS KMS Key Disable Or Delete" {
 		t.Fatalf("Falco CloudTrail normalization mismatch: %+v", logs[3])
 	}
 	// Verify OTLP CloudWatch JSON body promotions + log group service derivation
-	if logs[4].Service != "increo-prod-api" || logs[4].Severity != "WARN" ||
+	if logs[4].Service != "checkout-api" || logs[4].Severity != "WARN" ||
 		logs[4].TraceID != "0102030405060708090a0b0c0d0e0f10" || logs[4].Attrs["activity_name"] != "payment_failed" {
 		t.Fatalf("OTLP CloudWatch JSON body normalization mismatch: %+v", logs[4])
 	}
 
 	// 6. Verify NestJS pino-http nested req / res / err objects (including ::ffff: IPv4-mapped remoteAddress)
-	pinoHTTP := `{"level":50,"time":1764350010000,"hostname":"ecs-api-2","req":{"id":"req-99","method":"POST","url":"/v1/auth/login","remoteAddress":"::ffff:198.51.100.44","headers":{"host":"api.twig.example","user-agent":"sqlmap/1.8","x-forwarded-for":"203.0.113.88, 10.0.1.5"}},"res":{"statusCode":401},"err":{"type":"UnauthorizedException","message":"JsonWebTokenError: invalid signature"},"msg":"request errored"}`
+	pinoHTTP := `{"level":50,"time":1764350010000,"hostname":"ecs-api-2","req":{"id":"req-99","method":"POST","url":"/v1/auth/login","remoteAddress":"::ffff:198.51.100.44","headers":{"host":"api.acme-shop.example","user-agent":"sqlmap/1.8","x-forwarded-for":"203.0.113.88, 10.0.1.5"}},"res":{"statusCode":401},"err":{"type":"UnauthorizedException","message":"JsonWebTokenError: invalid signature"},"msg":"request errored"}`
 	reqPino := httptest.NewRequest(http.MethodPost, "/api/v1/ingest/ndjson", strings.NewReader(pinoHTTP))
 	reqPino.Header.Set("Authorization", "Bearer "+fix.ingestKey)
 	recPino := httptest.NewRecorder()

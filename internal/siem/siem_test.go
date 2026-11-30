@@ -864,8 +864,8 @@ func TestBuiltin20RulesPositiveAndBenignFixtures(t *testing.T) {
 		{TenantID: "tenant-benign", Seq: 4, Timestamp: 1_700_000_003_000_000_000, Service: "worker", Host: "worker-1", Severity: "INFO", Body: "processed job batch=42", Attrs: map[string]string{"bytes_out": "2048", "direction": "outbound"}},
 		{TenantID: "tenant-benign", Seq: 5, Timestamp: 1_700_000_004_000_000_000, Service: "kube-apiserver", Host: "k8s-cp-1", Severity: "INFO", Body: "audit verb=get resource=pods", Attrs: map[string]string{"k8s.resource": "pods", "k8s.verb": "get", "user.name": "system:serviceaccount:default:app"}},
 		{TenantID: "tenant-benign", Seq: 6, Timestamp: 1_700_000_005_000_000_000, Service: "aws-waf", Host: "alb-1", Severity: "INFO", Body: "AWS WAF ALLOW POST /v1/orders", Attrs: map[string]string{"aws.waf.action": "ALLOW", "http.target": "/v1/orders", "src_ip": "198.51.100.12"}},
-		{TenantID: "tenant-benign", Seq: 7, Timestamp: 1_700_000_006_000_000_000, Service: "increo-prod-api", Host: "ecs-1", Severity: "INFO", Body: "NestJS request completed", Attrs: map[string]string{"nestjs.context": "OrdersController", "ecs.stop_code": "ServiceSchedulerInitiated"}},
-		{TenantID: "tenant-benign", Seq: 8, Timestamp: 1_700_000_007_000_000_000, Service: "increo-prod-web", Host: "ecs-2", Severity: "INFO", Body: "GET /_next/image?url=%2Fhero.webp&w=640&q=75 200", Attrs: map[string]string{"http.target": "/_next/image?url=%2Fhero.webp&w=640&q=75"}},
+		{TenantID: "tenant-benign", Seq: 7, Timestamp: 1_700_000_006_000_000_000, Service: "checkout-api", Host: "ecs-1", Severity: "INFO", Body: "NestJS request completed", Attrs: map[string]string{"nestjs.context": "OrdersController", "ecs.stop_code": "ServiceSchedulerInitiated"}},
+		{TenantID: "tenant-benign", Seq: 8, Timestamp: 1_700_000_007_000_000_000, Service: "storefront-web", Host: "ecs-2", Severity: "INFO", Body: "GET /_next/image?url=%2Fhero.webp&w=640&q=75 200", Attrs: map[string]string{"http.target": "/_next/image?url=%2Fhero.webp&w=640&q=75"}},
 	}
 	benignSpans := []model.SpanRecord{
 		{TenantID: "tenant-benign", Seq: 10, Timestamp: 1_700_000_000_000_000_000, DurationNS: int64(18 * time.Millisecond), TraceID: "tr-benign-1", SpanID: "sp-1", Service: "api-gateway", Operation: "GET /api/v1/items", StatusCode: "OK", Attrs: map[string]string{"http.status_code": "200", "http.target": "/api/v1/items?limit=25"}},
@@ -1007,7 +1007,7 @@ func TestBuiltinProtoPollutionSpanAndCryptominerVariants(t *testing.T) {
 
 	// 1. Rule 022 must fire on constructor.prototype.* log AND __proto__ HTTP query span
 	sigsLog22, err := eng.ProcessLogs(ctx, "t-reg", []model.LogRecord{{
-		Seq: 1, Timestamp: baseTS, Service: "b2b-platform-api",
+		Seq: 1, Timestamp: baseTS, Service: "checkout-api",
 		Body: "Unhandled payload assignment constructor.prototype.isAdmin = true",
 	}})
 	if err != nil {
@@ -1024,7 +1024,7 @@ func TestBuiltinProtoPollutionSpanAndCryptominerVariants(t *testing.T) {
 	}
 
 	sigsSpan22, err := eng.ProcessSpans(ctx, "t-reg-span", []model.SpanRecord{{
-		Seq: 2, Timestamp: baseTS, TraceID: "tr-proto", SpanID: "sp-proto", Service: "b2b-platform-web",
+		Seq: 2, Timestamp: baseTS, TraceID: "tr-proto", SpanID: "sp-proto", Service: "storefront-web",
 		Operation: "POST /api/settings", StatusCode: "ERROR",
 		Attrs: map[string]string{"http.target": "/api/settings?__proto__[isAdmin]=true"},
 	}})

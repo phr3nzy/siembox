@@ -73,11 +73,11 @@ describe('SiQL Highlighting & Context-Aware Autocomplete Engine', () => {
     expect(ops.items.map((i) => i.label)).toContain('contains');
 
     // 5. Enum + observed values inside open string literal
-    const strComp = getSiqlCompletions('logs | where service == "increo', 31, {
+    const strComp = getSiqlCompletions('logs | where service == "check', 30, {
       mode: 'query',
-      observedValues: { service: ['increo-prod-api', 'auth-service'] },
+      observedValues: { service: ['checkout-api', 'auth-service'] },
     });
-    expect(strComp.items[0]?.insertText).toBe('increo-prod-api"');
+    expect(strComp.items[0]?.insertText).toBe('checkout-api"');
 
     // 6. Stats computed alias propagated into downstream sort by
     const aliasQuery = 'logs | stats count() as total_hits by service | sort by tot';

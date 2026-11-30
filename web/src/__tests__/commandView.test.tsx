@@ -26,7 +26,7 @@ function createCommandMock(opts: CommandMockOptions = {}) {
       id: 'map-rds-1',
       tenant_id: isAdmin ? 'acme' : 'demo',
       match_kind: 'cloud_arn_prefix',
-      pattern: 'arn:aws:rds:eu-west-1:123456789012:db:twig-prod',
+      pattern: 'arn:aws:rds:eu-west-1:123456789012:db:orders-prod',
       target_asset_type: 'datastore',
       target_asset_id: 'rds-postgres',
       created_at: 1764350000000000000,
@@ -58,12 +58,12 @@ function createCommandMock(opts: CommandMockOptions = {}) {
     id: 'story-sqli-1',
     tenant_id: isAdmin ? 'acme' : 'demo',
     cluster_key: 'actor:198.51.100.77',
-    title: 'SQLi Bypass & Rogue Egress on b2b-platform-api',
+    title: 'SQLi Bypass & Rogue Egress on checkout-api',
     severity: 'critical',
     status: storyStatus,
     primary_actor: '198.51.100.77',
-    affected_services: ['b2b-platform-web', 'b2b-platform-api'],
-    affected_assets: ['service:b2b-platform-api', 'datastore:rds-postgres'],
+    affected_services: ['storefront-web', 'checkout-api'],
+    affected_assets: ['service:checkout-api', 'datastore:rds-postgres'],
     mitre_tactics: ['TA0001', 'TA0010'],
     mitre_techniques: ['T1190', 'T1041'],
     signal_ids: ['sig-waf-1', 'sig-egress-1'],
@@ -79,7 +79,7 @@ function createCommandMock(opts: CommandMockOptions = {}) {
         kind: 'waf',
         label: 'AWS WAF blocked 42 SQLi attempts before bypass',
         detail: 'POST /api/v1/orders from 198.51.100.77',
-        service: 'b2b-platform-web',
+        service: 'storefront-web',
         entity: '198.51.100.77',
       },
       {
@@ -87,7 +87,7 @@ function createCommandMock(opts: CommandMockOptions = {}) {
         kind: 'trace',
         label: 'HTTP 500 error span on orders query',
         detail: 'POST /api/v1/orders -> SELECT * FROM orders',
-        service: 'b2b-platform-api',
+        service: 'checkout-api',
         trace_id: '4bf92f3577b34da6a3ce929d0e0e4736',
         span_id: 'span-ord-1',
       },
@@ -95,10 +95,10 @@ function createCommandMock(opts: CommandMockOptions = {}) {
         timestamp: 1764350000000000000,
         kind: 'finding',
         label: 'Linked Semgrep SAST raw SQL interpolation',
-        detail: 'apps/b2b-platform-api/src/orders/orders.controller.ts:142',
-        service: 'b2b-platform-api',
+        detail: 'apps/checkout-api/src/orders/orders.controller.ts:142',
+        service: 'checkout-api',
         finding_id: 'fnd-sast-142',
-        file_path: 'apps/b2b-platform-api/src/orders/orders.controller.ts',
+        file_path: 'apps/checkout-api/src/orders/orders.controller.ts',
         start_line: 142,
       },
       {
@@ -106,7 +106,7 @@ function createCommandMock(opts: CommandMockOptions = {}) {
         kind: 'anomaly',
         label: 'First-seen egress to 45.155.205.42',
         detail: 'Container ecs-task-9f2a4c opened outbound connection',
-        service: 'b2b-platform-api',
+        service: 'checkout-api',
         entity: '45.155.205.42',
       },
     ],
@@ -160,7 +160,7 @@ function createCommandMock(opts: CommandMockOptions = {}) {
           critical_stories: 1,
           high_stories: 1,
           toxic_count: 3,
-          top_toxic_service: 'b2b-platform-api',
+          top_toxic_service: 'checkout-api',
           top_toxic_score: 100,
           drifted_services: 1,
           unscanned_services: 0,
@@ -181,7 +181,7 @@ function createCommandMock(opts: CommandMockOptions = {}) {
         stories: [buildStory()],
         toxic_combinations: [
           {
-            service: 'b2b-platform-api',
+            service: 'checkout-api',
             environment: 'prod',
             score: 100,
             severity: 'critical',
@@ -204,7 +204,7 @@ function createCommandMock(opts: CommandMockOptions = {}) {
             top_story_id: 'story-sqli-1',
           },
           {
-            service: 'b2b-platform-web',
+            service: 'storefront-web',
             environment: 'prod',
             score: 60,
             severity: 'high',
@@ -219,7 +219,7 @@ function createCommandMock(opts: CommandMockOptions = {}) {
             factors: [
               { kind: 'internet_facing', label: 'Internet-Facing', points: 25 },
               { kind: 'critical_finding', label: 'Critical Findings', points: 20 },
-              { kind: 'datastore_path', label: 'Reaches rds-postgres via b2b-platform-api', points: 15 },
+              { kind: 'datastore_path', label: 'Reaches rds-postgres via checkout-api', points: 15 },
             ],
           },
         ],
@@ -267,10 +267,10 @@ function createCommandMock(opts: CommandMockOptions = {}) {
             waf_blocks: 42,
           },
           {
-            id: 'service:b2b-platform-web',
+            id: 'service:storefront-web',
             asset_type: 'service',
-            asset_id: 'b2b-platform-web',
-            label: 'b2b-platform-web',
+            asset_id: 'storefront-web',
+            label: 'storefront-web',
             layer: 2,
             environment: 'prod',
             status: 'warn',
@@ -288,10 +288,10 @@ function createCommandMock(opts: CommandMockOptions = {}) {
             running_containers: 2,
           },
           {
-            id: 'service:b2b-platform-api',
+            id: 'service:checkout-api',
             asset_type: 'service',
-            asset_id: 'b2b-platform-api',
-            label: 'b2b-platform-api',
+            asset_id: 'checkout-api',
+            label: 'checkout-api',
             layer: 2,
             environment: 'prod',
             status: 'critical',
@@ -355,18 +355,18 @@ function createCommandMock(opts: CommandMockOptions = {}) {
             badge: 'CRITICAL',
           },
           {
-            id: 'waf:aws-waf->service:b2b-platform-web',
+            id: 'waf:aws-waf->service:storefront-web',
             source: 'waf:aws-waf',
-            target: 'service:b2b-platform-web',
+            target: 'service:storefront-web',
             kind: 'waf_attack',
             calls: 1882,
             blocked_count: 42,
             badge: '42 blocked',
           },
           {
-            id: 'service:b2b-platform-web->service:b2b-platform-api',
-            source: 'service:b2b-platform-web',
-            target: 'service:b2b-platform-api',
+            id: 'service:storefront-web->service:checkout-api',
+            source: 'service:storefront-web',
+            target: 'service:checkout-api',
             kind: 'service_call',
             calls: 940,
             errors: 4,
@@ -374,8 +374,8 @@ function createCommandMock(opts: CommandMockOptions = {}) {
             p99_ms: 310,
           },
           {
-            id: 'service:b2b-platform-api->datastore:rds-postgres',
-            source: 'service:b2b-platform-api',
+            id: 'service:checkout-api->datastore:rds-postgres',
+            source: 'service:checkout-api',
             target: 'datastore:rds-postgres',
             kind: 'datastore_access',
             calls: 880,
@@ -383,8 +383,8 @@ function createCommandMock(opts: CommandMockOptions = {}) {
             p95_ms: 21,
           },
           {
-            id: 'service:b2b-platform-api->egress:45.155.205.42',
-            source: 'service:b2b-platform-api',
+            id: 'service:checkout-api->egress:45.155.205.42',
+            source: 'service:checkout-api',
             target: 'egress:45.155.205.42',
             kind: 'egress',
             calls: 6,
@@ -395,15 +395,15 @@ function createCommandMock(opts: CommandMockOptions = {}) {
       });
     }
 
-    if (path.startsWith('/api/v1/command/assets/service/b2b-platform-api')) {
+    if (path.startsWith('/api/v1/command/assets/service/checkout-api')) {
       return json({
         asset_type: 'service',
-        asset_id: 'b2b-platform-api',
+        asset_id: 'checkout-api',
         asset: {
           tenant_id: isAdmin ? 'acme' : 'demo',
           asset_type: 'service',
-          asset_id: 'b2b-platform-api',
-          service: 'b2b-platform-api',
+          asset_id: 'checkout-api',
+          service: 'checkout-api',
           environment: 'prod',
           image_digest: 'sha256:deadbeef0011223344',
           commit_sha: '9f31d88a22b1',
@@ -412,7 +412,7 @@ function createCommandMock(opts: CommandMockOptions = {}) {
           last_seen_ts: 1764350040000000000,
         },
         drift: {
-          service: 'b2b-platform-api',
+          service: 'checkout-api',
           status: 'drifted',
           running_digest: 'sha256:deadbeef0011223344',
           expected_digest: 'sha256:7f31a92c401988aa',
@@ -422,7 +422,7 @@ function createCommandMock(opts: CommandMockOptions = {}) {
           unscanned_containers: 0,
         },
         toxic: {
-          service: 'b2b-platform-api',
+          service: 'checkout-api',
           environment: 'prod',
           score: 100,
           severity: 'critical',
@@ -449,7 +449,7 @@ function createCommandMock(opts: CommandMockOptions = {}) {
             tenant_id: isAdmin ? 'acme' : 'demo',
             asset_type: 'container',
             asset_id: 'ecs-task-9f2a4c',
-            service: 'b2b-platform-api',
+            service: 'checkout-api',
             container_id: 'ecs-task-9f2a4c',
             image_digest: 'sha256:deadbeef0011223344',
             internet_facing: false,
@@ -495,14 +495,14 @@ function createCommandMock(opts: CommandMockOptions = {}) {
             title: 'Raw SQL string interpolation in orders controller',
             severity: 'critical',
             status: 'open',
-            file_path: 'apps/b2b-platform-api/src/orders/orders.controller.ts',
+            file_path: 'apps/checkout-api/src/orders/orders.controller.ts',
             start_line: 142,
             snippet_start_line: 140,
             code_snippet:
               "async findOrders(req: Request) {\n  const filter = req.query.status;\n  return this.db.query(`SELECT * FROM orders WHERE status = '${filter}'`);\n}",
             remediation: 'Use parameterized query bindings ($1) instead of string interpolation.',
             commit_sha: '9f31d88a22b1',
-            service: 'b2b-platform-api',
+            service: 'checkout-api',
             occurrences: 1,
             first_seen_ts: 1764340000000000000,
             last_seen_ts: 1764350040000000000,
@@ -517,9 +517,9 @@ function createCommandMock(opts: CommandMockOptions = {}) {
             title: 'Active SQLi error-based injection verified by Nuclei',
             severity: 'critical',
             status: 'open',
-            endpoint_url: 'POST https://app.acme-b2b.internal/api/v1/orders',
+            endpoint_url: 'POST https://app.acme-shop.internal/api/v1/orders',
             remediation: 'Sanitize and bind query parameters at the controller layer.',
-            service: 'b2b-platform-api',
+            service: 'checkout-api',
             occurrences: 1,
             first_seen_ts: 1764345000000000000,
             last_seen_ts: 1764350040000000000,
@@ -538,14 +538,14 @@ function createCommandMock(opts: CommandMockOptions = {}) {
               title: 'Raw SQL string interpolation in orders controller',
               severity: 'critical',
               status: 'open',
-              file_path: 'apps/b2b-platform-api/src/orders/orders.controller.ts',
+              file_path: 'apps/checkout-api/src/orders/orders.controller.ts',
               start_line: 142,
               snippet_start_line: 140,
               code_snippet:
                 "async findOrders(req: Request) {\n  const filter = req.query.status;\n  return this.db.query(`SELECT * FROM orders WHERE status = '${filter}'`);\n}",
               remediation: 'Use parameterized query bindings ($1) instead of string interpolation.',
               commit_sha: '9f31d88a22b1',
-              service: 'b2b-platform-api',
+              service: 'checkout-api',
               occurrences: 1,
               first_seen_ts: 1764340000000000000,
               last_seen_ts: 1764350040000000000,
@@ -562,9 +562,9 @@ function createCommandMock(opts: CommandMockOptions = {}) {
               title: 'Active SQLi error-based injection verified by Nuclei',
               severity: 'critical',
               status: 'open',
-              endpoint_url: 'POST https://app.acme-b2b.internal/api/v1/orders',
+              endpoint_url: 'POST https://app.acme-shop.internal/api/v1/orders',
               remediation: 'Sanitize and bind query parameters at the controller layer.',
-              service: 'b2b-platform-api',
+              service: 'checkout-api',
               occurrences: 1,
               first_seen_ts: 1764345000000000000,
               last_seen_ts: 1764350040000000000,
@@ -588,12 +588,12 @@ function createCommandMock(opts: CommandMockOptions = {}) {
     }
 
     if (
-      path.startsWith('/api/v1/command/assets/datastore/arn:aws:rds:eu-west-1:123456789012:db:twig-prod') ||
-      path.startsWith('/api/v1/command/assets/datastore/arn%3Aaws%3Ards%3Aeu-west-1%3A123456789012%3Adb%3Atwig-prod')
+      path.startsWith('/api/v1/command/assets/datastore/arn:aws:rds:eu-west-1:123456789012:db:orders-prod') ||
+      path.startsWith('/api/v1/command/assets/datastore/arn%3Aaws%3Ards%3Aeu-west-1%3A123456789012%3Adb%3Aacme-prod')
     ) {
       return json({
         asset_type: 'datastore',
-        asset_id: 'arn:aws:rds:eu-west-1:123456789012:db:twig-prod',
+        asset_id: 'arn:aws:rds:eu-west-1:123456789012:db:orders-prod',
         resolved_target: 'datastore:rds-postgres',
         asset: {
           tenant_id: isAdmin ? 'acme' : 'demo',
@@ -620,7 +620,7 @@ function createCommandMock(opts: CommandMockOptions = {}) {
             title: 'RDS PostgreSQL instance allows public snapshot access',
             severity: 'critical',
             status: 'open',
-            resource_id: 'arn:aws:rds:eu-west-1:123456789012:db:twig-prod',
+            resource_id: 'arn:aws:rds:eu-west-1:123456789012:db:orders-prod',
             remediation: 'Disable PubliclyAccessible and restrict VPC security group ingress.',
             occurrences: 1,
             first_seen_ts: 1764340000000000000,
@@ -639,7 +639,7 @@ function createCommandMock(opts: CommandMockOptions = {}) {
               title: 'RDS PostgreSQL instance allows public snapshot access',
               severity: 'critical',
               status: 'open',
-              resource_id: 'arn:aws:rds:eu-west-1:123456789012:db:twig-prod',
+              resource_id: 'arn:aws:rds:eu-west-1:123456789012:db:orders-prod',
               remediation: 'Disable PubliclyAccessible and restrict VPC security group ingress.',
               occurrences: 1,
               first_seen_ts: 1764340000000000000,
@@ -671,7 +671,7 @@ function createCommandMock(opts: CommandMockOptions = {}) {
         case: {
           id: 'case-promoted-77',
           tenant_id: 'acme',
-          title: 'SQLi Bypass & Rogue Egress on b2b-platform-api',
+          title: 'SQLi Bypass & Rogue Egress on checkout-api',
           severity: 'critical',
           status: 'open',
           created_at: 1764350050000000000,
@@ -861,7 +861,7 @@ describe('Virtual Commander Command Center UI & SIEM Webhooks (Task 9)', () => {
     }
 
     // 1:1 pointer drag + Reset layout
-    const apiNode = screen.getByTestId('tactical-node-service:b2b-platform-api');
+    const apiNode = screen.getByTestId('tactical-node-service:checkout-api');
     const origTransform = apiNode.getAttribute('transform');
     fireEvent.pointerDown(apiNode, { pointerId: 3, button: 0, clientX: 200, clientY: 200 });
     fireEvent.pointerMove(apiNode, { pointerId: 3, clientX: 310, clientY: 260 });
@@ -872,9 +872,9 @@ describe('Virtual Commander Command Center UI & SIEM Webhooks (Task 9)', () => {
 
     fireEvent.click(apiNode);
 
-    // URL syncs to ?asset=service:b2b-platform-api and Tactical Dossier loads LoC snippet + DAST endpoint + Drift
+    // URL syncs to ?asset=service:checkout-api and Tactical Dossier loads LoC snippet + DAST endpoint + Drift
     await waitFor(() => {
-      expect(window.location.search).toContain('asset=service%3Ab2b-platform-api');
+      expect(window.location.search).toContain('asset=service%3Acheckout-api');
     });
 
     const dossier = await screen.findByTestId('command-tactical-dossier');
@@ -889,15 +889,15 @@ describe('Virtual Commander Command Center UI & SIEM Webhooks (Task 9)', () => {
     expect(locBlock).toHaveTextContent('SELECT * FROM orders');
     expect(within(locBlock).getByTestId('loc-line-142')).toHaveAttribute('data-highlighted', 'true');
     expect(
-      within(dossier).getByText('POST https://app.acme-b2b.internal/api/v1/orders')
+      within(dossier).getByText('POST https://app.acme-shop.internal/api/v1/orders')
     ).toBeInTheDocument();
   });
 
-  it('deep-links directly to /command?asset=datastore:arn:aws:rds:eu-west-1:123456789012:db:twig-prod and /command?story=... and restores selection on Browser Back', async () => {
+  it('deep-links directly to /command?asset=datastore:arn:aws:rds:eu-west-1:123456789012:db:orders-prod and /command?story=... and restores selection on Browser Back', async () => {
     const mock = createCommandMock();
     vi.stubGlobal('fetch', mock.fetchImpl);
 
-    const arn = 'datastore:arn:aws:rds:eu-west-1:123456789012:db:twig-prod';
+    const arn = 'datastore:arn:aws:rds:eu-west-1:123456789012:db:orders-prod';
     window.history.replaceState(null, '', `/command?asset=${encodeURIComponent(arn)}`);
     render(<App />);
 
@@ -908,14 +908,14 @@ describe('Virtual Commander Command Center UI & SIEM Webhooks (Task 9)', () => {
     ).toBeInTheDocument();
     expect(
       mock.calls.some((c) =>
-        c.path.includes('/api/v1/command/assets/datastore/arn:aws:rds:eu-west-1:123456789012:db:twig-prod')
+        c.path.includes('/api/v1/command/assets/datastore/arn:aws:rds:eu-west-1:123456789012:db:orders-prod')
       )
     ).toBe(true);
 
     // Clicking an Attack Story in Band 3 opens the Kill-Chain Story Inspector and updates URL
     const storiesPanel = await screen.findByTestId('command-stories-panel');
     const storyBtn = await within(storiesPanel).findByRole('button', {
-      name: /SQLi Bypass & Rogue Egress on b2b-platform-api/i,
+      name: /SQLi Bypass & Rogue Egress on checkout-api/i,
     });
     fireEvent.click(storyBtn);
 
@@ -938,7 +938,7 @@ describe('Virtual Commander Command Center UI & SIEM Webhooks (Task 9)', () => {
     const mock = createCommandMock({ isAdmin: true });
     vi.stubGlobal('fetch', mock.fetchImpl);
 
-    window.history.replaceState(null, '', '/command?asset=service%3Ab2b-platform-api');
+    window.history.replaceState(null, '', '/command?asset=service%3Acheckout-api');
     render(<App />);
 
     const dossier = await screen.findByTestId('command-tactical-dossier');
@@ -962,7 +962,7 @@ describe('Virtual Commander Command Center UI & SIEM Webhooks (Task 9)', () => {
     const linkedStoriesSection = await within(dossier).findByTestId('dossier-linked-stories');
     expect(
       within(linkedStoriesSection).getByRole('button', {
-        name: /SQLi Bypass & Rogue Egress on b2b-platform-api/i,
+        name: /SQLi Bypass & Rogue Egress on checkout-api/i,
       })
     ).toBeInTheDocument();
 
@@ -970,7 +970,7 @@ describe('Virtual Commander Command Center UI & SIEM Webhooks (Task 9)', () => {
     const storiesPanel = await screen.findByTestId('command-stories-panel');
     fireEvent.click(
       await within(storiesPanel).findByRole('button', {
-        name: /SQLi Bypass & Rogue Egress on b2b-platform-api/i,
+        name: /SQLi Bypass & Rogue Egress on checkout-api/i,
       })
     );
     const storyInspector = await screen.findByTestId('command-story-inspector');
@@ -1004,14 +1004,14 @@ describe('Virtual Commander Command Center UI & SIEM Webhooks (Task 9)', () => {
     fireEvent.click(screen.getByRole('button', { name: /Asset Mappings/i }));
     const modal = await screen.findByRole('dialog', { name: /Asset Mappings/i });
     expect(
-      await within(modal).findByText('arn:aws:rds:eu-west-1:123456789012:db:twig-prod')
+      await within(modal).findByText('arn:aws:rds:eu-west-1:123456789012:db:orders-prod')
     ).toBeInTheDocument();
 
     fireEvent.change(within(modal).getByLabelText(/Match Pattern/i), {
       target: { value: 'api.acme.internal' },
     });
     fireEvent.change(within(modal).getByLabelText(/Target Asset ID/i), {
-      target: { value: 'b2b-platform-api' },
+      target: { value: 'checkout-api' },
     });
     fireEvent.click(within(modal).getByRole('button', { name: /Add Mapping/i }));
 

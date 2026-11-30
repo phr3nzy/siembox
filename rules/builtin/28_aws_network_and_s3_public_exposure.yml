@@ -21,7 +21,7 @@ detection:
       - "0.0.0.0/0"
       - "::/0"
   sel_falco_sg:
-    falco.rule: Increo Security Group Open To Internet
+    falco.rule: AWS Security Group Open To Internet
   sel_s3_public:
     cloud.event_name:
       - DeleteBucketPublicAccessBlock

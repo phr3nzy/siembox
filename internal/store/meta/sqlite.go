@@ -1857,6 +1857,68 @@ func (s *Store) LoadRuleCheckpoints(ctx context.Context, tenantID string) (map[s
 	return out, rows.Err()
 }
 
+// DeleteTenantDemoState removes all demo-generated telemetry metadata, scans, assets, baselines,
+// signals, attack stories, cases, and segment records for tenantID while preserving tenant identity,
+// users, API keys, custom rules, and webhooks. Returns deleted segments so the caller can purge blobs.
+func (s *Store) DeleteTenantDemoState(ctx context.Context, tenantID string) ([]model.SegmentMeta, error) {
+	if tenantID == "" {
+		return nil, errors.New("meta: tenant_id is required")
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
+		 FROM segments WHERE tenant_id = ?`,
+		tenantID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	segs, err := scanSegments(rows)
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM case_comments WHERE case_id IN (SELECT id FROM cases WHERE tenant_id = ?)`, tenantID); err != nil {
+		return nil, err
+	}
+	tables := []string{
+		"cases",
+		"signals",
+		"attack_stories",
+		"entity_risk",
+		"rule_checkpoints",
+		"scan_findings",
+		"scan_runs",
+		"runtime_assets",
+		"waf_hourly_stats",
+		"asset_mappings",
+		"tenant_baselines",
+		"segments",
+	}
+	for _, tbl := range tables {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+tbl+` WHERE tenant_id = ?`, tenantID); err != nil {
+			return nil, fmt.Errorf("meta: purge %s: %w", tbl, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	s.storageBytesMu.Lock()
+	s.storageBytes[tenantID] = 0
+	s.storageBytesMu.Unlock()
+	return segs, nil
+}
+
 func boolToInt(b bool) int {
 	if b {
 		return 1

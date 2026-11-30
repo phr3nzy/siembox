@@ -23,7 +23,7 @@ func TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN(t *testing.T) 
 	}()
 
 	ctx := context.Background()
-	ten, err := coord.Tenants().CreateTenant(ctx, "twig-prod", "Twig Prod")
+	ten, err := coord.Tenants().CreateTenant(ctx, "acme-prod", "Acme Prod")
 	if err != nil {
 		t.Fatalf("CreateTenant: %v", err)
 	}
@@ -35,10 +35,10 @@ func TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN(t *testing.T) 
 	now := time.Now().UTC()
 	nowNS := now.UnixNano()
 
-	// 1. Create explicit asset_mappings binding ARN -> datastore:rds-postgres and host -> service:b2b-platform-web.
+	// 1. Create explicit asset_mappings binding ARN -> datastore:rds-postgres and host -> service:storefront-web.
 	resp, body := doJSON(t, http.MethodPost, ts.URL+"/api/v1/command/mappings", adminKey, map[string]any{
 		"match_kind":        model.MappingKindCloudARNPrefix,
-		"pattern":           "arn:aws:rds:eu-west-1:123456789012:db:twig-prod",
+		"pattern":           "arn:aws:rds:eu-west-1:123456789012:db:orders-prod",
 		"target_asset_type": model.AssetTypeDatastore,
 		"target_asset_id":   "rds-postgres",
 	})
@@ -47,15 +47,15 @@ func TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN(t *testing.T) 
 	}
 	resp, body = doJSON(t, http.MethodPost, ts.URL+"/api/v1/command/mappings", adminKey, map[string]any{
 		"match_kind":        model.MappingKindWAFHost,
-		"pattern":           "app.twig.internal",
+		"pattern":           "app.acme-shop.internal",
 		"target_asset_type": model.AssetTypeService,
-		"target_asset_id":   "b2b-platform-web",
+		"target_asset_id":   "storefront-web",
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST /command/mappings WAF status=%d body=%s", resp.StatusCode, string(body))
 	}
 
-	// 2. Seed 3-tier topology: aws-waf -> b2b-platform-web -> b2b-platform-api -> rds-postgres
+	// 2. Seed 3-tier topology: aws-waf -> storefront-web -> checkout-api -> rds-postgres
 	if err := coord.IngestLogs(ctx, ten.ID, []model.LogRecord{{
 		Timestamp: nowNS,
 		Severity:  "WARN",
@@ -65,7 +65,7 @@ func TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN(t *testing.T) 
 			"src_ip":         "198.51.100.88",
 			"waf.action":     "BLOCK",
 			"aws.waf.action": "BLOCK",
-			"http.host":      "app.twig.internal",
+			"http.host":      "app.acme-shop.internal",
 		},
 	}}); err != nil {
 		t.Fatalf("IngestLogs waf: %v", err)
@@ -77,14 +77,14 @@ func TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN(t *testing.T) 
 			DurationNS:   int64(25 * time.Millisecond),
 			TraceID:      "11112222333344445555666677778888",
 			SpanID:       "1111111111111111",
-			Service:      "b2b-platform-web",
+			Service:      "storefront-web",
 			Operation:    "POST /api/v1/orders",
 			Kind:         "SERVER",
 			StatusCode:   "OK",
 			Attrs: map[string]string{
 				"deployment.environment": "prod",
 				"client.address":         "198.51.100.88",
-				"http.host":              "app.twig.internal",
+				"http.host":              "app.acme-shop.internal",
 			},
 		},
 		{
@@ -94,7 +94,7 @@ func TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN(t *testing.T) 
 			TraceID:      "11112222333344445555666677778888",
 			SpanID:       "2222222222222222",
 			ParentSpanID: "1111111111111111",
-			Service:      "b2b-platform-api",
+			Service:      "checkout-api",
 			Operation:    "CreateOrder",
 			Kind:         "SERVER",
 			StatusCode:   "ERROR",
@@ -129,7 +129,7 @@ func TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN(t *testing.T) 
 		t.Fatalf("FlushCommandBuffers: %v", err)
 	}
 
-	// 3. Seed Prowler cloud misconfig on the RDS ARN + Semgrep SAST finding with snippet on b2b-platform-api.
+	// 3. Seed Prowler cloud misconfig on the RDS ARN + Semgrep SAST finding with snippet on checkout-api.
 	if _, err := coord.IngestScan(ctx, ten.ID, model.ScanIngestMetadata{
 		Format:      "prowler",
 		Environment: "prod",
@@ -140,21 +140,21 @@ func TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN(t *testing.T) 
 		"Status": "FAIL",
 		"Region": "eu-west-1",
 		"AccountId": "123456789012",
-		"ResourceArn": "arn:aws:rds:eu-west-1:123456789012:db:twig-prod",
+		"ResourceArn": "arn:aws:rds:eu-west-1:123456789012:db:orders-prod",
 		"Remediation": {"Recommendation": {"Text": "Disable public accessibility"}}
 	}]`)); err != nil {
 		t.Fatalf("IngestScan prowler: %v", err)
 	}
 	if _, err := coord.IngestScan(ctx, ten.ID, model.ScanIngestMetadata{
 		Format:  "semgrep",
-		Repo:    "twig/mono",
+		Repo:    "acme/commerce-mono",
 		Branch:  "main",
-		Service: "b2b-platform-api",
+		Service: "checkout-api",
 	}, []byte(`{
 		"version": "1.104.0",
 		"results": [{
 			"check_id": "ts.raw-sql",
-			"path": "apps/b2b-platform-api/src/orders/orders.controller.ts",
+			"path": "apps/checkout-api/src/orders/orders.controller.ts",
 			"start": {"line": 142},
 			"end": {"line": 144},
 			"extra": {
@@ -194,23 +194,23 @@ func TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN(t *testing.T) 
 	}
 	var apiToxic *model.ToxicCombination
 	for i := range sitrep.ToxicCombinations {
-		if sitrep.ToxicCombinations[i].Service == "b2b-platform-api" {
+		if sitrep.ToxicCombinations[i].Service == "checkout-api" {
 			apiToxic = &sitrep.ToxicCombinations[i]
 			break
 		}
 	}
 	if apiToxic == nil || apiToxic.Score < 55 || len(apiToxic.Factors) < 3 {
-		t.Fatalf("expected b2b-platform-api Toxic Combination score>=55 with explicit factors, got %+v", apiToxic)
+		t.Fatalf("expected checkout-api Toxic Combination score>=55 with explicit factors, got %+v", apiToxic)
 	}
 
 	// 5. GET /api/v1/command/graph returns layered nodes & edges.
 	resp, body = doJSON(t, http.MethodGet, ts.URL+"/api/v1/command/graph?range=24h", adminKey, nil)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "b2b-platform-api") {
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "checkout-api") {
 		t.Fatalf("GET /command/graph status=%d body=%s", resp.StatusCode, string(body))
 	}
 
 	// 6. Wildcard ARN asset dossier route MUST handle slash/colon-bearing AWS ARNs cleanly and return linked Prowler misconfig!
-	resp, body = doJSON(t, http.MethodGet, ts.URL+"/api/v1/command/assets/datastore/arn:aws:rds:eu-west-1:123456789012:db:twig-prod", adminKey, nil)
+	resp, body = doJSON(t, http.MethodGet, ts.URL+"/api/v1/command/assets/datastore/arn:aws:rds:eu-west-1:123456789012:db:orders-prod", adminKey, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET wildcard ARN dossier status=%d body=%s", resp.StatusCode, string(body))
 	}
@@ -250,7 +250,7 @@ func TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN(t *testing.T) 
 		}
 	}
 	resp, _ = doJSON(t, http.MethodPost, ts.URL+"/api/v1/command/baselines/trust", "", map[string]any{
-		"scope_key": "b2b-platform-api", "kind": "egress_dest", "value": "45.155.205.42",
+		"scope_key": "checkout-api", "kind": "egress_dest", "value": "45.155.205.42",
 	})
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for demo on POST /command/baselines/trust, got %d", resp.StatusCode)
@@ -266,16 +266,16 @@ func TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN(t *testing.T) 
 	// and egress:* dossier + Trust-in-Baseline clearing Anomalies24h!
 	resp, body = doJSON(t, http.MethodPost, ts.URL+"/api/v1/command/mappings", adminKey, map[string]any{
 		"match_kind":        model.MappingKindCloudARNPrefix,
-		"pattern":           "arn:aws:ecs:eu-west-1:123456789012:service/twig-prod/b2b-platform-api",
+		"pattern":           "arn:aws:ecs:eu-west-1:123456789012:service/acme-prod/checkout-api",
 		"target_asset_type": model.AssetTypeService,
-		"target_asset_id":   "b2b-platform-api",
+		"target_asset_id":   "checkout-api",
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST slash-bearing ARN mapping status=%d body=%s", resp.StatusCode, string(body))
 	}
 	resp, body = doJSON(t, http.MethodPost, ts.URL+"/api/v1/command/mappings", adminKey, map[string]any{
 		"match_kind":        model.MappingKindDBHost,
-		"pattern":           "twig-prod.eu-west-1.rds.amazonaws.com",
+		"pattern":           "orders-prod.eu-west-1.rds.amazonaws.com",
 		"target_asset_type": model.AssetTypeDatastore,
 		"target_asset_id":   "rds-postgres",
 	})
@@ -284,9 +284,9 @@ func TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN(t *testing.T) 
 	}
 	resp, body = doJSON(t, http.MethodPost, ts.URL+"/api/v1/command/mappings", adminKey, map[string]any{
 		"match_kind":        model.MappingKindDASTHost,
-		"pattern":           "app.twig.internal",
+		"pattern":           "app.acme-shop.internal",
 		"target_asset_type": model.AssetTypeService,
-		"target_asset_id":   "b2b-platform-web",
+		"target_asset_id":   "storefront-web",
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST dast_host mapping status=%d body=%s", resp.StatusCode, string(body))
@@ -294,13 +294,13 @@ func TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN(t *testing.T) 
 	if _, err := coord.IngestScan(ctx, ten.ID, model.ScanIngestMetadata{
 		Format:      "nuclei",
 		Environment: "prod",
-	}, []byte(`{"template-id":"dast-sqli-1","info":{"name":"Live SQLi","severity":"critical"},"host":"https://app.twig.internal","matched-at":"POST https://app.twig.internal/api/v1/orders"}`)); err != nil {
+	}, []byte(`{"template-id":"dast-sqli-1","info":{"name":"Live SQLi","severity":"critical"},"host":"https://app.acme-shop.internal","matched-at":"POST https://app.acme-shop.internal/api/v1/orders"}`)); err != nil {
 		t.Fatalf("IngestScan nuclei: %v", err)
 	}
 
-	// Pre-warm egress baseline and trigger a novel egress anomaly on b2b-platform-api.
+	// Pre-warm egress baseline and trigger a novel egress anomaly on checkout-api.
 	_, _ = coord.Meta().UpsertBaseline(ctx, model.TenantBaseline{
-		TenantID: ten.ID, ScopeKey: "b2b-platform-api", Kind: model.BaselineKindEgressDest, Value: "api.stripe.com",
+		TenantID: ten.ID, ScopeKey: "checkout-api", Kind: model.BaselineKindEgressDest, Value: "api.stripe.com",
 		State: model.BaselineStateBaseline, FirstSeenTS: now.Add(-2 * time.Hour).UnixNano(), LastSeenTS: nowNS, HitCount: 60,
 	})
 	if err := coord.IngestSpans(ctx, ten.ID, []model.SpanRecord{{
@@ -309,7 +309,7 @@ func TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN(t *testing.T) 
 		DurationNS:   int64(10 * time.Millisecond),
 		TraceID:      "99998888777766665555444433332222",
 		SpanID:       "9999999999999999",
-		Service:      "b2b-platform-api",
+		Service:      "checkout-api",
 		Operation:    "POST https://45.155.205.42/c2",
 		Kind:         "CLIENT",
 		StatusCode:   "OK",
@@ -325,12 +325,12 @@ func TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN(t *testing.T) 
 	}
 
 	// Slash-bearing ARN dossier MUST decode cleanly through Chi wildcard routing!
-	resp, body = doJSON(t, http.MethodGet, ts.URL+"/api/v1/command/assets/service/arn:aws:ecs:eu-west-1:123456789012:service/twig-prod/b2b-platform-api", adminKey, nil)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"resolved_target":"service:b2b-platform-api"`) {
+	resp, body = doJSON(t, http.MethodGet, ts.URL+"/api/v1/command/assets/service/arn:aws:ecs:eu-west-1:123456789012:service/acme-prod/checkout-api", adminKey, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"resolved_target":"service:checkout-api"`) {
 		t.Fatalf("expected 200 resolving slash-bearing ECS ARN, got status=%d body=%s", resp.StatusCode, string(body))
 	}
 
-	// Graph MUST populate WAF calls > 0, Egress calls > 0, Datastore calls > 0, and DAST posture_counts on b2b-platform-web!
+	// Graph MUST populate WAF calls > 0, Egress calls > 0, Datastore calls > 0, and DAST posture_counts on storefront-web!
 	resp, body = doJSON(t, http.MethodGet, ts.URL+"/api/v1/command/graph?range=24h", adminKey, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /command/graph status=%d body=%s", resp.StatusCode, string(body))
@@ -367,8 +367,8 @@ func TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN(t *testing.T) 
 	if byID["datastore:rds-postgres"].Calls < 1 {
 		t.Fatalf("expected datastore:rds-postgres calls >= 1, got %+v", byID["datastore:rds-postgres"])
 	}
-	if byID["service:b2b-platform-web"].PostureCounts["dast"] < 1 {
-		t.Fatalf("expected mapped dast finding in b2b-platform-web posture_counts, got %+v", byID["service:b2b-platform-web"])
+	if byID["service:storefront-web"].PostureCounts["dast"] < 1 {
+		t.Fatalf("expected mapped dast finding in storefront-web posture_counts, got %+v", byID["service:storefront-web"])
 	}
 
 	// Egress dossier MUST hydrate observed_egress (with scope_key), recent_signals, and linked stories!
@@ -384,8 +384,8 @@ func TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN(t *testing.T) 
 	if err := json.Unmarshal(body, &egDossier); err != nil {
 		t.Fatalf("decode egress dossier: %v", err)
 	}
-	if len(egDossier.ObservedEgress) == 0 || egDossier.ObservedEgress[0].ScopeKey != "b2b-platform-api" || egDossier.ObservedEgress[0].State != model.BaselineStateAnomalous {
-		t.Fatalf("expected hydrated anomalous egress entry with scope_key=b2b-platform-api, got %+v", egDossier.ObservedEgress)
+	if len(egDossier.ObservedEgress) == 0 || egDossier.ObservedEgress[0].ScopeKey != "checkout-api" || egDossier.ObservedEgress[0].State != model.BaselineStateAnomalous {
+		t.Fatalf("expected hydrated anomalous egress entry with scope_key=checkout-api, got %+v", egDossier.ObservedEgress)
 	}
 	if len(egDossier.RecentSignals) == 0 {
 		t.Fatalf("expected behavioral anomaly signal in egress dossier, got none")
@@ -398,7 +398,7 @@ func TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN(t *testing.T) 
 	}
 	_ = json.Unmarshal(body, &beforeTrust)
 	resp, body = doJSON(t, http.MethodPost, ts.URL+"/api/v1/command/baselines/trust", adminKey, map[string]any{
-		"scope_key": "b2b-platform-api", "kind": model.BaselineKindEgressDest, "value": "45.155.205.42",
+		"scope_key": "checkout-api", "kind": model.BaselineKindEgressDest, "value": "45.155.205.42",
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /command/baselines/trust status=%d body=%s", resp.StatusCode, string(body))

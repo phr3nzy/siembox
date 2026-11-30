@@ -4,7 +4,7 @@
 
 Siembox is an open-source observability and security information and event management platform at `github.com/phr3nzy/siembox` and `siembox.com`. Teams currently face a bad choice between heavy multi-node clusters such as ClickHouse or OpenSearch and expensive hosted platforms such as Datadog. Siembox delivers logs, metrics, spans, distributed traces, and real-time stateful SIEM detections inside one static Go binary compiled with `CGO_ENABLED=0`.
 
-The live `siembox.com` deployment runs at zero monthly infrastructure cost. Static marketing and documentation pages serve from Cloudflare Workers Static Assets on `siembox.com`, while `app.siembox.com` and `ingest.siembox.com` route through Cloudflare Tunnel `c22fa7d0-890d-44bf-b490-9d907a296834` to `siemboxd` running on the host machine.
+The live `siembox.com` deployment runs at zero monthly infrastructure cost. Static marketing and documentation pages serve from Cloudflare Workers Static Assets on `siembox.com`, while `app.siembox.com` and `ingest.siembox.com` route through Cloudflare Tunnel `<YOUR_TUNNEL_ID>` to `siemboxd` running on the host machine.
 
 ## Goals, non-goals, and anti-goals
 
@@ -16,7 +16,7 @@ The live `siembox.com` deployment runs at zero monthly infrastructure cost. Stat
 4. Store historical telemetry in Zstandard-compressed Apache Parquet segments with companion Bloom and token-posting index files, backed by a pluggable `BlobStore` interface with local filesystem support today and S3 or Cloudflare R2 compatibility without engine changes.
 5. Evaluate streaming SIEM rules inline on the ingest path across both logs and trace spans, supporting Sigma rules, sliding-window thresholds, ordered multi-step temporal sequences, entity baseline anomalies, MITRE ATT&CK mapping, decaying entity risk scores, security signals, and investigation cases.
 6. Isolate tenants across every API key, WAL record, hot ring partition, Parquet path, SQLite row, and query planner scope. Orgs and workspaces are provisioned by operators via CLI or admin API (no open public signup on the host), alongside two convenience flags: `--single-org` for zero-ceremony self-hosters and `--demo-workspace` for an anonymous read-only showcase workspace fed by an internal synthetic OTLP and multi-stage attack generator.
-7. Include the static `siembox.com` marketing and documentation site inside `site/` in the same repository, plus verified `deploy/cloudflare/` configurations and rollout scripts, gating any live `siembox.com` DNS or Tunnel `c22fa7d0-890d-44bf-b490-9d907a296834` cutover behind explicit operator confirmation.
+7. Include the static `siembox.com` marketing and documentation site inside `site/` in the same repository, plus verified `deploy/cloudflare/` configurations and rollout scripts, gating any live `siembox.com` DNS or Tunnel `<YOUR_TUNNEL_ID>` cutover behind explicit operator confirmation.
 
 ### Non-goals for v1
 
@@ -35,8 +35,8 @@ The live `siembox.com` deployment runs at zero monthly infrastructure cost. Stat
 - Language and toolchain: Go 1.26, module path `github.com/phr3nzy/siembox`, `CGO_ENABLED=0`, verified by `go vet`, `staticcheck`, `golangci-lint`, and `go test -race ./...`.
 - Idle memory footprint: under 100 MB RSS with empty hot ring.
 - Binary size: under 40 MB stripped Linux `amd64` binary including embedded UI assets.
-- Cloudflare budget: strictly $0 per month on Cloudflare Free plan. `siembox.com` uses Workers Static Assets. `app.siembox.com` and `ingest.siembox.com` use the existing remotely managed Cloudflare Tunnel `siembox` (`c22fa7d0-890d-44bf-b490-9d907a296834`). No paid R2, Basin, Durable Objects, or Containers required.
-- Repository layout: standard Go project layout at `/home/phr3nzy/go/src/github.com/phr3nzy/siembox` containing Go backend, `cmd/siembox` CLI, `web/` React operator app, `site/` static `siembox.com` site, and `deploy/` tunnel and container configs.
+- Cloudflare budget: strictly $0 per month on Cloudflare Free plan. `siembox.com` uses Workers Static Assets. `app.siembox.com` and `ingest.siembox.com` use the existing remotely managed Cloudflare Tunnel `siembox` (`<YOUR_TUNNEL_ID>`). No paid R2, Basin, Durable Objects, or Containers required.
+- Repository layout: standard Go project layout at `<repo-root>` containing Go backend, `cmd/siembox` CLI, `web/` React operator app, `site/` static `siembox.com` site, and `deploy/` tunnel and container configs.
 
 ## Approaches considered
 
@@ -135,7 +135,7 @@ The planner prunes segments using SQLite `min_ts`/`max_ts` bounds, skips non-mat
 ### Cloudflare Free Tier & Local Host Deployment
 
 - `siembox.com` and `www.siembox.com`: Served by Cloudflare Workers Static Assets from `site/dist` (Free tier, unlimited static asset requests).
-- `app.siembox.com` and `ingest.siembox.com`: Proxied `CNAME` records pointing to existing Cloudflare Tunnel `c22fa7d0-890d-44bf-b490-9d907a296834.cfargotunnel.com`, whose remote ingress configuration routes both hostnames to local `http://127.0.0.1:8080` (`siemboxd`).
+- `app.siembox.com` and `ingest.siembox.com`: Proxied `CNAME` records pointing to existing Cloudflare Tunnel `<YOUR_TUNNEL_ID>.cfargotunnel.com`, whose remote ingress configuration routes both hostnames to local `http://127.0.0.1:8080` (`siemboxd`).
 
 ## Left to the builder
 

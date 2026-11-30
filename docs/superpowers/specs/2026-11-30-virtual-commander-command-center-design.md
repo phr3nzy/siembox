@@ -76,8 +76,8 @@ Add two first-class finding categories to `model`:
 
 Add five optional structured fields to `model.ScanFinding` (and additive `ALTER TABLE scan_findings ADD COLUMN` in `meta.Store`):
 - `CodeSnippet string` (`code_snippet TEXT DEFAULT ''`): Up to 1,024 bytes of bounded, secret-redacted source context (surrounding ±3 lines around `StartLine` with line-number metadata in `SnippetStartLine int`, `snippet_start_line INTEGER DEFAULT 0`).
-- `EndpointURL string` (`endpoint_url TEXT DEFAULT ''`): For DAST findings (matched HTTP path/URL, e.g., `POST https://api.twig.internal/v1/orders`).
-- `ResourceID string` (`resource_id TEXT DEFAULT ''`): For Cloud/IaC misconfigs (e.g., AWS ARN `arn:aws:rds:eu-west-1:123456789012:db:twig-prod`, SG ID `sg-0a1b2c3d`, ECS task def `twig-api:42`, or Terraform resource address).
+- `EndpointURL string` (`endpoint_url TEXT DEFAULT ''`): For DAST findings (matched HTTP path/URL, e.g., `POST https://api.acme-shop.internal/v1/orders`).
+- `ResourceID string` (`resource_id TEXT DEFAULT ''`): For Cloud/IaC misconfigs (e.g., AWS ARN `arn:aws:rds:eu-west-1:123456789012:db:orders-prod`, SG ID `sg-0a1b2c3d`, ECS task def `checkout-api:42`, or Terraform resource address).
 - `Remediation string` (`remediation TEXT DEFAULT ''`): Concise actionable fix guidance extracted from scanner output.
 
 Parser upgrades:
@@ -100,7 +100,7 @@ Persist discovered infrastructure & application assets in SQLite (`runtime_asset
 
 1. **Table `runtime_assets`**:
    - `tenant_id TEXT`, `asset_type TEXT` (`service` | `container` | `host` | `datastore` | `waf`), `asset_id TEXT` (PK `(tenant_id, asset_type, asset_id)`)
-   - `service TEXT` (owning logical service, e.g., container -> `b2b-platform-api`)
+   - `service TEXT` (owning logical service, e.g., container -> `checkout-api`)
    - `environment TEXT`, `host TEXT`, `region TEXT`, `cloud_account TEXT`
    - `container_id TEXT`, `ecs_task_arn TEXT`, `image_name TEXT`, `image_digest TEXT`, `commit_sha TEXT`, `version TEXT`
    - `internet_facing INTEGER` (1 if reached via WAF/edge ingress or entry-point `SpanKind == SERVER` receiving public `client.address`)
@@ -115,7 +115,7 @@ Persist discovered infrastructure & application assets in SQLite (`runtime_asset
 
 3. **Table `asset_mappings` (Hybrid Auto + Explicit Correlation)** *(user decision)*:
    - `id TEXT`, `tenant_id TEXT`, `match_kind TEXT` (`waf_host` | `waf_webacl` | `dast_host` | `cloud_arn_prefix` | `db_host`), `pattern TEXT`, `target_asset_type TEXT` (`service` | `datastore`), `target_asset_id TEXT`, `created_at INTEGER`.
-   - Resolution order: (1) explicit `asset_mappings` match first (supporting exact match or glob/prefix match such as `arn:aws:rds:eu-west-1:123456789012:db:twig-prod -> datastore:rds-postgres` or `api.twig.app -> service:b2b-platform-api`), (2) automatic telemetry heuristics (extracting AWS WAFv2 `Host` header from `httpRequest.headers` array + Cloudflare `ClientRequestHost`, matching against `runtime_assets.observed_hosts_json`, `db.name`, and `metadata.Service`).
+   - Resolution order: (1) explicit `asset_mappings` match first (supporting exact match or glob/prefix match such as `arn:aws:rds:eu-west-1:123456789012:db:orders-prod -> datastore:rds-postgres` or `api.acme-shop.app -> service:checkout-api`), (2) automatic telemetry heuristics (extracting AWS WAFv2 `Host` header from `httpRequest.headers` array + Cloudflare `ClientRequestHost`, matching against `runtime_assets.observed_hosts_json`, `db.name`, and `metadata.Service`).
    - CRUD routes under `requireMutate`: `GET/POST/DELETE /api/v1/command/mappings` (`GET` also available to `requireQuery` so Command UI renders active bindings).
 
 4. **Active Asset Liveness, Multi-Container Rollup & SQLite Pruning** *(settled engineering call)*:
@@ -177,11 +177,11 @@ SQLite table `attack_stories`:
 
 #### C. Toxic-Combination Scorer (`internal/api/handlers_command.go`) *(settled engineering call)*
 Computed deterministically per active service (trailing `24h` window) with explicit, human-auditable `factors[]` pills explaining every point:
-- `+25` **Internet-Facing**: Direct WAF/edge ingress edge OR entry-point `SpanKind == SERVER` receiving public `client.address` (or reachable within 2 hops from a WAF/edge node, labeled explicitly e.g., `Internet-Facing (via b2b-platform-web)`).
+- `+25` **Internet-Facing**: Direct WAF/edge ingress edge OR entry-point `SpanKind == SERVER` receiving public `client.address` (or reachable within 2 hops from a WAF/edge node, labeled explicitly e.g., `Internet-Facing (via storefront-web)`).
 - `+25` **Active Exploit / Attack Story**: Open/investigating critical or high runtime Attack Story targeting this service.
 - `+20` **Critical/High Security Finding**: Any open Critical or High finding across `sast | dast | secret | sca | container | iac | misconfig` linked to this service (or a directly mapped datastore).
 - `+15` **Behavioral Anomaly or Image Drift**: Unresolved behavioral anomaly within `24h` OR strict container drift verdict `drifted` / `unscanned`.
-- `+15` **Sensitive Data Reachability**: Bounded 2-hop BFS edge from this service to any `datastore` node (explicitly showing hop path in `factors[]`, e.g., `Reaches rds-postgres via b2b-platform-api`).
+- `+15` **Sensitive Data Reachability**: Bounded 2-hop BFS edge from this service to any `datastore` node (explicitly showing hop path in `factors[]`, e.g., `Reaches rds-postgres via checkout-api`).
 Services scoring `>= 55` surface as **Toxic Combinations** ranked descending by score, each linking directly to the service dossier, findings (`LoC`), container digest, and active story.
 
 #### D. Persisted Tenant Alert Webhooks (`alert_webhooks` table + `internal/siem/webhook.go`) *(settled engineering call)*
@@ -216,7 +216,7 @@ SQLite table `alert_webhooks`:
 #### Navigation & Stateful Routing (`web/src/utils/router.ts`, `web/src/App.tsx`) *(settled engineering call)*
 - Keep `/` as `Overview` (preserving all existing bookmarks/tests) and add **`Command`** as a first-class primary nav view (`/command`, nav shortcut `1` with `Overview` `2`–`Onboarding` `8`, jump chord `G + V` for Virtual Command to avoid colliding with `G + C` -> `Scans`), with full bidirectional URL state:
   - `/command` (live sitrep + Code-to-Runtime graph + `Asset Mappings` modal/drawer)
-  - `/command?asset=service:b2b-platform-api` (opens Tactical Dossier for that asset immediately on load/refresh)
+  - `/command?asset=service:checkout-api` (opens Tactical Dossier for that asset immediately on load/refresh)
   - `/command?story=<story-id>` (opens Attack Story Kill-Chain Timeline immediately on load/refresh)
   - `/command?focus=toxic|stories|anomalies|drift` & `?range=1h|24h|7d`
 - Add **Webhooks** as an admin-gated sub-tab inside **SIEM** (`/siem/webhooks`) so operators configure Slack/Discord/PagerDuty/Generic alert channels and click **Send Test Sitrep**.
@@ -248,16 +248,16 @@ SQLite table `alert_webhooks`:
 
 ### 5.5 Expanded Demo Workspace (`internal/demo/generator.go`)
 
-Extend the idempotent `--demo-workspace` seeder with a cohesive, realistic **`twig`-inspired production scenario**:
-- **Fleet**: `aws-waf` -> `b2b-platform-web` (Next.js) -> `b2b-platform-api` (NestJS, container `ecs-task-9f2a4c`, running drifted image digest `sha256:deadbeef...` vs scanned `sha256:7f31a92c...`) -> `rds-postgres` + `elasticache-redis` + suspicious first-seen egress `45.155.205.42` + unexpected TLS CA issuer `CN=Rogue-Intermediate-CA`!
+Extend the idempotent `--demo-workspace` seeder with a cohesive, realistic **`acme`-inspired production scenario**:
+- **Fleet**: `aws-waf` -> `storefront-web` (Next.js) -> `checkout-api` (NestJS, container `ecs-task-9f2a4c`, running drifted image digest `sha256:deadbeef...` vs scanned `sha256:7f31a92c...`) -> `rds-postgres` + `elasticache-redis` + suspicious first-seen egress `45.155.205.42` + unexpected TLS CA issuer `CN=Rogue-Intermediate-CA`!
 - **7-Pillar Findings (with real `LoC` snippets)**:
-  - **SAST (Semgrep)**: Raw SQL interpolation in `apps/b2b-platform-api/src/orders/orders.controller.ts:142` with a realistic 5-line TypeScript snippet highlighting line 142.
-  - **DAST (Nuclei)**: Live SQLi/middleware bypass match on `POST https://app.acme-b2b.internal/api/v1/orders`.
+  - **SAST (Semgrep)**: Raw SQL interpolation in `apps/checkout-api/src/orders/orders.controller.ts:142` with a realistic 5-line TypeScript snippet highlighting line 142.
+  - **DAST (Nuclei)**: Live SQLi/middleware bypass match on `POST https://app.acme-shop.internal/api/v1/orders`.
   - **SCA (Trivy)**: Fixable critical CVE in `next` / `jsonwebtoken`.
   - **Secret (Gitleaks)**: Redacted production token in `.env.production` with masked snippet.
   - **IaC (Trivy/Checkov)**: Public `0.0.0.0/0` PostgreSQL security group in `infra/terraform/rds.tf:28` with HCL snippet.
-  - **Cloud Misconfig (Prowler/ASFF)**: Unencrypted/publicly accessible RDS snapshot on `arn:aws:rds:eu-west-1:123456789012:db:twig-prod`.
-- **Pre-fused Attack Stories (2)**, **Toxic Combinations (3)**, and **Demo `asset_mappings`** (`arn:aws:rds:eu-west-1:123456789012:db:twig-prod -> datastore:rds-postgres`, `app.acme-b2b.internal -> service:b2b-platform-web`, `api.acme-b2b.internal -> service:b2b-platform-api`) ready immediately on `/command` with a `v1.6.0` idempotent seed marker (upgrading an existing `v1.5.1` demo database cleanly and never duplicating stories, baselines, mappings, or runs across restarts).
+  - **Cloud Misconfig (Prowler/ASFF)**: Unencrypted/publicly accessible RDS snapshot on `arn:aws:rds:eu-west-1:123456789012:db:orders-prod`.
+- **Pre-fused Attack Stories (2)**, **Toxic Combinations (3)**, and **Demo `asset_mappings`** (`arn:aws:rds:eu-west-1:123456789012:db:orders-prod -> datastore:rds-postgres`, `app.acme-shop.internal -> service:storefront-web`, `api.acme-shop.internal -> service:checkout-api`) ready immediately on `/command` with a `v1.6.0` idempotent seed marker (upgrading an existing `v1.5.1` demo database cleanly and never duplicating stories, baselines, mappings, or runs across restarts).
 
 ---
 

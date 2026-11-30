@@ -29,11 +29,11 @@ func TestEgressAndTLSIssuerUnblessedUntilTrusted(t *testing.T) {
 	det := siem.NewAnomalyDetector(st, 50, 10*time.Minute)
 	det.SetClock(func() time.Time { return now })
 
-	// 1. Feed 50 warm-up events for b2b-platform-api (0 alerts must fire during warm-up).
+	// 1. Feed 50 warm-up events for checkout-api (0 alerts must fire during warm-up).
 	for i := 0; i < 50; i++ {
 		sigs := det.ObserveSpan(ctx, "t1", model.SpanRecord{
 			Timestamp: now.UnixNano(),
-			Service:   "b2b-platform-api",
+			Service:   "checkout-api",
 			Kind:      "CLIENT",
 			Attrs: map[string]string{
 				"net.peer.name": "payments.vendor.com",
@@ -46,7 +46,7 @@ func TestEgressAndTLSIssuerUnblessedUntilTrusted(t *testing.T) {
 		// Also teach upstream-a with Let's Encrypt to prove cross-upstream CA swap detection.
 		if sigs := det.ObserveSpan(ctx, "t1", model.SpanRecord{
 			Timestamp: now.UnixNano(),
-			Service:   "b2b-platform-api",
+			Service:   "checkout-api",
 			Kind:      "CLIENT",
 			Attrs: map[string]string{
 				"net.peer.name": "upstream-a.example.com",
@@ -61,7 +61,7 @@ func TestEgressAndTLSIssuerUnblessedUntilTrusted(t *testing.T) {
 	now = now.Add(time.Minute)
 	sigs := det.ObserveSpan(ctx, "t1", model.SpanRecord{
 		Timestamp: now.UnixNano(),
-		Service:   "b2b-platform-api",
+		Service:   "checkout-api",
 		Kind:      "CLIENT",
 		Attrs: map[string]string{
 			"net.peer.name": "45.155.205.42",
@@ -71,13 +71,13 @@ func TestEgressAndTLSIssuerUnblessedUntilTrusted(t *testing.T) {
 	if len(sigs) != 1 || sigs[0].RuleID != "siembox-anomaly-egress-first-seen" {
 		t.Fatalf("expected egress first-seen anomaly, got %+v", sigs)
 	}
-	if sigs[0].Attrs["signal_origin"] != "behavioral_anomaly" || sigs[0].Attrs["baseline_scope"] != "b2b-platform-api" {
+	if sigs[0].Attrs["signal_origin"] != "behavioral_anomaly" || sigs[0].Attrs["baseline_scope"] != "checkout-api" {
 		t.Fatalf("unexpected anomaly attrs: %+v", sigs[0].Attrs)
 	}
 
 	tlsSigs := det.ObserveSpan(ctx, "t1", model.SpanRecord{
 		Timestamp: now.UnixNano(),
-		Service:   "b2b-platform-api",
+		Service:   "checkout-api",
 		Kind:      "CLIENT",
 		Attrs: map[string]string{
 			"net.peer.name": "payments.vendor.com",
@@ -91,7 +91,7 @@ func TestEgressAndTLSIssuerUnblessedUntilTrusted(t *testing.T) {
 	// Cross-upstream CA substitution: Let's Encrypt is trusted on upstream-a, but MUST alert on payments.vendor.com!
 	crossSigs := det.ObserveSpan(ctx, "t1", model.SpanRecord{
 		Timestamp: now.UnixNano(),
-		Service:   "b2b-platform-api",
+		Service:   "checkout-api",
 		Kind:      "CLIENT",
 		Attrs: map[string]string{
 			"net.peer.name": "payments.vendor.com",
@@ -106,13 +106,13 @@ func TestEgressAndTLSIssuerUnblessedUntilTrusted(t *testing.T) {
 	now = now.Add(15 * time.Minute)
 	if sup := det.ObserveSpan(ctx, "t1", model.SpanRecord{
 		Timestamp: now.UnixNano(),
-		Service:   "b2b-platform-api",
+		Service:   "checkout-api",
 		Kind:      "CLIENT",
 		Attrs:     map[string]string{"dst_ip": "45.155.205.42"},
 	}); len(sup) != 0 {
 		t.Fatalf("expected 1h cooldown suppression, got %+v", sup)
 	}
-	bRow, err := st.GetBaseline(ctx, "t1", "b2b-platform-api", model.BaselineKindEgressDest, "45.155.205.42")
+	bRow, err := st.GetBaseline(ctx, "t1", "checkout-api", model.BaselineKindEgressDest, "45.155.205.42")
 	if err != nil || bRow.State != model.BaselineStateAnomalous || bRow.HitCount < 2 {
 		t.Fatalf("expected unblessed anomalous row with hit_count>=2, got %+v (err=%v)", bRow, err)
 	}
@@ -121,7 +121,7 @@ func TestEgressAndTLSIssuerUnblessedUntilTrusted(t *testing.T) {
 	now = now.Add(50 * time.Minute)
 	refired := det.ObserveSpan(ctx, "t1", model.SpanRecord{
 		Timestamp: now.UnixNano(),
-		Service:   "b2b-platform-api",
+		Service:   "checkout-api",
 		Kind:      "CLIENT",
 		Attrs:     map[string]string{"dst_ip": "45.155.205.42"},
 	})
@@ -130,13 +130,13 @@ func TestEgressAndTLSIssuerUnblessedUntilTrusted(t *testing.T) {
 	}
 
 	// 5. Explicitly trust baseline -> state='trusted' -> never alerts again even after 2h!
-	if _, err := st.TrustBaseline(ctx, "t1", "b2b-platform-api", model.BaselineKindEgressDest, "45.155.205.42", now.UnixNano()); err != nil {
+	if _, err := st.TrustBaseline(ctx, "t1", "checkout-api", model.BaselineKindEgressDest, "45.155.205.42", now.UnixNano()); err != nil {
 		t.Fatalf("TrustBaseline: %v", err)
 	}
 	now = now.Add(2 * time.Hour)
 	afterTrust := det.ObserveSpan(ctx, "t1", model.SpanRecord{
 		Timestamp: now.UnixNano(),
-		Service:   "b2b-platform-api",
+		Service:   "checkout-api",
 		Kind:      "CLIENT",
 		Attrs:     map[string]string{"dst_ip": "45.155.205.42"},
 	})
@@ -221,7 +221,7 @@ func TestImageDriftBypassesWarmupAndWAFPenetrationFires(t *testing.T) {
 	penSigs := det.ObserveSpan(ctx, "t1", model.SpanRecord{
 		Timestamp:  now.UnixNano(),
 		TraceID:    "tr-waf-pen-1",
-		Service:    "b2b-platform-api",
+		Service:    "checkout-api",
 		Operation:  "POST /api/v1/orders",
 		Kind:       "SERVER",
 		StatusCode: "ERROR",

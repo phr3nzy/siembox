@@ -54,7 +54,7 @@ func TestWebhookProviderPayloadsSlackDiscordPagerDuty(t *testing.T) {
 		Title:            "Next.js Middleware Bypass -> RDS Egress",
 		Severity:         "critical",
 		PrimaryActor:     "ip:198.51.100.140",
-		AffectedServices: []string{"b2b-platform-web", "b2b-platform-api"},
+		AffectedServices: []string{"storefront-web", "checkout-api"},
 		MITRETactics:     []string{"TA0001", "TA0011"},
 		SignalCount:      3,
 	}

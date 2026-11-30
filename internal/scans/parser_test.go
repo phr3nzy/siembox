@@ -14,10 +14,10 @@ func TestParseTrivyVulnMisconfigSecretAndLicense(t *testing.T) {
 	raw := []byte(`{
 		"SchemaVersion": 2,
 		"ArtifactID": "sha256:99aa88bb77cc",
-		"ArtifactName": "123456789012.dkr.ecr.eu-west-1.amazonaws.com/increo-api:latest",
+		"ArtifactName": "123456789012.dkr.ecr.eu-west-1.amazonaws.com/checkout-api:latest",
 		"ArtifactType": "container_image",
 		"Metadata": {
-			"RepoURL": "git@gitlab.com:increo/b2b-mono.git",
+			"RepoURL": "git@gitlab.com:acme/commerce-mono.git",
 			"Branch": "main",
 			"Commit": "2e71637f8c0b"
 		},
@@ -72,11 +72,11 @@ func TestParseTrivyVulnMisconfigSecretAndLicense(t *testing.T) {
 		]
 	}`)
 
-	parsed, err := scans.Parse(model.ScanIngestMetadata{Service: "increo-prod-api"}, raw, now)
+	parsed, err := scans.Parse(model.ScanIngestMetadata{Service: "checkout-api"}, raw, now)
 	if err != nil {
 		t.Fatalf("scans.Parse trivy: %v", err)
 	}
-	if parsed.Run.Scanner != "trivy" || parsed.Run.Repo != "increo/b2b-mono" || parsed.Run.ImageDigest != "sha256:99aa88bb77cc" {
+	if parsed.Run.Scanner != "trivy" || parsed.Run.Repo != "acme/commerce-mono" || parsed.Run.ImageDigest != "sha256:99aa88bb77cc" {
 		t.Fatalf("unexpected run metadata: %+v", parsed.Run)
 	}
 	if len(parsed.Findings) != 4 {
@@ -119,7 +119,7 @@ func TestParseSemgrepIgnoresRequiresLoginPlaceholderFingerprint(t *testing.T) {
 		]
 	}`)
 
-	parsed, err := scans.Parse(model.ScanIngestMetadata{Repo: "increo/b2b-mono", Branch: "main"}, raw, now)
+	parsed, err := scans.Parse(model.ScanIngestMetadata{Repo: "acme/commerce-mono", Branch: "main"}, raw, now)
 	if err != nil {
 		t.Fatalf("scans.Parse semgrep: %v", err)
 	}
@@ -238,35 +238,35 @@ func TestSemgrepSameStartLineChainedExpressionsAndMonorepoServiceInference(t *te
 		"results": [
 			{
 				"check_id": "javascript.audit.detect-replaceall-sanitization",
-				"path": "apps/b2b-platform-api/src/common/filters/slack-exception-message.ts",
+				"path": "apps/checkout-api/src/common/filters/slack-exception-message.ts",
 				"start": {"line": 49, "col": 9},
 				"end": {"line": 50, "col": 30},
 				"extra": {"message": "Incomplete sanitization 1", "severity": "WARNING", "fingerprint": "requires login", "metadata": {}}
 			},
 			{
 				"check_id": "javascript.audit.detect-replaceall-sanitization",
-				"path": "apps/b2b-platform-api/src/common/filters/slack-exception-message.ts",
+				"path": "apps/checkout-api/src/common/filters/slack-exception-message.ts",
 				"start": {"line": 49, "col": 9},
 				"end": {"line": 51, "col": 32},
 				"extra": {"message": "Incomplete sanitization 2", "severity": "WARNING", "fingerprint": "requires login", "metadata": {}}
 			},
 			{
 				"check_id": "javascript.audit.detect-replaceall-sanitization",
-				"path": "apps/b2b-platform-api/src/common/filters/slack-exception-message.ts",
+				"path": "apps/checkout-api/src/common/filters/slack-exception-message.ts",
 				"start": {"line": 49, "col": 9},
 				"end": {"line": 52, "col": 35},
 				"extra": {"message": "Incomplete sanitization 3", "severity": "WARNING", "fingerprint": "requires login", "metadata": {}}
 			},
 			{
 				"check_id": "generic.secrets.detected-api-key",
-				"path": "apps/b2b-platform-web/app/config.ts",
+				"path": "apps/storefront-web/app/config.ts",
 				"start": {"line": 12, "col": 5},
 				"end": {"line": 12, "col": 40},
 				"extra": {"message": "API_KEY=super_secret_inline_token_1234567890", "severity": "ERROR", "fingerprint": "requires login", "metadata": {}}
 			},
 			{
 				"check_id": "generic.secrets.detected-api-key",
-				"path": "apps/b2b-platform-web/app/config.ts",
+				"path": "apps/storefront-web/app/config.ts",
 				"start": {"line": 12, "col": 48},
 				"end": {"line": 12, "col": 84},
 				"extra": {"message": "API_KEY=another_secret_inline_token_0987654321", "severity": "ERROR", "fingerprint": "requires login", "metadata": {}}
@@ -274,7 +274,7 @@ func TestSemgrepSameStartLineChainedExpressionsAndMonorepoServiceInference(t *te
 		]
 	}`)
 
-	parsed, err := scans.Parse(model.ScanIngestMetadata{Repo: "increo/mono", Branch: "main"}, raw, now)
+	parsed, err := scans.Parse(model.ScanIngestMetadata{Repo: "acme/commerce-mono", Branch: "main"}, raw, now)
 	if err != nil {
 		t.Fatalf("scans.Parse: %v", err)
 	}
@@ -288,7 +288,7 @@ func TestSemgrepSameStartLineChainedExpressionsAndMonorepoServiceInference(t *te
 		}
 		seenFP[f.Fingerprint] = true
 	}
-	if parsed.Findings[0].Service != "b2b-platform-api" || parsed.Findings[3].Service != "b2b-platform-web" {
+	if parsed.Findings[0].Service != "checkout-api" || parsed.Findings[3].Service != "storefront-web" {
 		t.Fatalf("expected automatic monorepo service inference, got %q and %q", parsed.Findings[0].Service, parsed.Findings[3].Service)
 	}
 	if strings.Contains(parsed.Findings[3].Description, "super_secret_inline_token_1234567890") {
@@ -332,25 +332,25 @@ func TestSARIFMultiKeyFingerprintsAreDeterministicAndTrivyImageDigestNormalizesT
 	// Trivy container image scans across consecutive @sha256 digests / tags must produce the exact same Target & CVE Fingerprint!
 	img1 := []byte(`{
 		"SchemaVersion": 2,
-		"ArtifactName": "123456789012.dkr.ecr.eu-west-1.amazonaws.com/twig-api@sha256:111111111111",
+		"ArtifactName": "123456789012.dkr.ecr.eu-west-1.amazonaws.com/checkout-api@sha256:111111111111",
 		"ArtifactType": "container_image",
 		"Results": [{"Target": "alpine 3.20", "Class": "os-pkgs", "Vulnerabilities": [{"VulnerabilityID": "CVE-2025-0001", "PkgName": "openssl", "InstalledVersion": "3.3.0", "Severity": "HIGH"}]}]
 	}`)
 	img2 := []byte(`{
 		"SchemaVersion": 2,
-		"ArtifactName": "123456789012.dkr.ecr.eu-west-1.amazonaws.com/twig-api@sha256:222222222222",
+		"ArtifactName": "123456789012.dkr.ecr.eu-west-1.amazonaws.com/checkout-api@sha256:222222222222",
 		"ArtifactType": "container_image",
 		"Results": [{"Target": "alpine 3.20", "Class": "os-pkgs", "Vulnerabilities": [{"VulnerabilityID": "CVE-2025-0001", "PkgName": "openssl", "InstalledVersion": "3.3.0", "Severity": "HIGH"}]}]
 	}`)
-	p1, err := scans.Parse(model.ScanIngestMetadata{Repo: "twig/mono", Branch: "main"}, img1, now)
+	p1, err := scans.Parse(model.ScanIngestMetadata{Repo: "acme/commerce-mono", Branch: "main"}, img1, now)
 	if err != nil {
 		t.Fatalf("parse img1: %v", err)
 	}
-	p2, err := scans.Parse(model.ScanIngestMetadata{Repo: "twig/mono", Branch: "main"}, img2, now)
+	p2, err := scans.Parse(model.ScanIngestMetadata{Repo: "acme/commerce-mono", Branch: "main"}, img2, now)
 	if err != nil {
 		t.Fatalf("parse img2: %v", err)
 	}
-	if p1.Run.Target != "123456789012.dkr.ecr.eu-west-1.amazonaws.com/twig-api" || p2.Run.Target != p1.Run.Target {
+	if p1.Run.Target != "123456789012.dkr.ecr.eu-west-1.amazonaws.com/checkout-api" || p2.Run.Target != p1.Run.Target {
 		t.Fatalf("expected stable normalized container target, got %q vs %q", p1.Run.Target, p2.Run.Target)
 	}
 	if p1.Run.ImageDigest != "sha256:111111111111" || p2.Run.ImageDigest != "sha256:222222222222" {
@@ -366,8 +366,8 @@ func TestParseNucleiZAPCheckovProwlerASFF(t *testing.T) {
 
 	// 1. Nuclei JSONL (DAST, reconcile defaults false)
 	nucleiJSONL := []byte(
-		`{"template-id":"sqli-error-orders","info":{"name":"Orders SQL Injection","severity":"critical","description":"SQL error on order filter","remediation":"Use parameterized queries","classification":{"cve-id":["CVE-2025-9999"],"cwe-id":["CWE-89"],"cvss-score":9.4}},"host":"https://api.twig.internal","matched-at":"https://api.twig.internal/v1/orders?id=1'","curl-command":"curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdef0123456789' https://api.twig.internal/v1/orders"}` + "\n" +
-			`{"template-id":"exposed-actuator","info":{"name":"Spring Actuator Exposed","severity":"high","description":"Actuator heapdump accessible"},"host":"https://api.twig.internal","matched-at":"https://api.twig.internal/actuator/env"}`,
+		`{"template-id":"sqli-error-orders","info":{"name":"Orders SQL Injection","severity":"critical","description":"SQL error on order filter","remediation":"Use parameterized queries","classification":{"cve-id":["CVE-2025-9999"],"cwe-id":["CWE-89"],"cvss-score":9.4}},"host":"https://api.acme-shop.internal","matched-at":"https://api.acme-shop.internal/v1/orders?id=1'","curl-command":"curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdef0123456789' https://api.acme-shop.internal/v1/orders"}` + "\n" +
+			`{"template-id":"exposed-actuator","info":{"name":"Spring Actuator Exposed","severity":"high","description":"Actuator heapdump accessible"},"host":"https://api.acme-shop.internal","matched-at":"https://api.acme-shop.internal/actuator/env"}`,
 	)
 	pNuc, err := scans.Parse(model.ScanIngestMetadata{Environment: "prod"}, nucleiJSONL, now)
 	if err != nil {
@@ -379,7 +379,7 @@ func TestParseNucleiZAPCheckovProwlerASFF(t *testing.T) {
 	if len(pNuc.Findings) != 2 || pNuc.Findings[0].Category != model.FindingCategoryDAST || pNuc.Findings[0].Severity != "critical" {
 		t.Fatalf("unexpected nuclei findings: %+v", pNuc.Findings)
 	}
-	if pNuc.Findings[0].EndpointURL != "https://api.twig.internal/v1/orders?id=1'" || pNuc.Findings[0].Remediation != "Use parameterized queries" || pNuc.Findings[0].CWE != "CWE-89" {
+	if pNuc.Findings[0].EndpointURL != "https://api.acme-shop.internal/v1/orders?id=1'" || pNuc.Findings[0].Remediation != "Use parameterized queries" || pNuc.Findings[0].CWE != "CWE-89" {
 		t.Fatalf("unexpected nuclei detail fields: %+v", pNuc.Findings[0])
 	}
 	if strings.Contains(pNuc.Findings[0].Attrs["curl_hint"], "eyJhbGciOiJIUzI1NiJ9") {
@@ -390,8 +390,8 @@ func TestParseNucleiZAPCheckovProwlerASFF(t *testing.T) {
 	zapRaw := []byte(`{
 		"@version": "2.15.0",
 		"site": [{
-			"@name": "https://app.twig.internal",
-			"@host": "app.twig.internal",
+			"@name": "https://app.acme-shop.internal",
+			"@host": "app.acme-shop.internal",
 			"alerts": [{
 				"pluginid": "40018",
 				"alert": "SQL Injection",
@@ -400,7 +400,7 @@ func TestParseNucleiZAPCheckovProwlerASFF(t *testing.T) {
 				"cweid": "89",
 				"desc": "<p>SQL injection may be possible.</p>",
 				"solution": "<p>Use prepared statements.</p>",
-				"instances": [{"uri": "https://app.twig.internal/api/orders", "method": "POST"}]
+				"instances": [{"uri": "https://app.acme-shop.internal/api/orders", "method": "POST"}]
 			}]
 		}]
 	}`)
@@ -411,7 +411,7 @@ func TestParseNucleiZAPCheckovProwlerASFF(t *testing.T) {
 	if pZAP.Run.Format != scans.FormatZAP || pZAP.Run.ArtifactType != "dast" || pZAP.Reconcile {
 		t.Fatalf("unexpected zap run: %+v reconcile=%v", pZAP.Run, pZAP.Reconcile)
 	}
-	if len(pZAP.Findings) != 1 || pZAP.Findings[0].Category != model.FindingCategoryDAST || pZAP.Findings[0].EndpointURL != "POST https://app.twig.internal/api/orders" || pZAP.Findings[0].CWE != "CWE-89" || !strings.Contains(pZAP.Findings[0].Remediation, "prepared statements") {
+	if len(pZAP.Findings) != 1 || pZAP.Findings[0].Category != model.FindingCategoryDAST || pZAP.Findings[0].EndpointURL != "POST https://app.acme-shop.internal/api/orders" || pZAP.Findings[0].CWE != "CWE-89" || !strings.Contains(pZAP.Findings[0].Remediation, "prepared statements") {
 		t.Fatalf("unexpected zap finding: %+v", pZAP.Findings)
 	}
 
@@ -436,7 +436,7 @@ func TestParseNucleiZAPCheckovProwlerASFF(t *testing.T) {
 			}]
 		}
 	}]`)
-	pChk, err := scans.Parse(model.ScanIngestMetadata{Repo: "twig/mono", Branch: "main"}, checkovRaw, now)
+	pChk, err := scans.Parse(model.ScanIngestMetadata{Repo: "acme/commerce-mono", Branch: "main"}, checkovRaw, now)
 	if err != nil {
 		t.Fatalf("parse checkov: %v", err)
 	}
@@ -455,10 +455,10 @@ func TestParseNucleiZAPCheckovProwlerASFF(t *testing.T) {
 			"CheckTitle": "RDS instance should not be publicly accessible",
 			"Severity": "critical",
 			"Status": "FAIL",
-			"StatusExtended": "RDS DB twig-prod is publicly accessible",
+			"StatusExtended": "RDS DB acme-prod is publicly accessible",
 			"Region": "eu-west-1",
 			"AccountId": "123456789012",
-			"ResourceArn": "arn:aws:rds:eu-west-1:123456789012:db:twig-prod",
+			"ResourceArn": "arn:aws:rds:eu-west-1:123456789012:db:orders-prod",
 			"Remediation": {"Recommendation": {"Text": "Disable public accessibility on RDS instance"}},
 			"Compliance": {"CIS-2.0": ["2.3.2"], "SOC2": ["CC6.1"]}
 		},
@@ -470,7 +470,7 @@ func TestParseNucleiZAPCheckovProwlerASFF(t *testing.T) {
 			"StatusExtended": "Account block public access enabled",
 			"Region": "eu-west-1",
 			"AccountId": "123456789012",
-			"ResourceArn": "arn:aws:s3:::twig-prod-bucket"
+			"ResourceArn": "arn:aws:s3:::acme-prod-bucket"
 		}
 	]`)
 	pProw, err := scans.Parse(model.ScanIngestMetadata{Environment: "prod"}, prowlerRaw, now)
@@ -480,7 +480,7 @@ func TestParseNucleiZAPCheckovProwlerASFF(t *testing.T) {
 	if pProw.Run.Format != scans.FormatProwler || pProw.Run.ArtifactType != "cloud" || pProw.Reconcile {
 		t.Fatalf("unexpected prowler run: %+v reconcile=%v", pProw.Run, pProw.Reconcile)
 	}
-	if len(pProw.Findings) != 2 || pProw.Findings[0].Category != model.FindingCategoryMisconfig || pProw.Findings[0].ResourceID != "arn:aws:rds:eu-west-1:123456789012:db:twig-prod" || pProw.Findings[1].IncomingStatus != model.FindingStatusResolved {
+	if len(pProw.Findings) != 2 || pProw.Findings[0].Category != model.FindingCategoryMisconfig || pProw.Findings[0].ResourceID != "arn:aws:rds:eu-west-1:123456789012:db:orders-prod" || pProw.Findings[1].IncomingStatus != model.FindingStatusResolved {
 		t.Fatalf("unexpected prowler findings: %+v", pProw.Findings)
 	}
 
@@ -499,7 +499,7 @@ func TestParseNucleiZAPCheckovProwlerASFF(t *testing.T) {
 				"RecordState": "ACTIVE",
 				"Workflow": {"Status": "NEW"},
 				"Compliance": {"Status": "FAILED", "RelatedRequirements": ["CIS AWS 2.3.2"]},
-				"Resources": [{"Type": "AwsRdsDbInstance", "Id": "arn:aws:rds:eu-west-1:123456789012:db:twig-prod"}],
+				"Resources": [{"Type": "AwsRdsDbInstance", "Id": "arn:aws:rds:eu-west-1:123456789012:db:orders-prod"}],
 				"Remediation": {"Recommendation": {"Text": "Modify DB instance to disable PubliclyAccessible."}}
 			},
 			{
@@ -513,7 +513,7 @@ func TestParseNucleiZAPCheckovProwlerASFF(t *testing.T) {
 				"RecordState": "ARCHIVED",
 				"Workflow": {"Status": "RESOLVED"},
 				"Compliance": {"Status": "PASSED"},
-				"Resources": [{"Type": "AwsRdsDbInstance", "Id": "arn:aws:rds:eu-west-1:123456789012:db:twig-prod"}]
+				"Resources": [{"Type": "AwsRdsDbInstance", "Id": "arn:aws:rds:eu-west-1:123456789012:db:orders-prod"}]
 			},
 			{
 				"SchemaVersion": "2018-10-08",
@@ -525,7 +525,7 @@ func TestParseNucleiZAPCheckovProwlerASFF(t *testing.T) {
 				"Severity": {"Label": "HIGH"},
 				"RecordState": "ACTIVE",
 				"Workflow": {"Status": "SUPPRESSED"},
-				"Resources": [{"Type": "AwsS3Bucket", "Id": "arn:aws:s3:::twig-assets"}]
+				"Resources": [{"Type": "AwsS3Bucket", "Id": "arn:aws:s3:::acme-assets"}]
 			}
 		]
 	}`)
@@ -581,7 +581,7 @@ func TestCodeSnippetRedactionNeverLeaksSecrets(t *testing.T) {
 		"version": "1.104.0",
 		"results": [{
 			"check_id": "ts.security.raw-sql",
-			"path": "apps/b2b-platform-api/src/orders/orders.controller.ts",
+			"path": "apps/checkout-api/src/orders/orders.controller.ts",
 			"start": {"line": 142},
 			"end": {"line": 144},
 			"extra": {
@@ -594,7 +594,7 @@ func TestCodeSnippetRedactionNeverLeaksSecrets(t *testing.T) {
 			}
 		}]
 	}`)
-	parsed, err := scans.Parse(model.ScanIngestMetadata{Repo: "twig/mono", Branch: "main"}, semgrepRaw, now)
+	parsed, err := scans.Parse(model.ScanIngestMetadata{Repo: "acme/commerce-mono", Branch: "main"}, semgrepRaw, now)
 	if err != nil {
 		t.Fatalf("parse semgrep with lines: %v", err)
 	}
@@ -611,7 +611,7 @@ func TestCodeSnippetRedactionNeverLeaksSecrets(t *testing.T) {
 
 	// Verify server-side envelope snippet redaction & Prowler OCSF + SARIF contextRegion extraction.
 	envWithRawSecret := []byte(`{
-		"repo": "twig/mono",
+		"repo": "acme/commerce-mono",
 		"branch": "main",
 		"snippets": {
 			"src/auth.ts:12": {"code_snippet": "const aws = \"` + awsSecret + `\";\nconst ok = true;", "snippet_start_line": 11}
@@ -652,7 +652,7 @@ func TestCodeSnippetRedactionNeverLeaksSecrets(t *testing.T) {
 	// Regression: quoted passwords containing spaces and embedded URI connection-string passwords must be redacted.
 	spacedPass := "my super secret passphrase 2026"
 	uriPass := "S3cr3tDbP4ss99"
-	rawConnSnippet := "DATABASE_PASSWORD = \"" + spacedPass + "\"\nDATABASE_URL = \"postgres://admin:" + uriPass + "@rds-prod.internal:5432/twig\"\nREDIS_URL = \"redis://:" + uriPass + "@redis.internal:6379\""
+	rawConnSnippet := "DATABASE_PASSWORD = \"" + spacedPass + "\"\nDATABASE_URL = \"postgres://admin:" + uriPass + "@rds-prod.internal:5432/acme\"\nREDIS_URL = \"redis://:" + uriPass + "@redis.internal:6379\""
 	redactedConn := scans.RedactCodeSnippet(rawConnSnippet, 1024)
 	for _, leaked := range []string{spacedPass, "passphrase", uriPass} {
 		if strings.Contains(redactedConn, leaked) {

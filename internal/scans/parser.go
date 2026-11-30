@@ -1420,7 +1420,7 @@ func firstNonEmpty(vals ...string) string {
 }
 
 // inferMonorepoService extracts the application/service directory from monorepo paths
-// such as "apps/b2b-platform-api/src/..." or "services/payments-api/..." when no explicit
+// such as "apps/checkout-api/src/..." or "services/payments-api/..." when no explicit
 // service name was passed at ingest time.
 func inferMonorepoService(filePath string) string {
 	p := strings.TrimSpace(strings.ReplaceAll(filePath, "\\", "/"))

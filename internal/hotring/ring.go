@@ -607,6 +607,23 @@ func (r *Ring) insertSlabAndMatchingSubs(tenantID string, signal model.SignalTyp
 	return matched
 }
 
+// PurgeTenant removes all buffered entries belonging to tenantID from the ring.
+func (r *Ring) PurgeTenant(tenantID string) {
+	if tenantID == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	tb := r.tenants[tenantID]
+	if tb == nil {
+		return
+	}
+	for tb.head != nil {
+		r.removeNodeLocked(tb.head)
+	}
+	delete(r.tenants, tenantID)
+}
+
 func (r *Ring) removeNodeLocked(n *entryNode) {
 	tb := r.tenants[n.tenantID]
 	if tb != nil {

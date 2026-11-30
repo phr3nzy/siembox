@@ -223,7 +223,7 @@ func (c *Coordinator) inferDownstreamDatastores(tenantID, svc string, traceIDs [
 				continue
 			}
 			lt := strings.ToLower(e.Target)
-			if strings.Contains(lt, "postgres") || strings.Contains(lt, "redis") || strings.HasSuffix(lt, "-db") || strings.HasPrefix(lt, "rds-") {
+			if strings.Contains(lt, "postgres") || strings.Contains(lt, "redis") || strings.HasSuffix(lt, "-db") || strings.HasSuffix(lt, "-cache") || strings.HasPrefix(lt, "rds-") {
 				addDS(e.Target)
 			}
 		}
@@ -231,8 +231,13 @@ func (c *Coordinator) inferDownstreamDatastores(tenantID, svc string, traceIDs [
 	return out
 }
 
-// EnsureDemoCommandBootstrap idempotently seeds v1.6.0 demo asset_mappings and pre-warmed baselines.
-// Returns alreadySeededV160=true when the workspace has already been upgraded to v1.6.0 demo state.
+const demoV200MarkerPattern = "arn:aws:rds:eu-west-1:123456789012:db:orders-prod"
+const demoV200MarkerTarget = "orders-db"
+
+// EnsureDemoCommandBootstrap idempotently seeds v2.0.0 demo asset_mappings and pre-warmed baselines.
+// When upgrading a pre-v2.0.0 "demo" workspace lacking the v2.0.0 marker, it performs a one-time
+// cleanup of legacy demo rows, cold segments, and in-memory buffers before seeding the v2.0.0 stack.
+// Returns alreadySeededV200=true when the workspace has already been upgraded to v2.0.0 demo state.
 func (c *Coordinator) EnsureDemoCommandBootstrap(
 	ctx context.Context,
 	tenantID string,
@@ -245,7 +250,7 @@ func (c *Coordinator) EnsureDemoCommandBootstrap(
 	existingMaps, _ := c.meta.ListAssetMappings(ctx, tenantID)
 	hasMarkerMap := false
 	for _, m := range existingMaps {
-		if m.Pattern == "arn:aws:rds:eu-west-1:123456789012:db:twig-prod" {
+		if m.Pattern == demoV200MarkerPattern && m.TargetAssetID == demoV200MarkerTarget {
 			hasMarkerMap = true
 			break
 		}
@@ -253,6 +258,45 @@ func (c *Coordinator) EnsureDemoCommandBootstrap(
 	prowlerRuns, _ := c.meta.ListScanRuns(ctx, tenantID, "", "prowler", 1)
 	if hasMarkerMap && len(prowlerRuns) > 0 {
 		return true, nil
+	}
+
+	if tenantID == "demo" {
+		deletedSegs, err := c.meta.DeleteTenantDemoState(ctx, tenantID)
+		if err != nil {
+			return false, err
+		}
+		if c.blob != nil {
+			for _, seg := range deletedSegs {
+				if seg.ObjectKey != "" {
+					_ = c.blob.Delete(ctx, seg.ObjectKey)
+				}
+				if seg.IndexKey != "" {
+					_ = c.blob.Delete(ctx, seg.IndexKey)
+				}
+			}
+		}
+		if c.ring != nil {
+			c.ring.PurgeTenant(tenantID)
+		}
+		c.l0Mu.Lock()
+		for k := range c.l0 {
+			if k.tenantID == tenantID {
+				delete(c.l0, k)
+			}
+		}
+		c.l0Mu.Unlock()
+		c.cmdBufMu.Lock()
+		for k := range c.pendingAssets {
+			if k.tenantID == tenantID {
+				delete(c.pendingAssets, k)
+			}
+		}
+		for k := range c.pendingWAF {
+			if k.tenantID == tenantID {
+				delete(c.pendingWAF, k)
+			}
+		}
+		c.cmdBufMu.Unlock()
 	}
 
 	for _, m := range mappings {

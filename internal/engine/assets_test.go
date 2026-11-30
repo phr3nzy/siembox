@@ -20,7 +20,7 @@ func TestAssetMappingsPrecedenceAndAWSWAFHostExtraction(t *testing.T) {
 		"action": "BLOCK",
 		"terminatingRuleId": "AWSManagedRulesSQLiRuleSet",
 		"terminatingRuleType": "MANAGED_RULE_GROUP",
-		"webaclId": "arn:aws:wafv2:eu-west-1:123456789012:regional/webacl/twig-prod/abc",
+		"webaclId": "arn:aws:wafv2:eu-west-1:123456789012:regional/webacl/acme-prod/abc",
 		"httpRequest": {
 			"clientIp": "198.51.100.88",
 			"country": "DE",
@@ -28,7 +28,7 @@ func TestAssetMappingsPrecedenceAndAWSWAFHostExtraction(t *testing.T) {
 			"httpMethod": "POST",
 			"headers": [
 				{"name": "User-Agent", "value": "sqlmap/1.8"},
-				{"name": "Host", "value": "api.twig.app"}
+				{"name": "Host", "value": "api.acme-shop.app"}
 			]
 		}
 	}`)
@@ -36,8 +36,8 @@ func TestAssetMappingsPrecedenceAndAWSWAFHostExtraction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseNDJSONLine aws waf: %v", err)
 	}
-	if rec.Attrs["http.host"] != "api.twig.app" {
-		t.Fatalf("expected http.host=api.twig.app extracted from AWS WAFv2 headers array, got %q (attrs=%+v)", rec.Attrs["http.host"], rec.Attrs)
+	if rec.Attrs["http.host"] != "api.acme-shop.app" {
+		t.Fatalf("expected http.host=api.acme-shop.app extracted from AWS WAFv2 headers array, got %q (attrs=%+v)", rec.Attrs["http.host"], rec.Attrs)
 	}
 	if rec.Attrs["waf.action"] != "BLOCK" || rec.Attrs["waf.webacl"] == "" {
 		t.Fatalf("expected unified waf.action and waf.webacl, got %+v", rec.Attrs)
@@ -56,9 +56,9 @@ func TestAssetMappingsPrecedenceAndAWSWAFHostExtraction(t *testing.T) {
 	if _, err := coord.Meta().UpsertAssetMapping(ctx, model.AssetMapping{
 		TenantID:        "t1",
 		MatchKind:       model.MappingKindWAFHost,
-		Pattern:         "api.twig.app",
+		Pattern:         "api.acme-shop.app",
 		TargetAssetType: model.AssetTypeService,
-		TargetAssetID:   "b2b-platform-api",
+		TargetAssetID:   "checkout-api",
 	}); err != nil {
 		t.Fatalf("UpsertAssetMapping: %v", err)
 	}
@@ -72,24 +72,24 @@ func TestAssetMappingsPrecedenceAndAWSWAFHostExtraction(t *testing.T) {
 			Timestamp: now.UnixNano(),
 			TraceID:   "0102030405060708090a0b0c0d0e0f10",
 			SpanID:    "0102030405060708",
-			Service:   "b2b-platform-api",
+			Service:   "checkout-api",
 			Operation: "POST /api/v1/orders",
 			Kind:      "SERVER",
 			Host:      "ip-10-0-1-12",
 			Attrs: map[string]string{
 				"deployment.environment": "prod",
 				"container.id":           "ecs-task-9f2a4c",
-				"container.image.name":   "123456789012.dkr.ecr.eu-west-1.amazonaws.com/twig-api",
+				"container.image.name":   "123456789012.dkr.ecr.eu-west-1.amazonaws.com/checkout-api",
 				"container.image.digest": "sha256:deadbeef0001",
 				"client.address":         "198.51.100.88",
-				"http.host":              "api.twig.app",
+				"http.host":              "api.acme-shop.app",
 			},
 		},
 		{
 			Timestamp: now.UnixNano(),
 			TraceID:   "0102030405060708090a0b0c0d0e0f10",
 			SpanID:    "1112131415161718",
-			Service:   "b2b-platform-api",
+			Service:   "checkout-api",
 			Operation: "SELECT orders",
 			Kind:      "CLIENT",
 			Attrs: map[string]string{
@@ -115,11 +115,11 @@ func TestAssetMappingsPrecedenceAndAWSWAFHostExtraction(t *testing.T) {
 	var apiSvc *model.RuntimeAsset
 	for i := range assets {
 		foundTypes[assets[i].AssetType+":"+assets[i].AssetID] = true
-		if assets[i].AssetType == model.AssetTypeService && assets[i].AssetID == "b2b-platform-api" {
+		if assets[i].AssetType == model.AssetTypeService && assets[i].AssetID == "checkout-api" {
 			apiSvc = &assets[i]
 		}
 	}
-	for _, want := range []string{"service:b2b-platform-api", "container:ecs-task-9f2a4c", "datastore:rds-postgres", "waf:aws-waf"} {
+	for _, want := range []string{"service:checkout-api", "container:ecs-task-9f2a4c", "datastore:rds-postgres", "waf:aws-waf"} {
 		if !foundTypes[want] {
 			t.Fatalf("expected discovered runtime asset %s, got %+v", want, foundTypes)
 		}
@@ -132,7 +132,7 @@ func TestAssetMappingsPrecedenceAndAWSWAFHostExtraction(t *testing.T) {
 	if err != nil || len(wafStats) == 0 {
 		t.Fatalf("expected WAF hourly stats, got %+v (err=%v)", wafStats, err)
 	}
-	if wafStats[0].Service != "b2b-platform-api" || wafStats[0].BlockedCount != 1 {
-		t.Fatalf("expected WAF hourly stat mapped to b2b-platform-api with blocked=1, got %+v", wafStats[0])
+	if wafStats[0].Service != "checkout-api" || wafStats[0].BlockedCount != 1 {
+		t.Fatalf("expected WAF hourly stat mapped to checkout-api with blocked=1, got %+v", wafStats[0])
 	}
 }
