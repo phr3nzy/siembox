@@ -109,17 +109,48 @@ type Session struct {
 	CreatedAt int64  `json:"created_at"`
 }
 
+// Agent permission tiers for ScopeAgent (sbx_agt_) MCP keys.
+const (
+	AgentPermRead     = "read"
+	AgentPermTriage   = "triage"
+	AgentPermOpsAdmin = "ops_admin"
+)
+
+// ValidAgentPermissions reports whether perm is a supported AI-agent permission tier.
+func ValidAgentPermissions(perm string) bool {
+	switch strings.ToLower(strings.TrimSpace(perm)) {
+	case AgentPermRead, AgentPermTriage, AgentPermOpsAdmin:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeAgentPermissions returns the canonical lowercase permission tier (defaulting empty to "read").
+func NormalizeAgentPermissions(perm string) string {
+	p := strings.ToLower(strings.TrimSpace(perm))
+	if p == "" {
+		return AgentPermRead
+	}
+	return p
+}
+
 // APIKey stores metadata and the SHA-256 digest of a scoped API key.
 type APIKey struct {
-	ID         string   `json:"id"`
-	TenantID   string   `json:"tenant_id"`
-	Name       string   `json:"name"`
-	Prefix     string   `json:"prefix"`
-	KeyHash    string   `json:"-"`
-	Scope      KeyScope `json:"scope"`
-	CreatedAt  int64    `json:"created_at"`
-	RevokedAt  int64    `json:"revoked_at,omitempty"`
-	LastUsedAt int64    `json:"last_used_at,omitempty"`
+	ID               string   `json:"id"`
+	TenantID         string   `json:"tenant_id"`
+	Name             string   `json:"name"`
+	Prefix           string   `json:"prefix"`
+	KeyHash          string   `json:"-"`
+	Scope            KeyScope `json:"scope"`
+	AgentName        string   `json:"agent_name,omitempty"`
+	AgentPermissions string   `json:"agent_permissions,omitempty"`
+	ExpiresAt        int64    `json:"expires_at,omitempty"`
+	RateLimitRPM     int      `json:"rate_limit_rpm,omitempty"`
+	CreatedByUserID  string   `json:"created_by_user_id,omitempty"`
+	CreatedAt        int64    `json:"created_at"`
+	RevokedAt        int64    `json:"revoked_at,omitempty"`
+	LastUsedAt       int64    `json:"last_used_at,omitempty"`
 }
 
 // RuleRecord represents a persisted tenant SIEM detection rule.

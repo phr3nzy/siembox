@@ -17,6 +17,7 @@ import (
 	"github.com/phr3nzy/siembox/internal/engine"
 	"github.com/phr3nzy/siembox/internal/ingest"
 	"github.com/phr3nzy/siembox/internal/integrations"
+	"github.com/phr3nzy/siembox/internal/mcp"
 	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/tenant"
 	"golang.org/x/sync/singleflight"
@@ -62,7 +63,7 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 			next.ServeHTTP(w, req)
 		})
 	})
-	r.Use(cors.Handler(cors.Options{
+	corsMW := cors.Handler(cors.Options{
 		AllowedOrigins: s.allowedOrigins(),
 		AllowedMethods: []string{"GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"},
 		AllowedHeaders: []string{
@@ -71,9 +72,26 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 			"X-Siembox-Branch", "X-Siembox-Commit", "X-Siembox-Pipeline",
 			"X-Siembox-Service", "X-Siembox-Env", "X-Siembox-Target",
 			"X-Siembox-Image-Digest", "X-Siembox-Reconcile", "X-Siembox-Gate-Failed",
+			"Mcp-Session-Id", "MCP-Protocol-Version",
 		},
-		MaxAge: 300,
-	}))
+		ExposedHeaders: []string{"Mcp-Session-Id", "MCP-Protocol-Version"},
+		MaxAge:         300,
+	})
+	// Route /mcp handles its own strict Origin (loopback/AllowedOrigins DNS-rebinding defense) and MCP CORS headers.
+	r.Use(func(next http.Handler) http.Handler {
+		corsNext := corsMW(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/mcp" {
+				next.ServeHTTP(w, req)
+				return
+			}
+			corsNext.ServeHTTP(w, req)
+		})
+	})
+
+	// Native MCP Streamable HTTP JSON-RPC 2.0 endpoint
+	mcpSrv := mcp.NewServer(coord, cfg, s)
+	r.Handle("/mcp", mcpSrv)
 
 	// Health & Readiness
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -204,10 +222,10 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 		apiRouter.With(s.requirePlatformAdmin).Post("/admin/tenants", s.handleCreateTenant)
 	})
 
-	// Embedded React SPA fallback for all non-/api/* and non-/v1/* GET routes
+	// Embedded React SPA fallback for all non-/api/*, non-/v1/*, and non-/mcp* GET routes
 	spa := newSPAHandler()
 	r.NotFound(func(w http.ResponseWriter, req *http.Request) {
-		if strings.HasPrefix(req.URL.Path, "/api/") || strings.HasPrefix(req.URL.Path, "/v1/") {
+		if strings.HasPrefix(req.URL.Path, "/api/") || strings.HasPrefix(req.URL.Path, "/v1/") || strings.HasPrefix(req.URL.Path, "/mcp") {
 			writeJSONError(w, http.StatusNotFound, "endpoint not found")
 			return
 		}

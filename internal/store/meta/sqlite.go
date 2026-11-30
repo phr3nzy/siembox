@@ -680,6 +680,11 @@ CREATE TABLE IF NOT EXISTS instance_settings (
 		{"scan_findings", "endpoint_url", "TEXT NOT NULL DEFAULT ''"},
 		{"scan_findings", "resource_id", "TEXT NOT NULL DEFAULT ''"},
 		{"scan_findings", "remediation", "TEXT NOT NULL DEFAULT ''"},
+		{"api_keys", "agent_name", "TEXT NOT NULL DEFAULT ''"},
+		{"api_keys", "agent_permissions", "TEXT NOT NULL DEFAULT 'read'"},
+		{"api_keys", "expires_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"api_keys", "rate_limit_rpm", "INTEGER NOT NULL DEFAULT 120"},
+		{"api_keys", "created_by_user_id", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumnExists(db, col.table, col.name, col.def); err != nil {
 			return err
@@ -1273,17 +1278,30 @@ func (s *Store) CreateAPIKeyRecord(ctx context.Context, rec model.APIKey) error 
 	if rec.CreatedAt == 0 {
 		rec.CreatedAt = time.Now().UnixNano()
 	}
+	if rec.AgentPermissions == "" {
+		rec.AgentPermissions = model.AgentPermRead
+	}
+	if rec.RateLimitRPM <= 0 {
+		rec.RateLimitRPM = 120
+	}
 	_, err := s.execWrite(ctx,
-		`INSERT INTO api_keys (id, tenant_id, name, prefix, key_hash, scope, created_at, revoked_at, last_used_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		rec.ID, rec.TenantID, rec.Name, rec.Prefix, rec.KeyHash, string(rec.Scope), rec.CreatedAt, rec.RevokedAt, rec.LastUsedAt,
+		`INSERT INTO api_keys (
+			id, tenant_id, name, prefix, key_hash, scope,
+			agent_name, agent_permissions, expires_at, rate_limit_rpm, created_by_user_id,
+			created_at, revoked_at, last_used_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ID, rec.TenantID, rec.Name, rec.Prefix, rec.KeyHash, string(rec.Scope),
+		rec.AgentName, rec.AgentPermissions, rec.ExpiresAt, rec.RateLimitRPM, rec.CreatedByUserID,
+		rec.CreatedAt, rec.RevokedAt, rec.LastUsedAt,
 	)
 	return err
 }
 
 func (s *Store) ListAPIKeyRecordsByPrefix(ctx context.Context, prefix string) ([]model.APIKey, error) {
 	rows, err := s.queryRead(ctx,
-		`SELECT id, tenant_id, name, prefix, key_hash, scope, created_at, revoked_at, last_used_at
+		`SELECT id, tenant_id, name, prefix, key_hash, scope,
+		        agent_name, agent_permissions, expires_at, rate_limit_rpm, created_by_user_id,
+		        created_at, revoked_at, last_used_at
 		 FROM api_keys WHERE prefix = ?`,
 		prefix,
 	)
@@ -1315,7 +1333,9 @@ func (s *Store) RevokeAPIKey(ctx context.Context, tenantID, keyID string) error 
 
 func (s *Store) ListAPIKeysForTenant(ctx context.Context, tenantID string) ([]model.APIKey, error) {
 	rows, err := s.queryRead(ctx,
-		`SELECT id, tenant_id, name, prefix, key_hash, scope, created_at, revoked_at, last_used_at
+		`SELECT id, tenant_id, name, prefix, key_hash, scope,
+		        agent_name, agent_permissions, expires_at, rate_limit_rpm, created_by_user_id,
+		        created_at, revoked_at, last_used_at
 		 FROM api_keys WHERE tenant_id = ? ORDER BY created_at DESC, id ASC`,
 		tenantID,
 	)
@@ -1326,12 +1346,39 @@ func (s *Store) ListAPIKeysForTenant(ctx context.Context, tenantID string) ([]mo
 	return scanAPIKeys(rows)
 }
 
+// BatchUpdateAPIKeyLastUsed flushes queued last_used_at timestamps in a single SQLite write transaction.
+func (s *Store) BatchUpdateAPIKeyLastUsed(ctx context.Context, updates map[string]int64) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		stmt, err := tx.PrepareContext(ctx, `UPDATE api_keys SET last_used_at = MAX(last_used_at, ?) WHERE id = ?`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for keyID, ts := range updates {
+			if keyID == "" || ts <= 0 {
+				continue
+			}
+			if _, err := stmt.ExecContext(ctx, ts, keyID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 func scanAPIKeys(rows *sql.Rows) ([]model.APIKey, error) {
 	var out []model.APIKey
 	for rows.Next() {
 		var k model.APIKey
 		var scope string
-		if err := rows.Scan(&k.ID, &k.TenantID, &k.Name, &k.Prefix, &k.KeyHash, &scope, &k.CreatedAt, &k.RevokedAt, &k.LastUsedAt); err != nil {
+		if err := rows.Scan(
+			&k.ID, &k.TenantID, &k.Name, &k.Prefix, &k.KeyHash, &scope,
+			&k.AgentName, &k.AgentPermissions, &k.ExpiresAt, &k.RateLimitRPM, &k.CreatedByUserID,
+			&k.CreatedAt, &k.RevokedAt, &k.LastUsedAt,
+		); err != nil {
 			return nil, err
 		}
 		k.Scope = model.KeyScope(scope)

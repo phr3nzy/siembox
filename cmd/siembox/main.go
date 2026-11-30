@@ -73,6 +73,7 @@ func newRootCmd() *cobra.Command {
 		newOrgsCmd(opts),
 		newUsersCmd(opts),
 		newTokensCmd(opts),
+		newMCPCmd(opts),
 		newBenchCmd(opts),
 	)
 	return root

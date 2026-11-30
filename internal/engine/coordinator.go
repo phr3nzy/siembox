@@ -418,6 +418,9 @@ func (c *Coordinator) Close() error {
 	if c.siem != nil {
 		_ = c.siem.CheckpointAll(ctx)
 	}
+	if c.tenants != nil {
+		_ = c.tenants.FlushLastUsed(ctx)
+	}
 	if c.wal != nil {
 		if err := c.wal.Close(); err != nil && firstErr == nil {
 			firstErr = err
@@ -1586,6 +1589,9 @@ func (c *Coordinator) maintenanceLoop(ctx context.Context) {
 			_ = c.meta.PruneCommandState(ctx, time.Now().UTC().UnixNano())
 		case <-checkpointTicker.C:
 			_ = c.siem.CheckpointAll(ctx)
+			if c.tenants != nil {
+				_ = c.tenants.FlushLastUsed(ctx)
+			}
 		}
 	}
 }

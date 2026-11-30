@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/phr3nzy/siembox/internal/model"
@@ -165,8 +166,13 @@ func (s *Server) handleListKeys(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	var body struct {
-		Name  string         `json:"name"`
-		Scope model.KeyScope `json:"scope"`
+		Name             string         `json:"name"`
+		Scope            model.KeyScope `json:"scope"`
+		AgentName        string         `json:"agent_name"`
+		AgentPermissions string         `json:"agent_permissions"`
+		ExpiresAt        int64          `json:"expires_at"`
+		ExpiresInDays    int            `json:"expires_in_days"`
+		RateLimitRPM     int            `json:"rate_limit_rpm"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeDecodeJSONError(w, "", err)
@@ -177,15 +183,29 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "owner role required to mint admin keys")
 		return
 	}
-	plainKey, rec, err := s.coord.Tenants().CreateAPIKey(r.Context(), p.TenantID, body.Name, body.Scope)
+	expiresAt := body.ExpiresAt
+	if expiresAt == 0 && body.ExpiresInDays > 0 {
+		expiresAt = time.Now().UTC().Add(time.Duration(body.ExpiresInDays) * 24 * time.Hour).UnixNano()
+	}
+	plainKey, rec, err := s.coord.Tenants().CreateAPIKeyWithOptions(r.Context(), p.TenantID, body.Name, body.Scope, tenant.APIKeyOptions{
+		AgentName:        body.AgentName,
+		AgentPermissions: body.AgentPermissions,
+		ExpiresAt:        expiresAt,
+		RateLimitRPM:     body.RateLimitRPM,
+		CreatedByUserID:  p.UserID,
+	})
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	s.recordAudit(r, p, "api_key.create", "api_key", rec.ID, "ok", nil, map[string]any{
-		"name":   rec.Name,
-		"scope":  rec.Scope,
-		"prefix": rec.Prefix,
+		"name":              rec.Name,
+		"scope":             rec.Scope,
+		"prefix":            rec.Prefix,
+		"agent_name":        rec.AgentName,
+		"agent_permissions": rec.AgentPermissions,
+		"rate_limit_rpm":    rec.RateLimitRPM,
+		"expires_at":        rec.ExpiresAt,
 	})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"plain_key": plainKey,
