@@ -803,7 +803,7 @@ export function SiemView({
         </div>
       </div>
 
-      {error && <div className="sbx-toast">{error}</div>}
+      {error && <div className="sbx-toast" role="alert">{error}</div>}
       {statusNotice && (
         <div
           style={{
@@ -1713,7 +1713,7 @@ export function SiemView({
                   }}
                 >
                   <div>
-                    <h3 style={{ margin: 0, fontSize: 15 }}>{caseDetail.case.title}</h3>
+                    <h2 style={{ margin: 0, fontSize: 15 }}>{caseDetail.case.title}</h2>
                     <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 3 }}>
                       {caseDetail.case.description}
                     </div>
@@ -1818,7 +1818,7 @@ export function SiemView({
         >
           <div className="sbx-panel-header">
             <span className="sbx-panel-title">Outbound Alert Webhooks</span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                 Slack · Discord · PagerDuty · Generic HMAC-SHA256
               </span>
@@ -1845,7 +1845,7 @@ export function SiemView({
               </div>
             ) : (
               <>
-                {whError && <div className="sbx-toast">{whError}</div>}
+                {whError && <div className="sbx-toast" role="alert">{whError}</div>}
 
                 <div className="sbx-table-wrap sbx-table-scroll-sm">
                   <table className="sbx-table sbx-table-compact">
@@ -1898,7 +1898,7 @@ export function SiemView({
                                   style={{
                                     color: whTestResult[hook.id].ok
                                       ? 'var(--sev-ok)'
-                                      : 'var(--sev-critical)',
+                                      : 'var(--sev-critical-text)',
                                   }}
                                 >
                                   {whTestResult[hook.id].text}
@@ -1909,7 +1909,7 @@ export function SiemView({
                                     color:
                                       hook.last_status_code >= 200 && hook.last_status_code < 300
                                         ? 'var(--sev-ok)'
-                                        : 'var(--sev-critical)',
+                                        : 'var(--sev-critical-text)',
                                   }}
                                 >
                                   HTTP {hook.last_status_code}
@@ -2035,12 +2035,10 @@ export function SiemView({
                           { id: 'signal', label: 'SIEM Signals' },
                         ] as const
                       ).map((ev) => (
-                        <label
-                          key={ev.id}
-                          style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, cursor: 'pointer' }}
-                        >
+                        <label key={ev.id} className="sbx-checkbox-label">
                           <input
                             type="checkbox"
+                            className="sbx-checkbox"
                             checked={whEvents.includes(ev.id)}
                             onChange={() => toggleWhEvent(ev.id)}
                           />

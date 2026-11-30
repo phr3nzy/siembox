@@ -58,7 +58,7 @@ export function AuthModal({
     >
       <div className="sbx-panel-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <SiemboxLogo size={20} />
+          <SiemboxLogo size={20} alt="" />
           <span className="sbx-panel-title">Sign in</span>
         </div>
         {!required && (

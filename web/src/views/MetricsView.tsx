@@ -411,7 +411,7 @@ export function MetricsView({
           className="sbx-panel-body sbx-section-dim"
           data-refreshing={loading && seriesRes !== null ? 'true' : 'false'}
         >
-          {error && <div className="sbx-toast">{error}</div>}
+          {error && <div className="sbx-toast" role="alert">{error}</div>}
 
           {seriesRes === null && loading ? (
             <ChartSkeleton height={CHART_HEIGHT} variant="line" />
@@ -717,12 +717,12 @@ export function MetricsView({
                 <span className="mono" style={{ color: 'var(--sev-high)' }}>
                   -- p95
                 </span>
-                <span className="mono" style={{ color: 'var(--sev-critical)' }}>
+                <span className="mono" style={{ color: 'var(--sev-critical-text)' }}>
                   ·· p99
                 </span>
               </>
             )}
-            <span className="mono" style={{ color: 'var(--sev-critical)' }}>
+            <span className="mono" style={{ color: 'var(--sev-critical-text)' }}>
               ◆ Exemplar
             </span>
           </div>

@@ -523,7 +523,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                 style={{
                   color:
                     critOpen > 0
-                      ? 'var(--sev-critical)'
+                      ? 'var(--sev-critical-text)'
                       : openTotal > 0
                       ? 'var(--sev-high)'
                       : 'var(--sev-ok)',
@@ -585,7 +585,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                 style={{
                   color:
                     (summary?.runtime_exposed_count ?? 0) > 0
-                      ? 'var(--sev-critical)'
+                      ? 'var(--sev-critical-text)'
                       : 'var(--text-primary)',
                 }}
               >
@@ -884,6 +884,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                 </thead>
                 <tbody
                   onClick={(e) => {
+                    if (window.getSelection()?.toString()) return;
                     const target = e.target as HTMLElement | null;
                     if (!target || target.closest('button, a, input, select')) return;
                     const rowEl = target.closest('tr[data-finding-id]') as HTMLElement | null;

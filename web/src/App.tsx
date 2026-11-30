@@ -213,7 +213,11 @@ export function App() {
     api
       .getSettings()
       .then((res) => {
-        if (!cancelled && res?.tenant_settings?.onboarding_completed === false) {
+        if (
+          !cancelled &&
+          res?.tenant_settings?.onboarding_completed === false &&
+          !window.location.pathname.toLowerCase().startsWith('/settings')
+        ) {
           setWizardOpen(true);
         }
       })
@@ -274,6 +278,7 @@ export function App() {
 
       if (e.key === 'Escape') {
         clearChord();
+        if (e.defaultPrevented) return;
         if (paletteOpen) {
           e.preventDefault();
           setPaletteOpen(false);

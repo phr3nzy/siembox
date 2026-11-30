@@ -345,7 +345,7 @@ export function OverviewView({
                 style={{
                   color:
                     (sevCounts.critical ?? 0) > 0
-                      ? 'var(--sev-critical)'
+                      ? 'var(--sev-critical-text)'
                       : totalOpenSignals > 0
                       ? 'var(--sev-high)'
                       : 'var(--sev-ok)',
@@ -1229,7 +1229,7 @@ export function OverviewView({
                               style={{
                                 color:
                                   ent.score >= 75
-                                    ? 'var(--sev-critical)'
+                                    ? 'var(--sev-critical-text)'
                                     : ent.score >= 45
                                     ? 'var(--sev-high)'
                                     : 'var(--accent-cyan)',

@@ -615,7 +615,7 @@ export function ExplorerView({
         </div>
       </div>
 
-      {error && <div className="sbx-toast">{error}</div>}
+      {error && <div className="sbx-toast" role="alert">{error}</div>}
 
       {/* Interactive SVG Event-Volume Histogram (reserves stable height during initial query) */}
       {(isInitialLoading || histogram.bins.length > 0) && (
@@ -631,7 +631,7 @@ export function ExplorerView({
                   {formatShortTime(histogram.bins[hoverBinIdx].startTs)}{' '}
                   <strong>{histogram.bins[hoverBinIdx].total}</strong> events
                   {histogram.bins[hoverBinIdx].errors > 0 && (
-                    <span style={{ color: 'var(--sev-critical)' }}>
+                    <span style={{ color: 'var(--sev-critical-text)' }}>
                       {' '}
                       ({histogram.bins[hoverBinIdx].errors} err)
                     </span>
@@ -836,6 +836,7 @@ export function ExplorerView({
                 </thead>
                 <tbody
                   onClick={(e) => {
+                    if (window.getSelection()?.toString()) return;
                     const target = e.target as HTMLElement | null;
                     if (!target || target.closest('button, a, input, select')) return;
                     const rowEl = target.closest('tr[data-row-idx]') as HTMLElement | null;

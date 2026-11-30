@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { CommandFocus, ConsoleViewId, SiemTabId } from '../types';
 import { highlightSiql, normalizeSignalSource } from '../utils/siql';
 import { IconClose, IconSearch } from './Icons';
@@ -290,7 +291,10 @@ export function CommandPalette({
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Escape') {
+      if (e.defaultPrevented) return;
       e.preventDefault();
+      e.stopPropagation();
+      e.nativeEvent?.stopImmediatePropagation?.();
       onClose();
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -306,7 +310,7 @@ export function CommandPalette({
     }
   };
 
-  return (
+  const overlay = (
     <div className="sbx-backdrop" role="presentation">
       <button
         type="button"
@@ -421,4 +425,6 @@ export function CommandPalette({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(overlay, document.body) : overlay;
 }

@@ -46,12 +46,13 @@ export function Tooltip({ content, shortcut, side = 'top', align, children }: To
     if (!visible) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         clearTimer();
         setVisible(false);
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [visible]);
 
   const computeAlign = () => {

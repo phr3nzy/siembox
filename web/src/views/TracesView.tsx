@@ -1075,7 +1075,7 @@ export function TracesView({
         </div>
       </div>
 
-      {error && <div className="sbx-toast">{error}</div>}
+      {error && <div className="sbx-toast" role="alert">{error}</div>}
 
       {mode === 'topology' ? (
         <div
@@ -1585,6 +1585,7 @@ export function TracesView({
                               data-testid={`waterfall-span-${span.span_id}`}
                               tabIndex={0}
                               role="button"
+                              aria-pressed={selectedSpanId === span.span_id}
                               className={`sbx-waterfall-row ${
                                 selectedSpanId === span.span_id ? 'selected' : ''
                               }`}
@@ -1739,7 +1740,7 @@ export function TracesView({
                         {activeSpan.status_msg && (
                           <div
                             className="mono"
-                            style={{ color: 'var(--sev-critical)', fontSize: 11.5 }}
+                            style={{ color: 'var(--sev-critical-text)', fontSize: 11.5 }}
                           >
                             Status: {activeSpan.status_msg}
                           </div>

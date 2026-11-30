@@ -268,7 +268,7 @@ action(
         </div>
       </div>
 
-      {error && <div className="sbx-toast">{error}</div>}
+      {error && <div className="sbx-toast" role="alert">{error}</div>}
 
       {/* Section 2: Scoped API Keys (independent loader + skeleton rows) */}
       <div

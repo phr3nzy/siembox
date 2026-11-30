@@ -3,7 +3,9 @@ import { render, screen, fireEvent, waitFor, within } from '@testing-library/rea
 import { useState } from 'react';
 import { App } from '../App';
 import { CommandPalette } from '../components/CommandPalette';
+import { Modal } from '../components/Dialog';
 import { Select } from '../components/Select';
+import { SiqlEditor } from '../components/SiqlEditor';
 import { Switch } from '../components/Switch';
 import { Tooltip, resetTooltipWarmState } from '../components/Tooltip';
 import { AuthModal } from '../components/AuthModal';
@@ -367,5 +369,136 @@ describe('Accessibility, Semantic Controls & Fixed-Layout Contracts', () => {
       expect(screen.getByLabelText('Email')).toHaveAttribute('autocomplete', 'email');
       expect(screen.getByLabelText('Password')).toHaveAttribute('autocomplete', 'current-password');
     });
+  });
+
+  it('portals Modal and Select to document.body and keeps parent Modal open when Escape dismisses Select or Tooltip', async () => {
+    function Harness() {
+      const [modalOpen, setModalOpen] = useState(true);
+      const [role, setRole] = useState('analyst');
+      return (
+        <div data-testid="transformed-parent" style={{ transform: 'translate3d(0, 0, 0)', overflow: 'hidden' }}>
+          <Modal open={modalOpen} onClose={() => setModalOpen(false)} ariaLabel="Role Dialog">
+            <Select
+              ariaLabel="Member Role"
+              value={role}
+              onChange={setRole}
+              options={[
+                { value: 'owner', label: 'owner' },
+                { value: 'analyst', label: 'analyst' },
+              ]}
+            />
+            <Tooltip content="Role help">
+              <button type="button">Help</button>
+            </Tooltip>
+          </Modal>
+        </div>
+      );
+    }
+
+    render(<Harness />);
+    const parent = screen.getByTestId('transformed-parent');
+    const dialog = screen.getByRole('dialog', { name: 'Role Dialog' });
+    // Modal portals directly to document.body so transformed ancestors never trap position:fixed
+    expect(parent.contains(dialog)).toBe(false);
+    expect(document.body.contains(dialog)).toBe(true);
+
+    // Select listbox portals to document.body outside modal overflow
+    const combo = screen.getByRole('combobox', { name: 'Member Role' });
+    fireEvent.click(combo);
+    const listbox = screen.getByRole('listbox', { name: 'Member Role' });
+    expect(dialog.contains(listbox)).toBe(false);
+    expect(listbox).toHaveAttribute('data-open', 'true');
+
+    // First Escape closes ONLY the Select (even if focus is elsewhere, e.g. Safari mouse click), keeping Role Dialog open
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(combo).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByRole('dialog', { name: 'Role Dialog' })).toBeInTheDocument();
+    expect(document.activeElement).toBe(combo);
+
+    // Open Tooltip inside modal: Escape dismisses ONLY the Tooltip, keeping Role Dialog open
+    const helpBtn = screen.getByRole('button', { name: 'Help' });
+    fireEvent.focus(helpBtn);
+    expect(screen.getByRole('tooltip')).toHaveAttribute('data-open', 'true');
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.getByRole('tooltip', { hidden: true })).toHaveAttribute('data-open', 'false');
+    expect(screen.getByRole('dialog', { name: 'Role Dialog' })).toBeInTheDocument();
+
+    // Next Escape closes the Modal itself (unmounts after 180ms transition)
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: 'Role Dialog' })).not.toBeInTheDocument();
+    });
+  });
+
+  it('restores focus to original launcher across chained modals (CommandPalette -> Modal -> Close)', () => {
+    function Harness() {
+      const [paletteOpen, setPaletteOpen] = useState(false);
+      const [settingsOpen, setSettingsOpen] = useState(false);
+      return (
+        <div>
+          <button type="button" onClick={() => setPaletteOpen(true)}>
+            Open Launcher
+          </button>
+          <CommandPalette
+            open={paletteOpen}
+            onClose={() => setPaletteOpen(false)}
+            onNavigate={vi.fn()}
+            onNavigateSiem={vi.fn()}
+            onRunSiqlPreset={vi.fn()}
+            onOpenAuthModal={vi.fn()}
+            onOpenSettings={() => setSettingsOpen(true)}
+          />
+          <Modal open={settingsOpen} onClose={() => setSettingsOpen(false)} ariaLabel="Chained Settings">
+            <button type="button" onClick={() => setSettingsOpen(false)}>
+              Done
+            </button>
+          </Modal>
+        </div>
+      );
+    }
+
+    render(<Harness />);
+    const launcher = screen.getByRole('button', { name: 'Open Launcher' });
+    launcher.focus();
+    fireEvent.click(launcher);
+
+    const settingsCmd = screen.getByRole('option', { name: /Workspace Settings/i });
+    fireEvent.click(settingsCmd);
+    expect(screen.queryByRole('dialog', { name: 'Command Palette' })).not.toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: 'Chained Settings' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+    expect(document.activeElement).toBe(launcher);
+  });
+
+  it('keeps SiqlEditor footer outside role="listbox", supports touch pointerDown selection, and guards Explorer row drag selection', async () => {
+    function EditorHarness() {
+      const [q, setQ] = useState('');
+      return <SiqlEditor ariaLabel="Touch SiQL" value={q} onChange={setQ} />;
+    }
+
+    render(<EditorHarness />);
+    const input = screen.getByLabelText('Touch SiQL') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'lo', selectionStart: 2 } });
+
+    const listbox = screen.getByRole('listbox', { name: 'Autocomplete suggestions' });
+    expect(listbox.querySelector('.sbx-siql-popup-footer')).toBeNull();
+
+    const opt = within(listbox).getByRole('option', { name: /logs/i });
+    fireEvent.pointerDown(opt);
+    expect(input.value).toBe('logs ');
+
+    // Explorer drag-selection guard prevents opening drawer while text is highlighted
+    vi.stubGlobal('fetch', createMinimalFetchMock());
+    window.history.replaceState(null, '', '/explorer');
+    render(<App />);
+    const rowBtn = await screen.findByRole('button', { name: /Unhandled database timeout on checkout/i });
+    const rowEl = rowBtn.closest('tr') as HTMLElement;
+    const serviceCell = within(rowEl).getByText('api-gateway');
+    const origGetSel = window.getSelection;
+    window.getSelection = (() => ({ toString: () => 'api-gateway' })) as typeof window.getSelection;
+    fireEvent.click(serviceCell);
+    expect(screen.queryByTestId('explorer-row-drawer')).not.toBeInTheDocument();
+    window.getSelection = origGetSel;
   });
 });

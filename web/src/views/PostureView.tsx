@@ -834,7 +834,7 @@ export function PostureView({
         </div>
       </div>
 
-      {error && <div className="sbx-toast">{error}</div>}
+      {error && <div className="sbx-toast" role="alert">{error}</div>}
 
       {/* Band 1: Asymmetric 4-Cell Posture Strip */}
       {sitrep === null && sitrepLoading ? (
@@ -977,7 +977,7 @@ export function PostureView({
       <div className="sbx-command-split">
         <div className="sbx-panel sbx-command-map-panel">
           <div className="sbx-panel-header">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flexWrap: 'wrap' }}>
               <span className="sbx-panel-title">Service &amp; Threat Map</span>
               {graph && (
                 <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
@@ -1563,9 +1563,9 @@ export function PostureView({
                         </span>
                       )}
                     </div>
-                    <h3 className="sbx-wrap-anywhere" style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
+                    <h2 className="sbx-wrap-anywhere" style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
                       {activeStory.title}
-                    </h3>
+                    </h2>
                   </div>
 
                   {/* Lifecycle Status & Promote-to-Case Controls */}
