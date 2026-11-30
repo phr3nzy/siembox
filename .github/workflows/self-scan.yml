@@ -60,7 +60,8 @@ jobs:
           trivy config \
             --format sarif \
             --output scan-reports/trivy-config.sarif \
-            deploy/
+            --skip-dirs .git,node_modules,dist \
+            .
 
       - name: 3. Semgrep SAST scan (Go + TypeScript + security-audit)
         continue-on-error: true
@@ -105,19 +106,17 @@ jobs:
       - name: Build siembox CLI
         run: CGO_ENABLED=0 go build -o ./bin/siembox ./cmd/siembox
 
-      - name: Skip upload when SIEMBOX_INGEST_KEY is unset
-        if: ${{ secrets.SIEMBOX_INGEST_KEY == '' }}
-        run: |
-          echo "SIEMBOX_INGEST_KEY secret is not configured; skipping Siembox upload (reports generated locally in scan-reports/)."
-          ls -lh scan-reports/ || true
-
       - name: Upload scan reports and runtime telemetry to Siembox
-        if: ${{ secrets.SIEMBOX_INGEST_KEY != '' }}
         env:
           SIEMBOX_URL: ${{ vars.SIEMBOX_URL || 'https://app.siembox.com' }}
           SIEMBOX_INGEST_KEY: ${{ secrets.SIEMBOX_INGEST_KEY }}
         run: |
           set -uo pipefail
+          if [ -z "${SIEMBOX_INGEST_KEY:-}" ]; then
+            echo "SIEMBOX_INGEST_KEY secret is not configured; skipping Siembox upload (reports generated locally in scan-reports/)."
+            ls -lh scan-reports/ || true
+            exit 0
+          fi
           BASE_URL="${SIEMBOX_URL:-https://app.siembox.com}"
           BRANCH="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
           UPLOAD_FAILURES=0
