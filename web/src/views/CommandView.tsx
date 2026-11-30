@@ -1367,7 +1367,7 @@ export function CommandView({
       </div>
 
       {/* Band 3: Live Attack Stories & Toxic Combinations Tables */}
-      <div className="sbx-two-col">
+      <div className="sbx-two-col sbx-two-col-dense">
         {/* Attack Stories Table */}
         <div
           className={`sbx-panel ${focus === 'stories' ? 'sbx-panel-focused' : ''}`}
@@ -1386,14 +1386,21 @@ export function CommandView({
             </button>
           </div>
           <div className="sbx-table-wrap">
-            <table className="sbx-table sbx-table-compact">
+            <table className="sbx-table sbx-table-compact sbx-command-table">
+              <colgroup>
+                <col style={{ width: 78 }} />
+                <col />
+                <col style={{ width: 118 }} />
+                <col style={{ width: 48 }} />
+                <col style={{ width: 64 }} />
+              </colgroup>
               <thead>
                 <tr>
                   <th>Severity</th>
                   <th>Story</th>
                   <th>Actor</th>
-                  <th>Signals</th>
-                  <th>Updated</th>
+                  <th style={{ textAlign: 'right' }}>Sig</th>
+                  <th style={{ textAlign: 'right' }}>Age</th>
                 </tr>
               </thead>
               <tbody>
@@ -1416,21 +1423,30 @@ export function CommandView({
                           {st.severity.toUpperCase()}
                         </span>
                       </td>
-                      <td>
+                      <td className="sbx-cell-truncate">
                         <button
                           type="button"
-                          className="sbx-link-btn"
-                          style={{ textAlign: 'left', fontWeight: 500 }}
+                          className="sbx-link-btn sbx-cell-truncate-btn"
+                          title={st.title}
                           onClick={() => selectStory(st.id)}
                         >
                           {st.title}
                         </button>
                       </td>
-                      <td className="mono" style={{ fontSize: 11.5 }}>
+                      <td
+                        className="mono sbx-cell-truncate"
+                        style={{ fontSize: 11.5 }}
+                        title={st.primary_actor || (st.affected_services[0] ?? '')}
+                      >
                         {st.primary_actor || (st.affected_services[0] ?? '—')}
                       </td>
-                      <td className="mono tabular">{st.signal_count}</td>
-                      <td className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      <td className="mono tabular" style={{ textAlign: 'right' }}>
+                        {st.signal_count}
+                      </td>
+                      <td
+                        className="mono"
+                        style={{ fontSize: 11, color: 'var(--text-muted)', textAlign: 'right' }}
+                      >
                         {formatRelativeAge(st.last_seen_ts)}
                       </td>
                     </tr>
@@ -1453,7 +1469,13 @@ export function CommandView({
             </span>
           </div>
           <div className="sbx-table-wrap">
-            <table className="sbx-table sbx-table-compact">
+            <table className="sbx-table sbx-table-compact sbx-command-table">
+              <colgroup>
+                <col style={{ width: 146 }} />
+                <col style={{ width: 68 }} />
+                <col style={{ width: 92 }} />
+                <col />
+              </colgroup>
               <thead>
                 <tr>
                   <th>Service</th>
@@ -1474,15 +1496,20 @@ export function CommandView({
                 ) : (
                   toxicList.map((tc) => {
                     const db = driftBadgeProps(tc.drift_status);
+                    const factorsText = (tc.factors ?? [])
+                      .slice(0, 3)
+                      .map((f) => `${f.label} +${f.points}`)
+                      .join(' · ');
                     return (
                       <tr
                         key={tc.service}
                         className={selectedAsset === `service:${tc.service}` ? 'selected' : ''}
                       >
-                        <td>
+                        <td className="sbx-cell-truncate">
                           <button
                             type="button"
-                            className="sbx-link-btn mono"
+                            className="sbx-link-btn mono sbx-cell-truncate-btn"
+                            title={tc.service}
                             onClick={() => selectAsset(`service:${tc.service}`)}
                           >
                             {tc.service}
@@ -1500,11 +1527,12 @@ export function CommandView({
                             <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>unknown</span>
                           )}
                         </td>
-                        <td style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                          {(tc.factors ?? [])
-                            .slice(0, 3)
-                            .map((f) => `${f.label} +${f.points}`)
-                            .join(' · ')}
+                        <td
+                          className="sbx-cell-truncate"
+                          style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}
+                          title={factorsText}
+                        >
+                          {factorsText}
                         </td>
                       </tr>
                     );

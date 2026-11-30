@@ -2261,6 +2261,27 @@ button.sbx-badge {
   color: var(--sev-critical);
 }
 
+.sbx-command-table {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.sbx-cell-truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sbx-cell-truncate-btn {
+  display: block;
+  width: 100%;
+  text-align: left;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .sbx-pillar-chip:hover {
     border-color: var(--border-strong);
