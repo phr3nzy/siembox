@@ -530,6 +530,7 @@ export function CommandView({
       toast.success('Baseline updated to trusted');
       void loadGraph(range);
       void loadSitrep(range);
+      if (selectedAsset) void loadDossier(selectedAsset, range);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to trust baseline.');
     } finally {
@@ -555,6 +556,9 @@ export function CommandView({
           : prev
       );
       toast.success(`Story marked ${status.replace('_', ' ')}`);
+      void loadSitrep(range);
+      void loadGraph(range);
+      if (selectedAsset) void loadDossier(selectedAsset, range);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to update story status.');
     } finally {
@@ -613,12 +617,16 @@ export function CommandView({
         target_asset_type: newTargetType,
         target_asset_id: newTargetId.trim(),
       });
-      setMappings((prev) => [...(prev ?? []), res.mapping]);
+      setMappings((prev) => [
+        ...(prev ?? []).filter((m) => m.id !== res.mapping.id),
+        res.mapping,
+      ]);
       setNewPattern('');
       setNewTargetId('');
       toast.success('Asset mapping saved');
       void loadGraph(range);
       void loadSitrep(range);
+      if (selectedAsset) void loadDossier(selectedAsset, range);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to save mapping.');
     } finally {
@@ -633,6 +641,9 @@ export function CommandView({
       await api.deleteCommandMapping(id);
       setMappings((prev) => (prev ?? []).filter((m) => m.id !== id));
       toast.info('Asset mapping removed');
+      void loadGraph(range);
+      void loadSitrep(range);
+      if (selectedAsset) void loadDossier(selectedAsset, range);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to remove mapping.');
     } finally {
@@ -660,6 +671,29 @@ export function CommandView({
     }
     return dossier.asset?.service || dossier.asset_id;
   }, [dossier]);
+
+  const dossierLogsSiql = useMemo(() => {
+    if (!dossier) return 'logs | sort by timestamp desc | limit 200';
+    const rawId = dossier.asset_id;
+    const esc = (v: string) => v.replace(/"/g, '\\"');
+    if (dossier.asset_type === 'actor') {
+      if (rawId.startsWith('ip:')) {
+        return `logs | where attrs.src_ip == "${esc(rawId.slice(3))}" | sort by timestamp desc | limit 200`;
+      }
+      if (rawId.startsWith('user:')) {
+        return `logs | where attrs.user.name == "${esc(rawId.slice(5))}" | sort by timestamp desc | limit 200`;
+      }
+      return `logs | search "${esc(rawId)}" | sort by timestamp desc | limit 200`;
+    }
+    if (dossier.asset_type === 'egress') {
+      return `logs | search "${esc(rawId)}" | sort by timestamp desc | limit 200`;
+    }
+    if (dossier.asset_type === 'datastore') {
+      const target = dossierServiceScope || rawId;
+      return `logs | search "${esc(target)}" | sort by timestamp desc | limit 200`;
+    }
+    return `logs | where service == "${esc(dossierServiceScope)}" | sort by timestamp desc | limit 200`;
+  }, [dossier, dossierServiceScope]);
 
   const driftBadge = driftBadgeProps(dossier?.drift?.status);
 
@@ -950,11 +984,7 @@ export function CommandView({
                       <button
                         type="button"
                         className="sbx-btn sbx-btn-xs"
-                        onClick={() =>
-                          onPivotExplorer(
-                            `logs | where service == "${dossierServiceScope}" | sort by timestamp desc | limit 200`
-                          )
-                        }
+                        onClick={() => onPivotExplorer(dossierLogsSiql)}
                       >
                         Logs
                       </button>
@@ -1062,43 +1092,52 @@ export function CommandView({
                     <div style={{ display: 'grid', gap: 8 }}>
                       <div className="sbx-dossier-section-title">Runtime Egress & TLS Issuers</div>
 
-                      {(dossier.observed_egress ?? []).map((eg) => (
-                        <div key={`eg-${eg.host}`} className="sbx-dossier-baseline-row">
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                            <span className="mono" style={{ fontSize: 11.5, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                              {eg.host}
-                            </span>
+                      {(dossier.observed_egress ?? []).map((eg, idx) => {
+                        const scope = eg.scope_key || dossierServiceScope;
+                        return (
+                          <div key={`eg-${scope}-${eg.host}-${idx}`} className="sbx-dossier-baseline-row">
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
+                              <span className="mono" style={{ fontSize: 11.5, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                {eg.host}
+                              </span>
+                              {eg.scope_key && dossier.asset_type === 'egress' && (
+                                <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                                  from {eg.scope_key}
+                                </span>
+                              )}
+                              {eg.state === 'anomalous' && (
+                                <span className="sbx-badge sbx-badge-critical">NEW</span>
+                              )}
+                              {eg.state === 'trusted' && (
+                                <span className="sbx-badge sbx-badge-ok">TRUSTED</span>
+                              )}
+                            </div>
                             {eg.state === 'anomalous' && (
-                              <span className="sbx-badge sbx-badge-critical">NEW</span>
-                            )}
-                            {eg.state === 'trusted' && (
-                              <span className="sbx-badge sbx-badge-ok">TRUSTED</span>
+                              <button
+                                type="button"
+                                className="sbx-btn sbx-btn-xs"
+                                disabled={isDemo || mutating}
+                                aria-label={`Trust ${eg.host} in baseline`}
+                                onClick={() =>
+                                  void handleTrustBaseline(
+                                    scope,
+                                    'egress_dest',
+                                    eg.host
+                                  )
+                                }
+                              >
+                                Trust in Baseline
+                              </button>
                             )}
                           </div>
-                          {eg.state === 'anomalous' && (
-                            <button
-                              type="button"
-                              className="sbx-btn sbx-btn-xs"
-                              disabled={isDemo || mutating}
-                              aria-label={`Trust ${eg.host} in baseline`}
-                              onClick={() =>
-                                void handleTrustBaseline(
-                                  dossierServiceScope,
-                                  'egress_dest',
-                                  eg.host
-                                )
-                              }
-                            >
-                              Trust in Baseline
-                            </button>
-                          )}
-                        </div>
-                      ))}
+                        );
+                      })}
 
-                      {(dossier.observed_tls_issuers ?? []).map((tls) => {
+                      {(dossier.observed_tls_issuers ?? []).map((tls, idx) => {
                         const keyVal = `${tls.upstream_host}|${tls.issuer}`;
+                        const scope = tls.scope_key || dossierServiceScope;
                         return (
-                          <div key={`tls-${keyVal}`} className="sbx-dossier-baseline-row">
+                          <div key={`tls-${scope}-${keyVal}-${idx}`} className="sbx-dossier-baseline-row">
                             <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
                               <span className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
                                 {tls.upstream_host}
@@ -1106,6 +1145,11 @@ export function CommandView({
                               <span className="mono" style={{ fontSize: 11 }}>
                                 {tls.issuer}
                               </span>
+                              {tls.scope_key && dossier.asset_type === 'egress' && (
+                                <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                                  ({tls.scope_key})
+                                </span>
+                              )}
                               {tls.state === 'anomalous' && (
                                 <span className="sbx-badge sbx-badge-critical">NEW TLS CA</span>
                               )}
@@ -1121,7 +1165,7 @@ export function CommandView({
                                 aria-label={`Trust ${tls.issuer} for ${tls.upstream_host} in baseline`}
                                 onClick={() =>
                                   void handleTrustBaseline(
-                                    dossierServiceScope,
+                                    scope,
                                     'tls_issuer',
                                     keyVal
                                   )
@@ -1133,6 +1177,74 @@ export function CommandView({
                           </div>
                         );
                       })}
+                    </div>
+                  )}
+
+                  {/* Linked Attack Stories */}
+                  {(dossier.stories ?? []).length > 0 && (
+                    <div style={{ display: 'grid', gap: 6 }} data-testid="dossier-linked-stories">
+                      <div className="sbx-dossier-section-title">
+                        Linked Attack Stories ({(dossier.stories ?? []).length})
+                      </div>
+                      {(dossier.stories ?? []).map((st) => (
+                        <div key={st.id} className="sbx-dossier-baseline-row">
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                            <span className={`sbx-badge ${sevBadgeClass(st.severity)}`}>
+                              {st.severity.toUpperCase()}
+                            </span>
+                            <button
+                              type="button"
+                              className="sbx-link-btn sbx-cell-truncate-btn"
+                              style={{ fontSize: 11.5 }}
+                              title={st.title}
+                              onClick={() => selectStory(st.id)}
+                            >
+                              {st.title}
+                            </button>
+                          </div>
+                          <span className="mono tabular" style={{ fontSize: 10.5, color: 'var(--text-muted)', flexShrink: 0 }}>
+                            {st.signal_count} sig
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Recent Security Signals */}
+                  {(dossier.recent_signals ?? []).length > 0 && (
+                    <div style={{ display: 'grid', gap: 6 }} data-testid="dossier-recent-signals">
+                      <div className="sbx-dossier-section-title">
+                        Recent Signals ({(dossier.recent_signals ?? []).length})
+                      </div>
+                      {(dossier.recent_signals ?? []).slice(0, 5).map((sig) => (
+                        <div key={sig.id} className="sbx-dossier-baseline-row">
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                            <span className={`sbx-badge ${sevBadgeClass(sig.severity)}`}>
+                              {sig.severity.toUpperCase()}
+                            </span>
+                            <span
+                              className="sbx-cell-truncate"
+                              style={{ fontSize: 11.5 }}
+                              title={sig.rule_title}
+                            >
+                              {sig.rule_title}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="sbx-btn sbx-btn-xs"
+                            style={{ flexShrink: 0 }}
+                            onClick={() =>
+                              onJumpToSiem({
+                                tab: 'signals',
+                                filter: `rule_id == "${sig.rule_id}"`,
+                              })
+                            }
+                          >
+                            SIEM
+                          </button>
+                        </div>
+                      ))}
                     </div>
                   )}
 
@@ -1294,6 +1406,12 @@ export function CommandView({
                               {ev.detail}
                             </div>
                           )}
+                          {ev.file_path && (
+                            <div className="mono" style={{ fontSize: 10.5, color: 'var(--accent-cyan)', marginTop: 2 }}>
+                              {ev.file_path}
+                              {ev.start_line ? `:${ev.start_line}` : ''}
+                            </div>
+                          )}
                           <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
                             {ev.trace_id && (
                               <button
@@ -1310,9 +1428,27 @@ export function CommandView({
                                 className="sbx-btn sbx-btn-xs"
                                 onClick={() => selectAsset(`service:${ev.service}`)}
                               >
-                                Inspect {ev.service}
+                                {ev.finding_id ? `Inspect LoC (${ev.service})` : `Inspect ${ev.service}`}
                               </button>
                             )}
+                            <button
+                              type="button"
+                              className="sbx-btn sbx-btn-xs"
+                              onClick={() => {
+                                if (ev.trace_id) {
+                                  onPivotExplorer(`logs | where trace_id == "${ev.trace_id}" | sort by timestamp asc | limit 200`);
+                                } else if (ev.service) {
+                                  onPivotExplorer(`logs | where service == "${ev.service}" | sort by timestamp desc | limit 200`);
+                                } else if (ev.entity) {
+                                  const rawEnt = ev.entity.replace(/^ip:|^user:/, '');
+                                  onPivotExplorer(`logs | search "${rawEnt}" | sort by timestamp desc | limit 200`);
+                                } else {
+                                  onPivotExplorer(`stories | where id == "${activeStory.id}"`);
+                                }
+                              }}
+                            >
+                              Explorer
+                            </button>
                           </div>
                         </div>
                       ))}
@@ -1570,7 +1706,13 @@ export function CommandView({
           )}
 
           <div className="sbx-table-wrap" style={{ maxHeight: 220, overflowY: 'auto' }}>
-            <table className="sbx-table sbx-table-compact">
+            <table className="sbx-table sbx-table-compact sbx-command-table">
+              <colgroup>
+                <col style={{ width: 124 }} />
+                <col />
+                <col style={{ width: 168 }} />
+                <col style={{ width: 72 }} />
+              </colgroup>
               <thead>
                 <tr>
                   <th>Kind</th>
@@ -1591,9 +1733,17 @@ export function CommandView({
                 ) : (
                   (mappings ?? []).map((m) => (
                     <tr key={m.id}>
-                      <td className="mono" style={{ fontSize: 11 }}>{m.match_kind}</td>
-                      <td className="mono" style={{ fontSize: 11.5 }}>{m.pattern}</td>
-                      <td className="mono" style={{ fontSize: 11.5 }}>
+                      <td className="mono sbx-cell-truncate" style={{ fontSize: 11 }} title={m.match_kind}>
+                        {m.match_kind}
+                      </td>
+                      <td className="mono sbx-cell-truncate" style={{ fontSize: 11.5 }} title={m.pattern}>
+                        {m.pattern}
+                      </td>
+                      <td
+                        className="mono sbx-cell-truncate"
+                        style={{ fontSize: 11.5 }}
+                        title={`${m.target_asset_type}:${m.target_asset_id}`}
+                      >
                         {m.target_asset_type}:{m.target_asset_id}
                       </td>
                       <td style={{ textAlign: 'right' }}>

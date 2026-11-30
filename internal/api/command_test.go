@@ -261,6 +261,156 @@ func TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN(t *testing.T) 
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for demo on POST /command/mappings, got %d", resp.StatusCode)
 	}
+
+	// 9. Slash-bearing ARN, db_host mapping, graph WAF/Egress/Datastore calls & DAST posture,
+	// and egress:* dossier + Trust-in-Baseline clearing Anomalies24h!
+	resp, body = doJSON(t, http.MethodPost, ts.URL+"/api/v1/command/mappings", adminKey, map[string]any{
+		"match_kind":        model.MappingKindCloudARNPrefix,
+		"pattern":           "arn:aws:ecs:eu-west-1:123456789012:service/twig-prod/b2b-platform-api",
+		"target_asset_type": model.AssetTypeService,
+		"target_asset_id":   "b2b-platform-api",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST slash-bearing ARN mapping status=%d body=%s", resp.StatusCode, string(body))
+	}
+	resp, body = doJSON(t, http.MethodPost, ts.URL+"/api/v1/command/mappings", adminKey, map[string]any{
+		"match_kind":        model.MappingKindDBHost,
+		"pattern":           "twig-prod.eu-west-1.rds.amazonaws.com",
+		"target_asset_type": model.AssetTypeDatastore,
+		"target_asset_id":   "rds-postgres",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST db_host mapping status=%d body=%s", resp.StatusCode, string(body))
+	}
+	resp, body = doJSON(t, http.MethodPost, ts.URL+"/api/v1/command/mappings", adminKey, map[string]any{
+		"match_kind":        model.MappingKindDASTHost,
+		"pattern":           "app.twig.internal",
+		"target_asset_type": model.AssetTypeService,
+		"target_asset_id":   "b2b-platform-web",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST dast_host mapping status=%d body=%s", resp.StatusCode, string(body))
+	}
+	if _, err := coord.IngestScan(ctx, ten.ID, model.ScanIngestMetadata{
+		Format:      "nuclei",
+		Environment: "prod",
+	}, []byte(`{"template-id":"dast-sqli-1","info":{"name":"Live SQLi","severity":"critical"},"host":"https://app.twig.internal","matched-at":"POST https://app.twig.internal/api/v1/orders"}`)); err != nil {
+		t.Fatalf("IngestScan nuclei: %v", err)
+	}
+
+	// Pre-warm egress baseline and trigger a novel egress anomaly on b2b-platform-api.
+	_, _ = coord.Meta().UpsertBaseline(ctx, model.TenantBaseline{
+		TenantID: ten.ID, ScopeKey: "b2b-platform-api", Kind: model.BaselineKindEgressDest, Value: "api.stripe.com",
+		State: model.BaselineStateBaseline, FirstSeenTS: now.Add(-2 * time.Hour).UnixNano(), LastSeenTS: nowNS, HitCount: 60,
+	})
+	if err := coord.IngestSpans(ctx, ten.ID, []model.SpanRecord{{
+		Timestamp:    nowNS + int64(30*time.Millisecond),
+		EndTimestamp: nowNS + int64(40*time.Millisecond),
+		DurationNS:   int64(10 * time.Millisecond),
+		TraceID:      "99998888777766665555444433332222",
+		SpanID:       "9999999999999999",
+		Service:      "b2b-platform-api",
+		Operation:    "POST https://45.155.205.42/c2",
+		Kind:         "CLIENT",
+		StatusCode:   "OK",
+		Attrs: map[string]string{
+			"net.peer.name": "45.155.205.42",
+			"dst_ip":        "45.155.205.42",
+		},
+	}}); err != nil {
+		t.Fatalf("IngestSpans novel egress: %v", err)
+	}
+	if err := coord.FlushCommandBuffers(ctx); err != nil {
+		t.Fatalf("FlushCommandBuffers egress: %v", err)
+	}
+
+	// Slash-bearing ARN dossier MUST decode cleanly through Chi wildcard routing!
+	resp, body = doJSON(t, http.MethodGet, ts.URL+"/api/v1/command/assets/service/arn:aws:ecs:eu-west-1:123456789012:service/twig-prod/b2b-platform-api", adminKey, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"resolved_target":"service:b2b-platform-api"`) {
+		t.Fatalf("expected 200 resolving slash-bearing ECS ARN, got status=%d body=%s", resp.StatusCode, string(body))
+	}
+
+	// Graph MUST populate WAF calls > 0, Egress calls > 0, Datastore calls > 0, and DAST posture_counts on b2b-platform-web!
+	resp, body = doJSON(t, http.MethodGet, ts.URL+"/api/v1/command/graph?range=24h", adminKey, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /command/graph status=%d body=%s", resp.StatusCode, string(body))
+	}
+	var graphResp struct {
+		Nodes []struct {
+			ID            string         `json:"id"`
+			Calls         int64          `json:"calls"`
+			WAFBlocks     int64          `json:"waf_blocks"`
+			PostureCounts map[string]int `json:"posture_counts"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal(body, &graphResp); err != nil {
+		t.Fatalf("decode graph: %v", err)
+	}
+	byID := map[string]struct {
+		Calls         int64
+		WAFBlocks     int64
+		PostureCounts map[string]int
+	}{}
+	for _, n := range graphResp.Nodes {
+		byID[n.ID] = struct {
+			Calls         int64
+			WAFBlocks     int64
+			PostureCounts map[string]int
+		}{n.Calls, n.WAFBlocks, n.PostureCounts}
+	}
+	if byID["waf:aws-waf"].Calls < 1 {
+		t.Fatalf("expected waf:aws-waf calls >= 1, got %+v", byID["waf:aws-waf"])
+	}
+	if byID["egress:45.155.205.42"].Calls < 1 {
+		t.Fatalf("expected egress:45.155.205.42 calls >= 1, got %+v", byID["egress:45.155.205.42"])
+	}
+	if byID["datastore:rds-postgres"].Calls < 1 {
+		t.Fatalf("expected datastore:rds-postgres calls >= 1, got %+v", byID["datastore:rds-postgres"])
+	}
+	if byID["service:b2b-platform-web"].PostureCounts["dast"] < 1 {
+		t.Fatalf("expected mapped dast finding in b2b-platform-web posture_counts, got %+v", byID["service:b2b-platform-web"])
+	}
+
+	// Egress dossier MUST hydrate observed_egress (with scope_key), recent_signals, and linked stories!
+	resp, body = doJSON(t, http.MethodGet, ts.URL+"/api/v1/command/assets/egress/45.155.205.42", adminKey, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET egress dossier status=%d body=%s", resp.StatusCode, string(body))
+	}
+	var egDossier struct {
+		ObservedEgress []model.ObservedDestination `json:"observed_egress"`
+		RecentSignals  []model.SecuritySignal      `json:"recent_signals"`
+		Stories        []model.AttackStory         `json:"stories"`
+	}
+	if err := json.Unmarshal(body, &egDossier); err != nil {
+		t.Fatalf("decode egress dossier: %v", err)
+	}
+	if len(egDossier.ObservedEgress) == 0 || egDossier.ObservedEgress[0].ScopeKey != "b2b-platform-api" || egDossier.ObservedEgress[0].State != model.BaselineStateAnomalous {
+		t.Fatalf("expected hydrated anomalous egress entry with scope_key=b2b-platform-api, got %+v", egDossier.ObservedEgress)
+	}
+	if len(egDossier.RecentSignals) == 0 {
+		t.Fatalf("expected behavioral anomaly signal in egress dossier, got none")
+	}
+
+	// Trusting baseline via POST /command/baselines/trust MUST resolve matching anomaly signal to benign and decrement anomalies_24h!
+	resp, body = doJSON(t, http.MethodGet, ts.URL+"/api/v1/command/sitrep?range=24h", adminKey, nil)
+	var beforeTrust struct {
+		Summary struct{ Anomalies24h int `json:"anomalies_24h"` } `json:"summary"`
+	}
+	_ = json.Unmarshal(body, &beforeTrust)
+	resp, body = doJSON(t, http.MethodPost, ts.URL+"/api/v1/command/baselines/trust", adminKey, map[string]any{
+		"scope_key": "b2b-platform-api", "kind": model.BaselineKindEgressDest, "value": "45.155.205.42",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /command/baselines/trust status=%d body=%s", resp.StatusCode, string(body))
+	}
+	resp, body = doJSON(t, http.MethodGet, ts.URL+"/api/v1/command/sitrep?range=24h", adminKey, nil)
+	var afterTrust struct {
+		Summary struct{ Anomalies24h int `json:"anomalies_24h"` } `json:"summary"`
+	}
+	_ = json.Unmarshal(body, &afterTrust)
+	if afterTrust.Summary.Anomalies24h >= beforeTrust.Summary.Anomalies24h {
+		t.Fatalf("expected TrustBaseline to resolve open anomaly signal and reduce anomalies_24h (before=%d after=%d)", beforeTrust.Summary.Anomalies24h, afterTrust.Summary.Anomalies24h)
+	}
 }
 
 func TestDemoWorkspaceV160VirtualCommanderIdempotent(t *testing.T) {
@@ -294,7 +444,7 @@ func TestDemoWorkspaceV160VirtualCommanderIdempotent(t *testing.T) {
 		_ = coord1.Close()
 		t.Fatalf("decode sitrep #1: %v", err)
 	}
-	for _, cat := range []string{"sast", "dast", "sca", "secret", "iac", "misconfig"} {
+	for _, cat := range []string{"sast", "dast", "sca", "secret", "iac", "misconfig", "container"} {
 		if sit1.Summary.Posture[cat] < 1 {
 			ts1.Close()
 			_ = coord1.Close()

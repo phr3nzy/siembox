@@ -187,7 +187,7 @@ export function SiemView({
   ]);
   const [whBusy, setWhBusy] = useState(false);
   const [whError, setWhError] = useState<string | null>(null);
-  const [whTestResult, setWhTestResult] = useState<Record<string, string>>({});
+  const [whTestResult, setWhTestResult] = useState<Record<string, { ok: boolean; text: string }>>({});
 
   // Rule Studio & Replay state
   const [ruleYaml, setRuleYaml] = useState(SAMPLE_SEQUENCE_RULE_YAML);
@@ -703,11 +703,14 @@ export function SiemView({
     setWhError(null);
     try {
       const res = await api.testAlertWebhook(id);
-      setWhTestResult((prev) => ({ ...prev, [id]: `HTTP ${res.status_code} OK` }));
+      setWhTestResult((prev) => ({
+        ...prev,
+        [id]: { ok: Boolean(res.ok), text: `HTTP ${res.status_code} OK` },
+      }));
       toast.success(`Test sitrep delivered (HTTP ${res.status_code})`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Delivery failed';
-      setWhTestResult((prev) => ({ ...prev, [id]: msg }));
+      setWhTestResult((prev) => ({ ...prev, [id]: { ok: false, text: msg } }));
       toast.error(msg);
     } finally {
       setWhBusy(false);
@@ -1833,7 +1836,15 @@ export function SiemView({
                             </td>
                             <td className="mono" style={{ fontSize: 11 }}>
                               {whTestResult[hook.id] ? (
-                                <span style={{ color: 'var(--sev-ok)' }}>{whTestResult[hook.id]}</span>
+                                <span
+                                  style={{
+                                    color: whTestResult[hook.id].ok
+                                      ? 'var(--sev-ok)'
+                                      : 'var(--sev-critical)',
+                                  }}
+                                >
+                                  {whTestResult[hook.id].text}
+                                </span>
                               ) : hook.last_status_code ? (
                                 <span
                                   style={{

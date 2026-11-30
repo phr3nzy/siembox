@@ -18,6 +18,7 @@ const (
 	StoryClusterWindow      = 30 * time.Minute
 	StorySuppressDuration   = 24 * time.Hour
 	maxStoryTimelineEntries = 64
+	maxStoryLinkedIDs       = 64
 )
 
 var killChainTacticOrder = map[string]int{
@@ -448,14 +449,16 @@ func mergeSignalIntoStory(
 		st.MITRETechniques = appendUniqueStr(st.MITRETechniques, tech)
 	}
 	if sig.ID != "" {
-		before := len(st.SignalIDs)
-		st.SignalIDs = appendUniqueStr(st.SignalIDs, sig.ID)
-		if len(st.SignalIDs) > before {
+		if !sliceContainsExact(st.SignalIDs, sig.ID) {
+			st.SignalIDs = appendBoundedUniqueStr(st.SignalIDs, sig.ID, maxStoryLinkedIDs)
+			st.SignalCount++
+		}
+		if st.SignalCount < len(st.SignalIDs) {
 			st.SignalCount = len(st.SignalIDs)
 		}
 	}
 	for _, tr := range sig.MatchedTraceIDs {
-		st.TraceIDs = appendUniqueStr(st.TraceIDs, tr)
+		st.TraceIDs = appendBoundedUniqueStr(st.TraceIDs, tr, maxStoryLinkedIDs)
 	}
 
 	kind := "signal"
@@ -491,7 +494,7 @@ func mergeSignalIntoStory(
 
 	for _, f := range linkedFindings {
 		if f.ID != "" {
-			st.FindingIDs = appendUniqueStr(st.FindingIDs, f.ID)
+			st.FindingIDs = appendBoundedUniqueStr(st.FindingIDs, f.ID, maxStoryLinkedIDs)
 		}
 		st.Timeline = appendStoryEventDedup(st.Timeline, model.StoryEvent{
 			Timestamp: firstNonZeroInt64(f.LastSeenTS, sigTS),
@@ -551,6 +554,26 @@ func hasAnyOverlap(a, b []string) bool {
 		}
 	}
 	return false
+}
+
+func sliceContainsExact(list []string, target string) bool {
+	for _, item := range list {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}
+
+func appendBoundedUniqueStr(list []string, val string, maxLen int) []string {
+	val = strings.TrimSpace(val)
+	if val != "" && !sliceContainsExact(list, val) {
+		list = append(list, val)
+	}
+	if maxLen > 0 && len(list) > maxLen {
+		list = list[len(list)-maxLen:]
+	}
+	return list
 }
 
 func sliceContainsFold(list []string, target string) bool {

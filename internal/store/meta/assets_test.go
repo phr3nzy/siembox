@@ -266,3 +266,28 @@ func TestMaintenanceLoopPrunesExpiredCommandState(t *testing.T) {
 		t.Fatalf("expected only fresh WAF stat row after prune, got %+v (err=%v)", wafRows, err)
 	}
 }
+
+func TestQueryWAFStatsWindowIncludesContainingHourFor1hRange(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	// Event happened at 09:55 UTC (bucketed to 09:00 UTC); query ?range=1h at 10:05 UTC (since = 09:05 UTC).
+	eventHour := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC).UnixNano()
+	since1h := time.Date(2026, 11, 30, 9, 5, 0, 0, time.UTC).UnixNano()
+
+	if err := st.RecordWAFHourlyDeltas(ctx, []model.WAFHourlyStat{{
+		TenantID:     "t1",
+		HourTS:       eventHour,
+		WAFID:        "aws-waf",
+		Service:      "b2b-platform-api",
+		BlockedCount: 17,
+		AllowedCount: 40,
+	}}); err != nil {
+		t.Fatalf("RecordWAFHourlyDeltas: %v", err)
+	}
+
+	got, err := st.QueryWAFStatsWindow(ctx, "t1", since1h)
+	if err != nil || len(got) != 1 || got[0].BlockedCount != 17 {
+		t.Fatalf("expected 09:00 hour bucket to be included in 1h window starting 09:05, got %+v (err=%v)", got, err)
+	}
+}

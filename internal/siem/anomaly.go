@@ -50,6 +50,7 @@ type AnomalyDetector struct {
 	warmupEvents  int
 	warmupDur     time.Duration
 
+	evalMu      sync.Mutex
 	mu          sync.Mutex
 	nowFn       func() time.Time
 	wafBlocks   map[wafBlockKey]wafBlockEntry
@@ -207,6 +208,9 @@ func (d *AnomalyDetector) evalBaselineAnomaly(
 	traceID, spanID, host string,
 	evAttrs map[string]string,
 ) *model.SecuritySignal {
+	d.evalMu.Lock()
+	defer d.evalMu.Unlock()
+
 	existing, err := d.meta.GetBaseline(ctx, tenantID, scope, kind, value)
 	if err != nil && !errors.Is(err, meta.ErrNotFound) {
 		return nil
@@ -329,7 +333,7 @@ func (d *AnomalyDetector) buildBaselineSignal(
 	switch kind {
 	case model.BaselineKindEgressDest:
 		sev := "high"
-		// Escalate to critical if service already has an open critical SAST/DAST finding.
+		// Escalate to critical if service already has an open critical finding OR an active WAF/SIEM signal (24h).
 		if findings, err := d.meta.ListScanFindings(ctx, tenantID, model.FindingFilter{
 			Status:   model.FindingStatusOpen,
 			Severity: "critical",
@@ -337,6 +341,27 @@ func (d *AnomalyDetector) buildBaselineSignal(
 			Limit:    1,
 		}); err == nil && len(findings) > 0 {
 			sev = "critical"
+		}
+		if sev != "critical" {
+			since24h := ts - int64(24*time.Hour)
+			if sigs, err := d.meta.ListSignals(ctx, tenantID, model.SignalFilter{
+				MinTS: since24h,
+				Limit: 200,
+			}); err == nil {
+				for _, s := range sigs {
+					if s.Status != model.SignalStatusOpen && s.Status != model.SignalStatusTriaging && s.Status != model.SignalStatusEscalated {
+						continue
+					}
+					if s.Attrs != nil && s.Attrs["activity_name"] == "ci_security_scan" {
+						continue
+					}
+					sSvc := firstNonEmptyMap(s.Attrs, "service", "baseline_scope")
+					if strings.EqualFold(sSvc, scope) || (s.EntityType == "service" && strings.EqualFold(s.EntityID, scope)) {
+						sev = "critical"
+						break
+					}
+				}
+			}
 		}
 		attrs["dst_host"] = value
 		return &model.SecuritySignal{
@@ -393,6 +418,8 @@ func (d *AnomalyDetector) evalImageDigestDrift(
 	if digest == "" {
 		return nil
 	}
+	d.evalMu.Lock()
+	defer d.evalMu.Unlock()
 
 	// Strict authoritative container scan verification (bypasses warm-up!).
 	latestAuth, _ := d.meta.LatestAuthoritativeContainerScan(ctx, tenantID, scope, env)
@@ -542,6 +569,37 @@ func (d *AnomalyDetector) recordWAFBlock(tenantID, srcIP string, ts int64, ruleI
 		ruleID:      ruleID,
 		targetHost:  targetHost,
 	}
+}
+
+// RecentWAFBlockEvent returns a StoryEvent if srcIP was blocked by WAF within the penetration window.
+func (d *AnomalyDetector) RecentWAFBlockEvent(tenantID, srcIP string, nowNS int64) (model.StoryEvent, bool) {
+	if d == nil || tenantID == "" || strings.TrimSpace(srcIP) == "" {
+		return model.StoryEvent{}, false
+	}
+	srcIP = strings.TrimSpace(strings.TrimPrefix(srcIP, "ip:"))
+	d.mu.Lock()
+	blk, ok := d.wafBlocks[wafBlockKey{tenantID: tenantID, srcIP: srcIP}]
+	d.mu.Unlock()
+	if !ok || blk.lastBlockTS <= 0 {
+		return model.StoryEvent{}, false
+	}
+	if nowNS > 0 && (nowNS-blk.lastBlockTS) > WAFPenetrationWindow.Nanoseconds() {
+		return model.StoryEvent{}, false
+	}
+	detail := fmt.Sprintf("WAF blocked %s", srcIP)
+	if blk.targetHost != "" {
+		detail += " targeting " + blk.targetHost
+	}
+	if blk.ruleID != "" {
+		detail += " (" + blk.ruleID + ")"
+	}
+	return model.StoryEvent{
+		Timestamp: blk.lastBlockTS,
+		Kind:      "waf",
+		Label:     "WAF perimeter block",
+		Detail:    detail,
+		Entity:    "ip:" + srcIP,
+	}, true
 }
 
 func (d *AnomalyDetector) evalWAFToOriginPenetration(tenantID, scope string, sp model.SpanRecord, ts int64) *model.SecuritySignal {

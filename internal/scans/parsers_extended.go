@@ -29,11 +29,13 @@ var (
 	reStripeKey = regexp.MustCompile(`\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b`)
 	reGitHubTok = regexp.MustCompile(`\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b`)
 	reSlackTok  = regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{10,}\b`)
-	reJWT       = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
-	reBearer    = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}`)
-	reSecretKV  = regexp.MustCompile(`(?i)([A-Z0-9_.-]*(?:SECRET|PASSWORD|PASSWD|TOKEN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH_?KEY)[A-Z0-9_.-]*)(\s*[:=]\s*)(['"` + "`" + `]?)([^\s'"` + "`" + `,;}\])]{6,})(['"` + "`" + `]?)`)
-	reAWSB64Lit = regexp.MustCompile(`(['"` + "`" + `])([A-Za-z0-9+/]{40})(['"` + "`" + `])`)
-	reHTMLTags  = regexp.MustCompile(`<[^>]+>`)
+	reJWT            = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+	reBearer         = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}`)
+	reURICreds       = regexp.MustCompile(`\b([a-z][a-z0-9+.-]{1,20}://)([^:@/\s"']*:)([^@/\s"']{4,})@`)
+	reSecretKVQuoted = regexp.MustCompile(`(?i)([A-Z0-9_.-]*(?:SECRET|PASSWORD|PASSWD|TOKEN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH_?KEY)[A-Z0-9_.-]*)(\s*[:=]\s*)(?:"([^"\n]{6,})"|'([^'\n]{6,})'|` + "`" + `([^` + "`" + `\n]{6,})` + "`" + `)`)
+	reSecretKV       = regexp.MustCompile(`(?i)([A-Z0-9_.-]*(?:SECRET|PASSWORD|PASSWD|TOKEN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH_?KEY)[A-Z0-9_.-]*)(\s*[:=]\s*)(['"` + "`" + `]?)([^\s'"` + "`" + `,;}\])]{6,})(['"` + "`" + `]?)`)
+	reAWSB64Lit      = regexp.MustCompile(`(['"` + "`" + `])([A-Za-z0-9+/]{40})(['"` + "`" + `])`)
+	reHTMLTags       = regexp.MustCompile(`<[^>]+>`)
 )
 
 // RedactCodeSnippet strips credentials, tokens, private keys, and secret assignments from multi-line
@@ -57,6 +59,39 @@ func RedactCodeSnippet(raw string, maxBytes int) string {
 	s = reSlackTok.ReplaceAllString(s, "[REDACTED_SLACK_TOKEN]")
 	s = reJWT.ReplaceAllString(s, "[REDACTED_JWT]")
 	s = reBearer.ReplaceAllString(s, "$1 [REDACTED]")
+	s = reURICreds.ReplaceAllStringFunc(s, func(match string) string {
+		parts := reURICreds.FindStringSubmatch(match)
+		if len(parts) != 4 {
+			return match
+		}
+		if strings.Contains(parts[3], "REDACTED") {
+			return match
+		}
+		return parts[1] + parts[2] + "[REDACTED]@"
+	})
+	s = reSecretKVQuoted.ReplaceAllStringFunc(s, func(match string) string {
+		parts := reSecretKVQuoted.FindStringSubmatch(match)
+		if len(parts) != 6 {
+			return match
+		}
+		quote := `"`
+		val := parts[3]
+		if parts[4] != "" {
+			quote = `'`
+			val = parts[4]
+		} else if parts[5] != "" {
+			quote = "`"
+			val = parts[5]
+		}
+		if strings.Contains(val, "REDACTED") {
+			return match
+		}
+		lowerVal := strings.ToLower(strings.TrimSpace(val))
+		if strings.HasPrefix(lowerVal, "process.env.") || strings.HasPrefix(lowerVal, "os.getenv") || strings.HasPrefix(lowerVal, "env.") {
+			return match
+		}
+		return parts[1] + parts[2] + quote + "[REDACTED]" + quote
+	})
 	s = reSecretKV.ReplaceAllStringFunc(s, func(match string) string {
 		parts := reSecretKV.FindStringSubmatch(match)
 		if len(parts) != 6 {

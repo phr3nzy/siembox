@@ -2,10 +2,12 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/phr3nzy/siembox/internal/model"
+	"github.com/phr3nzy/siembox/internal/traces"
 )
 
 type webhookDispatchJob struct {
@@ -129,11 +131,104 @@ func (c *Coordinator) correlateSignalsAndDispatch(ctx context.Context, tenantID 
 				linkedFindings = fnds
 			}
 		}
-		story, escalated, err := c.stories.IngestSignal(ctx, sig, linkedFindings, nil, nil)
+
+		var enrichEvents []model.StoryEvent
+		srcIP := ""
+		if sig.Attrs != nil {
+			srcIP = strings.TrimSpace(sig.Attrs["src_ip"])
+		}
+		if srcIP == "" && sig.EntityType == "ip" {
+			srcIP = strings.TrimSpace(sig.EntityID)
+		}
+		if srcIP != "" && c.anomalies != nil {
+			if wafEv, ok := c.anomalies.RecentWAFBlockEvent(tenantID, srcIP, sig.Timestamp); ok {
+				if wafEv.Service == "" {
+					wafEv.Service = svc
+				}
+				enrichEvents = append(enrichEvents, wafEv)
+			}
+		}
+		if svc != "" && c.meta != nil {
+			if drift, dErr := c.meta.ComputeServiceDrift(ctx, tenantID, svc, sig.Timestamp); dErr == nil &&
+				(drift.Status == model.DriftStatusDrifted || drift.Status == model.DriftStatusUnscanned) {
+				enrichEvents = append(enrichEvents, model.StoryEvent{
+					Timestamp: sig.Timestamp,
+					Kind:      "drift",
+					Label:     fmt.Sprintf("Container image %s on %s", strings.ToUpper(drift.Status), svc),
+					Detail:    drift.Reason,
+					Service:   svc,
+					Entity:    drift.RunningDigest,
+				})
+			}
+		}
+
+		downstreamDS := c.inferDownstreamDatastores(tenantID, svc, sig.MatchedTraceIDs, sig.Timestamp)
+
+		story, escalated, err := c.stories.IngestSignal(ctx, sig, linkedFindings, enrichEvents, downstreamDS)
 		if err == nil && story != nil && escalated {
 			c.enqueueWebhookEvent(tenantID, "attack_story", story.Severity, *story)
 		}
 	}
+}
+
+func (c *Coordinator) inferDownstreamDatastores(tenantID, svc string, traceIDs []string, refTS int64) []string {
+	if c == nil || c.ring == nil || (svc == "" && len(traceIDs) == 0) {
+		return nil
+	}
+	if refTS <= 0 {
+		refTS = time.Now().UTC().UnixNano()
+	}
+	spans := c.ring.SnapshotSpans(tenantID, refTS-int64(15*time.Minute), refTS+int64(time.Minute), 0)
+	if len(spans) == 0 {
+		return nil
+	}
+	traceSet := make(map[string]bool, len(traceIDs))
+	for _, tid := range traceIDs {
+		if tid != "" {
+			traceSet[tid] = true
+		}
+	}
+	seen := make(map[string]bool)
+	var out []string
+	addDS := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
+		}
+		low := strings.ToLower(name)
+		if seen[low] {
+			return
+		}
+		seen[low] = true
+		out = append(out, name)
+	}
+	for _, sp := range spans {
+		if len(sp.Attrs) == 0 {
+			continue
+		}
+		inScope := (svc != "" && strings.EqualFold(sp.Service, svc)) || (sp.TraceID != "" && traceSet[sp.TraceID])
+		if !inScope {
+			continue
+		}
+		if ds := strings.TrimSpace(sp.Attrs["db.name"]); ds != "" {
+			addDS(ds)
+		} else if ds := strings.TrimSpace(sp.Attrs["db.system"]); ds != "" && !strings.EqualFold(ds, sp.Service) {
+			addDS(ds)
+		}
+	}
+	if svc != "" {
+		topo := traces.BuildServiceTopology(spans)
+		for _, e := range topo.Edges {
+			if !strings.EqualFold(e.Source, svc) {
+				continue
+			}
+			lt := strings.ToLower(e.Target)
+			if strings.Contains(lt, "postgres") || strings.Contains(lt, "redis") || strings.HasSuffix(lt, "-db") || strings.HasPrefix(lt, "rds-") {
+				addDS(e.Target)
+			}
+		}
+	}
+	return out
 }
 
 // EnsureDemoCommandBootstrap idempotently seeds v1.6.0 demo asset_mappings and pre-warmed baselines.

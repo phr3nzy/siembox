@@ -322,17 +322,53 @@ func wrapWithLocalSnippets(meta model.ScanIngestMetadata, raw []byte, baseDir st
 }
 
 func readLocalSourceLines(relPath, baseDir string) []string {
-	clean := strings.TrimPrefix(strings.ReplaceAll(relPath, "\\", "/"), "./")
-	candidates := []string{
-		filepath.Clean(relPath),
-		filepath.Join(baseDir, filepath.FromSlash(clean)),
+	rawPath := strings.TrimSpace(relPath)
+	if rawPath == "" {
+		return nil
 	}
-	for _, cand := range candidates {
-		info, err := os.Stat(cand)
+	normSlash := strings.ReplaceAll(rawPath, "\\", "/")
+	// Reject absolute paths and parent traversal segments from untrusted scanner reports.
+	if filepath.IsAbs(rawPath) || strings.HasPrefix(normSlash, "/") || strings.Contains(normSlash, "..") {
+		return nil
+	}
+	cleanRel := filepath.Clean(filepath.FromSlash(strings.TrimPrefix(normSlash, "./")))
+	if cleanRel == "." || cleanRel == "" || filepath.IsAbs(cleanRel) || strings.HasPrefix(cleanRel, "..") {
+		return nil
+	}
+
+	var roots []string
+	if cwd, err := os.Getwd(); err == nil && cwd != "" {
+		roots = append(roots, cwd)
+	}
+	if baseDir != "" && baseDir != "." {
+		if absBase, err := filepath.Abs(baseDir); err == nil {
+			roots = append(roots, absBase)
+		}
+	}
+
+	for _, root := range roots {
+		absRoot, err := filepath.Abs(root)
+		if err != nil {
+			continue
+		}
+		realRoot, err := filepath.EvalSymlinks(absRoot)
+		if err != nil {
+			realRoot = absRoot
+		}
+		cand := filepath.Join(realRoot, cleanRel)
+		realCand, err := filepath.EvalSymlinks(cand)
+		if err != nil {
+			continue
+		}
+		relCheck, err := filepath.Rel(realRoot, realCand)
+		if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || filepath.IsAbs(relCheck) {
+			continue
+		}
+		info, err := os.Stat(realCand)
 		if err != nil || info.IsDir() || info.Size() > 2<<20 {
 			continue
 		}
-		b, err := os.ReadFile(cand)
+		b, err := os.ReadFile(realCand)
 		if err != nil {
 			continue
 		}

@@ -88,6 +88,9 @@ func (s *Store) UpsertBaseline(ctx context.Context, b model.TenantBaseline) (*mo
 		if exState != model.BaselineStateTrusted {
 			if b.State == model.BaselineStateTrusted {
 				nextState = model.BaselineStateTrusted
+			} else if b.State == model.BaselineStateAnomalous {
+				// Allow upgrading 'baseline' -> 'anomalous' (e.g. previously passing image digest now stale/gate-failed).
+				nextState = model.BaselineStateAnomalous
 			} else if exState == "" {
 				nextState = b.State
 			}

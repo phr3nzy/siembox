@@ -103,7 +103,7 @@ function computeSmartEdge(
         midAbove >= 26 && Math.abs(midAbove - avgY) <= Math.abs(midBelow - avgY)
           ? midAbove
           : midBelow;
-      const ctrlY = (targetMidY - 0.25 * avgY) / 0.75;
+      const ctrlY = Math.max(12, (targetMidY - 0.25 * avgY) / 0.75);
       cy1 = ctrlY;
       cy2 = ctrlY;
     }

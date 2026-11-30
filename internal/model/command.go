@@ -96,6 +96,7 @@ type ObservedDestination struct {
 	LastSeenTS  int64  `json:"last_seen_ts"`
 	HitCount    int64  `json:"hit_count,omitempty"`
 	State       string `json:"state,omitempty"`
+	ScopeKey    string `json:"scope_key,omitempty"`
 }
 
 // ObservedTLSIssuer records an (upstream_host, tls_issuer) certificate issuer observed for a runtime asset.
@@ -106,6 +107,7 @@ type ObservedTLSIssuer struct {
 	LastSeenTS   int64  `json:"last_seen_ts"`
 	HitCount     int64  `json:"hit_count,omitempty"`
 	State        string `json:"state,omitempty"`
+	ScopeKey     string `json:"scope_key,omitempty"`
 }
 
 // RuntimeAsset represents a live service, container/ECS task, host, datastore, or WAF edge discovered from telemetry.

@@ -233,4 +233,28 @@ func TestImageDriftBypassesWarmupAndWAFPenetrationFires(t *testing.T) {
 	if len(penSigs) != 1 || penSigs[0].RuleID != "siembox-anomaly-waf-to-origin-penetration" || penSigs[0].Severity != "critical" {
 		t.Fatalf("expected critical WAF-to-origin penetration signal, got %+v", penSigs)
 	}
+
+	// 4) Egress anomaly MUST escalate to critical when service has an active SIEM signal in trailing 24h!
+	_, _ = st.UpsertBaseline(ctx, model.TenantBaseline{
+		TenantID: "t1", ScopeKey: "siem-hit-svc", Kind: model.BaselineKindEgressDest, Value: "known.example.com",
+		State: model.BaselineStateBaseline, FirstSeenTS: now.Add(-2 * time.Hour).UnixNano(), LastSeenTS: now.UnixNano(), HitCount: 60,
+	})
+	_ = st.InsertSignal(ctx, model.SecuritySignal{
+		ID:        "sig-active-svc-1",
+		TenantID:  "t1",
+		Timestamp: now.Add(-5 * time.Minute).UnixNano(),
+		RuleID:    "siembox-builtin-001",
+		RuleTitle: "Active Exploit Attempt",
+		Severity:  "high",
+		Status:    model.SignalStatusOpen,
+		Attrs:     map[string]string{"service": "siem-hit-svc"},
+	})
+	escSigs := det.ObserveLog(ctx, "t1", model.LogRecord{
+		Timestamp: now.UnixNano(),
+		Service:   "siem-hit-svc",
+		Attrs:     map[string]string{"dst_host": "c2.evil-egress.test"},
+	})
+	if len(escSigs) != 1 || escSigs[0].Severity != "critical" {
+		t.Fatalf("expected critical escalation for egress anomaly on service with active SIEM signal, got %+v", escSigs)
+	}
 }

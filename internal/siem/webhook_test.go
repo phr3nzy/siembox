@@ -112,3 +112,40 @@ func TestWebhookProviderPayloadsSlackDiscordPagerDuty(t *testing.T) {
 		t.Fatalf("expected valid X-Siembox-Signature, got %q", lastSig)
 	}
 }
+
+func TestMaskWebhookURLTrailingSlashAndDiscordSuffix(t *testing.T) {
+	cases := []struct {
+		provider string
+		in       string
+		want     string
+		secret   string
+	}{
+		{
+			provider: model.WebhookProviderSlack,
+			in:       "https://hooks.slack.com/services/T12345/B67890/SuperSecretToken/",
+			want:     "https://hooks.slack.com/services/T12345/B67890/***",
+			secret:   "SuperSecretToken",
+		},
+		{
+			provider: model.WebhookProviderDiscord,
+			in:       "https://discord.com/api/webhooks/123456789/SuperSecretDiscordTok/slack",
+			want:     "https://discord.com/api/webhooks/123456789/***/slack",
+			secret:   "SuperSecretDiscordTok",
+		},
+		{
+			provider: model.WebhookProviderDiscord,
+			in:       "https://discord.com/api/webhooks/123456789/SuperSecretDiscordTok/",
+			want:     "https://discord.com/api/webhooks/123456789/***",
+			secret:   "SuperSecretDiscordTok",
+		},
+	}
+	for _, tc := range cases {
+		got := siem.MaskWebhookURL(tc.provider, tc.in)
+		if strings.Contains(got, tc.secret) {
+			t.Fatalf("SECURITY BUG: MaskWebhookURL(%s, %q) leaked raw token: %q", tc.provider, tc.in, got)
+		}
+		if got != tc.want {
+			t.Fatalf("MaskWebhookURL(%s, %q) = %q, want %q", tc.provider, tc.in, got, tc.want)
+		}
+	}
+}
