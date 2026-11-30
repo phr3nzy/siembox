@@ -484,6 +484,7 @@ export interface ObservedDestination {
   last_seen_ts: number;
   hit_count?: number;
   state?: 'baseline' | 'anomalous' | 'trusted' | string;
+  scope_key?: string;
 }
 
 export interface ObservedTLSIssuer {
@@ -493,6 +494,7 @@ export interface ObservedTLSIssuer {
   last_seen_ts: number;
   hit_count?: number;
   state?: 'baseline' | 'anomalous' | 'trusted' | string;
+  scope_key?: string;
 }
 
 export interface RuntimeAsset {

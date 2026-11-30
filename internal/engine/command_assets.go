@@ -290,6 +290,22 @@ func (c *Coordinator) FlushCommandBuffers(ctx context.Context) error {
 	c.cmdBufMu.Unlock()
 
 	if len(assetsSnap) > 0 {
+		// Resolve explicit db_host mappings for discovered datastore assets before persisting.
+		for i := range assetsSnap {
+			a := &assetsSnap[i]
+			if a.AssetType != model.AssetTypeDatastore {
+				continue
+			}
+			for _, candidate := range []string{normalizeHostName(a.Host), normalizeHostName(a.AssetID)} {
+				if candidate == "" {
+					continue
+				}
+				if tType, tID, ok := c.meta.ResolveMappedAsset(ctx, a.TenantID, model.MappingKindDBHost, candidate); ok && tType == model.AssetTypeDatastore && tID != "" {
+					a.AssetID = tID
+					break
+				}
+			}
+		}
 		if err := c.meta.UpsertRuntimeAssetsBatch(ctx, assetsSnap); err != nil {
 			return err
 		}
@@ -486,11 +502,15 @@ func extractDatastoreID(attrs map[string]string) string {
 	}
 	dbSys := strings.ToLower(strings.TrimSpace(attrs["db.system"]))
 	dbName := strings.TrimSpace(attrs["db.name"])
-	if dbSys == "" && dbName == "" {
+	dbHost := normalizeHostName(attrs["db.host"])
+	if dbSys == "" && dbName == "" && dbHost == "" {
 		return ""
 	}
 	if dbName != "" {
 		return dbName
+	}
+	if dbHost != "" {
+		return dbHost
 	}
 	return dbSys
 }

@@ -310,6 +310,7 @@ func (g *Generator) EmitCycle(ctx context.Context, now time.Time) error {
 				"http.status_code": "500",
 				"src_ip":           attackerWebIP,
 				"db.system":        "postgresql",
+				"db.name":          "payments-db",
 				"db.error":         "syntax error / stacked query execution",
 			},
 			Events: []model.SpanEvent{{
@@ -335,6 +336,7 @@ func (g *Generator) EmitCycle(ctx context.Context, now time.Time) error {
 			Attrs: map[string]string{
 				"http.status_code": "500",
 				"db.system":        "postgresql",
+				"db.name":          "payments-db",
 				"db.statement":     "SELECT * FROM invoices WHERE id = '1'' OR 1=1--'",
 				"db.error":         "pq: syntax error",
 			},
@@ -711,6 +713,22 @@ func demoAssetMappings(tenantID string, nowNS int64) []model.AssetMapping {
 			TargetAssetID:   "b2b-platform-api",
 			CreatedAt:       nowNS,
 		},
+		{
+			TenantID:        tenantID,
+			MatchKind:       model.MappingKindWAFHost,
+			Pattern:         "app.siembox.com",
+			TargetAssetType: model.AssetTypeService,
+			TargetAssetID:   "api-gateway",
+			CreatedAt:       nowNS,
+		},
+		{
+			TenantID:        tenantID,
+			MatchKind:       model.MappingKindDBHost,
+			Pattern:         "twig-prod.eu-west-1.rds.amazonaws.com",
+			TargetAssetType: model.AssetTypeDatastore,
+			TargetAssetID:   "rds-postgres",
+			CreatedAt:       nowNS,
+		},
 	}
 }
 
@@ -753,10 +771,11 @@ func demoPrewarmedBaselines(tenantID string, nowNS int64) []model.TenantBaseline
 func (g *Generator) seedDemoV160Scans(ctx context.Context, scanSink ingest.ScanSink) {
 	gatePass := false
 	gateFail := true
+	noReconcile := false
 
 	// 1. Authoritative Trivy container scans:
 	// - b2b-platform-api older gate-failed digest (currently running on ecs-task-9f2a4c -> DRIFT!)
-	// - b2b-platform-api newer passing digest (expected!)
+	// - b2b-platform-api newer passing digest (expected! reconcile=false preserves open CVE on running drifted image)
 	// - b2b-platform-web passing digest (VERIFIED!)
 	_, _ = scanSink.IngestScan(ctx, g.tenantID, model.ScanIngestMetadata{
 		Format:      "trivy",
@@ -766,6 +785,7 @@ func (g *Generator) seedDemoV160Scans(ctx context.Context, scanSink ingest.ScanS
 		Service:     "b2b-platform-api",
 		Environment: "prod",
 		ImageDigest: "sha256:deadbeef9f2a4c0188e1b2c3d4e5f601",
+		Reconcile:   &noReconcile,
 		GateFailed:  &gateFail,
 	}, []byte(`{
 		"SchemaVersion": 2,
@@ -796,6 +816,7 @@ func (g *Generator) seedDemoV160Scans(ctx context.Context, scanSink ingest.ScanS
 		Service:     "b2b-platform-api",
 		Environment: "prod",
 		ImageDigest: "sha256:7f31a92c4019e8b12a880019c4d2e01a",
+		Reconcile:   &noReconcile,
 		GateFailed:  &gatePass,
 	}, []byte(`{
 		"SchemaVersion": 2,
@@ -932,6 +953,29 @@ func (g *Generator) seedDemoV160Scans(ctx context.Context, scanSink ingest.ScanS
 		"ResourceArn": "arn:aws:rds:eu-west-1:123456789012:db:twig-prod",
 		"Remediation": {"Recommendation": {"Text": "Disable PubliclyAccessible and enable KMS encryption on RDS instance twig-prod."}},
 		"Compliance": {"CIS-2.0": ["2.3.2"], "SOC2": ["CC6.1"]}
+	}]`))
+
+	// 6. Gitleaks redacted production secret snippet in .env.production
+	_, _ = scanSink.IngestScan(ctx, g.tenantID, model.ScanIngestMetadata{
+		Format:      "gitleaks",
+		Repo:        "acme/b2b-mono",
+		Branch:      "main",
+		CommitSHA:   "7f31a92c4019",
+		Service:     "b2b-platform-api",
+		Environment: "prod",
+		Target:      "secrets-prod-env",
+	}, []byte(`[{
+		"RuleID": "stripe-live-secret-env-prod",
+		"Description": "Detected production Stripe live secret key in .env.production",
+		"StartLine": 12,
+		"EndLine": 12,
+		"Match": "STRIPE_LIVE_SECRET_KEY=[REDACTED_STRIPE_KEY]",
+		"Secret": "REDACTED",
+		"File": "apps/b2b-platform-api/.env.production",
+		"Commit": "7f31a92c4019",
+		"Entropy": 4.65,
+		"Author": "release-bot@acme.io",
+		"Fingerprint": "apps/b2b-platform-api/.env.production:stripe-live-secret-env-prod:12"
 	}]`))
 }
 

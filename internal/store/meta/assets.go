@@ -380,16 +380,22 @@ func (s *Store) RecordWAFHourlyDeltas(ctx context.Context, deltas []model.WAFHou
 }
 
 // QueryWAFStatsWindow retrieves windowed WAF hourly counters for tenantID since sinceNS.
+// Because hour_ts buckets are truncated to hour boundaries, sinceNS is aligned down to its
+// containing hour so events in the first 59 minutes of a trailing window (e.g. ?range=1h) are not dropped.
 func (s *Store) QueryWAFStatsWindow(ctx context.Context, tenantID string, sinceNS int64) ([]model.WAFHourlyStat, error) {
 	if tenantID == "" {
 		return nil, errors.New("meta: tenant_id is required")
+	}
+	querySince := sinceNS
+	if querySince > 0 {
+		querySince = time.Unix(0, querySince).UTC().Truncate(time.Hour).UnixNano()
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT tenant_id, hour_ts, waf_id, service, blocked_count, allowed_count
 		FROM waf_hourly_stats
 		WHERE tenant_id = ? AND hour_ts >= ?
 		ORDER BY hour_ts DESC, waf_id ASC, service ASC
-	`, tenantID, sinceNS)
+	`, tenantID, querySince)
 	if err != nil {
 		return nil, err
 	}
@@ -505,39 +511,30 @@ func (s *Store) DeleteAssetMapping(ctx context.Context, tenantID, id string) err
 	return nil
 }
 
-// ResolveMappedAsset checks explicit tenant asset_mappings for (matchKind, rawValue), giving exact
-// case-insensitive matches highest precedence, followed by longest prefix/wildcard glob matches.
-func (s *Store) ResolveMappedAsset(ctx context.Context, tenantID, matchKind, rawValue string) (string, string, bool) {
+// MatchAssetMapping resolves (matchKind, rawValue) against an already-loaded slice of tenant asset_mappings,
+// giving exact case-insensitive matches highest precedence, followed by longest prefix/wildcard glob matches.
+func MatchAssetMapping(mappings []model.AssetMapping, matchKind, rawValue string) (string, string, bool) {
 	val := strings.ToLower(strings.TrimSpace(rawValue))
-	if tenantID == "" || val == "" {
+	kind := strings.ToLower(strings.TrimSpace(matchKind))
+	if val == "" || kind == "" || len(mappings) == 0 {
 		return "", "", false
 	}
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT pattern, target_asset_type, target_asset_id
-		FROM asset_mappings
-		WHERE tenant_id = ? AND match_kind = ?
-	`, tenantID, strings.ToLower(strings.TrimSpace(matchKind)))
-	if err != nil {
-		return "", "", false
-	}
-	defer rows.Close()
 
 	var (
 		bestScore int
 		bestType  string
 		bestID    string
 	)
-	for rows.Next() {
-		var pat, tType, tID string
-		if err := rows.Scan(&pat, &tType, &tID); err != nil {
+	for _, m := range mappings {
+		if !strings.EqualFold(strings.TrimSpace(m.MatchKind), kind) {
 			continue
 		}
-		normPat := strings.ToLower(strings.TrimSpace(pat))
+		normPat := strings.ToLower(strings.TrimSpace(m.Pattern))
 		if normPat == "" {
 			continue
 		}
 		if normPat == val {
-			return tType, tID, true
+			return m.TargetAssetType, m.TargetAssetID, true
 		}
 		matched := false
 		score := 0
@@ -552,20 +549,50 @@ func (s *Store) ResolveMappedAsset(ctx context.Context, tenantID, matchKind, raw
 					score = len(pfx) + 1
 				}
 			}
-		} else if matchKind == model.MappingKindCloudARNPrefix && strings.HasPrefix(val, normPat) {
+		} else if kind == model.MappingKindCloudARNPrefix && strings.HasPrefix(val, normPat) {
 			matched = true
 			score = len(normPat) + 1
 		}
 		if matched && score > bestScore {
 			bestScore = score
-			bestType = tType
-			bestID = tID
+			bestType = m.TargetAssetType
+			bestID = m.TargetAssetID
 		}
 	}
 	if bestScore > 0 {
 		return bestType, bestID, true
 	}
 	return "", "", false
+}
+
+// ResolveMappedAsset checks explicit tenant asset_mappings for (matchKind, rawValue), giving exact
+// case-insensitive matches highest precedence, followed by longest prefix/wildcard glob matches.
+func (s *Store) ResolveMappedAsset(ctx context.Context, tenantID, matchKind, rawValue string) (string, string, bool) {
+	val := strings.ToLower(strings.TrimSpace(rawValue))
+	if tenantID == "" || val == "" {
+		return "", "", false
+	}
+	kind := strings.ToLower(strings.TrimSpace(matchKind))
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT pattern, target_asset_type, target_asset_id
+		FROM asset_mappings
+		WHERE tenant_id = ? AND match_kind = ?
+	`, tenantID, kind)
+	if err != nil {
+		return "", "", false
+	}
+	defer rows.Close()
+
+	var subset []model.AssetMapping
+	for rows.Next() {
+		var m model.AssetMapping
+		m.MatchKind = kind
+		if err := rows.Scan(&m.Pattern, &m.TargetAssetType, &m.TargetAssetID); err != nil {
+			continue
+		}
+		subset = append(subset, m)
+	}
+	return MatchAssetMapping(subset, kind, val)
 }
 
 // PruneCommandState deletes expired ephemeral containers (>7d), stale hourly WAF counters (>30d),

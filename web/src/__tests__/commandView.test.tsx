@@ -913,7 +913,8 @@ describe('Virtual Commander Command Center UI & SIEM Webhooks (Task 9)', () => {
     ).toBe(true);
 
     // Clicking an Attack Story in Band 3 opens the Kill-Chain Story Inspector and updates URL
-    const storyBtn = await screen.findByRole('button', {
+    const storiesPanel = await screen.findByTestId('command-stories-panel');
+    const storyBtn = await within(storiesPanel).findByRole('button', {
       name: /SQLi Bypass & Rogue Egress on b2b-platform-api/i,
     });
     fireEvent.click(storyBtn);
@@ -957,13 +958,23 @@ describe('Virtual Commander Command Center UI & SIEM Webhooks (Task 9)', () => {
       ).toBe(true);
     });
 
+    // Verify Linked Attack Stories section is rendered inside Tactical Dossier too
+    const linkedStoriesSection = await within(dossier).findByTestId('dossier-linked-stories');
+    expect(
+      within(linkedStoriesSection).getByRole('button', {
+        name: /SQLi Bypass & Rogue Egress on b2b-platform-api/i,
+      })
+    ).toBeInTheDocument();
+
     // Open Attack Story inspector -> update status to Contained + Promote to Case
+    const storiesPanel = await screen.findByTestId('command-stories-panel');
     fireEvent.click(
-      await screen.findByRole('button', {
+      await within(storiesPanel).findByRole('button', {
         name: /SQLi Bypass & Rogue Egress on b2b-platform-api/i,
       })
     );
     const storyInspector = await screen.findByTestId('command-story-inspector');
+    const sitrepCountBeforeStatus = mock.calls.filter((c) => c.path.startsWith('/api/v1/command/sitrep')).length;
     fireEvent.click(within(storyInspector).getByRole('button', { name: 'Contained' }));
     await waitFor(() => {
       expect(
@@ -974,6 +985,9 @@ describe('Virtual Commander Command Center UI & SIEM Webhooks (Task 9)', () => {
             (c.body as { status?: string })?.status === 'contained'
         )
       ).toBe(true);
+      expect(
+        mock.calls.filter((c) => c.path.startsWith('/api/v1/command/sitrep')).length
+      ).toBeGreaterThan(sitrepCountBeforeStatus);
     });
 
     fireEvent.click(within(storyInspector).getByRole('button', { name: /Promote to Case/i }));

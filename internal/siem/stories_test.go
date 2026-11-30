@@ -265,3 +265,40 @@ func TestStoryFalsePositiveSuppressionContainedReopenAndIdempotentPromote(t *tes
 		t.Fatalf("expected renewed attack after contained to open a fresh story, got %+v (old=%s err=%v)", storyFresh, storyReal.ID, err)
 	}
 }
+
+func TestStoryLinkedIDsBoundedWhileSignalCountAccurate(t *testing.T) {
+	ctx := context.Background()
+	st := openAnomalyMeta(t)
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+
+	corr := siem.NewStoryCorrelator(st)
+	corr.SetClock(func() time.Time { return now })
+
+	var lastStory *model.AttackStory
+	for i := 0; i < 100; i++ {
+		sig := model.SecuritySignal{
+			ID:              "sig-burst-" + time.Duration(i).String(),
+			TenantID:        "t1",
+			Timestamp:       now.Add(time.Duration(i) * time.Second).UnixNano(),
+			RuleID:          "siembox-builtin-006-web-sqli-lfi-ssrf-span",
+			RuleTitle:       "SQLi Burst",
+			Severity:        "critical",
+			Status:          model.SignalStatusOpen,
+			EntityType:      "ip",
+			EntityID:        "198.51.100.88",
+			MatchedTraceIDs: []string{"trace-burst-" + time.Duration(i).String()},
+			Attrs:           map[string]string{"service": "api-gateway", "src_ip": "198.51.100.88"},
+		}
+		var err error
+		lastStory, _, err = corr.IngestSignal(ctx, sig, nil, nil, nil)
+		if err != nil || lastStory == nil {
+			t.Fatalf("IngestSignal %d failed: %+v err=%v", i, lastStory, err)
+		}
+	}
+	if lastStory.SignalCount != 100 {
+		t.Fatalf("expected SignalCount=100, got %d", lastStory.SignalCount)
+	}
+	if len(lastStory.SignalIDs) > 64 || len(lastStory.TraceIDs) > 64 {
+		t.Fatalf("expected bounded SignalIDs/TraceIDs (<=64), got signal_ids=%d trace_ids=%d", len(lastStory.SignalIDs), len(lastStory.TraceIDs))
+	}
+}

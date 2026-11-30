@@ -304,21 +304,31 @@ func MaskWebhookURL(provider, rawURL string) string {
 	}
 	hostLower := strings.ToLower(u.Hostname())
 	prov := strings.ToLower(strings.TrimSpace(provider))
-	segs := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	rawSegs := strings.Split(strings.Trim(u.Path, "/"), "/")
+	segs := make([]string, 0, len(rawSegs))
+	for _, s := range rawSegs {
+		if s != "" {
+			segs = append(segs, s)
+		}
+	}
 	switch {
 	case prov == model.WebhookProviderSlack || strings.Contains(hostLower, "slack.com"):
 		if len(segs) >= 4 && segs[0] == "services" {
-			segs[len(segs)-1] = "***"
+			// Slack format: /services/T.../B.../<secret_token> (mask index 3 and any trailing segments)
+			for i := 3; i < len(segs); i++ {
+				segs[i] = "***"
+			}
 			u.Path = "/" + strings.Join(segs, "/")
-		} else if len(segs) >= 2 && segs[len(segs)-1] != "" {
+		} else if len(segs) >= 2 {
 			segs[len(segs)-1] = "***"
 			u.Path = "/" + strings.Join(segs, "/")
 		}
 	case prov == model.WebhookProviderDiscord || strings.Contains(hostLower, "discord.com") || strings.Contains(hostLower, "discordapp.com"):
 		if len(segs) >= 4 && segs[0] == "api" && segs[1] == "webhooks" {
-			segs[len(segs)-1] = "***"
+			// Discord format: /api/webhooks/<id>/<token>[/slack|/github] -> always mask index 3 (<token>)
+			segs[3] = "***"
 			u.Path = "/" + strings.Join(segs, "/")
-		} else if len(segs) >= 2 && segs[len(segs)-1] != "" {
+		} else if len(segs) >= 2 {
 			segs[len(segs)-1] = "***"
 			u.Path = "/" + strings.Join(segs, "/")
 		}

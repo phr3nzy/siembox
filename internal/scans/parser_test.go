@@ -648,4 +648,15 @@ func TestCodeSnippetRedactionNeverLeaksSecrets(t *testing.T) {
 	if err != nil || pOCSF.Run.Format != scans.FormatProwler || len(pOCSF.Findings) != 1 || pOCSF.Findings[0].ResourceID != "arn:aws:ec2:eu-west-1:123456789012:security-group/sg-123" {
 		t.Fatalf("unexpected prowler OCSF parse: err=%v parsed=%+v", err, pOCSF)
 	}
+
+	// Regression: quoted passwords containing spaces and embedded URI connection-string passwords must be redacted.
+	spacedPass := "my super secret passphrase 2026"
+	uriPass := "S3cr3tDbP4ss99"
+	rawConnSnippet := "DATABASE_PASSWORD = \"" + spacedPass + "\"\nDATABASE_URL = \"postgres://admin:" + uriPass + "@rds-prod.internal:5432/twig\"\nREDIS_URL = \"redis://:" + uriPass + "@redis.internal:6379\""
+	redactedConn := scans.RedactCodeSnippet(rawConnSnippet, 1024)
+	for _, leaked := range []string{spacedPass, "passphrase", uriPass} {
+		if strings.Contains(redactedConn, leaked) {
+			t.Fatalf("SECURITY BUG: RedactCodeSnippet leaked %q in:\n%s", leaked, redactedConn)
+		}
+	}
 }

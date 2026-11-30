@@ -256,3 +256,24 @@ func TestCLIScanUploadAttachSourceRedactsAndSendsSnippets(t *testing.T) {
 		t.Fatalf("SECURITY BUG: raw secret leaked in --attach-source upload envelope:\n%s", bodyStr)
 	}
 }
+
+func TestCLIScanUploadAttachSourceRejectsPathTraversal(t *testing.T) {
+	outsideDir := t.TempDir()
+	outsideSecretFile := filepath.Join(outsideDir, "outside.txt")
+	const outsideMarker = "SENSITIVE_OUTSIDE_WORKSPACE_CONTENT_9911"
+	if err := os.WriteFile(outsideSecretFile, []byte("line1\n"+outsideMarker+"\nline3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	workDir := filepath.Join(outsideDir, "repo")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if lines := readLocalSourceLines("../outside.txt", workDir); len(lines) != 0 {
+		t.Fatalf("SECURITY BUG: readLocalSourceLines read parent traversal path: %v", lines)
+	}
+	if lines := readLocalSourceLines(outsideSecretFile, workDir); len(lines) != 0 {
+		t.Fatalf("SECURITY BUG: readLocalSourceLines read absolute path outside workspace: %v", lines)
+	}
+}

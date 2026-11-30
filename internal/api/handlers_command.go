@@ -122,22 +122,23 @@ func parseCommandRange(raw string) (string, time.Duration) {
 // --- Shared Fleet Computation ---
 
 type commandFleetSnapshot struct {
-	rangeLabel  string
-	nowNS       int64
-	sinceNS     int64
-	assets      []model.RuntimeAsset
-	wafStats    []model.WAFHourlyStat
-	mappings    []model.AssetMapping
-	openFinds   []model.ScanFinding
-	stories     []model.AttackStory
-	signals24h  []model.SecuritySignal
-	baselines   []model.TenantBaseline
-	spans       []model.SpanRecord
-	topo        *traces.ServiceGraph
-	driftBySvc  map[string]model.DriftVerdict
-	toxicList   []model.ToxicCombination
-	toxicBySvc  map[string]model.ToxicCombination
-	summary     commandSitrepSummary
+	rangeLabel    string
+	nowNS         int64
+	sinceNS       int64
+	assets        []model.RuntimeAsset
+	wafStats      []model.WAFHourlyStat
+	mappings      []model.AssetMapping
+	openFinds     []model.ScanFinding
+	findingsBySvc map[string][]model.ScanFinding
+	stories       []model.AttackStory
+	signals24h    []model.SecuritySignal
+	baselines     []model.TenantBaseline
+	spans         []model.SpanRecord
+	topo          *traces.ServiceGraph
+	driftBySvc    map[string]model.DriftVerdict
+	toxicList     []model.ToxicCombination
+	toxicBySvc    map[string]model.ToxicCombination
+	summary       commandSitrepSummary
 }
 
 func (s *Server) buildCommandFleet(ctx context.Context, tenantID, rawRange string) (*commandFleetSnapshot, error) {
@@ -184,12 +185,16 @@ func (s *Server) buildCommandFleet(ctx context.Context, tenantID, rawRange strin
 	// Build service & datastore sets and directed adjacency maps.
 	datastores := make(map[string]bool)
 	serviceAssets := make(map[string]model.RuntimeAsset)
+	canonicalName := make(map[string]string)
 	for _, a := range assets {
+		lowID := strings.ToLower(a.AssetID)
 		switch a.AssetType {
 		case model.AssetTypeDatastore:
-			datastores[strings.ToLower(a.AssetID)] = true
+			datastores[lowID] = true
+			canonicalName[lowID] = a.AssetID
 		case model.AssetTypeService:
-			serviceAssets[strings.ToLower(a.AssetID)] = a
+			serviceAssets[lowID] = a
+			canonicalName[lowID] = a.AssetID
 		}
 	}
 	// Also treat topology nodes that match datastore names (rds-*, *-db, *redis*, *postgres*) as datastores if flagged.
@@ -200,6 +205,9 @@ func (s *Server) buildCommandFleet(ctx context.Context, tenantID, rawRange strin
 		}
 		if strings.Contains(ln, "postgres") || strings.Contains(ln, "redis") || strings.HasSuffix(ln, "-db") || strings.HasPrefix(ln, "rds-") {
 			datastores[ln] = true
+			if canonicalName[ln] == "" {
+				canonicalName[ln] = n.Service
+			}
 			continue
 		}
 		if _, ok := serviceAssets[ln]; !ok {
@@ -210,6 +218,7 @@ func (s *Server) buildCommandFleet(ctx context.Context, tenantID, rawRange strin
 				Service:    n.Service,
 				LastSeenTS: nowNS,
 			}
+			canonicalName[ln] = n.Service
 		}
 	}
 
@@ -227,17 +236,18 @@ func (s *Server) buildCommandFleet(ctx context.Context, tenantID, rawRange strin
 	for _, e := range topo.Edges {
 		addEdge(e.Source, e.Target)
 	}
-	// Also infer service -> datastore edges from span db.name / db.system attrs.
+	// Also infer service -> datastore edges from explicit db_host mappings and span db.name / db.system attrs.
 	for _, sp := range spans {
 		if sp.Service == "" || len(sp.Attrs) == 0 {
 			continue
 		}
-		ds := strings.TrimSpace(sp.Attrs["db.name"])
-		if ds == "" {
-			ds = strings.TrimSpace(sp.Attrs["db.system"])
-		}
+		ds := resolveSpanDatastoreName(sp, mappings)
 		if ds != "" && !strings.EqualFold(ds, sp.Service) {
-			datastores[strings.ToLower(ds)] = true
+			lowDS := strings.ToLower(ds)
+			datastores[lowDS] = true
+			if canonicalName[lowDS] == "" {
+				canonicalName[lowDS] = ds
+			}
 			addEdge(sp.Service, ds)
 		}
 	}
@@ -288,7 +298,7 @@ func (s *Server) buildCommandFleet(ctx context.Context, tenantID, rawRange strin
 		svcKey := strings.ToLower(strings.TrimSpace(f.Service))
 		if svcKey == "" && f.EndpointURL != "" {
 			h := extractHostFromEndpoint(f.EndpointURL)
-			if mappedType, mappedID, ok := s.coord.Meta().ResolveMappedAsset(ctx, tenantID, model.MappingKindDASTHost, h); ok && mappedType == model.AssetTypeService {
+			if mappedType, mappedID, ok := meta.MatchAssetMapping(mappings, model.MappingKindDASTHost, h); ok && mappedType == model.AssetTypeService {
 				svcKey = strings.ToLower(mappedID)
 			} else if hs, ok := hostToService[h]; ok {
 				svcKey = hs
@@ -298,7 +308,7 @@ func (s *Server) buildCommandFleet(ctx context.Context, tenantID, rawRange strin
 			findingsBySvc[svcKey] = append(findingsBySvc[svcKey], f)
 		}
 		if f.ResourceID != "" {
-			if mappedType, mappedID, ok := s.coord.Meta().ResolveMappedAsset(ctx, tenantID, model.MappingKindCloudARNPrefix, f.ResourceID); ok {
+			if mappedType, mappedID, ok := meta.MatchAssetMapping(mappings, model.MappingKindCloudARNPrefix, f.ResourceID); ok {
 				if mappedType == model.AssetTypeDatastore {
 					findingsByDS[strings.ToLower(mappedID)] = append(findingsByDS[strings.ToLower(mappedID)], f)
 				} else if mappedType == model.AssetTypeService && svcKey == "" {
@@ -307,6 +317,7 @@ func (s *Server) buildCommandFleet(ctx context.Context, tenantID, rawRange strin
 			}
 		}
 	}
+	snap.findingsBySvc = findingsBySvc
 
 	// Index active Attack Stories & active behavioral anomalies by service.
 	storiesBySvc := make(map[string][]model.AttackStory)
@@ -346,10 +357,6 @@ func (s *Server) buildCommandFleet(ctx context.Context, tenantID, rawRange strin
 
 	// Compute strict container drift & deterministic Toxic Combination scores per active service.
 	var driftedCount, unscannedCount, verifiedCount int
-	canonicalName := make(map[string]string)
-	for low, a := range serviceAssets {
-		canonicalName[low] = a.AssetID
-	}
 
 	// Direct internet-facing set for 2-hop ingress reachability BFS.
 	directInternet := make(map[string]bool)
@@ -437,10 +444,14 @@ func (s *Server) buildCommandFleet(ctx context.Context, tenantID, rawRange strin
 
 		// Factor 3: +20 Critical/High Open Finding across any of the 7 pillars (on service OR directly reached datastore).
 		svcFinds := findingsBySvc[lowSvc]
+		seenFindID := make(map[string]bool, len(svcFinds))
+		totalOpenFinds := 0
 		var critFinds, highFinds int
 		var topFindingID string
 		var topFindingLabel string
 		for _, f := range svcFinds {
+			seenFindID[f.ID] = true
+			totalOpenFinds++
 			if f.Severity == "critical" {
 				critFinds++
 				if topFindingID == "" {
@@ -457,6 +468,11 @@ func (s *Server) buildCommandFleet(ctx context.Context, tenantID, rawRange strin
 		}
 		for _, ds := range reachedDS {
 			for _, f := range findingsByDS[strings.ToLower(ds)] {
+				if seenFindID[f.ID] {
+					continue
+				}
+				seenFindID[f.ID] = true
+				totalOpenFinds++
 				if f.Severity == "critical" {
 					critFinds++
 					if topFindingID == "" {
@@ -528,7 +544,7 @@ func (s *Server) buildCommandFleet(ctx context.Context, tenantID, rawRange strin
 			Severity:         tcSev,
 			InternetFacing:   isInternet,
 			DriftStatus:      verdict.Status,
-			OpenFindings:     len(svcFinds),
+			OpenFindings:     totalOpenFinds,
 			CriticalFindings: critFinds,
 			HighFindings:     highFinds,
 			ActiveStories:    len(svcStories),
@@ -642,20 +658,18 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 		baseState[strings.ToLower(b.ScopeKey)+"|"+b.Kind+"|"+b.Value] = b.State
 	}
 
-	// Index non-zero critical/high posture counts per service.
+	// Index non-zero critical/high posture counts per service (including dast_host & cloud_arn_prefix mapped findings).
 	postureBySvc := make(map[string]map[string]int)
-	for _, f := range snap.openFinds {
-		if f.Severity != "critical" && f.Severity != "high" {
-			continue
+	for sk, fnds := range snap.findingsBySvc {
+		for _, f := range fnds {
+			if f.Severity != "critical" && f.Severity != "high" {
+				continue
+			}
+			if postureBySvc[sk] == nil {
+				postureBySvc[sk] = map[string]int{}
+			}
+			postureBySvc[sk][f.Category]++
 		}
-		sk := strings.ToLower(strings.TrimSpace(f.Service))
-		if sk == "" {
-			continue
-		}
-		if postureBySvc[sk] == nil {
-			postureBySvc[sk] = map[string]int{}
-		}
-		postureBySvc[sk][f.Category]++
 	}
 
 	// Index active container counts per service.
@@ -680,11 +694,14 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 
 	// 1. Add Layer 1 WAF nodes & WAF -> Service edges.
 	wafBlocksByWAF := make(map[string]int64)
+	wafCallsByWAF := make(map[string]int64)
+	wafForService := make(map[string]string) // lower(service) -> "waf:<id>"
 	wafEdgeTotals := make(map[string]*commandGraphEdge)
 	for _, ws := range snap.wafStats {
 		wafID := firstNonEmptyAPI(ws.WAFID, "aws-waf")
 		wafNodeID := "waf:" + wafID
 		wafBlocksByWAF[wafID] += ws.BlockedCount
+		wafCallsByWAF[wafID] += ws.BlockedCount + ws.AllowedCount
 		if _, ok := nodeMap[wafNodeID]; !ok {
 			st := "ok"
 			if ws.BlockedCount > 0 {
@@ -701,6 +718,9 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 			}
 		}
 		if ws.Service != "" {
+			if _, ok := wafForService[strings.ToLower(ws.Service)]; !ok {
+				wafForService[strings.ToLower(ws.Service)] = wafNodeID
+			}
 			targetNodeID := "service:" + ws.Service
 			ek := wafNodeID + "->" + targetNodeID
 			e := wafEdgeTotals[ek]
@@ -720,6 +740,7 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 	for wafID, blk := range wafBlocksByWAF {
 		n := nodeMap["waf:"+wafID]
 		n.WAFBlocks = blk
+		n.Calls = wafCallsByWAF[wafID]
 		if blk > 0 {
 			n.Status = "warn"
 		}
@@ -733,20 +754,19 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 		edgeMap[ek] = *e
 	}
 
-	// 2. Add Layer 0 Actor nodes from active Attack Stories -> WAF or targeted service.
+	// 2. Add Layer 0 Actor nodes from active Attack Stories -> matching WAF or targeted service.
+	var sortedWAFNodeIDs []string
+	for id, n := range nodeMap {
+		if n.AssetType == model.AssetTypeWAF {
+			sortedWAFNodeIDs = append(sortedWAFNodeIDs, id)
+		}
+	}
+	sort.Strings(sortedWAFNodeIDs)
 	defaultWAFID := ""
-	for _, a := range snap.assets {
-		if a.AssetType == model.AssetTypeWAF {
-			defaultWAFID = "waf:" + a.AssetID
-			break
-		}
+	if len(sortedWAFNodeIDs) > 0 {
+		defaultWAFID = sortedWAFNodeIDs[0]
 	}
-	if defaultWAFID == "" && len(wafBlocksByWAF) > 0 {
-		for wafID := range wafBlocksByWAF {
-			defaultWAFID = "waf:" + wafID
-			break
-		}
-	}
+
 	for _, st := range snap.stories {
 		if st.PrimaryActor == "" {
 			continue
@@ -767,9 +787,24 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 			n.ActiveStories++
 			nodeMap[actorID] = n
 		}
-		targetID := defaultWAFID
+		targetID := ""
+		// Prefer a WAF that directly corresponds to or protects an affected service.
+		for _, svc := range st.AffectedServices {
+			if _, isWAF := nodeMap["waf:"+svc]; isWAF {
+				targetID = "waf:" + svc
+				break
+			}
+			if wNode, ok := wafForService[strings.ToLower(svc)]; ok {
+				targetID = wNode
+				break
+			}
+		}
 		if targetID == "" && len(st.AffectedServices) > 0 {
+			// Internal actors (user:*) or non-WAF services (e.g. sshd) connect directly to the targeted service.
 			targetID = "service:" + st.AffectedServices[0]
+		}
+		if targetID == "" {
+			targetID = defaultWAFID
 		}
 		if targetID != "" {
 			ek := actorID + "->" + targetID
@@ -789,15 +824,43 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 		low := strings.ToLower(svcName)
 		if datastores[low] {
 			dsID := "datastore:" + svcName
-			if _, ok := nodeMap[dsID]; !ok {
+			red := redBySvc[low]
+			errRate := 0.0
+			if red.SpanCount > 0 {
+				errRate = float64(red.Errors) * 100.0 / float64(red.SpanCount)
+			}
+			if existing, ok := nodeMap[dsID]; !ok {
+				dsStatus := "ok"
+				if errRate >= 10 {
+					dsStatus = "critical"
+				} else if errRate > 0 {
+					dsStatus = "warn"
+				}
 				nodeMap[dsID] = commandGraphNode{
 					ID:        dsID,
 					AssetType: model.AssetTypeDatastore,
 					AssetID:   svcName,
 					Label:     svcName,
 					Layer:     3,
-					Status:    "ok",
+					Status:    dsStatus,
+					Calls:     red.SpanCount,
+					Errors:    red.Errors,
+					ErrorRate: errRate,
+					P95MS:     red.P95MS,
+					P99MS:     red.P99MS,
 				}
+			} else if existing.Calls == 0 && red.SpanCount > 0 {
+				existing.Calls = red.SpanCount
+				existing.Errors = red.Errors
+				existing.ErrorRate = errRate
+				existing.P95MS = red.P95MS
+				existing.P99MS = red.P99MS
+				if errRate >= 10 {
+					existing.Status = "critical"
+				} else if errRate > 0 && existing.Status == "ok" {
+					existing.Status = "warn"
+				}
+				nodeMap[dsID] = existing
 			}
 			return
 		}
@@ -866,7 +929,11 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 				st := baseState[strings.ToLower(a.AssetID)+"|"+model.BaselineKindEgressDest+"|"+eg.Host]
 				isAnom := st == model.BaselineStateAnomalous
 				egID := "egress:" + eg.Host
-				if _, ok := nodeMap[egID]; !ok {
+				hits := eg.HitCount
+				if hits <= 0 {
+					hits = 1
+				}
+				if existing, ok := nodeMap[egID]; !ok {
 					nSt := "ok"
 					if isAnom {
 						nSt = "critical"
@@ -878,7 +945,14 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 						Label:     eg.Host,
 						Layer:     3,
 						Status:    nSt,
+						Calls:     hits,
 					}
+				} else {
+					existing.Calls += hits
+					if isAnom {
+						existing.Status = "critical"
+					}
+					nodeMap[egID] = existing
 				}
 				ek := srcID + "->" + egID
 				edge := commandGraphEdge{
@@ -886,7 +960,7 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 					Source:    srcID,
 					Target:    egID,
 					Kind:      "egress",
-					Calls:     eg.HitCount,
+					Calls:     hits,
 					Anomalous: isAnom,
 				}
 				if isAnom {
@@ -901,7 +975,11 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 					continue
 				}
 				egID := "egress:" + tls.UpstreamHost
-				if _, ok := nodeMap[egID]; !ok {
+				tlsHits := tls.HitCount
+				if tlsHits <= 0 {
+					tlsHits = 1
+				}
+				if existing, ok := nodeMap[egID]; !ok {
 					nodeMap[egID] = commandGraphNode{
 						ID:        egID,
 						AssetType: model.AssetTypeEgress,
@@ -909,11 +987,14 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 						Label:     tls.UpstreamHost,
 						Layer:     3,
 						Status:    "critical",
+						Calls:     tlsHits,
 					}
 				} else {
-					n := nodeMap[egID]
-					n.Status = "critical"
-					nodeMap[egID] = n
+					existing.Status = "critical"
+					if existing.Calls == 0 {
+						existing.Calls = tlsHits
+					}
+					nodeMap[egID] = existing
 				}
 				ek := srcID + "->" + egID
 				edgeMap[ek] = commandGraphEdge{
@@ -921,7 +1002,7 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 					Source:    srcID,
 					Target:    egID,
 					Kind:      "tls_anomaly",
-					Calls:     tls.HitCount,
+					Calls:     tlsHits,
 					Anomalous: true,
 					Badge:     "NEW TLS CA",
 				}
@@ -929,7 +1010,18 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 
 		case model.AssetTypeDatastore:
 			dsID := "datastore:" + a.AssetID
+			red := redBySvc[strings.ToLower(a.AssetID)]
+			errRate := 0.0
+			if red.SpanCount > 0 {
+				errRate = float64(red.Errors) * 100.0 / float64(red.SpanCount)
+			}
 			if _, ok := nodeMap[dsID]; !ok {
+				dsStatus := "ok"
+				if errRate >= 10 {
+					dsStatus = "critical"
+				} else if errRate > 0 {
+					dsStatus = "warn"
+				}
 				nodeMap[dsID] = commandGraphNode{
 					ID:          dsID,
 					AssetType:   model.AssetTypeDatastore,
@@ -937,7 +1029,12 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 					Label:       a.AssetID,
 					Layer:       3,
 					Environment: a.Environment,
-					Status:      "ok",
+					Status:      dsStatus,
+					Calls:       red.SpanCount,
+					Errors:      red.Errors,
+					ErrorRate:   errRate,
+					P95MS:       red.P95MS,
+					P99MS:       red.P99MS,
 				}
 			}
 		}
@@ -972,19 +1069,17 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 			P99MS:  e.P99MS,
 		}
 	}
-	// Also link services to datastores observed via span db.name / db.system attrs.
+	// Also link services to datastores observed via explicit db_host mappings or span db.name / db.system attrs.
 	for _, sp := range snap.spans {
 		if sp.Service == "" || len(sp.Attrs) == 0 {
 			continue
 		}
-		ds := strings.TrimSpace(sp.Attrs["db.name"])
-		if ds == "" {
-			ds = strings.TrimSpace(sp.Attrs["db.system"])
-		}
+		ds := resolveSpanDatastoreName(sp, snap.mappings)
 		if ds != "" && !strings.EqualFold(ds, sp.Service) {
 			ensureServiceNode(sp.Service, nil)
 			dsNodeID := "datastore:" + ds
 			if _, ok := nodeMap[dsNodeID]; !ok {
+				red := redBySvc[strings.ToLower(ds)]
 				nodeMap[dsNodeID] = commandGraphNode{
 					ID:        dsNodeID,
 					AssetType: model.AssetTypeDatastore,
@@ -992,6 +1087,10 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 					Label:     ds,
 					Layer:     3,
 					Status:    "ok",
+					Calls:     red.SpanCount,
+					Errors:    red.Errors,
+					P95MS:     red.P95MS,
+					P99MS:     red.P99MS,
 				}
 			}
 			srcID := "service:" + sp.Service
@@ -1065,18 +1164,28 @@ func (s *Server) handleCommandAssetDossier(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// Resolve explicit ARN / host mapping when callers deep-link with a cloud ARN or external host.
+	// Resolve explicit ARN / host / db_host mapping when callers deep-link with a cloud ARN or external host.
 	effectiveType := assetType
 	effectiveID := rawID
 	resolvedTarget := ""
 	if strings.HasPrefix(strings.ToLower(rawID), "arn:") {
-		if mt, mid, ok := s.coord.Meta().ResolveMappedAsset(ctx, p.TenantID, model.MappingKindCloudARNPrefix, rawID); ok {
+		if mt, mid, ok := meta.MatchAssetMapping(snap.mappings, model.MappingKindCloudARNPrefix, rawID); ok {
 			effectiveType = mt
 			effectiveID = mid
 			resolvedTarget = mt + ":" + mid
 		}
 	} else if assetType == model.AssetTypeService {
-		if mt, mid, ok := s.coord.Meta().ResolveMappedAsset(ctx, p.TenantID, model.MappingKindWAFHost, rawID); ok {
+		if mt, mid, ok := meta.MatchAssetMapping(snap.mappings, model.MappingKindWAFHost, rawID); ok {
+			effectiveType = mt
+			effectiveID = mid
+			resolvedTarget = mt + ":" + mid
+		} else if mt, mid, ok := meta.MatchAssetMapping(snap.mappings, model.MappingKindDASTHost, rawID); ok {
+			effectiveType = mt
+			effectiveID = mid
+			resolvedTarget = mt + ":" + mid
+		}
+	} else if assetType == model.AssetTypeDatastore {
+		if mt, mid, ok := meta.MatchAssetMapping(snap.mappings, model.MappingKindDBHost, rawID); ok {
 			effectiveType = mt
 			effectiveID = mid
 			resolvedTarget = mt + ":" + mid
@@ -1148,6 +1257,7 @@ func (s *Server) handleCommandAssetDossier(w http.ResponseWriter, r *http.Reques
 	}
 
 	// Service-specific containers, strict drift, toxic score, and hydrated egress/TLS baselines.
+	egressCallers := make(map[string]bool)
 	if effectiveType == model.AssetTypeService {
 		if verdict, ok := snap.driftBySvc[strings.ToLower(effectiveID)]; ok {
 			v := verdict
@@ -1174,28 +1284,109 @@ func (s *Server) handleCommandAssetDossier(w http.ResponseWriter, r *http.Reques
 		if asset != nil {
 			for _, eg := range asset.ObservedEgress {
 				eg.State = firstNonEmptyAPI(baseState[model.BaselineKindEgressDest+"|"+eg.Host], model.BaselineStateBaseline)
+				eg.ScopeKey = effectiveID
 				dossier.ObservedEgress = append(dossier.ObservedEgress, eg)
 			}
 			for _, tls := range asset.ObservedTLSIssuers {
 				tls.State = firstNonEmptyAPI(baseState[model.BaselineKindTLSIssuer+"|"+tls.UpstreamHost+"|"+tls.Issuer], model.BaselineStateBaseline)
+				tls.ScopeKey = effectiveID
 				dossier.ObservedTLSIssuers = append(dossier.ObservedTLSIssuers, tls)
 			}
 		}
+	} else if effectiveType == model.AssetTypeEgress {
+		// Hydrate egress/TLS observations across every active service contacting this outbound host.
+		baseStateAll := make(map[string]string, len(snap.baselines))
+		for _, b := range snap.baselines {
+			baseStateAll[strings.ToLower(b.ScopeKey)+"|"+b.Kind+"|"+b.Value] = b.State
+		}
+		var totalHits int64
+		for _, a := range snap.assets {
+			if a.AssetType != model.AssetTypeService {
+				continue
+			}
+			for _, eg := range a.ObservedEgress {
+				if !strings.EqualFold(eg.Host, effectiveID) {
+					continue
+				}
+				egressCallers[strings.ToLower(a.AssetID)] = true
+				eg.State = firstNonEmptyAPI(baseStateAll[strings.ToLower(a.AssetID)+"|"+model.BaselineKindEgressDest+"|"+eg.Host], model.BaselineStateBaseline)
+				eg.ScopeKey = a.AssetID
+				dossier.ObservedEgress = append(dossier.ObservedEgress, eg)
+				if eg.HitCount > 0 {
+					totalHits += eg.HitCount
+				} else {
+					totalHits++
+				}
+			}
+			for _, tls := range a.ObservedTLSIssuers {
+				if !strings.EqualFold(tls.UpstreamHost, effectiveID) {
+					continue
+				}
+				egressCallers[strings.ToLower(a.AssetID)] = true
+				tls.State = firstNonEmptyAPI(baseStateAll[strings.ToLower(a.AssetID)+"|"+model.BaselineKindTLSIssuer+"|"+tls.UpstreamHost+"|"+tls.Issuer], model.BaselineStateBaseline)
+				tls.ScopeKey = a.AssetID
+				dossier.ObservedTLSIssuers = append(dossier.ObservedTLSIssuers, tls)
+				if totalHits == 0 {
+					if tls.HitCount > 0 {
+						totalHits += tls.HitCount
+					} else {
+						totalHits++
+					}
+				}
+			}
+		}
+		if totalHits > 0 {
+			dossier.RED["calls"] = totalHits
+		}
 	}
 
-	// Link findings across all 7 pillars (service, observed_hosts, explicit asset_mappings, resource_id ARN, container image digest).
+	// Link findings across all 7 pillars (service, observed_hosts, explicit asset_mappings, resource_id ARN,
+	// container image digest, commit_sha, and runtime span code.filepath / http.route matching).
 	ctrDigests := make(map[string]bool)
+	commitSHAs := make(map[string]bool)
 	for _, ctr := range dossier.Containers {
 		if ctr.ImageDigest != "" {
 			ctrDigests[strings.ToLower(ctr.ImageDigest)] = true
 		}
+		if ctr.CommitSHA != "" {
+			commitSHAs[strings.ToLower(ctr.CommitSHA)] = true
+		}
 	}
 	obsHosts := make(map[string]bool)
 	if asset != nil {
+		if asset.CommitSHA != "" {
+			commitSHAs[strings.ToLower(asset.CommitSHA)] = true
+		}
 		for _, h := range asset.ObservedHosts {
 			obsHosts[strings.ToLower(h)] = true
 		}
 	}
+	var spanFileHints []string
+	spanRoutes := make(map[string]bool)
+	if effectiveType == model.AssetTypeService {
+		for _, sp := range snap.spans {
+			if !strings.EqualFold(sp.Service, effectiveID) || len(sp.Attrs) == 0 {
+				continue
+			}
+			if fp := strings.TrimSpace(sp.Attrs["code.filepath"]); fp != "" {
+				spanFileHints = appendUniqueStrSlice(spanFileHints, strings.ToLower(strings.ReplaceAll(fp, "\\", "/")))
+			}
+			if st := strings.TrimSpace(sp.Attrs["exception.stacktrace"]); st != "" {
+				spanFileHints = appendUniqueStrSlice(spanFileHints, strings.ToLower(strings.ReplaceAll(st, "\\", "/")))
+			}
+			for _, rk := range []string{"http.route", "http.target", "url.path"} {
+				if rt := strings.TrimSpace(sp.Attrs[rk]); rt != "" {
+					if qIdx := strings.IndexByte(rt, '?'); qIdx >= 0 {
+						rt = rt[:qIdx]
+					}
+					if rt != "" && rt != "/" {
+						spanRoutes[strings.ToLower(rt)] = true
+					}
+				}
+			}
+		}
+	}
+
 	for _, f := range snap.openFinds {
 		matched := false
 		switch effectiveType {
@@ -1204,19 +1395,37 @@ func (s *Server) handleCommandAssetDossier(w http.ResponseWriter, r *http.Reques
 				matched = true
 			} else if f.ImageDigest != "" && ctrDigests[strings.ToLower(f.ImageDigest)] {
 				matched = true
-			} else if f.EndpointURL != "" {
+			} else if f.CommitSHA != "" && commitSHAs[strings.ToLower(f.CommitSHA)] && f.Service == "" {
+				matched = true
+			} else if f.ResourceID != "" {
+				if mt, mid, ok := meta.MatchAssetMapping(snap.mappings, model.MappingKindCloudARNPrefix, f.ResourceID); ok && mt == model.AssetTypeService && strings.EqualFold(mid, effectiveID) {
+					matched = true
+				}
+			}
+			if !matched && f.EndpointURL != "" {
 				h := extractHostFromEndpoint(f.EndpointURL)
 				if obsHosts[h] {
 					matched = true
-				} else if mt, mid, ok := s.coord.Meta().ResolveMappedAsset(ctx, p.TenantID, model.MappingKindDASTHost, h); ok && mt == model.AssetTypeService && strings.EqualFold(mid, effectiveID) {
+				} else if mt, mid, ok := meta.MatchAssetMapping(snap.mappings, model.MappingKindDASTHost, h); ok && mt == model.AssetTypeService && strings.EqualFold(mid, effectiveID) {
 					matched = true
+				} else if epPath := extractPathFromEndpoint(f.EndpointURL); epPath != "" && spanRoutes[epPath] {
+					matched = true
+				}
+			}
+			if !matched && f.FilePath != "" && len(spanFileHints) > 0 {
+				normF := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(f.FilePath, "\\", "/"), "./"))
+				for _, hint := range spanFileHints {
+					if strings.HasSuffix(hint, normF) || strings.Contains(hint, normF) {
+						matched = true
+						break
+					}
 				}
 			}
 		case model.AssetTypeDatastore:
 			if strings.EqualFold(f.ResourceID, rawID) || strings.EqualFold(f.ResourceID, effectiveID) || strings.EqualFold(f.Service, effectiveID) {
 				matched = true
 			} else if f.ResourceID != "" {
-				if mt, mid, ok := s.coord.Meta().ResolveMappedAsset(ctx, p.TenantID, model.MappingKindCloudARNPrefix, f.ResourceID); ok && mt == model.AssetTypeDatastore && strings.EqualFold(mid, effectiveID) {
+				if mt, mid, ok := meta.MatchAssetMapping(snap.mappings, model.MappingKindCloudARNPrefix, f.ResourceID); ok && mt == model.AssetTypeDatastore && strings.EqualFold(mid, effectiveID) {
 					matched = true
 				}
 			}
@@ -1231,7 +1440,45 @@ func (s *Server) handleCommandAssetDossier(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	// Recent signals (up to 15).
+	egressSignalIDs := make(map[string]bool)
+	for _, sig := range snap.signals24h {
+		if len(dossier.RecentSignals) >= 15 {
+			break
+		}
+		sigSvc := ""
+		if sig.Attrs != nil {
+			sigSvc = firstNonEmptyAPI(sig.Attrs["service"], sig.Attrs["baseline_scope"])
+		}
+		matched := strings.EqualFold(sigSvc, effectiveID) ||
+			strings.EqualFold(sig.EntityID, effectiveID) ||
+			strings.EqualFold(sig.EntityID, strings.TrimPrefix(rawID, "ip:"))
+		if !matched && effectiveType == model.AssetTypeEgress && sig.Attrs != nil {
+			dstHost := strings.TrimSpace(sig.Attrs["dst_host"])
+			upHost := strings.TrimSpace(sig.Attrs["upstream_host"])
+			bVal := strings.TrimSpace(sig.Attrs["baseline_value"])
+			if strings.EqualFold(dstHost, effectiveID) ||
+				strings.EqualFold(upHost, effectiveID) ||
+				strings.EqualFold(bVal, effectiveID) ||
+				strings.HasPrefix(strings.ToLower(bVal), strings.ToLower(effectiveID)+"|") {
+				matched = true
+				egressSignalIDs[sig.ID] = true
+			}
+		}
+		if matched {
+			dossier.RecentSignals = append(dossier.RecentSignals, sig)
+		}
+	}
+
 	// Linked Attack Stories.
+	wafProtectedSvcs := make(map[string]bool)
+	if effectiveType == model.AssetTypeWAF {
+		for _, ws := range snap.wafStats {
+			if strings.EqualFold(firstNonEmptyAPI(ws.WAFID, "aws-waf"), effectiveID) && ws.Service != "" {
+				wafProtectedSvcs[strings.ToLower(ws.Service)] = true
+			}
+		}
+	}
 	for _, st := range snap.stories {
 		if effectiveType == model.AssetTypeActor && strings.EqualFold(st.PrimaryActor, rawID) {
 			dossier.Stories = append(dossier.Stories, st)
@@ -1239,9 +1486,20 @@ func (s *Server) handleCommandAssetDossier(w http.ResponseWriter, r *http.Reques
 		}
 		linked := false
 		for _, svc := range st.AffectedServices {
-			if strings.EqualFold(svc, effectiveID) || strings.EqualFold(svc, rawID) {
+			lowSvc := strings.ToLower(svc)
+			if strings.EqualFold(svc, effectiveID) || strings.EqualFold(svc, rawID) ||
+				(effectiveType == model.AssetTypeEgress && egressCallers[lowSvc]) ||
+				(effectiveType == model.AssetTypeWAF && wafProtectedSvcs[lowSvc]) {
 				linked = true
 				break
+			}
+		}
+		if !linked && len(egressSignalIDs) > 0 {
+			for _, sid := range st.SignalIDs {
+				if egressSignalIDs[sid] {
+					linked = true
+					break
+				}
 			}
 		}
 		if !linked {
@@ -1254,20 +1512,6 @@ func (s *Server) handleCommandAssetDossier(w http.ResponseWriter, r *http.Reques
 		}
 		if linked {
 			dossier.Stories = append(dossier.Stories, st)
-		}
-	}
-
-	// Recent signals (up to 15).
-	for _, sig := range snap.signals24h {
-		if len(dossier.RecentSignals) >= 15 {
-			break
-		}
-		sigSvc := ""
-		if sig.Attrs != nil {
-			sigSvc = firstNonEmptyAPI(sig.Attrs["service"], sig.Attrs["baseline_scope"])
-		}
-		if strings.EqualFold(sigSvc, effectiveID) || strings.EqualFold(sig.EntityID, effectiveID) || strings.EqualFold(sig.EntityID, strings.TrimPrefix(rawID, "ip:")) {
-			dossier.RecentSignals = append(dossier.RecentSignals, sig)
 		}
 	}
 
@@ -1396,10 +1640,31 @@ func (s *Server) handleTrustCommandBaseline(w http.ResponseWriter, r *http.Reque
 		writeDecodeJSONError(w, "", err)
 		return
 	}
-	b, err := s.coord.Meta().TrustBaseline(r.Context(), p.TenantID, body.ScopeKey, body.Kind, body.Value, time.Now().UTC().UnixNano())
+	nowNS := time.Now().UTC().UnixNano()
+	b, err := s.coord.Meta().TrustBaseline(r.Context(), p.TenantID, body.ScopeKey, body.Kind, body.Value, nowNS)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	// Resolve any open/triaging behavioral anomaly signals for this exact trusted baseline key
+	// so Sitrep Anomalies24h and Toxic Combination +15 points clear immediately.
+	if sigs, sErr := s.coord.Meta().ListSignals(r.Context(), p.TenantID, model.SignalFilter{
+		MinTS: nowNS - int64(24*time.Hour),
+		Limit: 500,
+	}); sErr == nil {
+		for _, sig := range sigs {
+			if sig.Status != model.SignalStatusOpen && sig.Status != model.SignalStatusTriaging {
+				continue
+			}
+			if sig.Attrs == nil || sig.Attrs["signal_origin"] != "behavioral_anomaly" {
+				continue
+			}
+			if strings.EqualFold(sig.Attrs["baseline_scope"], b.ScopeKey) &&
+				strings.EqualFold(sig.Attrs["baseline_kind"], b.Kind) &&
+				sig.Attrs["baseline_value"] == b.Value {
+				_ = s.coord.Meta().UpdateSignalStatus(r.Context(), p.TenantID, sig.ID, model.SignalStatusBenign)
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"baseline": b})
 }
@@ -1460,12 +1725,15 @@ func (s *Server) handleDeleteCommandMapping(w http.ResponseWriter, r *http.Reque
 // --- Graph BFS & Helper Utilities ---
 
 func findTwoHopOrigin(target string, revAdj map[string][]string, roots map[string]bool) string {
-	// Hop 1 callers
-	for _, hop1 := range revAdj[target] {
+	// Level 1 (direct 1-hop callers checked first)
+	hop1List := revAdj[target]
+	for _, hop1 := range hop1List {
 		if roots[hop1] {
 			return hop1
 		}
-		// Hop 2 callers
+	}
+	// Level 2 (2-hop callers checked only if no 1-hop caller is internet-facing)
+	for _, hop1 := range hop1List {
 		for _, hop2 := range revAdj[hop1] {
 			if roots[hop2] {
 				return hop2
@@ -1476,35 +1744,90 @@ func findTwoHopOrigin(target string, revAdj map[string][]string, roots map[strin
 }
 
 func findTwoHopDatastores(start string, fwdAdj map[string][]string, datastores map[string]bool, canonical map[string]string) ([]string, string) {
+	canon := func(low string) string {
+		if cn, ok := canonical[low]; ok && cn != "" {
+			return cn
+		}
+		return low
+	}
 	seen := make(map[string]bool)
 	var found []string
 	var firstDesc string
 
-	for _, hop1 := range fwdAdj[start] {
+	// Level 1: direct 1-hop datastores first (true BFS)
+	hop1List := fwdAdj[start]
+	for _, hop1 := range hop1List {
 		if datastores[hop1] && !seen[hop1] {
 			seen[hop1] = true
-			found = append(found, hop1)
+			name := canon(hop1)
+			found = append(found, name)
 			if firstDesc == "" {
-				firstDesc = fmt.Sprintf("Reaches %s", hop1)
+				firstDesc = fmt.Sprintf("Reaches %s", name)
 			}
+		}
+	}
+	// Level 2: 2-hop datastores through intermediate non-datastore services
+	for _, hop1 := range hop1List {
+		if datastores[hop1] {
 			continue
 		}
 		for _, hop2 := range fwdAdj[hop1] {
 			if datastores[hop2] && !seen[hop2] {
 				seen[hop2] = true
-				found = append(found, hop2)
+				name := canon(hop2)
+				found = append(found, name)
 				if firstDesc == "" {
-					via := hop1
-					if cn, ok := canonical[hop1]; ok {
-						via = cn
-					}
-					firstDesc = fmt.Sprintf("Reaches %s via %s", hop2, via)
+					firstDesc = fmt.Sprintf("Reaches %s via %s", name, canon(hop1))
 				}
 			}
 		}
 	}
 	sort.Strings(found)
 	return found, firstDesc
+}
+
+func resolveSpanDatastoreName(sp model.SpanRecord, mappings []model.AssetMapping) string {
+	if len(sp.Attrs) == 0 {
+		return ""
+	}
+	for _, hk := range []string{"db.host", "server.address", "net.peer.name"} {
+		if rawHost := strings.TrimSpace(sp.Attrs[hk]); rawHost != "" {
+			host := extractHostFromEndpoint(rawHost)
+			if host == "" {
+				host = strings.ToLower(rawHost)
+			}
+			if mt, mid, ok := meta.MatchAssetMapping(mappings, model.MappingKindDBHost, host); ok && mt == model.AssetTypeDatastore && mid != "" {
+				return mid
+			}
+		}
+	}
+	if ds := strings.TrimSpace(sp.Attrs["db.name"]); ds != "" {
+		return ds
+	}
+	if ds := strings.TrimSpace(sp.Attrs["db.host"]); ds != "" {
+		return ds
+	}
+	return strings.TrimSpace(sp.Attrs["db.system"])
+}
+
+func extractPathFromEndpoint(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(s, ' '); idx > 0 {
+		s = strings.TrimSpace(s[idx+1:])
+	}
+	if !strings.Contains(s, "://") {
+		if strings.HasPrefix(s, "/") {
+			if q := strings.IndexByte(s, '?'); q >= 0 {
+				s = s[:q]
+			}
+			return strings.ToLower(s)
+		}
+		s = "https://" + s
+	}
+	if u, err := url.Parse(s); err == nil && u.Path != "" && u.Path != "/" {
+		return strings.ToLower(u.Path)
+	}
+	return ""
 }
 
 func extractHostFromEndpoint(raw string) string {
