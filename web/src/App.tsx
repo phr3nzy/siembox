@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { SiemboxApiClient } from './api/client';
 import type {
   AuthStatusResponse,
+  CommandFocus,
   ConsoleViewId,
   LoginRequest,
   Principal,
@@ -14,6 +15,7 @@ import {
   type ConsoleRouteState,
 } from './utils/router';
 import {
+  IconCommand,
   IconExplorer,
   IconLock,
   IconMenu,
@@ -31,6 +33,7 @@ import { Drawer } from './components/Dialog';
 import { Tooltip } from './components/Tooltip';
 import { ToastHost, toast } from './components/ToastHost';
 import { WorkspaceSkeleton } from './components/Skeleton';
+import { CommandView, type CommandRouteSync } from './views/CommandView';
 import { OverviewView } from './views/OverviewView';
 import { ExplorerView, type ExplorerRouteSync } from './views/ExplorerView';
 import { TracesView, type TracesRouteSync } from './views/TracesView';
@@ -182,6 +185,7 @@ export function App() {
       const key = e.key.toLowerCase();
       if (chordArmed) {
         const chordMap: Record<string, ConsoleViewId> = {
+          v: 'command',
           o: 'overview',
           e: 'explorer',
           t: 'traces',
@@ -206,13 +210,14 @@ export function App() {
       }
 
       const directView: Record<string, ConsoleViewId> = {
-        '1': 'overview',
-        '2': 'explorer',
-        '3': 'traces',
-        '4': 'metrics',
-        '5': 'siem',
-        '6': 'scans',
-        '7': 'onboarding',
+        '1': 'command',
+        '2': 'overview',
+        '3': 'explorer',
+        '4': 'traces',
+        '5': 'metrics',
+        '6': 'siem',
+        '7': 'scans',
+        '8': 'onboarding',
       };
       if (directView[key]) {
         e.preventDefault();
@@ -363,7 +368,54 @@ export function App() {
     [commitRoute]
   );
 
+  const jumpToCommand = useCallback(
+    (opts?: { asset?: string; storyId?: string; focus?: CommandFocus }, instant = false) => {
+      commitRoute(
+        {
+          view: 'command',
+          commandAsset: opts?.asset,
+          commandStoryId: opts?.storyId,
+          commandFocus: opts?.focus,
+        },
+        { replace: false, instant }
+      );
+    },
+    [commitRoute]
+  );
+
   // Per-view URL state synchronizers
+  const syncCommandRoute = useCallback(
+    (next: CommandRouteSync) => {
+      commitRoute(
+        (prev) => ({
+          ...prev,
+          view: 'command',
+          commandAsset:
+            next.asset === null
+              ? undefined
+              : next.asset !== undefined
+              ? next.asset
+              : prev.commandAsset,
+          commandStoryId:
+            next.storyId === null
+              ? undefined
+              : next.storyId !== undefined
+              ? next.storyId
+              : prev.commandStoryId,
+          commandFocus:
+            next.focus === null
+              ? undefined
+              : next.focus !== undefined
+              ? next.focus
+              : prev.commandFocus,
+          commandRange: next.range !== undefined ? next.range : prev.commandRange,
+        }),
+        { replace: next.replace ?? false }
+      );
+    },
+    [commitRoute]
+  );
+
   const syncExplorerRoute = useCallback(
     (next: ExplorerRouteSync) => {
       commitRoute(
@@ -499,13 +551,14 @@ export function App() {
     shortcut: string;
     icon: React.ReactNode;
   }> = [
-    { id: 'overview', label: 'Overview', shortcut: '1', icon: <IconOverview /> },
-    { id: 'explorer', label: 'Explorer', shortcut: '2', icon: <IconExplorer /> },
-    { id: 'traces', label: 'Traces', shortcut: '3', icon: <IconTraces /> },
-    { id: 'metrics', label: 'Metrics', shortcut: '4', icon: <IconMetrics /> },
-    { id: 'siem', label: 'SIEM', shortcut: '5', icon: <IconSiem /> },
-    { id: 'scans', label: 'Scans', shortcut: '6', icon: <IconScans /> },
-    { id: 'onboarding', label: 'Onboarding', shortcut: '7', icon: <IconOnboarding /> },
+    { id: 'command', label: 'Command', shortcut: '1', icon: <IconCommand /> },
+    { id: 'overview', label: 'Overview', shortcut: '2', icon: <IconOverview /> },
+    { id: 'explorer', label: 'Explorer', shortcut: '3', icon: <IconExplorer /> },
+    { id: 'traces', label: 'Traces', shortcut: '4', icon: <IconTraces /> },
+    { id: 'metrics', label: 'Metrics', shortcut: '5', icon: <IconMetrics /> },
+    { id: 'siem', label: 'SIEM', shortcut: '6', icon: <IconSiem /> },
+    { id: 'scans', label: 'Scans', shortcut: '7', icon: <IconScans /> },
+    { id: 'onboarding', label: 'Onboarding', shortcut: '8', icon: <IconOnboarding /> },
   ];
 
   const activeView = route.view;
@@ -543,7 +596,7 @@ export function App() {
       <div className="sbx-rail-footer">
         <div className="sbx-shortcut-row">
           <span>Switch view</span>
-          <span className="sbx-kbd">1–7</span>
+          <span className="sbx-kbd">1–8</span>
         </div>
         <div className="sbx-shortcut-row">
           <span>Jump chord</span>
@@ -589,7 +642,7 @@ export function App() {
             {isDemoMode && <span className="sbx-demo-banner">READ-ONLY DEMO</span>}
             {chordArmed && (
               <span className="sbx-chord-pill" role="status">
-                G … (O / E / T / M / S / C / K)
+                G … (V / O / E / T / M / S / C / K)
               </span>
             )}
           </div>
@@ -646,6 +699,22 @@ export function App() {
               className="sbx-view-stage"
               data-instant={stageInstant ? 'true' : 'false'}
             >
+              {activeView === 'command' && (
+                <CommandView
+                  api={api}
+                  isDemo={isDemoMode}
+                  initialAsset={route.commandAsset}
+                  initialStoryId={route.commandStoryId}
+                  initialFocus={route.commandFocus}
+                  initialRange={route.commandRange}
+                  onSyncRoute={syncCommandRoute}
+                  onJumpToTrace={jumpToTrace}
+                  onJumpToTracesByService={jumpToTracesByService}
+                  onPivotExplorer={(q) => pivotToExplorer(q, false)}
+                  onJumpToSiem={(opts) => jumpToSiem(opts, false)}
+                  onJumpToScans={(opts) => jumpToScans(opts, false)}
+                />
+              )}
               {activeView === 'overview' && (
                 <OverviewView
                   api={api}
@@ -696,6 +765,7 @@ export function App() {
               {activeView === 'siem' && (
                 <SiemView
                   api={api}
+                  isDemo={isDemoMode}
                   initialTab={route.siemTab ?? 'signals'}
                   initialSeverity={route.siemSeverity}
                   initialStatus={route.siemStatus}
@@ -754,6 +824,7 @@ export function App() {
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         onNavigate={(view) => navigateView(view, true)}
+        onNavigateCommand={(focus) => jumpToCommand({ focus }, true)}
         onNavigateSiem={(tab) => jumpToSiem({ tab }, true)}
         onRunSiqlPreset={(q) => pivotToExplorer(q, true)}
         onOpenAuthModal={() => setAuthModalOpen(true)}

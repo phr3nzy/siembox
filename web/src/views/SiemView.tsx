@@ -42,6 +42,7 @@ export interface SiemRouteSync {
 
 interface SiemViewProps {
   api: SiemboxApiClient;
+  isDemo?: boolean;
   initialTab?: SiemTabId;
   initialSeverity?: string;
   initialStatus?: string;

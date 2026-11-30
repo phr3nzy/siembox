@@ -68,6 +68,8 @@ const SOURCES = new Set([
   'finding',
   'scans',
   'scan',
+  'stories',
+  'story',
 ]);
 
 const STAGE_KEYWORDS = new Set([
@@ -177,8 +179,8 @@ export const SIGNAL_FIELDS: Record<string, Array<{ name: string; detail: string 
   findings: [
     { name: 'severity', detail: 'critical | high | medium | low' },
     { name: 'status', detail: 'open | triaging | resolved | accepted_risk | false_positive' },
-    { name: 'scanner', detail: 'trivy | semgrep | gitleaks | sarif' },
-    { name: 'category', detail: 'sca | sast | secret | iac | container | license' },
+    { name: 'scanner', detail: 'trivy | semgrep | gitleaks | nuclei | zap | checkov | prowler' },
+    { name: 'category', detail: 'sca | sast | dast | secret | iac | misconfig | container' },
     { name: 'rule_id', detail: 'Rule ID or CVE identifier' },
     { name: 'cve', detail: 'CVE identifier' },
     { name: 'cwe', detail: 'CWE weakness ID' },
@@ -186,6 +188,10 @@ export const SIGNAL_FIELDS: Record<string, Array<{ name: string; detail: string 
     { name: 'installed_version', detail: 'Installed package version' },
     { name: 'fixed_version', detail: 'Patched package version' },
     { name: 'file_path', detail: 'Source file or artifact target' },
+    { name: 'endpoint_url', detail: 'DAST tested HTTP endpoint URL' },
+    { name: 'resource_id', detail: 'Cloud ARN or infrastructure resource ID' },
+    { name: 'remediation', detail: 'Remediation guidance text' },
+    { name: 'has_snippet', detail: 'true | false (source LoC snippet attached)' },
     { name: 'repo', detail: 'Repository slug' },
     { name: 'branch', detail: 'Git branch ref' },
     { name: 'commit_sha', detail: 'Git commit SHA' },
@@ -194,6 +200,21 @@ export const SIGNAL_FIELDS: Record<string, Array<{ name: string; detail: string 
     { name: 'runtime_signal_count', detail: 'Active SIEM signals on service' },
     { name: 'title', detail: 'Finding title' },
     { name: 'timestamp', detail: 'Last seen timestamp (ns)' },
+  ],
+  stories: [
+    { name: 'status', detail: 'open | investigating | contained | false_positive' },
+    { name: 'severity', detail: 'critical | high | medium | low' },
+    { name: 'primary_actor', detail: 'Primary attacker IP or principal' },
+    { name: 'signal_count', detail: 'Correlated signal count in story' },
+    { name: 'affected_services', detail: 'Comma-joined impacted runtime services' },
+    { name: 'affected_assets', detail: 'Comma-joined impacted asset IDs' },
+    { name: 'mitre_tactics', detail: 'Kill-chain MITRE ATT&CK tactics' },
+    { name: 'mitre_techniques', detail: 'Kill-chain MITRE ATT&CK techniques' },
+    { name: 'title', detail: 'Attack story narrative title' },
+    { name: 'case_id', detail: 'Promoted case ID (if escalated)' },
+    { name: 'first_seen_ts', detail: 'Story first event timestamp (ns)' },
+    { name: 'last_seen_ts', detail: 'Story latest event timestamp (ns)' },
+    { name: 'timestamp', detail: 'Story last seen timestamp (ns)' },
   ],
 };
 
@@ -216,20 +237,52 @@ const ALL_KNOWN_FIELDS = new Set<string>(
       'image_digest',
       'runtime_exposed',
       'runtime_signal_count',
+      'endpoint_url',
+      'resource_id',
+      'remediation',
+      'has_snippet',
+      'primary_actor',
+      'signal_count',
+      'affected_services',
+      'affected_assets',
+      'mitre_tactics',
+      'mitre_techniques',
+      'case_id',
     ])
 );
 
-const BOOLEAN_FIELDS = new Set(['runtime_exposed']);
+const BOOLEAN_FIELDS = new Set(['runtime_exposed', 'has_snippet']);
 
 const ENUM_VALUES_BY_FIELD: Record<string, string[]> = {
   severity: ['ERROR', 'WARN', 'INFO', 'FATAL', 'DEBUG', 'critical', 'high', 'medium', 'low'],
   status_code: ['ERROR', 'OK', 'UNSET'],
   kind: ['SERVER', 'CLIENT', 'INTERNAL', 'PRODUCER', 'CONSUMER', 'gauge', 'counter', 'histogram'],
-  status: ['open', 'triaging', 'escalated', 'benign', 'resolved', 'accepted_risk', 'false_positive'],
+  status: [
+    'open',
+    'investigating',
+    'contained',
+    'triaging',
+    'escalated',
+    'benign',
+    'resolved',
+    'accepted_risk',
+    'false_positive',
+  ],
   entity_type: ['ip', 'user', 'host', 'service'],
-  scanner: ['trivy', 'semgrep', 'gitleaks', 'sarif'],
-  category: ['sca', 'sast', 'secret', 'iac', 'container', 'license'],
+  scanner: [
+    'trivy',
+    'semgrep',
+    'gitleaks',
+    'sarif',
+    'nuclei',
+    'zap',
+    'checkov',
+    'prowler',
+    'aws-security-hub',
+  ],
+  category: ['sca', 'sast', 'dast', 'secret', 'iac', 'misconfig', 'container', 'license'],
   runtime_exposed: ['true', 'false'],
+  has_snippet: ['true', 'false'],
   'attrs.aws.waf.action': ['BLOCK', 'ALLOW', 'COUNT', 'CHALLENGE', 'CAPTCHA'],
   'attrs.cf.waf_action': ['block', 'managed_challenge', 'challenge', 'allow'],
 };
@@ -269,6 +322,9 @@ export function normalizeSignalSource(raw: string): string | null {
     case 'scans':
     case 'scan':
       return 'findings';
+    case 'stories':
+    case 'story':
+      return 'stories';
     default:
       return null;
   }
@@ -726,6 +782,12 @@ export function getSiqlCompletions(
           detail: 'CI & code security findings',
         });
       }
+      sourceItems.push({
+        label: 'stories',
+        insertText: 'stories ',
+        kind: 'source',
+        detail: 'Correlated kill-chain attack stories',
+      });
       return {
         items: filterAndRankSuggestions(sourceItems, prefix, opts.force),
         replaceStart,

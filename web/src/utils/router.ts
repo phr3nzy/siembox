@@ -1,4 +1,11 @@
-import type { ConsoleViewId, ScansTabId, SiemTabId, SignalType } from '../types';
+import type {
+  CommandFocus,
+  CommandRange,
+  ConsoleViewId,
+  ScansTabId,
+  SiemTabId,
+  SignalType,
+} from '../types';
 
 export type ScansCiSnippetTab = 'cli' | 'gitlab' | 'github' | 'curl';
 
@@ -12,6 +19,11 @@ export type OnboardingSnippetTab =
 
 export interface ConsoleRouteState {
   view: ConsoleViewId;
+  // Command Center
+  commandAsset?: string;
+  commandStoryId?: string;
+  commandFocus?: CommandFocus;
+  commandRange?: CommandRange;
   // Explorer
   explorerQuery?: string;
   explorerRange?: string;
@@ -53,10 +65,26 @@ export interface ConsoleRouteState {
   onboardingSnippet?: OnboardingSnippetTab;
 }
 
-const VALID_SIEM_TABS = new Set<SiemTabId>(['signals', 'mitre', 'entities', 'rules', 'cases']);
+const VALID_SIEM_TABS = new Set<SiemTabId>([
+  'signals',
+  'mitre',
+  'entities',
+  'rules',
+  'cases',
+  'webhooks',
+]);
 const VALID_SCANS_TABS = new Set<ScansTabId>(['findings', 'runs', 'ci']);
 const VALID_SCANS_SNIPPETS = new Set<ScansCiSnippetTab>(['cli', 'gitlab', 'github', 'curl']);
-const VALID_SIGNALS = new Set<SignalType>(['logs', 'spans', 'metrics', 'signals', 'findings']);
+const VALID_SIGNALS = new Set<SignalType>([
+  'logs',
+  'spans',
+  'metrics',
+  'signals',
+  'findings',
+  'stories',
+]);
+const VALID_COMMAND_RANGES = new Set<CommandRange>(['1h', '24h', '7d']);
+const VALID_COMMAND_FOCUS = new Set<CommandFocus>(['toxic', 'stories', 'anomalies', 'drift']);
 const VALID_SNIPPETS = new Set<OnboardingSnippetTab>([
   'otel',
   'sdk',
@@ -78,6 +106,20 @@ export function parseConsoleUrl(pathname: string, search: string): ConsoleRouteS
 
   if (root === '' || root === 'overview') {
     return { view: 'overview' };
+  }
+
+  if (root === 'command') {
+    const rawRange = (qs.get('range') ?? '').toLowerCase() as CommandRange;
+    const rawFocus = (qs.get('focus') ?? '').toLowerCase() as CommandFocus;
+    const asset = qs.get('asset')?.trim() || undefined;
+    const story = qs.get('story')?.trim() || undefined;
+    return {
+      view: 'command',
+      ...(asset ? { commandAsset: asset } : {}),
+      ...(story ? { commandStoryId: story } : {}),
+      ...(VALID_COMMAND_FOCUS.has(rawFocus) ? { commandFocus: rawFocus } : {}),
+      ...(VALID_COMMAND_RANGES.has(rawRange) ? { commandRange: rawRange } : {}),
+    };
   }
 
   if (root === 'explorer') {
@@ -168,6 +210,18 @@ export function buildConsoleUrl(route: ConsoleRouteState): string {
   let path = '/';
 
   switch (route.view) {
+    case 'command': {
+      path = '/command';
+      if (route.commandAsset?.trim()) qs.set('asset', route.commandAsset.trim());
+      if (route.commandStoryId?.trim()) qs.set('story', route.commandStoryId.trim());
+      if (route.commandFocus && VALID_COMMAND_FOCUS.has(route.commandFocus)) {
+        qs.set('focus', route.commandFocus);
+      }
+      if (route.commandRange && route.commandRange !== '24h' && VALID_COMMAND_RANGES.has(route.commandRange)) {
+        qs.set('range', route.commandRange);
+      }
+      break;
+    }
     case 'overview': {
       path = '/';
       break;

@@ -1,8 +1,9 @@
-export type SignalType = 'logs' | 'spans' | 'metrics' | 'signals' | 'findings';
+export type SignalType = 'logs' | 'spans' | 'metrics' | 'signals' | 'findings' | 'stories';
 
 export type KeyScope = 'ingest' | 'query' | 'admin' | 'readonly_demo';
 
 export type ConsoleViewId =
+  | 'command'
   | 'overview'
   | 'explorer'
   | 'traces'
@@ -11,7 +12,7 @@ export type ConsoleViewId =
   | 'scans'
   | 'onboarding';
 
-export type SiemTabId = 'signals' | 'mitre' | 'entities' | 'rules' | 'cases';
+export type SiemTabId = 'signals' | 'mitre' | 'entities' | 'rules' | 'cases' | 'webhooks';
 
 export interface Principal {
   tenant_id: string;
@@ -389,6 +390,7 @@ export interface ScanRun {
   environment?: string;
   target?: string;
   image_digest?: string;
+  artifact_type?: string;
   total_findings: number;
   new_findings: number;
   resolved_findings: number;
@@ -424,6 +426,11 @@ export interface ScanFinding {
   file_path?: string;
   start_line?: number;
   end_line?: number;
+  code_snippet?: string;
+  snippet_start_line?: number;
+  endpoint_url?: string;
+  resource_id?: string;
+  remediation?: string;
   repo?: string;
   branch?: string;
   commit_sha?: string;
@@ -455,4 +462,279 @@ export interface ScanSummaryResponse {
   by_scanner: Record<string, number>;
   by_category: Record<string, number>;
   recent_runs: ScanRun[];
+}
+
+// --- Virtual Commander: Code-to-Runtime Command Center (v1.6.0) ---
+
+export type CommandRange = '1h' | '24h' | '7d';
+export type CommandFocus = 'toxic' | 'stories' | 'anomalies' | 'drift';
+export type DriftStatus = 'verified' | 'drifted' | 'unscanned' | 'unknown';
+export type StoryStatus = 'open' | 'investigating' | 'contained' | 'false_positive';
+export type MappingKind =
+  | 'waf_host'
+  | 'waf_webacl'
+  | 'dast_host'
+  | 'cloud_arn_prefix'
+  | 'db_host';
+export type WebhookProvider = 'generic' | 'slack' | 'discord' | 'pagerduty';
+
+export interface ObservedDestination {
+  host: string;
+  first_seen_ts: number;
+  last_seen_ts: number;
+  hit_count?: number;
+  state?: 'baseline' | 'anomalous' | 'trusted' | string;
+}
+
+export interface ObservedTLSIssuer {
+  upstream_host: string;
+  issuer: string;
+  first_seen_ts: number;
+  last_seen_ts: number;
+  hit_count?: number;
+  state?: 'baseline' | 'anomalous' | 'trusted' | string;
+}
+
+export interface RuntimeAsset {
+  tenant_id: string;
+  asset_type: string;
+  asset_id: string;
+  service?: string;
+  environment?: string;
+  host?: string;
+  region?: string;
+  cloud_account?: string;
+  container_id?: string;
+  ecs_task_arn?: string;
+  image_name?: string;
+  image_digest?: string;
+  commit_sha?: string;
+  version?: string;
+  internet_facing: boolean;
+  observed_hosts?: string[];
+  observed_egress?: ObservedDestination[];
+  observed_tls_issuers?: ObservedTLSIssuer[];
+  first_seen_ts: number;
+  last_seen_ts: number;
+  attrs?: Record<string, string>;
+}
+
+export interface AssetMapping {
+  id: string;
+  tenant_id: string;
+  match_kind: MappingKind | string;
+  pattern: string;
+  target_asset_type: string;
+  target_asset_id: string;
+  created_at: number;
+}
+
+export interface DriftVerdict {
+  service: string;
+  status: DriftStatus | string;
+  running_digest?: string;
+  expected_digest?: string;
+  reason?: string;
+  active_containers: number;
+  drifted_containers: number;
+  unscanned_containers: number;
+  last_scan_id?: string;
+  last_scan_ts?: number;
+}
+
+export interface TenantBaseline {
+  tenant_id: string;
+  scope_key: string;
+  kind: 'egress_dest' | 'tls_issuer' | 'image_digest' | string;
+  value: string;
+  state: 'baseline' | 'anomalous' | 'trusted' | string;
+  first_seen_ts: number;
+  last_seen_ts: number;
+  last_alert_ts: number;
+  hit_count: number;
+}
+
+export interface StoryEvent {
+  timestamp: number;
+  kind: string;
+  label: string;
+  detail?: string;
+  service?: string;
+  entity?: string;
+  trace_id?: string;
+  span_id?: string;
+  finding_id?: string;
+  file_path?: string;
+  start_line?: number;
+}
+
+export interface AttackStory {
+  id: string;
+  tenant_id: string;
+  cluster_key: string;
+  title: string;
+  severity: string;
+  status: StoryStatus | string;
+  suppressed_until?: number;
+  primary_actor?: string;
+  affected_services: string[];
+  affected_assets: string[];
+  mitre_tactics: string[];
+  mitre_techniques: string[];
+  signal_ids: string[];
+  trace_ids: string[];
+  finding_ids: string[];
+  timeline: StoryEvent[];
+  signal_count: number;
+  first_seen_ts: number;
+  last_seen_ts: number;
+  case_id?: string;
+}
+
+export interface ToxicFactor {
+  kind: string;
+  label: string;
+  points: number;
+  detail?: string;
+}
+
+export interface ToxicCombination {
+  service: string;
+  environment?: string;
+  score: number;
+  severity: string;
+  internet_facing: boolean;
+  drift_status: DriftStatus | string;
+  open_findings: number;
+  critical_findings: number;
+  high_findings: number;
+  active_stories: number;
+  anomaly_count: number;
+  datastores?: string[];
+  factors: ToxicFactor[];
+  top_finding_id?: string;
+  top_story_id?: string;
+}
+
+export interface CommandSitrepSummary {
+  active_stories: number;
+  critical_stories: number;
+  high_stories: number;
+  toxic_count: number;
+  top_toxic_service?: string;
+  top_toxic_score?: number;
+  drifted_services: number;
+  unscanned_services: number;
+  verified_services: number;
+  anomalies_24h: number;
+  posture: Record<string, number>;
+}
+
+export interface CommandGraphNode {
+  id: string;
+  asset_type: string;
+  asset_id: string;
+  label: string;
+  layer: number;
+  environment?: string;
+  status: 'ok' | 'warn' | 'critical' | string;
+  drift_status?: DriftStatus | string;
+  internet_facing: boolean;
+  calls: number;
+  errors: number;
+  error_rate: number;
+  p95_ms: number;
+  p99_ms: number;
+  posture_counts?: Record<string, number>;
+  active_stories: number;
+  anomaly_count: number;
+  toxic_score: number;
+  waf_blocks?: number;
+  image_digest?: string;
+  running_containers?: number;
+}
+
+export interface CommandGraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  kind: string;
+  label?: string;
+  calls?: number;
+  errors?: number;
+  p95_ms?: number;
+  p99_ms?: number;
+  blocked_count?: number;
+  anomalous?: boolean;
+  badge?: string;
+}
+
+export interface CommandGraphResponse {
+  range: CommandRange | string;
+  nodes: CommandGraphNode[];
+  edges: CommandGraphEdge[];
+}
+
+export interface CommandSitrepResponse {
+  range: CommandRange | string;
+  generated_at: number;
+  summary?: CommandSitrepSummary;
+  stories?: AttackStory[];
+  toxic_combinations?: ToxicCombination[];
+  graph?: CommandGraphResponse;
+}
+
+export interface CommandTraceSummary {
+  trace_id: string;
+  span_id: string;
+  operation: string;
+  status_code: string;
+  duration_ms: number;
+  timestamp: number;
+}
+
+export interface CommandAssetDossier {
+  asset_type: string;
+  asset_id: string;
+  resolved_target?: string;
+  asset?: RuntimeAsset;
+  drift?: DriftVerdict;
+  toxic?: ToxicCombination;
+  red: {
+    calls?: number;
+    errors?: number;
+    error_rate?: number;
+    p95_ms?: number;
+    p99_ms?: number;
+  };
+  waf: {
+    blocked_count?: number;
+    allowed_count?: number;
+    range?: string;
+  };
+  containers: RuntimeAsset[];
+  observed_egress: ObservedDestination[];
+  observed_tls_issuers: ObservedTLSIssuer[];
+  findings: ScanFinding[];
+  findings_by_category: Record<string, ScanFinding[]>;
+  stories: AttackStory[];
+  recent_signals: SecuritySignal[];
+  recent_traces: CommandTraceSummary[];
+  mappings: AssetMapping[];
+}
+
+export interface AlertWebhook {
+  id: string;
+  tenant_id: string;
+  name: string;
+  provider: WebhookProvider | string;
+  url: string;
+  has_secret: boolean;
+  min_severity: string;
+  events: string[];
+  enabled: boolean;
+  last_status_code?: number;
+  last_error?: string;
+  last_sent_ts?: number;
+  created_at: number;
 }

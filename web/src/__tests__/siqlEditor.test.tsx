@@ -100,6 +100,23 @@ describe('SiQL Highlighting & Context-Aware Autocomplete Engine', () => {
       mode: 'query',
     });
     expect(boolVals.items[0]?.insertText).toBe('true');
+
+    // 10. Stories source & fields + v1.6.0 findings fields (endpoint_url, resource_id, has_snippet)
+    const storySrc = getSiqlCompletions('sto', 3, { mode: 'query' });
+    expect(storySrc.items[0]?.label).toBe('stories');
+    const storyFields = getSiqlCompletions('stories | where primary_', 24, { mode: 'query' });
+    expect(storyFields.items[0]?.label).toBe('primary_actor');
+    const storyAff = getSiqlCompletions('stories | where affected_', 25, { mode: 'query' });
+    expect(storyAff.items[0]?.label).toBe('affected_services');
+    const storyCount = getSiqlCompletions('stories | where signal_', 23, { mode: 'query' });
+    expect(storyCount.items[0]?.label).toBe('signal_count');
+    const findEndpoint = getSiqlCompletions('findings | where endpoint_', 26, { mode: 'query' });
+    expect(findEndpoint.items[0]?.label).toBe('endpoint_url');
+    const findHasSnip = getSiqlCompletions('findings | where has_snippet == ', 32, { mode: 'query' });
+    expect(findHasSnip.items[0]?.insertText).toBe('true');
+    expect(highlightSiql('stories | where status == "open"')).toContain(
+      '<span class="tok-source">stories</span>'
+    );
   });
 
   it('supports Tab completion, ArrowDown+Enter selection, plain Enter submit, Ctrl+Space snap, and Escape dismiss', () => {
