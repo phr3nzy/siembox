@@ -273,7 +273,7 @@ export SIEMBOX_TOKEN="sbx_adm_..."
         blocks: [
           {
             type: 'p',
-            text: 'Point any OpenTelemetry SDK (Node.js, Go, Python, Rust, Java) directly at `siemboxd`. Set `service.name`, `deployment.environment`, and `container.image.digest` resource attributes to unlock automatic Posture drift correlation.',
+            text: 'Point any OpenTelemetry SDK (Node.js, Go, Python, Rust, Java) directly at `siemboxd`. Set `service.name`, `deployment.environment`, and `container.image.digest` resource attributes to enable automatic Posture drift correlation.',
           },
           {
             type: 'code',
@@ -520,7 +520,7 @@ export SIEMBOX_S3_PATH_STYLE="false"`,
           {
             type: 'list',
             items: [
-              'Consumer lifecycle: `K2Consumer` ensures an idempotent subscription (`POST /subscriptions`), polls up to `1000` records per batch (`POST /subscriptions/{id}/consume`), decodes base64 payloads through NDJSON/Syslog/OTLP parsers, extends leases (`POST .../extend`) when processing exceeds `2m`, acknowledges (`POST .../ack`) only after durable WAL/HotRing commit, and `nack`s (`POST .../nack`) on transient failures.',
+              'Consumer lifecycle: `K2Consumer` ensures an idempotent subscription (`POST /subscriptions`), polls up to `1000` records per batch (`POST /subscriptions/{id}/consume`), decodes base64 payloads through NDJSON/Syslog/OTLP parsers, extends leases (`POST /subscriptions/{id}/batches/{batch_id}/extend`) when processing exceeds `2m`, acknowledges (`POST /subscriptions/{id}/batches/{batch_id}/ack`) only after durable WAL/HotRing commit, and `nack`s (`POST /subscriptions/{id}/batches/{batch_id}/nack`) on transient failures.',
               'Quota-aware backoff: before committing a consumed batch, Siembox checks `AllowIngest`. On `ErrQuotaExceeded`, the consumer pauses `30s` instead of tight-looping `nack` requests.',
               'Async mirror producer and echo guard: `K2Producer` mirrors selected streams (`logs`, `signals`, `stories`) via an async bounded queue (`POST /produce`) so ingest latency never degrades during K2 outages. Every mirrored record carries `X-Siembox-Origin: k2-mirror`, which `K2Consumer` skips to prevent echo loops.',
             ],
@@ -581,7 +581,7 @@ export SIEMBOX_K2_MIRROR_SIGNALS="signals,stories"`,
             type: 'table',
             headers: ['Pillar', 'Tools / Formats', 'Auto-reconcile default'],
             rows: [
-              ['SCA & Containers', 'Trivy (`trivy`), Docker Scout (export `--format sarif --scanner docker-scout`)', 'Enabled (`--reconcile=true`)'],
+              ['SCA & Containers', 'Trivy (`trivy`), Docker Scout (`docker scout cves --format sarif`, upload with `--scanner docker-scout`)', 'Enabled (`--reconcile=true`)'],
               ['SAST (Source Code)', 'Semgrep (`semgrep`), SARIF 2.1.0 (`sarif`)', 'Enabled'],
               ['Secrets', 'Gitleaks (`gitleaks`) with server-side secret value redaction', 'Enabled'],
               ['Infrastructure as Code', 'Checkov (`checkov`), Trivy Dockerfile/Terraform config', 'Enabled'],
@@ -827,8 +827,8 @@ jobs:
             type: 'table',
             headers: ['Clause', 'Supported syntax'],
             rows: [
-              ['Sources', '`logs`, `spans`, `metrics`, `signals`, `findings`, `stories`, `audit` (`audit` requires `owner`, `admin`, or `analyst`)'],
-              ['Filtering', '`where <expr>`, `search "<term>"`, `==`, `!=`, `>`, `>=`, `<`, `<=`, `=~` (RE2), `and`, `or`, `not`, `cidr(ip, "10.0.0.0/8")`'],
+              ['Sources', '`logs`, `spans` (alias `traces`), `metrics`, `signals`, `findings` (alias `scans`), `stories`, `audit` (`audit` requires `owner`, `admin`, or `analyst`)'],
+              ['Filtering', '`where <expr>`, `search "<term>"`, `==`, `!=`, `>`, `>=`, `<`, `<=`, `contains`, `startswith`, `endswith`, `matches "<re2>"`, `in (...)`, `and`, `or`, `not`, `cidr(ip, "10.0.0.0/8")`'],
               ['Extraction', '`parse <field> "<pattern>" as <vars>`, `json`'],
               ['Aggregation', '`stats count(), sum(f), avg(f), min(f), max(f), dc(f), p50(f), p95(f), p99(f), rate(f) by <fields>, bin(timestamp, 1m)`'],
               ['Shaping', '`sort by <field> asc|desc`, `limit <n>`, `fields <f1, f2>`'],
@@ -851,9 +851,9 @@ logs | search "Failed password"
 spans | where kind == "SERVER"
       | stats count(), p95(duration_ns), p99(duration_ns) by service
 
-# 4. High-severity SIEM signals by MITRE technique
-signals | where level == "critical" or level == "high"
-        | stats count() by rule_id, service | sort by count desc
+# 4. High-severity SIEM signals by rule and entity
+signals | where severity in ("critical", "high")
+        | stats count() by rule_id, entity_id | sort by count desc
 
 # 5. Audit every AI agent tool call (owner/admin/analyst only)
 audit | where actor_type == "agent" | sort by timestamp desc | limit 50`,
@@ -870,7 +870,7 @@ audit | where actor_type == "agent" | sort by timestamp desc | limit 50`,
           },
           {
             type: 'p',
-            text: 'At compile time, the SIEM engine partitions rules by signal (`logs`, `spans`, `metrics`) and extracts required literal field/substring prefilters before any RE2 regular expression executes. Benign log batches short-circuit in `125 µs` with `1 alloc` (55x faster than v1.6.1’s `6.83 ms`).',
+            text: 'At compile time, the SIEM engine partitions rules by signal (`logs`, `spans`, `any`) and extracts required literal field/substring prefilters before any RE2 regular expression executes. Benign log batches short-circuit in `125 µs` with `1 alloc` (55x faster than v1.6.1’s `6.83 ms`).',
           },
         ],
       },

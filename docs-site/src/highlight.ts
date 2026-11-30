@@ -15,15 +15,18 @@ const LANGS: Record<string, readonly Rule[]> = {
   siql: [
     ['comment', HASH_COMMENT],
     ['string', STRING],
-    ['source', /\b(?:logs|spans|metrics|signals|findings|stories|audit)\b/],
-    ['keyword', /\b(?:where|search|parse|json|stats|sort|by|limit|fields|as|and|or|not|desc|asc)\b/],
+    ['source', /\b(?:logs|spans|traces|metrics|signals|findings|scans|stories|audit)\b/],
+    [
+      'keyword',
+      /\b(?:where|search|parse|json|stats|sort|by|limit|fields|as|and|or|not|in|contains|startswith|endswith|matches|desc|asc)\b/,
+    ],
     ['func', /\b[a-z_][a-z_0-9]*(?=\()/],
     [
       'field',
-      /\b(?:attrs|resource)\.[\w.]+|\b(?:trace_id|span_id|severity|service|kind|timestamp|duration_ns|body|host|status_code|actor_type|actor_id|action|resource_type|status|fails|seq)\b/,
+      /\b(?:attrs|resource)\.[\w.]+|\b(?:trace_id|span_id|severity|service|kind|timestamp|duration_ns|body|host|status_code|actor_type|actor_id|action|resource_type|status|rule_id|entity_id|fails|seq)\b/,
     ],
-    ['number', /\b\d+(?:\.\d+)?(?:ms|ns|s|m|h|d)?\b/],
-    ['op', /==|!=|>=|<=|=~|[|<>]/],
+    ['number', /\b\d+(?:\.\d+)?(?:ms|ns|us|µs|s|m|h|d|w)?\b/],
+    ['op', /==|!=|>=|<=|[|<>]/],
   ],
   yaml: [
     ['comment', HASH_COMMENT],
@@ -34,6 +37,7 @@ const LANGS: Record<string, readonly Rule[]> = {
     ['op', /[[\]{}]/],
   ],
   json: [
+    ['comment', SLASH_COMMENT],
     ['key', /"(?:[^"\\\n]|\\.)*"(?=\s*:)/],
     ['string', STRING],
     ['bool', /\b(?:true|false|null)\b/],
@@ -108,7 +112,12 @@ function compile(lang: string): { re: RegExp; classes: string[] } | undefined {
 }
 
 export function escapeHtml(raw: string): string {
-  return raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 export function highlight(lang: CodeLang | string, code: string): string {

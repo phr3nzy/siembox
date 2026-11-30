@@ -17,6 +17,7 @@ export interface SearchEntry {
 export interface SearchResult {
   entry: SearchEntry;
   matchKind: 'guide' | 'heading' | 'body' | 'code';
+  headingHtml: string;
   snippetHtml: string;
   score: number;
 }
@@ -86,6 +87,46 @@ export function buildSearchIndex(guides: DocGuide[]): SearchEntry[] {
   return entries;
 }
 
+function markRawText(raw: string, tokens: string[]): string {
+  if (!raw || tokens.length === 0) return escapeHtml(raw);
+  const lower = raw.toLowerCase();
+  const spans: Array<[number, number]> = [];
+
+  for (const tok of tokens) {
+    if (!tok) continue;
+    let pos = 0;
+    while (pos < lower.length) {
+      const idx = lower.indexOf(tok, pos);
+      if (idx === -1) break;
+      spans.push([idx, idx + tok.length]);
+      pos = idx + tok.length;
+    }
+  }
+
+  if (spans.length === 0) return escapeHtml(raw);
+  spans.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+
+  const merged: Array<[number, number]> = [];
+  for (const [s, e] of spans) {
+    const prev = merged[merged.length - 1];
+    if (prev && s <= prev[1]) {
+      prev[1] = Math.max(prev[1], e);
+    } else {
+      merged.push([s, e]);
+    }
+  }
+
+  let out = '';
+  let cursor = 0;
+  for (const [s, e] of merged) {
+    if (s > cursor) out += escapeHtml(raw.slice(cursor, s));
+    out += `<mark>${escapeHtml(raw.slice(s, e))}</mark>`;
+    cursor = e;
+  }
+  if (cursor < raw.length) out += escapeHtml(raw.slice(cursor));
+  return out;
+}
+
 function highlightSnippet(text: string, tokens: string[], maxLen = 148): string {
   const normalized = text.replace(/\s+/g, ' ').trim();
   if (!normalized) return '';
@@ -107,18 +148,7 @@ function highlightSnippet(text: string, tokens: string[], maxLen = 148): string 
   if (start > 0) slice = `…${slice}`;
   if (start + maxLen < normalized.length) slice = `${slice}…`;
 
-  const escaped = escapeHtml(slice);
-  if (tokens.length === 0) return escaped;
-
-  const pattern = tokens
-    .slice()
-    .sort((a, b) => b.length - a.length)
-    .map((t) => escapeHtml(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-    .join('|');
-
-  if (!pattern) return escaped;
-  const re = new RegExp(`(${pattern})`, 'gi');
-  return escaped.replace(re, '<mark>$1</mark>');
+  return markRawText(slice, tokens);
 }
 
 export function searchDocs(entries: SearchEntry[], rawQuery: string, limit = 16): SearchResult[] {
@@ -133,6 +163,7 @@ export function searchDocs(entries: SearchEntry[], rawQuery: string, limit = 16)
       defaults.push({
         entry,
         matchKind: 'guide',
+        headingHtml: escapeHtml(entry.sectionHeading),
         snippetHtml: highlightSnippet(entry.bodyText, [], 128),
         score: 1,
       });
@@ -180,6 +211,7 @@ export function searchDocs(entries: SearchEntry[], rawQuery: string, limit = 16)
     results.push({
       entry,
       matchKind,
+      headingHtml: markRawText(entry.sectionHeading, tokens),
       snippetHtml: highlightSnippet(snippetSource, tokens),
       score,
     });

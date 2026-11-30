@@ -99,7 +99,7 @@ input {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-width: 0;
+  flex-shrink: 0;
 }
 
 .brand {
@@ -215,6 +215,8 @@ input {
 .btn:focus-visible,
 .search-trigger:focus-visible,
 .nav-item:focus-visible,
+.nav-subitem:focus-visible,
+.heading-anchor:focus-visible,
 .toc-link:focus-visible,
 .pager-card:focus-visible,
 .search-result-item:focus-visible,
@@ -745,6 +747,7 @@ input {
   -webkit-box-orient: vertical;
 }
 
+.search-result-heading mark,
 .search-result-snippet mark {
   background: var(--accent-primary-subtle);
   color: var(--accent-primary);
@@ -784,13 +787,16 @@ input {
   visibility: hidden;
   transition:
     opacity var(--dur-ui) var(--ease-out-strong),
-    visibility var(--dur-ui) var(--ease-out-strong);
+    visibility 0s linear var(--dur-ui);
 }
 
 .drawer-backdrop[data-open='true'] {
   opacity: 1;
   pointer-events: auto;
   visibility: visible;
+  transition:
+    opacity var(--dur-ui) var(--ease-out-strong),
+    visibility 0s linear 0s;
 }
 
 .drawer-panel {
@@ -904,6 +910,14 @@ input {
 }
 
 @media (max-width: 860px) {
+  .docs-header-inner {
+    padding: 0 12px;
+    gap: 10px;
+  }
+  .search-trigger {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
   .docs-shell {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -912,6 +926,10 @@ input {
   }
   .mobile-nav-btn {
     display: inline-flex;
+  }
+  .header-links {
+    flex-shrink: 0;
+    gap: 8px;
   }
   .header-links a:not(.btn) {
     display: none;
@@ -924,5 +942,20 @@ input {
   }
   .pager-next {
     text-align: left;
+  }
+}
+
+@media (max-width: 560px) {
+  .brand-scope,
+  .search-trigger-text,
+  .search-trigger-kbd {
+    display: none;
+  }
+  .search-trigger {
+    flex: 0 0 auto;
+    width: 34px;
+    padding: 0;
+    justify-content: center;
+    margin-left: auto;
   }
 }

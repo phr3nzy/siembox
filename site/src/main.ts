@@ -143,7 +143,7 @@ digest=sha256:4a90b1c2d3e4f5061728394a5b6c7d8e`,
         stateLabel: 'Exploitable',
         stateTone: 'critical',
         meta: 'POST https://app.acme-shop.internal/api/v1/orders',
-        detail: 'Active Nuclei template confirmed middleware bypass in production, elevating severity above unreached CVEs.',
+        detail: 'Active Nuclei template confirmed middleware bypass in production, prioritizing it above unreached CVEs.',
         lang: 'json',
         evidenceTitle: 'Nuclei live verification result',
         evidenceCode: `{
@@ -189,7 +189,7 @@ cwe: CWE-285`,
         detail: 'Single session triggered bulk customer and invoice reads followed by a 3.8 sigma outbound byte spike.',
         lang: 'siql',
         evidenceTitle: 'Correlated anomaly query',
-        evidenceCode: `signals | where rule_id == "sb-db-mass-export" or rule_id == "sb-egress-anomaly"
+        evidenceCode: `signals | where rule_id == "siembox-builtin-018-db-mass-row-export" or rule_id == "siembox-anomaly-egress-first-seen"
         | sort by timestamp desc | limit 20`,
       },
       {
@@ -322,7 +322,7 @@ const MCP_TABS: McpTab[] = [
   {
     id: 'triage',
     label: 'Story triage',
-    title: 'POST /mcp · siembox_inspect_asset + siembox_triage_story',
+    title: 'POST /mcp · siembox_triage_story',
     lang: 'json',
     code: `// Request (Authorization: Bearer sbx_agt_secops_triage)
 {
@@ -492,6 +492,33 @@ function formatUSD(amount: number): string {
 
 function formatNumber(n: number): string {
   return new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 }).format(Math.round(n));
+}
+
+async function copyText(text: string): Promise<boolean> {
+  if (!text) return false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback in restricted/non-secure contexts.
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    ta.style.pointerEvents = 'none';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 function renderSite(): void {
@@ -1224,21 +1251,18 @@ function renderSite(): void {
         text = ATTACK_SCENARIOS[activeScenarioIdx].hops[activeHopIdx].evidenceCode;
       }
 
-      if (text && navigator.clipboard?.writeText) {
-        void navigator.clipboard.writeText(text).catch(() => {
-          // Clipboard writes can reject in unfocused or restricted contexts.
-        });
-      }
-      btn.textContent = 'Copied';
-      const prev = copyTimers.get(slot);
-      if (prev !== undefined) window.clearTimeout(prev);
-      copyTimers.set(
-        slot,
-        window.setTimeout(() => {
-          btn.textContent = 'Copy';
-          copyTimers.delete(slot);
-        }, 1400)
-      );
+      void copyText(text).then((ok) => {
+        btn.textContent = ok ? 'Copied' : 'Copy failed';
+        const prev = copyTimers.get(slot);
+        if (prev !== undefined) window.clearTimeout(prev);
+        copyTimers.set(
+          slot,
+          window.setTimeout(() => {
+            btn.textContent = 'Copy';
+            copyTimers.delete(slot);
+          }, 1400)
+        );
+      });
     });
   });
 
@@ -1248,17 +1272,21 @@ function renderSite(): void {
   const drawerCloseBtn = root.querySelector<HTMLButtonElement>('#mobile-menu-close')!;
   let drawerPrevFocus: HTMLElement | null = null;
 
-  const setDrawerOpen = (open: boolean) => {
-    if (open) {
+  const setDrawerOpen = (open: boolean, restoreFocus = true) => {
+    const wasOpen = drawerBackdrop.dataset.open === 'true';
+    if (open && !wasOpen) {
       drawerPrevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     }
     drawerBackdrop.dataset.open = String(open);
     drawerBackdrop.setAttribute('aria-hidden', String(!open));
     drawerOpenBtn.setAttribute('aria-expanded', String(open));
     if (open) {
+      void drawerBackdrop.offsetWidth;
       drawerCloseBtn.focus();
-    } else if (drawerPrevFocus && document.contains(drawerPrevFocus)) {
-      drawerPrevFocus.focus();
+    } else if (wasOpen) {
+      if (restoreFocus && drawerPrevFocus && document.contains(drawerPrevFocus)) {
+        drawerPrevFocus.focus();
+      }
       drawerPrevFocus = null;
     }
   };
@@ -1269,7 +1297,7 @@ function renderSite(): void {
     if (e.target === drawerBackdrop) setDrawerOpen(false);
   });
   drawerBackdrop.querySelectorAll('a').forEach((a) => {
-    a.addEventListener('click', () => setDrawerOpen(false));
+    a.addEventListener('click', () => setDrawerOpen(false, false));
   });
 
   // Real wired keyboard shortcuts (1-3 switch Path Explorer scenarios, Escape closes drawer)

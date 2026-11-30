@@ -13,6 +13,33 @@ const SEARCH_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" 
 const MENU_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>`;
 const CLOSE_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
 
+async function copyText(text: string): Promise<boolean> {
+  if (!text) return false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback in restricted/non-secure contexts.
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    ta.style.pointerEvents = 'none';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 function renderInlineCode(raw: string): string {
   const escaped = escapeHtml(raw);
   return escaped.replace(/`([^`]+)`/g, '<code>$1</code>');
@@ -108,7 +135,8 @@ function renderDocsApp(): void {
   let searchResults: SearchResult[] = [];
   let searchActiveIdx = 0;
   let searchPrevFocus: HTMLElement | null = null;
-  let tocObserver: IntersectionObserver | null = null;
+  let drawerPrevFocus: HTMLElement | null = null;
+  let cleanupTocSync: (() => void) | null = null;
 
   const groups: Array<DocGuide['group']> = ['Foundation', 'Data & Security', 'Platform & Ops'];
 
@@ -177,9 +205,9 @@ function renderDocsApp(): void {
         <button type="button" class="search-trigger" id="search-open-btn" aria-label="Search documentation">
           <span class="search-trigger-left">
             ${SEARCH_SVG}
-            <span>Search documentation</span>
+            <span class="search-trigger-text">Search documentation</span>
           </span>
-          <kbd class="kbd">${shortcutLabel}</kbd>
+          <kbd class="kbd search-trigger-kbd">${shortcutLabel}</kbd>
         </button>
 
         <nav class="header-links" aria-label="External links">
@@ -236,6 +264,10 @@ function renderDocsApp(): void {
             id="docs-search-input"
             class="search-input"
             type="search"
+            role="combobox"
+            aria-expanded="true"
+            aria-autocomplete="list"
+            aria-controls="search-results"
             autocomplete="off"
             spellcheck="false"
             placeholder="Search guides, flags, SiQL, MCP tools, env vars..."
@@ -254,6 +286,7 @@ function renderDocsApp(): void {
 
   const articleEl = root.querySelector<HTMLElement>('#docs-article')!;
   const tocListEl = root.querySelector<HTMLElement>('#docs-toc-list')!;
+  const searchModalEl = root.querySelector<HTMLElement>('#search-modal')!;
   const searchOpenBtn = root.querySelector<HTMLButtonElement>('#search-open-btn')!;
   const searchBackdrop = root.querySelector<HTMLElement>('#search-backdrop')!;
   const searchInput = root.querySelector<HTMLInputElement>('#docs-search-input')!;
@@ -264,11 +297,24 @@ function renderDocsApp(): void {
   const drawerOpenBtn = root.querySelector<HTMLButtonElement>('#mobile-nav-open')!;
   const drawerCloseBtn = root.querySelector<HTMLButtonElement>('#mobile-nav-close')!;
 
-  const setDrawerOpen = (open: boolean) => {
+  const setDrawerOpen = (open: boolean, restoreFocus = true) => {
+    const wasOpen = drawerBackdrop.dataset.open === 'true';
+    if (open && !wasOpen) {
+      drawerPrevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     drawerBackdrop.dataset.open = String(open);
     drawerBackdrop.setAttribute('aria-hidden', String(!open));
     drawerOpenBtn.setAttribute('aria-expanded', String(open));
-    if (open) drawerCloseBtn.focus();
+    if (open) {
+      // Flush visibility change so focus succeeds synchronously on first frame.
+      void drawerBackdrop.offsetWidth;
+      drawerCloseBtn.focus();
+    } else if (wasOpen) {
+      if (restoreFocus && drawerPrevFocus && document.contains(drawerPrevFocus)) {
+        drawerPrevFocus.focus();
+      }
+      drawerPrevFocus = null;
+    }
   };
 
   const syncTocActive = (sectionId: string) => {
@@ -279,9 +325,9 @@ function renderDocsApp(): void {
   };
 
   const bindTocObserver = (guide: DocGuide) => {
-    if (tocObserver) {
-      tocObserver.disconnect();
-      tocObserver = null;
+    if (cleanupTocSync) {
+      cleanupTocSync();
+      cleanupTocSync = null;
     }
     const sectionEls = guide.sections
       .map((s) => document.getElementById(s.id))
@@ -290,19 +336,40 @@ function renderDocsApp(): void {
 
     syncTocActive(activeSectionId || guide.sections[0].id);
 
-    tocObserver = new IntersectionObserver(
-      (entries) => {
-        const visible = entries
-          .filter((e) => e.isIntersecting)
-          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
-        if (visible.length > 0) {
-          syncTocActive(visible[0].target.id);
+    let rafPending = false;
+    const resolveActiveFromScroll = () => {
+      rafPending = false;
+      const docEl = document.documentElement;
+      const atBottom =
+        docEl.scrollHeight > window.innerHeight + 16 &&
+        window.scrollY + window.innerHeight >= docEl.scrollHeight - 8;
+      if (atBottom) {
+        syncTocActive(sectionEls[sectionEls.length - 1].id);
+        return;
+      }
+      let current = sectionEls[0].id;
+      for (const el of sectionEls) {
+        if (el.getBoundingClientRect().top <= 112) {
+          current = el.id;
+        } else {
+          break;
         }
-      },
-      { rootMargin: '-72px 0px -68% 0px', threshold: 0 }
-    );
+      }
+      syncTocActive(current);
+    };
 
-    sectionEls.forEach((el) => tocObserver!.observe(el));
+    const onScroll = () => {
+      if (rafPending) return;
+      rafPending = true;
+      window.requestAnimationFrame(resolveActiveFromScroll);
+    };
+
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onScroll, { passive: true });
+    cleanupTocSync = () => {
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', onScroll);
+    };
   };
 
   const renderGuide = (slug: string, sectionId = '', pushHistory = false) => {
@@ -330,6 +397,8 @@ function renderDocsApp(): void {
       ul.hidden = ul.dataset.sublistFor !== guide.slug;
     });
 
+    for (const timer of copyTimers.values()) window.clearTimeout(timer);
+    copyTimers.clear();
     codeStore.clear();
     const codeIdxRef = { n: 0 };
 
@@ -412,6 +481,7 @@ function renderDocsApp(): void {
     searchActiveIdx = 0;
 
     if (searchResults.length === 0) {
+      searchInput.removeAttribute('aria-activedescendant');
       searchResultsEl.innerHTML = `
         <div class="search-empty">
           No matching guides for <code>${escapeHtml(query.trim())}</code>. Try searching for a flag, SiQL clause, or MCP tool name.
@@ -420,18 +490,20 @@ function renderDocsApp(): void {
       return;
     }
 
+    searchInput.setAttribute('aria-activedescendant', 'search-opt-0');
     searchResultsEl.innerHTML = searchResults
       .map(
         (res, idx) => `
       <button
         type="button"
+        id="search-opt-${idx}"
         role="option"
         aria-selected="${idx === searchActiveIdx}"
         class="search-result-item${idx === searchActiveIdx ? ' active' : ''}"
         data-result-idx="${idx}"
       >
         <div class="search-result-top">
-          <span class="search-result-heading">${escapeHtml(res.entry.sectionHeading)}</span>
+          <span class="search-result-heading">${res.headingHtml}</span>
           <span class="search-result-meta">${escapeHtml(res.entry.guideTitle)}</span>
         </div>
         ${res.snippetHtml ? `<div class="search-result-snippet">${res.snippetHtml}</div>` : ''}
@@ -444,6 +516,7 @@ function renderDocsApp(): void {
   const syncSearchActive = (nextIdx: number) => {
     if (searchResults.length === 0) return;
     searchActiveIdx = (nextIdx + searchResults.length) % searchResults.length;
+    searchInput.setAttribute('aria-activedescendant', `search-opt-${searchActiveIdx}`);
     const items = searchResultsEl.querySelectorAll<HTMLButtonElement>('[data-result-idx]');
     items.forEach((el, idx) => {
       const active = idx === searchActiveIdx;
@@ -484,21 +557,19 @@ function renderDocsApp(): void {
     if (copyBtn) {
       const id = copyBtn.dataset.copyId ?? '';
       const text = codeStore.get(id) ?? '';
-      if (text && navigator.clipboard?.writeText) {
-        void navigator.clipboard.writeText(text).catch(() => {
-          // Clipboard writes can reject in unfocused or restricted contexts.
-        });
-      }
-      copyBtn.textContent = 'Copied';
-      const prev = copyTimers.get(id);
-      if (prev !== undefined) window.clearTimeout(prev);
-      copyTimers.set(
-        id,
-        window.setTimeout(() => {
-          copyBtn.textContent = 'Copy';
-          copyTimers.delete(id);
-        }, 1400)
-      );
+      void copyText(text).then((ok) => {
+        if (!document.contains(copyBtn)) return;
+        copyBtn.textContent = ok ? 'Copied' : 'Copy failed';
+        const prev = copyTimers.get(id);
+        if (prev !== undefined) window.clearTimeout(prev);
+        copyTimers.set(
+          id,
+          window.setTimeout(() => {
+            if (document.contains(copyBtn)) copyBtn.textContent = 'Copy';
+            copyTimers.delete(id);
+          }, 1400)
+        );
+      });
       return;
     }
 
@@ -511,7 +582,7 @@ function renderDocsApp(): void {
     const guideLink = target.closest<HTMLAnchorElement>('a[data-guide-link]');
     if (guideLink && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
       e.preventDefault();
-      setDrawerOpen(false);
+      setDrawerOpen(false, false);
       renderGuide(guideLink.dataset.guideLink ?? DOC_GUIDES[0].slug, '', true);
       return;
     }
@@ -519,7 +590,7 @@ function renderDocsApp(): void {
     const tocLink = target.closest<HTMLAnchorElement>('a[data-toc-id], a[data-section-anchor]');
     if (tocLink) {
       e.preventDefault();
-      setDrawerOpen(false);
+      setDrawerOpen(false, false);
       const secId = tocLink.dataset.tocId ?? tocLink.dataset.sectionAnchor ?? '';
       const secEl = document.getElementById(secId);
       if (secEl) {
@@ -544,14 +615,14 @@ function renderDocsApp(): void {
     renderSearchResults(searchInput.value);
   });
 
-  searchInput.addEventListener('keydown', (e) => {
+  searchModalEl.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       syncSearchActive(searchActiveIdx + 1);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       syncSearchActive(searchActiveIdx - 1);
-    } else if (e.key === 'Enter') {
+    } else if (e.key === 'Enter' && document.activeElement === searchInput) {
       e.preventDefault();
       selectSearchResult(searchActiveIdx);
     } else if (e.key === 'Escape') {
