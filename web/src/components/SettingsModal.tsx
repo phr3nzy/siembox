@@ -99,6 +99,21 @@ function isAdminPrincipal(p: Principal | null, isDemo: boolean): boolean {
   return !p.user_id && p.scope === 'admin';
 }
 
+function isOperatorPrincipal(p: Principal | null, isDemo: boolean): boolean {
+  if (!p || isDemo) return false;
+  const role = (p.role ?? '').toLowerCase();
+  if (role === 'owner' || role === 'admin' || role === 'operator') return true;
+  return !p.user_id && p.scope === 'admin';
+}
+
+function canQueryAuditPrincipal(p: Principal | null, isDemo: boolean): boolean {
+  if (isDemo) return true;
+  if (!p) return false;
+  const role = (p.role ?? '').toLowerCase();
+  if (role === 'owner' || role === 'admin' || role === 'analyst') return true;
+  return !p.user_id && p.scope === 'admin';
+}
+
 function isPrivilegedRole(role: string): boolean {
   const r = role.toLowerCase();
   return r === 'owner' || r === 'admin';
@@ -120,6 +135,11 @@ export function SettingsModal({
 
   const canAdmin = isAdminPrincipal(principal, isDemo);
   const canManageOwners = isOwnerPrincipal(principal, isDemo);
+  const canOperate = isOperatorPrincipal(principal, isDemo);
+  const canQueryAudit = canQueryAuditPrincipal(principal, isDemo);
+  const canViewIntegrations = isDemo || canOperate;
+  const canViewUsers = isDemo || canAdmin;
+  const sessionKey = `${principal?.tenant_id ?? ''}:${principal?.user_id ?? principal?.key_id ?? principal?.scope ?? ''}:${isDemo ? '1' : '0'}`;
 
   useEffect(() => {
     if (open && initialSection) {
@@ -192,6 +212,7 @@ export function SettingsModal({
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const preserveStorageDraftRef = useRef(false);
+  const settingsLoadGenRef = useRef(0);
   const [workspaceName, setWorkspaceName] = useState('');
   const [storageBackend, setStorageBackend] = useState<'local' | 's3' | 'r2'>('local');
   const [s3Endpoint, setS3Endpoint] = useState('');
@@ -248,6 +269,30 @@ export function SettingsModal({
   const [auditVerifying, setAuditVerifying] = useState(false);
   const [auditError, setAuditError] = useState<string | null>(null);
 
+  // Reset session-scoped cached secrets & results whenever principal/tenant/demo changes
+  useEffect(() => {
+    setWebhooks(null);
+    setWhError(null);
+    setWhTestResult({});
+    setIntegrations(null);
+    setIntError(null);
+    setDiscoveryById({});
+    setTargetByResKey({});
+    setSettingsData(null);
+    setSettingsError(null);
+    setCleanupDryRun(null);
+    setCleanupExecuted(null);
+    setUsers(null);
+    setUsersError(null);
+    setKeys(null);
+    setKeysError(null);
+    setMintedAgentKey(null);
+    setMintedApiKey(null);
+    setAuditEntries(null);
+    setAuditVerify(null);
+    setAuditError(null);
+  }, [sessionKey]);
+
   // --- Section Loaders ---
 
   const loadWebhooks = useCallback(async () => {
@@ -269,6 +314,11 @@ export function SettingsModal({
   }, [api, isDemo, canAdmin]);
 
   const loadIntegrations = useCallback(async () => {
+    if (!canViewIntegrations) {
+      setIntegrations([]);
+      setIntError(null);
+      return;
+    }
     setIntLoading(true);
     setIntError(null);
     try {
@@ -290,7 +340,7 @@ export function SettingsModal({
     } finally {
       setIntLoading(false);
     }
-  }, [api]);
+  }, [api, canViewIntegrations]);
 
   const applySettingsToForm = useCallback((res: SettingsResponse) => {
     setSettingsData(res);
@@ -320,19 +370,29 @@ export function SettingsModal({
   }, []);
 
   const loadSettings = useCallback(async () => {
+    const gen = ++settingsLoadGenRef.current;
     setSettingsLoading(true);
     setSettingsError(null);
     try {
       const res = await api.getSettings();
+      if (settingsLoadGenRef.current !== gen) return;
       applySettingsToForm(res);
     } catch (err) {
+      if (settingsLoadGenRef.current !== gen) return;
       setSettingsError(err instanceof Error ? err.message : 'Failed to load settings.');
     } finally {
-      setSettingsLoading(false);
+      if (settingsLoadGenRef.current === gen) {
+        setSettingsLoading(false);
+      }
     }
   }, [api, applySettingsToForm]);
 
   const loadUsers = useCallback(async () => {
+    if (!canViewUsers) {
+      setUsers([]);
+      setUsersError(null);
+      return;
+    }
     setUsersLoading(true);
     setUsersError(null);
     try {
@@ -344,7 +404,7 @@ export function SettingsModal({
     } finally {
       setUsersLoading(false);
     }
-  }, [api]);
+  }, [api, canViewUsers]);
 
   const loadKeys = useCallback(async () => {
     if (isDemo || !canAdmin) {
@@ -366,6 +426,11 @@ export function SettingsModal({
 
   const loadAudit = useCallback(
     async (actorType: string) => {
+      if (!canQueryAudit) {
+        setAuditEntries([]);
+        setAuditError(null);
+        return;
+      }
       setAuditLoading(true);
       setAuditError(null);
       try {
@@ -381,7 +446,7 @@ export function SettingsModal({
         setAuditLoading(false);
       }
     },
-    [api]
+    [api, canQueryAudit]
   );
 
   // Load section data lazily when modal opens or active section changes
@@ -393,7 +458,6 @@ export function SettingsModal({
       void loadIntegrations();
     } else if (section === 'cloud') {
       void loadIntegrations();
-      void loadSettings();
     } else if (section === 'storage') {
       void loadSettings();
     } else if (section === 'users') {
@@ -533,8 +597,8 @@ export function SettingsModal({
           }
         : {
             ...(cfApiToken.trim() ? { api_token: cfApiToken.trim() } : {}),
-            ...(cfR2AccessKey.trim() ? { r2_access_key_id: cfR2AccessKey.trim() } : {}),
-            ...(cfR2SecretKey.trim() ? { r2_secret_access_key: cfR2SecretKey.trim() } : {}),
+            ...(cfR2AccessKey.trim() ? { r2_access_key: cfR2AccessKey.trim() } : {}),
+            ...(cfR2SecretKey.trim() ? { r2_secret_key: cfR2SecretKey.trim() } : {}),
           };
       const res = await api.createIntegration({
         provider: cloudProvider,
@@ -558,6 +622,7 @@ export function SettingsModal({
   };
 
   const handleDiscoverIntegration = async (id: string) => {
+    if (!canViewIntegrations) return;
     setIntBusyId(id);
     setIntError(null);
     try {
@@ -687,14 +752,18 @@ export function SettingsModal({
         ...(canManageStorage
           ? {
               storage_backend: storageBackend,
-              s3_endpoint: s3Endpoint.trim(),
-              s3_region: s3Region.trim() || 'auto',
-              s3_bucket: s3Bucket.trim(),
-              s3_prefix: s3Prefix.trim(),
-              ...(s3AccessKey.trim() ? { s3_access_key: s3AccessKey.trim() } : {}),
-              ...(s3SecretKey.trim() ? { s3_secret_key: s3SecretKey.trim() } : {}),
-              s3_path_style: s3PathStyle,
-              object_cache_bytes: Math.max(64, Number.parseInt(cacheMiB, 10) || 1024) * MIB,
+              ...(storageBackend !== 'local'
+                ? {
+                    s3_endpoint: s3Endpoint.trim(),
+                    s3_region: s3Region.trim() || (storageBackend === 'r2' ? 'auto' : 'us-east-1'),
+                    s3_bucket: s3Bucket.trim(),
+                    s3_prefix: s3Prefix.trim(),
+                    ...(s3AccessKey.trim() ? { s3_access_key: s3AccessKey.trim() } : {}),
+                    ...(s3SecretKey.trim() ? { s3_secret_key: s3SecretKey.trim() } : {}),
+                    s3_path_style: s3PathStyle,
+                    object_cache_bytes: Math.max(64, Number.parseInt(cacheMiB, 10) || 1024) * MIB,
+                  }
+                : {}),
             }
           : {}),
       });
@@ -718,7 +787,7 @@ export function SettingsModal({
   };
 
   const handleDryRunCleanup = async () => {
-    if (isDemo) return;
+    if (isDemo || !canOperate) return;
     setCleanupBusy(true);
     setSettingsError(null);
     setCleanupExecuted(null);
@@ -734,7 +803,7 @@ export function SettingsModal({
   };
 
   const handleConfirmCleanup = async () => {
-    if (isDemo || !cleanupDryRun?.plan.confirm_token) return;
+    if (isDemo || !canOperate || !cleanupDryRun?.plan.confirm_token) return;
     setCleanupBusy(true);
     setSettingsError(null);
     try {
@@ -876,6 +945,7 @@ export function SettingsModal({
   };
 
   const handleVerifyAuditChain = async () => {
+    if (!canQueryAudit) return;
     setAuditVerifying(true);
     setAuditError(null);
     try {
@@ -902,11 +972,11 @@ export function SettingsModal({
     [integrations]
   );
   const agentKeys = useMemo(
-    () => (keys ?? []).filter((k) => k.scope === 'agent'),
+    () => (keys ?? []).filter((k) => k.scope === 'agent' && !k.revoked_at),
     [keys]
   );
   const regularKeys = useMemo(
-    () => (keys ?? []).filter((k) => k.scope !== 'agent'),
+    () => (keys ?? []).filter((k) => k.scope !== 'agent' && !k.revoked_at),
     [keys]
   );
 
@@ -987,10 +1057,7 @@ export function SettingsModal({
             <button
               type="button"
               className="sbx-btn sbx-btn-xs"
-              onClick={() => {
-                onClose();
-                onOpenWizard();
-              }}
+              onClick={onOpenWizard}
             >
               Guided Setup
             </button>
@@ -1220,7 +1287,14 @@ export function SettingsModal({
                   requires an admin session.
                 </div>
               )}
-              {intError && <div className="sbx-toast">{intError}</div>}
+              {!isDemo && !canViewIntegrations ? (
+                <div className="sbx-readonly-notice" data-testid="settings-repos-readonly">
+                  <strong>Operator, admin, or owner role required.</strong> Viewing and syncing
+                  connected repositories is restricted to SRE operators, admins, and owners.
+                </div>
+              ) : (
+                <>
+                  {intError && <div className="sbx-toast">{intError}</div>}
 
               {repoIntegrations.length === 0 && !intLoading ? (
                 <div className="sbx-settings-card" style={{ color: 'var(--text-muted)', fontSize: 12 }}>
@@ -1233,7 +1307,7 @@ export function SettingsModal({
                   return (
                     <div key={it.id} className="sbx-settings-card" data-testid={`integration-card-${it.id}`}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
                           <span className="sbx-badge sbx-badge-low mono">{it.provider.toUpperCase()}</span>
                           <strong style={{ fontSize: 12.5 }}>{it.name}</strong>
                           <span className={`sbx-badge ${it.status === 'connected' ? 'sbx-badge-ok' : 'sbx-badge-high'}`}>
@@ -1401,6 +1475,8 @@ export function SettingsModal({
                   </button>
                 </div>
               </form>
+                </>
+              )}
             </>
           )}
 
@@ -1418,7 +1494,14 @@ export function SettingsModal({
                   enumeration.
                 </div>
               )}
-              {intError && <div className="sbx-toast">{intError}</div>}
+              {!isDemo && !canViewIntegrations ? (
+                <div className="sbx-readonly-notice" data-testid="settings-cloud-readonly">
+                  <strong>Operator, admin, or owner role required.</strong> Viewing and discovering
+                  AWS and Cloudflare resources is restricted to SRE operators, admins, and owners.
+                </div>
+              ) : (
+                <>
+                  {intError && <div className="sbx-toast">{intError}</div>}
 
               {cloudIntegrations.length === 0 && !intLoading ? (
                 <div className="sbx-settings-card" style={{ color: 'var(--text-muted)', fontSize: 12 }}>
@@ -1431,7 +1514,7 @@ export function SettingsModal({
                   return (
                     <div key={it.id} className="sbx-settings-card" data-testid={`integration-card-${it.id}`}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
                           <span className="sbx-badge sbx-badge-low mono">{it.provider.toUpperCase()}</span>
                           <strong style={{ fontSize: 12.5 }}>{it.name}</strong>
                           <span className={`sbx-badge ${it.status === 'connected' ? 'sbx-badge-ok' : 'sbx-badge-high'}`}>
@@ -1667,6 +1750,8 @@ export function SettingsModal({
                   </button>
                 </div>
               </form>
+                </>
+              )}
             </>
           )}
 
@@ -1714,7 +1799,17 @@ export function SettingsModal({
                         { value: 's3', label: 'AWS S3 (+ LRU Range Cache)' },
                         { value: 'r2', label: 'Cloudflare R2 ($0 egress + LRU Cache)' },
                       ]}
-                      onChange={(v) => setStorageBackend(v as 'local' | 's3' | 'r2')}
+                      onChange={(v) => {
+                        const next = v as 'local' | 's3' | 'r2';
+                        setStorageBackend(next);
+                        if (next === 's3') {
+                          if (!s3Region || s3Region.toLowerCase() === 'auto') setS3Region('us-east-1');
+                          setS3PathStyle(false);
+                        } else if (next === 'r2') {
+                          setS3Region('auto');
+                          setS3PathStyle(true);
+                        }
+                      }}
                     />
                   </label>
                 </div>
@@ -1755,6 +1850,17 @@ export function SettingsModal({
                         disabled={isDemo || !settingsData?.can_manage_storage}
                         value={s3Region}
                         onChange={(e) => setS3Region(e.target.value)}
+                      />
+                    </label>
+                    <label style={{ display: 'grid', gap: 4 }}>
+                      <span className="sbx-kpi-label">Key Prefix (optional)</span>
+                      <input
+                        aria-label="S3 Prefix"
+                        className="sbx-input mono"
+                        disabled={isDemo || !settingsData?.can_manage_storage}
+                        placeholder="prod/v2"
+                        value={s3Prefix}
+                        onChange={(e) => setS3Prefix(e.target.value)}
                       />
                     </label>
                     <label style={{ display: 'grid', gap: 4 }}>
@@ -1851,8 +1957,7 @@ export function SettingsModal({
                   <label style={{ display: 'grid', gap: 4 }}>
                     <span className="sbx-kpi-label">
                       Tenant quota (GiB · ceiling{' '}
-                      {Math.round((settingsData?.tenant_settings?.platform_quota_bytes || 10 * GIB) / GIB)}{' '}
-                      GiB)
+                      {formatBytes(settingsData?.tenant_settings?.platform_quota_bytes || 10 * GIB)})
                     </span>
                     <input
                       aria-label="Tenant Quota GiB"
@@ -1981,10 +2086,16 @@ export function SettingsModal({
                   <button
                     type="button"
                     className="sbx-btn"
-                    disabled={isDemo || cleanupBusy}
+                    disabled={isDemo || !canOperate || cleanupBusy}
                     onClick={() => void handleDryRunCleanup()}
                   >
-                    {isDemo ? 'Read-only demo' : cleanupBusy ? 'Scanning…' : 'Dry-Run Cleanup'}
+                    {isDemo
+                      ? 'Read-only demo'
+                      : !canOperate
+                      ? 'Operator role required'
+                      : cleanupBusy
+                      ? 'Scanning…'
+                      : 'Dry-Run Cleanup'}
                   </button>
                 </div>
 
@@ -2052,7 +2163,14 @@ export function SettingsModal({
                   authenticated admin or owner.
                 </div>
               )}
-              {usersError && <div className="sbx-toast">{usersError}</div>}
+              {!isDemo && !canViewUsers ? (
+                <div className="sbx-readonly-notice" data-testid="settings-users-readonly">
+                  <strong>Admin or owner role required.</strong> Viewing and managing workspace
+                  accounts is restricted to admin and owner roles.
+                </div>
+              ) : (
+                <>
+                  {usersError && <div className="sbx-toast">{usersError}</div>}
 
               <div className="sbx-table-wrap">
                 <table className="sbx-table sbx-table-compact">
@@ -2184,6 +2302,8 @@ export function SettingsModal({
                   </button>
                 </div>
               </form>
+                </>
+              )}
             </>
           )}
 
@@ -2193,14 +2313,11 @@ export function SettingsModal({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                 <span className="sbx-panel-title">AI Agents (MCP) &amp; Immutable Audit Trail</span>
                 <div style={{ display: 'flex', gap: 6 }}>
-                  {onPivotExplorer && (
+                  {onPivotExplorer && canQueryAudit && (
                     <button
                       type="button"
                       className="sbx-btn sbx-btn-xs"
-                      onClick={() => {
-                        onClose();
-                        onPivotExplorer('audit | sort by seq desc | limit 100');
-                      }}
+                      onClick={() => onPivotExplorer('audit | sort by seq desc | limit 100')}
                     >
                       Query in Explorer
                     </button>
@@ -2208,7 +2325,7 @@ export function SettingsModal({
                   <button
                     type="button"
                     className="sbx-btn sbx-btn-primary sbx-btn-xs"
-                    disabled={auditVerifying}
+                    disabled={!canQueryAudit || auditVerifying}
                     onClick={() => void handleVerifyAuditChain()}
                   >
                     <IconShieldCheck size={12} />
@@ -2417,20 +2534,30 @@ export function SettingsModal({
                     <span className="sbx-panel-title">Immutable Audit Log</span>
                     {auditLoading && <SectionSpinner label="Loading" />}
                   </div>
-                  <Select
-                    ariaLabel="Filter Audit Actor Type"
-                    align="right"
-                    value={auditActorFilter}
-                    options={[
-                      { value: 'all', label: 'All Actors' },
-                      { value: 'agent', label: 'AI Agents' },
-                      { value: 'user', label: 'Users' },
-                      { value: 'api_key', label: 'API Keys' },
-                    ]}
-                    onChange={setAuditActorFilter}
-                  />
+                  {canQueryAudit && (
+                    <Select
+                      ariaLabel="Filter Audit Actor Type"
+                      align="right"
+                      value={auditActorFilter}
+                      options={[
+                        { value: 'all', label: 'All Actors' },
+                        { value: 'agent', label: 'AI Agents' },
+                        { value: 'user', label: 'Users' },
+                        { value: 'api_key', label: 'API Keys' },
+                      ]}
+                      onChange={setAuditActorFilter}
+                    />
+                  )}
                 </div>
-                {auditError && <div className="sbx-toast">{auditError}</div>}
+                {!canQueryAudit ? (
+                  <div className="sbx-readonly-notice" data-testid="settings-audit-readonly">
+                    <strong>Analyst, admin, or owner role required.</strong> Inspecting and
+                    verifying the SHA-256 governance audit log requires analyst, admin, or owner
+                    access.
+                  </div>
+                ) : (
+                  <>
+                    {auditError && <div className="sbx-toast">{auditError}</div>}
                 <div className="sbx-table-wrap" style={{ maxHeight: 220, overflowY: 'auto' }}>
                   <table className="sbx-table sbx-table-compact">
                     <thead>
@@ -2494,6 +2621,8 @@ export function SettingsModal({
                     </tbody>
                   </table>
                 </div>
+                  </>
+                )}
               </div>
             </>
           )}

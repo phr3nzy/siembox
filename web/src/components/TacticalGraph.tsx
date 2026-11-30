@@ -554,17 +554,25 @@ export function TacticalGraph({
   }, []);
 
   useEffect(() => {
-    if (!fallbackFullscreen) return;
+    if (!isFullscreen && !fallbackFullscreen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (document.querySelector('[role="dialog"]')) return;
         e.preventDefault();
+        e.stopPropagation();
+        if (
+          document.fullscreenElement === frameRef.current &&
+          typeof document.exitFullscreen === 'function'
+        ) {
+          void document.exitFullscreen().catch(() => {});
+        }
         setFallbackFullscreen(false);
         setIsFullscreen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [fallbackFullscreen]);
+  }, [isFullscreen, fallbackFullscreen]);
 
   const handleZoomStep = useCallback(
     (direction: 1 | -1) => {
@@ -739,6 +747,12 @@ export function TacticalGraph({
 
   // Fallback TouchEvent 2-finger pinch handler for environments emitting TouchEvents directly
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length >= 2) {
+      // Cancel any in-progress single-finger node drag or canvas pan when a 2-finger pinch starts
+      dragSessionRef.current = null;
+      setDraggingId(null);
+      panSessionRef.current = null;
+    }
     if (activePointersRef.current.size >= 2 || e.touches.length !== 2) return;
     const t0 = e.touches[0];
     const t1 = e.touches[1];
@@ -945,6 +959,7 @@ export function TacticalGraph({
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchEnd}
       >
         {resolvedGraph.positioned.length === 0 ? (
           <div style={{ padding: 36, textAlign: 'center', color: 'var(--text-muted)' }}>

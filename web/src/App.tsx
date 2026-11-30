@@ -121,10 +121,39 @@ export function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const openSettings = useCallback((section?: SettingsSectionId) => {
-    if (section) setSettingsSection(section);
-    setSettingsOpen(true);
-  }, []);
+  const isDemoMode = Boolean(
+    principal?.is_demo ||
+      principal?.scope === 'readonly_demo' ||
+      (!principal && authStatus?.demo_enabled)
+  );
+  const authRequiredGate = Boolean(!booting && !principal && !authStatus?.demo_enabled);
+
+  const openSettings = useCallback(
+    (section?: SettingsSectionId) => {
+      if (authRequiredGate) return;
+      setWizardOpen(false);
+      if (section) setSettingsSection(section);
+      setSettingsOpen(true);
+    },
+    [authRequiredGate]
+  );
+
+  const handleSettingsSectionChange = useCallback(
+    (next: SettingsSectionId) => {
+      setSettingsSection(next);
+      if (window.location.pathname.toLowerCase().startsWith('/settings')) {
+        commitRoute(
+          (prev) => ({
+            ...prev,
+            settingsOpen: true,
+            settingsSection: next,
+          }),
+          { replace: true }
+        );
+      }
+    },
+    [commitRoute]
+  );
 
   const closeSettings = useCallback(() => {
     setSettingsOpen(false);
@@ -169,13 +198,6 @@ export function App() {
     void bootstrapAuth();
   }, [bootstrapAuth]);
 
-  const isDemoMode = Boolean(
-    principal?.is_demo ||
-      principal?.scope === 'readonly_demo' ||
-      (!principal && authStatus?.demo_enabled)
-  );
-  const authRequiredGate = Boolean(!booting && !principal && !authStatus?.demo_enabled);
-
   // Auto-open First-Run Guided Setup Wizard once for authenticated non-demo owners/admins when onboarding_completed === false
   useEffect(() => {
     if (booting || !principal || isDemoMode) return;
@@ -203,6 +225,18 @@ export function App() {
     };
   }, [api, booting, principal, isDemoMode]);
 
+  // Exit native browser fullscreen when any global modal opens so browser Top Layer cannot hide dialogs.
+  useEffect(() => {
+    if (
+      (settingsOpen || paletteOpen || wizardOpen || authModalOpen || authRequiredGate) &&
+      typeof document !== 'undefined' &&
+      document.fullscreenElement &&
+      typeof document.exitFullscreen === 'function'
+    ) {
+      void document.exitFullscreen().catch(() => {});
+    }
+  }, [settingsOpen, paletteOpen, wizardOpen, authModalOpen, authRequiredGate]);
+
   // Real Linear/Raycast keyboard router: Ctrl/Cmd+K, Ctrl/Cmd+,, 1–8 views, G+P/O/E/T/M/S/C/K chords, / search, Escape
   useEffect(() => {
     const clearChord = () => {
@@ -214,10 +248,13 @@ export function App() {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (authRequiredGate) return;
+
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         clearChord();
-        setSettingsOpen(false);
+        closeSettings();
+        setWizardOpen(false);
         setPaletteOpen((prev) => !prev);
         return;
       }
@@ -226,6 +263,7 @@ export function App() {
         e.preventDefault();
         clearChord();
         setPaletteOpen(false);
+        setWizardOpen(false);
         if (settingsOpen) {
           closeSettings();
         } else {
@@ -822,7 +860,7 @@ export function App() {
         </header>
 
         <main className="sbx-content">
-          {booting ? (
+          {booting || authRequiredGate ? (
             <WorkspaceSkeleton />
           ) : (
             <div
@@ -968,13 +1006,13 @@ export function App() {
       />
 
       <SettingsModal
-        open={settingsOpen}
+        open={settingsOpen && !authRequiredGate}
         initialSection={settingsSection}
         api={api}
         principal={principal}
         isDemo={isDemoMode}
         onClose={closeSettings}
-        onSectionChange={setSettingsSection}
+        onSectionChange={handleSettingsSectionChange}
         onOpenWizard={() => {
           closeSettings();
           setWizardOpen(true);

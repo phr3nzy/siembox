@@ -2333,7 +2333,7 @@ button.sbx-badge {
 .sbx-map-frame:fullscreen {
   position: fixed;
   inset: 0;
-  z-index: 105;
+  z-index: 80;
   width: 100vw;
   height: 100vh;
   border-radius: 0;
@@ -2418,6 +2418,10 @@ button.sbx-badge {
   grid-auto-rows: 1fr;
   gap: 8px;
   min-width: 0;
+}
+
+.sbx-inspector-card-grid:has(.sbx-inspector-card[data-expanded='true']) {
+  grid-auto-rows: auto;
 }
 
 .sbx-inspector-card {
@@ -2593,6 +2597,12 @@ button.sbx-badge {
 .sbx-settings-card > * {
   min-width: 0;
   max-width: 100%;
+}
+
+.sbx-settings-pane .sbx-dossier-baseline-row,
+.sbx-wizard-body .sbx-dossier-baseline-row {
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .sbx-settings-grid-2 {

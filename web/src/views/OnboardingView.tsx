@@ -193,7 +193,7 @@ action(
       [tokenPlaceholder]
     );
 
-  const keyList = keys ?? [];
+  const keyList = (keys ?? []).filter((k) => !k.revoked_at);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>

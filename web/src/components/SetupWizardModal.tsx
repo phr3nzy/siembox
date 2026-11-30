@@ -58,6 +58,13 @@ export function SetupWizardModal({
         (principal?.role ?? '').toLowerCase() === 'admin' ||
         (!principal?.user_id && principal?.scope === 'admin')
     );
+  const canOperate =
+    !isDemo &&
+    Boolean(canAdmin || (principal?.role ?? '').toLowerCase() === 'operator');
+  const canQueryAudit =
+    isDemo ||
+    Boolean(canAdmin || (principal?.role ?? '').toLowerCase() === 'analyst');
+  const sessionKey = `${principal?.tenant_id ?? ''}:${principal?.user_id ?? principal?.key_id ?? principal?.scope ?? ''}:${isDemo ? '1' : '0'}`;
 
   // Step 1: Workspace & Storage
   const [settingsResp, setSettingsResp] = useState<SettingsResponse | null>(null);
@@ -77,6 +84,7 @@ export function SetupWizardModal({
   const [newProv, setNewProv] = useState<IntegrationProvider>('github');
   const [newIntName, setNewIntName] = useState('');
   const [newIntToken, setNewIntToken] = useState('');
+  const [newIntSecret, setNewIntSecret] = useState('');
   const [newIntRegionOrOrg, setNewIntRegionOrOrg] = useState('');
   const [linkTargets, setLinkTargets] = useState<Record<string, string>>({});
 
@@ -92,12 +100,22 @@ export function SetupWizardModal({
   // Step 4: Verification
   const [verifyAudit, setVerifyAudit] = useState<AuditVerifyResult | null>(null);
 
+  useEffect(() => {
+    setSettingsResp(null);
+    setIntegrations([]);
+    setLinkTargets({});
+    setUsers([]);
+    setMintedAgentKey(null);
+    setVerifyAudit(null);
+    setError(null);
+  }, [sessionKey]);
+
   const loadWizardData = useCallback(async () => {
     setError(null);
     const [setRes, intRes, usrRes] = await Promise.allSettled([
       api.getSettings(),
-      api.listIntegrations(),
-      api.listUsers(),
+      isDemo || canOperate ? api.listIntegrations() : Promise.resolve({ integrations: [] }),
+      isDemo || canAdmin ? api.listUsers() : Promise.resolve({ users: [] }),
     ]);
     if (setRes.status === 'fulfilled') {
       const s = setRes.value;
@@ -113,12 +131,22 @@ export function SetupWizardModal({
       setMetricsDays(String(s.tenant_settings?.retention_metrics_days ?? 90));
     }
     if (intRes.status === 'fulfilled') {
-      setIntegrations(intRes.value.integrations ?? []);
+      const list = intRes.value.integrations ?? [];
+      setIntegrations(list);
+      const nextLinks: Record<string, string> = {};
+      for (const it of list) {
+        for (const sel of it.selected ?? []) {
+          if (sel.target_asset_id) {
+            nextLinks[`${it.id}:${sel.id}`] = sel.target_asset_id;
+          }
+        }
+      }
+      setLinkTargets((prev) => ({ ...nextLinks, ...prev }));
     }
     if (usrRes.status === 'fulfilled') {
       setUsers(usrRes.value.users ?? []);
     }
-  }, [api, principal?.tenant_id]);
+  }, [api, principal?.tenant_id, isDemo, canOperate, canAdmin]);
 
   useEffect(() => {
     if (!open) return;
@@ -128,12 +156,12 @@ export function SetupWizardModal({
   }, [open, loadWizardData]);
 
   useEffect(() => {
-    if (!open || step !== 4) return;
+    if (!open || step !== 4 || !canQueryAudit) return;
     api
       .verifyAuditChain()
       .then((res) => setVerifyAudit(res))
       .catch(() => setVerifyAudit(null));
-  }, [open, step, api]);
+  }, [open, step, api, canQueryAudit]);
 
   const handleSaveStep1 = async () => {
     if (isDemo || !canAdmin) {
@@ -178,25 +206,34 @@ export function SetupWizardModal({
     setBusy(true);
     setError(null);
     try {
+      const rawCfg = newIntRegionOrOrg.trim();
       const cfg: Record<string, unknown> =
         newProv === 'aws'
-          ? { region: newIntRegionOrOrg.trim() || 'eu-west-1' }
+          ? { region: rawCfg || 'eu-west-1' }
           : newProv === 'cloudflare'
-          ? { account_id: newIntRegionOrOrg.trim() }
+          ? { account_id: rawCfg }
           : newProv === 'github'
-          ? newIntRegionOrOrg.trim()
-            ? { org: newIntRegionOrOrg.trim() }
+          ? rawCfg.startsWith('http')
+            ? { base_url: rawCfg }
+            : rawCfg
+            ? { org: rawCfg }
             : {}
-          : newIntRegionOrOrg.trim()
-          ? { base_url: newIntRegionOrOrg.trim() }
+          : rawCfg
+          ? { base_url: rawCfg }
           : {};
-      const secrets: Record<string, string> = newIntToken.trim()
-        ? newProv === 'cloudflare'
-          ? { api_token: newIntToken.trim() }
+      const secrets: Record<string, string> =
+        newProv === 'cloudflare'
+          ? {
+              ...(newIntToken.trim() ? { api_token: newIntToken.trim() } : {}),
+            }
           : newProv === 'aws'
-          ? { access_key_id: newIntToken.trim() }
-          : { token: newIntToken.trim() }
-        : {};
+          ? {
+              ...(newIntToken.trim() ? { access_key_id: newIntToken.trim() } : {}),
+              ...(newIntSecret.trim() ? { secret_access_key: newIntSecret.trim() } : {}),
+            }
+          : {
+              ...(newIntToken.trim() ? { token: newIntToken.trim() } : {}),
+            };
       const res = await api.createIntegration({
         provider: newProv,
         name: newIntName.trim() || `${newProv.toUpperCase()} Workspace`,
@@ -206,6 +243,7 @@ export function SetupWizardModal({
       setIntegrations((prev) => [res.integration, ...prev]);
       setNewIntName('');
       setNewIntToken('');
+      setNewIntSecret('');
       setNewIntRegionOrOrg('');
       toast.success(`Connected ${res.integration.name}`);
     } catch (err) {
@@ -216,6 +254,7 @@ export function SetupWizardModal({
   };
 
   const handleDiscover = async (id: string) => {
+    if (!isDemo && !canOperate) return;
     setBusy(true);
     setError(null);
     try {
@@ -238,11 +277,17 @@ export function SetupWizardModal({
     }
   };
 
-  const handleLinkRepo = async (integ: Integration, resId: string, kind: string, name: string) => {
+  const handleLinkRepo = async (
+    integ: Integration,
+    resId: string,
+    kind: string,
+    name: string,
+    opts?: { attachK2?: boolean }
+  ) => {
     if (isDemo || !canAdmin) return;
     const key = `${integ.id}:${resId}`;
     const target = (linkTargets[key] ?? '').trim();
-    if (!target) return;
+    if (!opts?.attachK2 && !target) return;
     setBusy(true);
     try {
       const nextSelected = [
@@ -251,14 +296,20 @@ export function SetupWizardModal({
           id: resId,
           kind,
           name,
-          target_asset_type:
-            kind === 'rds_instance' || kind === 'elasticache' ? 'datastore' : 'service',
-          target_asset_id: target,
+          ...(opts?.attachK2
+            ? { attach_k2: true, k2_start_at: 'latest' }
+            : {
+                target_asset_type:
+                  kind === 'rds_instance' || kind === 'elasticache' ? 'datastore' : 'service',
+                target_asset_id: target,
+              }),
         },
       ];
       const res = await api.updateIntegration(integ.id, { selected: nextSelected });
       setIntegrations((prev) => prev.map((it) => (it.id === integ.id ? res.integration : it)));
-      toast.success(`Linked ${name} -> ${target}`);
+      toast.success(
+        res.k2_attached ? `Attached Cloudflare K2 stream ${name}` : `Linked ${name} -> ${target}`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to link resource.');
     } finally {
@@ -430,7 +481,15 @@ export function SetupWizardModal({
                     { value: 's3', label: 'AWS S3' },
                     { value: 'r2', label: 'Cloudflare R2' },
                   ]}
-                  onChange={(v) => setStorageBackend(v as 'local' | 's3' | 'r2')}
+                  onChange={(v) => {
+                    const next = v as 'local' | 's3' | 'r2';
+                    setStorageBackend(next);
+                    if (next === 's3' && (!s3Region || s3Region.toLowerCase() === 'auto')) {
+                      setS3Region('us-east-1');
+                    } else if (next === 'r2') {
+                      setS3Region('auto');
+                    }
+                  }}
                 />
               </label>
             </div>
@@ -440,16 +499,33 @@ export function SetupWizardModal({
                 <label style={{ display: 'grid', gap: 4 }}>
                   <span className="sbx-kpi-label">Endpoint</span>
                   <input
+                    aria-label="Wizard Storage Endpoint"
                     className="sbx-input mono"
                     disabled={isDemo || !settingsResp?.can_manage_storage}
-                    placeholder="https://<account>.r2.cloudflarestorage.com"
+                    placeholder={
+                      storageBackend === 'r2'
+                        ? 'https://<account>.r2.cloudflarestorage.com'
+                        : 'https://s3.eu-west-1.amazonaws.com (optional)'
+                    }
                     value={s3Endpoint}
                     onChange={(e) => setS3Endpoint(e.target.value)}
                   />
                 </label>
                 <label style={{ display: 'grid', gap: 4 }}>
+                  <span className="sbx-kpi-label">Region</span>
+                  <input
+                    aria-label="Wizard Storage Region"
+                    className="sbx-input mono"
+                    disabled={isDemo || !settingsResp?.can_manage_storage}
+                    placeholder={storageBackend === 'r2' ? 'auto' : 'eu-west-1'}
+                    value={s3Region}
+                    onChange={(e) => setS3Region(e.target.value)}
+                  />
+                </label>
+                <label style={{ display: 'grid', gap: 4 }}>
                   <span className="sbx-kpi-label">Bucket</span>
                   <input
+                    aria-label="Wizard Storage Bucket"
                     className="sbx-input mono"
                     disabled={isDemo || !settingsResp?.can_manage_storage}
                     placeholder="siembox-cold"
@@ -460,6 +536,7 @@ export function SetupWizardModal({
                 <label style={{ display: 'grid', gap: 4 }}>
                   <span className="sbx-kpi-label">Access Key ID</span>
                   <input
+                    aria-label="Wizard Storage Access Key"
                     className="sbx-input mono"
                     disabled={isDemo || !settingsResp?.can_manage_storage}
                     value={s3AccessKey}
@@ -469,6 +546,7 @@ export function SetupWizardModal({
                 <label style={{ display: 'grid', gap: 4 }}>
                   <span className="sbx-kpi-label">Secret Access Key</span>
                   <input
+                    aria-label="Wizard Storage Secret Key"
                     type="password"
                     className="sbx-input mono"
                     disabled={isDemo || !settingsResp?.can_manage_storage}
@@ -554,25 +632,62 @@ export function SetupWizardModal({
                   />
                 </label>
                 <label style={{ display: 'grid', gap: 4 }}>
-                  <span className="sbx-kpi-label">Org / Region / Account ID</span>
+                  <span className="sbx-kpi-label">
+                    {newProv === 'aws'
+                      ? 'AWS Region'
+                      : newProv === 'cloudflare'
+                      ? 'Cloudflare Account ID'
+                      : newProv === 'gitlab'
+                      ? 'GitLab URL (optional)'
+                      : 'GitHub Org or Enterprise URL (optional)'}
+                  </span>
                   <input
+                    aria-label="Wizard Integration Scope"
                     className="sbx-input mono"
                     disabled={isDemo || !canAdmin}
-                    placeholder="acme or eu-west-1"
+                    placeholder={
+                      newProv === 'aws'
+                        ? 'eu-west-1'
+                        : newProv === 'cloudflare'
+                        ? 'cf-account-id'
+                        : newProv === 'gitlab'
+                        ? 'https://gitlab.com'
+                        : 'acme'
+                    }
                     value={newIntRegionOrOrg}
                     onChange={(e) => setNewIntRegionOrOrg(e.target.value)}
                   />
                 </label>
                 <label style={{ display: 'grid', gap: 4 }}>
-                  <span className="sbx-kpi-label">Token / Key</span>
+                  <span className="sbx-kpi-label">
+                    {newProv === 'aws'
+                      ? 'AWS Access Key ID'
+                      : newProv === 'cloudflare'
+                      ? 'Cloudflare API Token'
+                      : 'Personal / Project Access Token'}
+                  </span>
                   <input
-                    type="password"
+                    aria-label="Wizard Integration Token"
+                    type={newProv === 'aws' ? 'text' : 'password'}
                     className="sbx-input mono"
                     disabled={isDemo || !canAdmin}
                     value={newIntToken}
                     onChange={(e) => setNewIntToken(e.target.value)}
                   />
                 </label>
+                {newProv === 'aws' && (
+                  <label style={{ display: 'grid', gap: 4, gridColumn: '1 / -1' }}>
+                    <span className="sbx-kpi-label">AWS Secret Access Key</span>
+                    <input
+                      aria-label="Wizard AWS Secret Access Key"
+                      type="password"
+                      className="sbx-input mono"
+                      disabled={isDemo || !canAdmin}
+                      value={newIntSecret}
+                      onChange={(e) => setNewIntSecret(e.target.value)}
+                    />
+                  </label>
+                )}
               </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                 <button
@@ -598,7 +713,7 @@ export function SetupWizardModal({
                   <button
                     type="button"
                     className="sbx-btn sbx-btn-xs"
-                    disabled={busy}
+                    disabled={(!isDemo && !canOperate) || busy}
                     onClick={() => void handleDiscover(it.id)}
                   >
                     <IconRefresh size={11} /> Discover
@@ -607,29 +722,57 @@ export function SetupWizardModal({
 
                 {(it.discovered ?? []).slice(0, 3).map((r) => {
                   const key = `${it.id}:${r.id}`;
+                  const kind = r.kind || 'repo';
+                  const isLinkable =
+                    kind === 'repo' ||
+                    kind === 'ecs_service' ||
+                    kind === 'rds_instance' ||
+                    kind === 'elasticache' ||
+                    kind === 'waf_webacl';
                   return (
                     <div key={r.id} className="sbx-dossier-baseline-row">
                       <span className="mono sbx-wrap-anywhere" style={{ fontSize: 11.5 }}>{r.name}</span>
-                      <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                        <input
-                          aria-label={`Wizard link ${r.name}`}
-                          className="sbx-input mono"
-                          style={{ width: 120, height: 24, fontSize: 11 }}
-                          disabled={isDemo || !canAdmin}
-                          placeholder="checkout-api"
-                          value={linkTargets[key] ?? ''}
-                          onChange={(e) =>
-                            setLinkTargets((prev) => ({ ...prev, [key]: e.target.value }))
-                          }
-                        />
-                        <button
-                          type="button"
-                          className="sbx-btn sbx-btn-xs"
-                          disabled={isDemo || !canAdmin || busy}
-                          onClick={() => void handleLinkRepo(it, r.id, r.kind || 'repo', r.name)}
-                        >
-                          Link
-                        </button>
+                      <div style={{ display: 'flex', gap: 6, flexShrink: 0, alignItems: 'center' }}>
+                        {kind === 'cf_k2_stream' ? (
+                          <button
+                            type="button"
+                            className="sbx-btn sbx-btn-xs"
+                            disabled={isDemo || !canAdmin || busy}
+                            onClick={() =>
+                              void handleLinkRepo(it, r.id, kind, r.name, { attachK2: true })
+                            }
+                          >
+                            Attach K2
+                          </button>
+                        ) : isLinkable ? (
+                          <>
+                            <input
+                              aria-label={`Wizard link ${r.name}`}
+                              className="sbx-input mono"
+                              style={{ width: 120, height: 24, fontSize: 11 }}
+                              disabled={isDemo || !canAdmin}
+                              placeholder={
+                                kind === 'rds_instance' || kind === 'elasticache'
+                                  ? 'orders-db'
+                                  : 'checkout-api'
+                              }
+                              value={linkTargets[key] ?? ''}
+                              onChange={(e) =>
+                                setLinkTargets((prev) => ({ ...prev, [key]: e.target.value }))
+                              }
+                            />
+                            <button
+                              type="button"
+                              className="sbx-btn sbx-btn-xs"
+                              disabled={isDemo || !canAdmin || busy}
+                              onClick={() => void handleLinkRepo(it, r.id, kind, r.name)}
+                            >
+                              Link
+                            </button>
+                          </>
+                        ) : (
+                          <span className="sbx-badge sbx-badge-low mono">{kind}</span>
+                        )}
                       </div>
                     </div>
                   );

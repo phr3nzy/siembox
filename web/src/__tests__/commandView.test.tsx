@@ -1227,4 +1227,71 @@ describe('Virtual Commander Command Center UI & SIEM Webhooks (Task 9)', () => {
     ).toHaveAttribute('aria-expanded', 'true');
     expect(within(assetCards).getByText(/sha256:7f31a92c401988aa/i)).toBeInTheDocument();
   });
+
+  it('cancels active node drag when a second touch arrives, recovers from touchCancel, and keeps fullscreen open when Escape closes a stacked modal', async () => {
+    const mock = createCommandMock();
+    vi.stubGlobal('fetch', mock.fetchImpl);
+
+    window.history.replaceState(null, '', '/posture');
+    render(<App />);
+
+    const viewport = await screen.findByTestId('tactical-graph-viewport');
+    const stage = await screen.findByTestId('tactical-graph-stage');
+    const frame = screen.getByTestId('tactical-graph-frame');
+    const apiNode = screen.getByTestId('tactical-node-service:checkout-api');
+
+    vi.spyOn(viewport, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 800,
+      bottom: 400,
+      width: 800,
+      height: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    const origTransform = apiNode.getAttribute('transform');
+
+    // Start node drag, then immediately place 2 fingers on viewport -> drag cancelled & pinch zooms
+    fireEvent.pointerDown(apiNode, { pointerId: 40, pointerType: 'touch', button: 0, clientX: 200, clientY: 200 });
+    fireEvent.touchStart(viewport, {
+      touches: [
+        { identifier: 1, clientX: 200, clientY: 200 },
+        { identifier: 2, clientX: 300, clientY: 200 },
+      ],
+    });
+    // Pointer move on the cancelled drag should NOT move the node
+    fireEvent.pointerMove(apiNode, { pointerId: 40, pointerType: 'touch', clientX: 350, clientY: 320 });
+    expect(apiNode.getAttribute('transform')).toBe(origTransform);
+
+    // Pinch outward zooms stage, then touchCancel cleans up cleanly
+    fireEvent.touchMove(viewport, {
+      touches: [
+        { identifier: 1, clientX: 150, clientY: 200 },
+        { identifier: 2, clientX: 350, clientY: 200 },
+      ],
+    });
+    const zoomed = Number(stage.getAttribute('data-zoom'));
+    expect(zoomed).toBeGreaterThan(1.5);
+    fireEvent.touchCancel(viewport, { touches: [] });
+
+    // Enter fallback fullscreen, open SettingsModal over it, press Escape -> closes modal ONLY
+    fireEvent.click(screen.getByRole('button', { name: 'Fullscreen' }));
+    expect(frame).toHaveAttribute('data-fullscreen', 'true');
+
+    fireEvent.keyDown(window, { key: ',', ctrlKey: true });
+    expect(await screen.findByRole('dialog', { name: /Workspace Settings/i })).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /Workspace Settings/i })).not.toBeInTheDocument();
+    });
+    expect(frame).toHaveAttribute('data-fullscreen', 'true');
+
+    // Second Escape exits fullscreen cleanly
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(frame).toHaveAttribute('data-fullscreen', 'false');
+  });
 });
