@@ -19,6 +19,19 @@ type CommandSeedSink interface {
 	FlushCommandBuffers(ctx context.Context) error
 }
 
+// EnterpriseDemoSeedSink is optionally implemented by engine.Coordinator to idempotently seed
+// v2.0.0 demo showcase integrations, team users across RBAC roles, tenant settings, and hash-chained audit logs.
+type EnterpriseDemoSeedSink interface {
+	EnsureDemoEnterpriseShowcase(
+		ctx context.Context,
+		tenantID string,
+		integrations []model.Integration,
+		users []model.User,
+		auditEntries []model.AuditLog,
+		settings model.TenantSettings,
+	) error
+}
+
 // Generator emits continuous synthetic microservice telemetry and realistic multi-stage
 // security attack chains into an ingest.Sink for the read-only --demo-workspace showcase.
 type Generator struct {
@@ -113,6 +126,16 @@ func (g *Generator) EmitCycle(ctx context.Context, now time.Time) error {
 			} else if g.scansSeeded.CompareAndSwap(false, true) {
 				g.seedDemoScans(ctx, scanSink)
 			}
+		}
+		if entSink, ok := g.sink.(EnterpriseDemoSeedSink); ok {
+			_ = entSink.EnsureDemoEnterpriseShowcase(
+				ctx,
+				g.tenantID,
+				demoIntegrations(g.tenantID, baseNS),
+				demoUsers(g.tenantID, baseNS),
+				demoAuditEntries(g.tenantID, baseNS),
+				demoTenantSettings(g.tenantID),
+			)
 		}
 	}
 
@@ -730,6 +753,207 @@ func demoAssetMappings(tenantID string, nowNS int64) []model.AssetMapping {
 			TargetAssetID:   "orders-db",
 			CreatedAt:       nowNS,
 		},
+		{
+			TenantID:        tenantID,
+			MatchKind:       model.MappingKindRepo,
+			Pattern:         "acme/commerce-mono",
+			TargetAssetType: model.AssetTypeService,
+			TargetAssetID:   "checkout-api",
+			CreatedAt:       nowNS,
+		},
+		{
+			TenantID:        tenantID,
+			MatchKind:       model.MappingKindRepo,
+			Pattern:         "acme/storefront-web",
+			TargetAssetType: model.AssetTypeService,
+			TargetAssetID:   "storefront-web",
+			CreatedAt:       nowNS,
+		},
+	}
+}
+
+func demoIntegrations(tenantID string, nowNS int64) []model.Integration {
+	syncTS := nowNS - int64(12*time.Minute)
+	return []model.Integration{
+		{
+			ID:         "demo-int-github",
+			TenantID:   tenantID,
+			Provider:   model.IntegrationProviderGitHub,
+			Name:       "Acme Commerce GitHub",
+			Config:     map[string]any{"org": "acme"},
+			Status:     "connected",
+			LastSyncTS: syncTS,
+			Discovered: []model.DiscoveredResource{
+				{ID: "gh:1001", Kind: "repo", Name: "acme/commerce-mono", DefaultBranch: "main", Language: "TypeScript", URL: "https://github.com/acme/commerce-mono"},
+				{ID: "gh:1002", Kind: "repo", Name: "acme/storefront-web", DefaultBranch: "main", Language: "TypeScript", URL: "https://github.com/acme/storefront-web"},
+				{ID: "gh:1003", Kind: "repo", Name: "acme/commerce-sdk", DefaultBranch: "main", Language: "Go", URL: "https://github.com/acme/commerce-sdk"},
+			},
+			Selected: []model.SelectedResource{
+				{ID: "gh:1001", Kind: "repo", Name: "acme/commerce-mono", TargetAssetType: model.AssetTypeService, TargetAssetID: "checkout-api"},
+				{ID: "gh:1002", Kind: "repo", Name: "acme/storefront-web", TargetAssetType: model.AssetTypeService, TargetAssetID: "storefront-web"},
+			},
+			CreatedAt: nowNS - int64(24*time.Hour),
+			UpdatedAt: syncTS,
+		},
+		{
+			ID:         "demo-int-aws",
+			TenantID:   tenantID,
+			Provider:   model.IntegrationProviderAWS,
+			Name:       "AWS Production (eu-west-1)",
+			Config:     map[string]any{"region": "eu-west-1", "account_id": "123456789012"},
+			Status:     "connected",
+			LastSyncTS: syncTS,
+			Discovered: []model.DiscoveredResource{
+				{ID: "arn:aws:ecs:eu-west-1:123456789012:service/acme-prod/ecs-prod-checkout-api", Kind: "ecs_service", Name: "ecs-prod-checkout-api", Region: "eu-west-1", ARN: "arn:aws:ecs:eu-west-1:123456789012:service/acme-prod/ecs-prod-checkout-api"},
+				{ID: "arn:aws:ecs:eu-west-1:123456789012:service/acme-prod/ecs-prod-storefront-web", Kind: "ecs_service", Name: "ecs-prod-storefront-web", Region: "eu-west-1", ARN: "arn:aws:ecs:eu-west-1:123456789012:service/acme-prod/ecs-prod-storefront-web"},
+				{ID: "arn:aws:rds:eu-west-1:123456789012:db:orders-prod", Kind: "rds_instance", Name: "orders-prod", Region: "eu-west-1", ARN: "arn:aws:rds:eu-west-1:123456789012:db:orders-prod", Endpoint: "orders-prod.eu-west-1.rds.amazonaws.com"},
+				{ID: "arn:aws:elasticache:eu-west-1:123456789012:cluster:session-cache", Kind: "elasticache", Name: "session-cache", Region: "eu-west-1", ARN: "arn:aws:elasticache:eu-west-1:123456789012:cluster:session-cache"},
+				{ID: "arn:aws:wafv2:eu-west-1:123456789012:regional/webacl/prod-api-waf/demo01", Kind: "waf_webacl", Name: "prod-api-waf", Region: "eu-west-1", ARN: "arn:aws:wafv2:eu-west-1:123456789012:regional/webacl/prod-api-waf/demo01"},
+			},
+			Selected: []model.SelectedResource{
+				{ID: "arn:aws:rds:eu-west-1:123456789012:db:orders-prod", Kind: "rds_instance", Name: "orders-prod", TargetAssetType: model.AssetTypeDatastore, TargetAssetID: "orders-db"},
+				{ID: "arn:aws:wafv2:eu-west-1:123456789012:regional/webacl/prod-api-waf/demo01", Kind: "waf_webacl", Name: "prod-api-waf", TargetAssetType: model.AssetTypeService, TargetAssetID: "checkout-api"},
+			},
+			CreatedAt: nowNS - int64(23*time.Hour),
+			UpdatedAt: syncTS,
+		},
+		{
+			ID:         "demo-int-cloudflare",
+			TenantID:   tenantID,
+			Provider:   model.IntegrationProviderCloudflare,
+			Name:       "Cloudflare Edge, R2 & K2",
+			Config:     map[string]any{"account_id": "cf-demo-account-01"},
+			Status:     "connected",
+			LastSyncTS: syncTS,
+			Discovered: []model.DiscoveredResource{
+				{ID: "cf-zone:demo-01", Kind: "cf_zone", Name: "acme-shop.com", Meta: map[string]string{"status": "active"}},
+				{ID: "cf-r2:siembox-cold-demo", Kind: "cf_r2_bucket", Name: "siembox-cold-demo", Region: "auto", Endpoint: "https://cf-demo-account-01.r2.cloudflarestorage.com"},
+				{ID: "k2-commerce-edge-logs", Kind: "cf_k2_stream", Name: "k2-commerce-edge-logs", Endpoint: "https://k2-commerce-edge-logs.k2.cloudflarestorage.com"},
+			},
+			Selected: []model.SelectedResource{
+				{ID: "cf-zone:demo-01", Kind: "cf_zone", Name: "acme-shop.com"},
+			},
+			CreatedAt: nowNS - int64(22*time.Hour),
+			UpdatedAt: syncTS,
+		},
+	}
+}
+
+func demoUsers(tenantID string, nowNS int64) []model.User {
+	// Non-loginable showcase password hash marker so demo roster accounts cannot authenticate via password.
+	const nonLoginableHash = "$disabled$demo-showcase-user"
+	return []model.User{
+		{ID: "demo-usr-owner", TenantID: tenantID, Email: "elena.vance@acme-shop.example", PasswordHash: nonLoginableHash, Role: model.RoleOwner, CreatedAt: nowNS - int64(72*time.Hour), LastLoginAt: nowNS - int64(15*time.Minute)},
+		{ID: "demo-usr-admin", TenantID: tenantID, Email: "marcus.chen@acme-shop.example", PasswordHash: nonLoginableHash, Role: model.RoleAdmin, CreatedAt: nowNS - int64(60*time.Hour), LastLoginAt: nowNS - int64(45*time.Minute)},
+		{ID: "demo-usr-analyst", TenantID: tenantID, Email: "priya.patel@acme-shop.example", PasswordHash: nonLoginableHash, Role: model.RoleAnalyst, CreatedAt: nowNS - int64(48*time.Hour), LastLoginAt: nowNS - int64(20*time.Minute)},
+		{ID: "demo-usr-operator", TenantID: tenantID, Email: "liam.oconnor@acme-shop.example", PasswordHash: nonLoginableHash, Role: model.RoleOperator, CreatedAt: nowNS - int64(36*time.Hour), LastLoginAt: nowNS - int64(2*time.Hour)},
+		{ID: "demo-usr-viewer", TenantID: tenantID, Email: "nora.kim@acme-shop.example", PasswordHash: nonLoginableHash, Role: model.RoleViewer, CreatedAt: nowNS - int64(24*time.Hour), LastLoginAt: nowNS - int64(4*time.Hour)},
+	}
+}
+
+func demoAuditEntries(tenantID string, nowNS int64) []model.AuditLog {
+	return []model.AuditLog{
+		{
+			TenantID:     tenantID,
+			Timestamp:    nowNS - int64(55*time.Minute),
+			ActorType:    "user",
+			ActorID:      "demo-usr-owner",
+			ActorName:    "elena.vance@acme-shop.example",
+			Role:         model.RoleOwner,
+			Action:       "mapping.upsert",
+			ResourceType: "asset_mapping",
+			ResourceID:   "repo:acme/commerce-mono",
+			Status:       "ok",
+			IP:           "192.0.2.15",
+			AfterJSON:    `{"match_kind":"repo","pattern":"acme/commerce-mono","target_asset_type":"service","target_asset_id":"checkout-api"}`,
+		},
+		{
+			TenantID:     tenantID,
+			Timestamp:    nowNS - int64(42*time.Minute),
+			ActorType:    "user",
+			ActorID:      "demo-usr-owner",
+			ActorName:    "elena.vance@acme-shop.example",
+			Role:         model.RoleOwner,
+			Action:       "api_key.create",
+			ResourceType: "api_key",
+			ResourceID:   "demo-agt-secops-01",
+			Status:       "ok",
+			IP:           "192.0.2.15",
+			AfterJSON:    `{"name":"secops-triage-bot","scope":"agent","agent_permissions":"triage","rate_limit_rpm":120}`,
+		},
+		{
+			TenantID:     tenantID,
+			Timestamp:    nowNS - int64(28*time.Minute),
+			ActorType:    "agent",
+			ActorID:      "demo-agt-secops-01",
+			ActorName:    "secops-triage-bot",
+			Role:         "triage",
+			Action:       "mcp.siembox_get_posture_sitrep",
+			ResourceType: "posture",
+			ResourceID:   "range:24h",
+			Status:       "ok",
+			IP:           "198.51.100.10",
+			AfterJSON:    `{"range":"24h","top_toxic_service":"checkout-api"}`,
+		},
+		{
+			TenantID:     tenantID,
+			Timestamp:    nowNS - int64(25*time.Minute),
+			ActorType:    "agent",
+			ActorID:      "demo-agt-secops-01",
+			ActorName:    "secops-triage-bot",
+			Role:         "triage",
+			Action:       "mcp.siembox_inspect_asset",
+			ResourceType: "service",
+			ResourceID:   "checkout-api",
+			Status:       "ok",
+			IP:           "198.51.100.10",
+			AfterJSON:    `{"asset_type":"service","asset_id":"checkout-api","drift_status":"drifted","linked_repo":"acme/commerce-mono"}`,
+		},
+		{
+			TenantID:     tenantID,
+			Timestamp:    nowNS - int64(18*time.Minute),
+			ActorType:    "agent",
+			ActorID:      "demo-agt-secops-01",
+			ActorName:    "secops-triage-bot",
+			Role:         "triage",
+			Action:       "mcp.siembox_triage_story",
+			ResourceType: "attack_story",
+			ResourceID:   "checkout-api-compromise",
+			Status:       "ok",
+			IP:           "198.51.100.10",
+			BeforeJSON:   `{"status":"open"}`,
+			AfterJSON:    `{"status":"investigating","note":"Correlated drifted checkout-api image digest with outbound C2 egress and CVE-2022-23529"}`,
+		},
+		{
+			TenantID:     tenantID,
+			Timestamp:    nowNS - int64(9*time.Minute),
+			ActorType:    "agent",
+			ActorID:      "demo-agt-secops-01",
+			ActorName:    "secops-triage-bot",
+			Role:         "triage",
+			Action:       "mcp.siembox_run_cleanup",
+			ResourceType: "storage",
+			ResourceID:   tenantID,
+			Status:       "denied",
+			IP:           "198.51.100.10",
+			AfterJSON:    `{"reason":"tool requires ops_admin permission"}`,
+		},
+	}
+}
+
+func demoTenantSettings(tenantID string) model.TenantSettings {
+	return model.TenantSettings{
+		TenantID:             tenantID,
+		RetentionLogsDays:    30,
+		RetentionSpansDays:   30,
+		RetentionMetricsDays: 90,
+		OnboardingCompleted:  true,
+		K2StreamID:           "k2-commerce-edge-logs",
+		K2Endpoint:           "https://k2-commerce-edge-logs.k2.cloudflarestorage.com",
+		K2StartAt:            "latest",
+		K2ConsumeEnabled:     false,
+		K2ProduceEnabled:     false,
+		K2MirrorSignals:      []string{"signals", "stories"},
 	}
 }
 

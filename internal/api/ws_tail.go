@@ -25,6 +25,10 @@ func (s *Server) handleTailWS(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if sigType == model.SignalAudit {
+		writeJSONError(w, http.StatusForbidden, "audit stream cannot be tailed over WebSocket")
+		return
+	}
 
 	filterExpr := strings.TrimSpace(q.Get("filter"))
 	filterFn, err := siql.CompileFilter(sigType, filterExpr)

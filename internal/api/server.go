@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -15,6 +16,8 @@ import (
 	"github.com/phr3nzy/siembox/internal/config"
 	"github.com/phr3nzy/siembox/internal/engine"
 	"github.com/phr3nzy/siembox/internal/ingest"
+	"github.com/phr3nzy/siembox/internal/integrations"
+	"github.com/phr3nzy/siembox/internal/mcp"
 	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/tenant"
 	"golang.org/x/sync/singleflight"
@@ -27,6 +30,8 @@ type Server struct {
 	coord        *engine.Coordinator
 	cfg          *config.Config
 	router       chi.Router
+	discoverer   *integrations.Discoverer
+	httpRequests atomic.Uint64
 	fleetCacheMu sync.RWMutex
 	fleetCache   map[fleetCacheKey]fleetCacheEntry
 	fleetSF      singleflight.Group
@@ -44,6 +49,7 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 	s := &Server{
 		coord:      coord,
 		cfg:        cfg,
+		discoverer: integrations.NewDiscoverer(cfg.AllowPrivateWebhooks, 0),
 		fleetCache: make(map[fleetCacheKey]fleetCacheEntry, 16),
 	}
 
@@ -51,7 +57,13 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
-	r.Use(cors.Handler(cors.Options{
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			s.httpRequests.Add(1)
+			next.ServeHTTP(w, req)
+		})
+	})
+	corsMW := cors.Handler(cors.Options{
 		AllowedOrigins: s.allowedOrigins(),
 		AllowedMethods: []string{"GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"},
 		AllowedHeaders: []string{
@@ -60,9 +72,26 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 			"X-Siembox-Branch", "X-Siembox-Commit", "X-Siembox-Pipeline",
 			"X-Siembox-Service", "X-Siembox-Env", "X-Siembox-Target",
 			"X-Siembox-Image-Digest", "X-Siembox-Reconcile", "X-Siembox-Gate-Failed",
+			"Mcp-Session-Id", "MCP-Protocol-Version",
 		},
-		MaxAge: 300,
-	}))
+		ExposedHeaders: []string{"Mcp-Session-Id", "MCP-Protocol-Version"},
+		MaxAge:         300,
+	})
+	// Route /mcp handles its own strict Origin (loopback/AllowedOrigins DNS-rebinding defense) and MCP CORS headers.
+	r.Use(func(next http.Handler) http.Handler {
+		corsNext := corsMW(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/mcp" {
+				next.ServeHTTP(w, req)
+				return
+			}
+			corsNext.ServeHTTP(w, req)
+		})
+	})
+
+	// Native MCP Streamable HTTP JSON-RPC 2.0 endpoint
+	mcpSrv := mcp.NewServer(coord, cfg, s)
+	r.Handle("/mcp", mcpSrv)
 
 	// Health & Readiness
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -97,11 +126,14 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 		apiRouter.Post("/auth/login", s.handleLogin)
 		apiRouter.Post("/auth/logout", s.handleLogout)
 
+		// Prometheus self-metrics (guarded by SIEMBOX_METRICS_TOKEN or admin/owner auth; never collides with SPA /metrics)
+		apiRouter.Get("/prometheus/metrics", s.handlePrometheusMetrics)
+
 		// Authenticated / Demo-capable endpoints
 		apiRouter.Group(func(authed chi.Router) {
 			authed.Use(s.authMiddleware)
 
-			// Read / Analytical routes (allowed for query, admin, and readonly_demo)
+			// Read / Analytical routes (allowed for viewer/analyst/operator/admin/owner, ScopeQuery, and readonly_demo)
 			authed.With(requireQuery).Get("/auth/me", s.handleAuthMe)
 			authed.With(requireQuery).Get("/overview", s.handleOverview)
 			authed.With(requireQuery).Post("/query", s.handleQuery)
@@ -136,29 +168,53 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 			authed.With(requireQuery).Get("/command/stories/{id}", s.handleGetCommandStory)
 			authed.With(requireQuery).Get("/command/mappings", s.handleListCommandMappings)
 
-			// SIEM, Scan & Command Mutating routes (403 for demo or non-admin)
-			authed.With(requireMutate).Patch("/siem/signals/{id}", s.handleUpdateSignalStatus)
-			authed.With(requireMutate).Patch("/scans/findings/{id}", s.handleUpdateScanFindingStatus)
-			authed.With(requireMutate).Post("/siem/rules", s.handleSaveRule)
-			authed.With(requireMutate).Post("/siem/cases", s.handleCreateCase)
-			authed.With(requireMutate).Patch("/siem/cases/{id}", s.handleUpdateCaseStatus)
-			authed.With(requireMutate).Post("/siem/cases/{id}/comments", s.handleAddCaseComment)
-			authed.With(requireMutate).Patch("/command/stories/{id}", s.handleUpdateCommandStoryStatus)
-			authed.With(requireMutate).Post("/command/stories/{id}/promote", s.handlePromoteCommandStory)
-			authed.With(requireMutate).Post("/command/baselines/trust", s.handleTrustCommandBaseline)
-			authed.With(requireMutate).Post("/command/mappings", s.handleUpsertCommandMapping)
-			authed.With(requireMutate).Delete("/command/mappings/{id}", s.handleDeleteCommandMapping)
+			// SecOps Triage routes (owner, admin, analyst)
+			authed.With(requireTriage).Patch("/siem/signals/{id}", s.handleUpdateSignalStatus)
+			authed.With(requireTriage).Patch("/scans/findings/{id}", s.handleUpdateScanFindingStatus)
+			authed.With(requireTriage).Post("/siem/cases", s.handleCreateCase)
+			authed.With(requireTriage).Patch("/siem/cases/{id}", s.handleUpdateCaseStatus)
+			authed.With(requireTriage).Post("/siem/cases/{id}/comments", s.handleAddCaseComment)
+			authed.With(requireTriage).Patch("/command/stories/{id}", s.handleUpdateCommandStoryStatus)
+			authed.With(requireTriage).Post("/command/stories/{id}/promote", s.handlePromoteCommandStory)
+			authed.With(requireTriage).Post("/command/baselines/trust", s.handleTrustCommandBaseline)
 
-			// Admin routes
-			authed.With(requireMutate).Get("/admin/keys", s.handleListKeys)
-			authed.With(requireMutate).Post("/admin/keys", s.handleCreateKey)
-			authed.With(requireMutate).Delete("/admin/keys/{id}", s.handleRevokeKey)
+			// SRE / Operator routes (owner, admin, operator)
+			authed.With(requireOperate).Post("/command/mappings", s.handleUpsertCommandMapping)
+			authed.With(requireOperate).Delete("/command/mappings/{id}", s.handleDeleteCommandMapping)
+			authed.With(requireOperate).Post("/settings/cleanup", s.handleSettingsCleanup)
+
+			// Native Integrations Hub (GET & POST .../discover also support read-only demo showcase / synthetic preview)
+			authed.Get("/integrations", s.handleListIntegrations)
+			authed.With(requireAdmin).Post("/integrations", s.handleCreateIntegration)
+			authed.With(requireAdmin).Patch("/integrations/{id}", s.handleUpdateIntegration)
+			authed.With(requireAdmin).Delete("/integrations/{id}", s.handleDeleteIntegration)
+			authed.Post("/integrations/{id}/discover", s.handleDiscoverIntegration)
+
+			// Tenant & Instance Settings Persistence
+			authed.With(requireQuery).Get("/settings", s.handleGetSettings)
+			authed.With(requireAdmin).Patch("/settings", s.handlePatchSettings)
+
+			// Admin routes (owner, admin; strictly 403 for demo)
+			authed.With(requireAdmin).Post("/siem/rules", s.handleSaveRule)
+			authed.With(requireAdmin).Get("/admin/keys", s.handleListKeys)
+			authed.With(requireAdmin).Post("/admin/keys", s.handleCreateKey)
+			authed.With(requireAdmin).Delete("/admin/keys/{id}", s.handleRevokeKey)
+
+			// Multi-User RBAC routes (GET also supports read-only demo showcase; writes enforce owner/admin boundaries)
+			authed.Get("/admin/users", s.handleListUsers)
+			authed.With(requireAdmin).Post("/admin/users", s.handleCreateUser)
+			authed.With(requireAdmin).Patch("/admin/users/{id}", s.handleUpdateUser)
+			authed.With(requireAdmin).Delete("/admin/users/{id}", s.handleDeleteUser)
+
+			// Forever-Immutable SHA-256 Audit Log routes (owner, admin, analyst, and read-only demo showcase)
+			authed.With(requireAudit).Get("/admin/audit", s.handleListAuditLogs)
+			authed.With(requireAudit).Get("/admin/audit/verify", s.handleVerifyAuditChain)
 
 			// Admin-only Outbound Alert Webhooks
-			authed.With(requireMutate).Get("/admin/webhooks", s.handleListAlertWebhooks)
-			authed.With(requireMutate).Post("/admin/webhooks", s.handleCreateAlertWebhook)
-			authed.With(requireMutate).Delete("/admin/webhooks/{id}", s.handleDeleteAlertWebhook)
-			authed.With(requireMutate).Post("/admin/webhooks/{id}/test", s.handleTestAlertWebhook)
+			authed.With(requireAdmin).Get("/admin/webhooks", s.handleListAlertWebhooks)
+			authed.With(requireAdmin).Post("/admin/webhooks", s.handleCreateAlertWebhook)
+			authed.With(requireAdmin).Delete("/admin/webhooks/{id}", s.handleDeleteAlertWebhook)
+			authed.With(requireAdmin).Post("/admin/webhooks/{id}/test", s.handleTestAlertWebhook)
 		})
 
 		// Platform-admin multi-tenant management routes (requires AdminBootstrapToken)
@@ -166,10 +222,10 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 		apiRouter.With(s.requirePlatformAdmin).Post("/admin/tenants", s.handleCreateTenant)
 	})
 
-	// Embedded React SPA fallback for all non-/api/* and non-/v1/* GET routes
+	// Embedded React SPA fallback for all non-/api/*, non-/v1/*, and non-/mcp* GET routes
 	spa := newSPAHandler()
 	r.NotFound(func(w http.ResponseWriter, req *http.Request) {
-		if strings.HasPrefix(req.URL.Path, "/api/") || strings.HasPrefix(req.URL.Path, "/v1/") {
+		if strings.HasPrefix(req.URL.Path, "/api/") || strings.HasPrefix(req.URL.Path, "/v1/") || strings.HasPrefix(req.URL.Path, "/mcp") {
 			writeJSONError(w, http.StatusNotFound, "endpoint not found")
 			return
 		}
@@ -185,6 +241,13 @@ func (s *Server) Handler() http.Handler {
 	return s.router
 }
 
+// SetDiscoverer overrides the outbound provider discovery client (primarily for deterministic testing).
+func (s *Server) SetDiscoverer(d *integrations.Discoverer) {
+	if s != nil && d != nil {
+		s.discoverer = d
+	}
+}
+
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p, err := s.resolvePrincipal(r, true)
@@ -198,6 +261,11 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		}
 		if p == nil {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		// Strict MCP-only confinement: ScopeAgent keys are NEVER allowed on /api/v1/* routes.
+		if p.Scope == model.ScopeAgent {
+			writeJSONError(w, http.StatusForbidden, "agent keys are restricted to /mcp")
 			return
 		}
 		ctx := context.WithValue(r.Context(), principalCtxKey{}, p)
@@ -299,14 +367,52 @@ func requireQuery(next http.Handler) http.Handler {
 	})
 }
 
-func requireMutate(next http.Handler) http.Handler {
+func requireTriage(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := principalFromContext(r.Context())
 		if p == nil {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-		if !p.CanMutate() {
+		if !p.CanTriage() {
+			if p.IsDemo || p.Scope == model.ScopeReadOnlyDemo {
+				writeJSONError(w, http.StatusForbidden, "demo workspace is read-only")
+				return
+			}
+			writeJSONError(w, http.StatusForbidden, "analyst, admin, or owner role required")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func requireOperate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := principalFromContext(r.Context())
+		if p == nil {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if !p.CanOperate() {
+			if p.IsDemo || p.Scope == model.ScopeReadOnlyDemo {
+				writeJSONError(w, http.StatusForbidden, "demo workspace is read-only")
+				return
+			}
+			writeJSONError(w, http.StatusForbidden, "operator, admin, or owner role required")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func requireAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := principalFromContext(r.Context())
+		if p == nil {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if !p.CanAdmin() {
 			if p.IsDemo || p.Scope == model.ScopeReadOnlyDemo {
 				writeJSONError(w, http.StatusForbidden, "demo workspace is read-only")
 				return
@@ -316,6 +422,25 @@ func requireMutate(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func requireAudit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := principalFromContext(r.Context())
+		if p == nil {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if !p.CanQueryAudit() {
+			writeJSONError(w, http.StatusForbidden, "audit access requires owner, admin, or analyst role")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func requireMutate(next http.Handler) http.Handler {
+	return requireAdmin(next)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

@@ -113,7 +113,7 @@ func CompileFilter(signal model.SignalType, expr string) (func(any) bool, error)
 func (p *parser) parseQuery() (*QueryAST, error) {
 	srcTok := p.peek()
 	if srcTok.kind != tokIdent {
-		return nil, p.syntaxErr(srcTok, "expected source (logs, spans, traces, metrics, signals, findings, or stories), got %q", srcTok.val)
+		return nil, p.syntaxErr(srcTok, "expected source (logs, spans, traces, metrics, signals, findings, stories, or audit), got %q", srcTok.val)
 	}
 	p.next()
 
@@ -181,8 +181,10 @@ func parseSourceType(raw string) (model.SignalType, error) {
 		return model.SignalFindings, nil
 	case "stories", "story":
 		return model.SignalStories, nil
+	case "audit", "audit_log", "audit_logs":
+		return model.SignalAudit, nil
 	default:
-		return "", fmt.Errorf("unknown source %q (expected logs, spans, traces, metrics, signals, findings, or stories)", raw)
+		return "", fmt.Errorf("unknown source %q (expected logs, spans, traces, metrics, signals, findings, stories, or audit)", raw)
 	}
 }
 

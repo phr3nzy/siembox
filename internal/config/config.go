@@ -34,6 +34,10 @@ type Config struct {
 	AnomalyWarmupEvents     int           `yaml:"anomaly_warmup_events"`
 	AnomalyWarmupDuration   time.Duration `yaml:"anomaly_warmup_duration"`
 	AdminBootstrapToken     string        `yaml:"admin_bootstrap_token"`
+	AdminEmail              string        `yaml:"admin_email"`
+	AdminPassword           string        `yaml:"admin_password"`
+	MetricsAddr             string        `yaml:"metrics_addr"`
+	MetricsToken            string        `yaml:"metrics_token"`
 	AllowedOrigins          []string      `yaml:"allowed_origins"`
 	EncryptionKey           string        `yaml:"encryption_key"`
 
@@ -95,6 +99,7 @@ func Default() *Config {
 		AnomalyWarmupEvents:     50,
 		AnomalyWarmupDuration:   10 * time.Minute,
 		AdminBootstrapToken:     "",
+		MetricsAddr:             "127.0.0.1:9090",
 		AllowedOrigins:          DefaultAllowedOrigins(),
 		StorageBackend:          "local",
 		S3Region:                "auto",
@@ -265,6 +270,17 @@ func applyEnv(cfg *Config, env func(string) string) error {
 	setStr("SIEMBOX_GRPC_ADDR", &cfg.GRPCAddr)
 	setStr("SIEMBOX_DATA_DIR", &cfg.DataDir)
 	setStr("SIEMBOX_ADMIN_BOOTSTRAP_TOKEN", &cfg.AdminBootstrapToken)
+	setStr("SIEMBOX_ADMIN_EMAIL", &cfg.AdminEmail)
+	setStr("SIEMBOX_ADMIN_PASSWORD", &cfg.AdminPassword)
+	if rawMetricsAddr := strings.TrimSpace(env("SIEMBOX_METRICS_ADDR")); rawMetricsAddr != "" {
+		switch strings.ToLower(rawMetricsAddr) {
+		case "off", "none", "disabled":
+			cfg.MetricsAddr = ""
+		default:
+			cfg.MetricsAddr = rawMetricsAddr
+		}
+	}
+	setStr("SIEMBOX_METRICS_TOKEN", &cfg.MetricsToken)
 	if rawOrigins := strings.TrimSpace(env("SIEMBOX_ALLOWED_ORIGINS")); rawOrigins != "" {
 		var origins []string
 		for _, part := range strings.Split(rawOrigins, ",") {
@@ -405,6 +421,8 @@ func applyFlags(cfg *Config, args []string) error {
 	fs.IntVar(&cfg.AnomalyWarmupEvents, "anomaly-warmup-events", cfg.AnomalyWarmupEvents, "events per service baseline scope before firing behavioral anomalies")
 	fs.DurationVar(&cfg.AnomalyWarmupDuration, "anomaly-warmup-duration", cfg.AnomalyWarmupDuration, "elapsed warm-up duration per service baseline scope before firing behavioral anomalies")
 	fs.StringVar(&cfg.AdminBootstrapToken, "admin-bootstrap-token", cfg.AdminBootstrapToken, "deterministic admin bootstrap API key")
+	fs.StringVar(&cfg.MetricsAddr, "metrics-addr", cfg.MetricsAddr, "dedicated Prometheus self-metrics listen address (empty to disable)")
+	fs.StringVar(&cfg.MetricsToken, "metrics-token", cfg.MetricsToken, "bearer token for GET /api/v1/prometheus/metrics")
 	fs.StringVar(&cfg.StorageBackend, "storage-backend", cfg.StorageBackend, "cold storage backend: local, s3, or r2")
 	fs.Int64Var(&cfg.ObjectCacheBytes, "object-cache-bytes", cfg.ObjectCacheBytes, "local disk LRU cache cap for S3/R2 cold objects in bytes")
 

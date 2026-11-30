@@ -9,6 +9,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/phr3nzy/siembox/internal/hotring"
 	"github.com/phr3nzy/siembox/internal/model"
+	"github.com/phr3nzy/siembox/internal/siql"
 	"github.com/phr3nzy/siembox/internal/traces"
 )
 
@@ -144,6 +145,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		metricSeries         int
 		metricNames          int
 		retentionLogsDays    int
+		retentionSpansDays   int
 		retentionMetricsDays int
 		serviceEdges         int
 	)
@@ -176,9 +178,21 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		if retentionLogsDays <= 0 {
 			retentionLogsDays = 30
 		}
+		retentionSpansDays = retentionLogsDays
 		retentionMetricsDays = s.cfg.RetentionMetricsDays
 		if retentionMetricsDays <= 0 {
 			retentionMetricsDays = 90
+		}
+		if ts, tErr := s.coord.Meta().GetTenantSettings(ctx, p.TenantID); tErr == nil && ts != nil {
+			if ts.RetentionLogsDays > 0 {
+				retentionLogsDays = ts.RetentionLogsDays
+			}
+			if ts.RetentionSpansDays > 0 {
+				retentionSpansDays = ts.RetentionSpansDays
+			}
+			if ts.RetentionMetricsDays > 0 {
+				retentionMetricsDays = ts.RetentionMetricsDays
+			}
 		}
 
 		segSum, _ := s.coord.Meta().GetTenantStorageSummary(ctx, p.TenantID)
@@ -221,7 +235,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			retDay     int
 		}{
 			{sig: model.SignalLogs, eps: logsEPS, l0Rows: l0St.LogsRows, l0RawBytes: l0St.LogsRawBytes, retDay: retentionLogsDays},
-			{sig: model.SignalSpans, eps: spansEPS, l0Rows: l0St.SpansRows, l0RawBytes: l0St.SpansRawBytes, retDay: retentionLogsDays},
+			{sig: model.SignalSpans, eps: spansEPS, l0Rows: l0St.SpansRows, l0RawBytes: l0St.SpansRawBytes, retDay: retentionSpansDays},
 			{sig: model.SignalMetrics, eps: metricsEPS, l0Rows: l0St.MetricsRows, l0RawBytes: l0St.MetricsRawBytes, retDay: retentionMetricsDays},
 		}
 		streams = make([]overviewStreamDTO, 0, len(streamDefs))
@@ -367,6 +381,12 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeDecodeJSONError(w, "invalid query JSON: ", err)
 		return
+	}
+	if ast, parseErr := siql.Parse(req.Query); parseErr == nil && ast.Source == model.SignalAudit {
+		if !p.CanQueryAudit() {
+			writeJSONError(w, http.StatusForbidden, "audit queries require owner, admin, or analyst role")
+			return
+		}
 	}
 	res, err := s.coord.SIQL().Execute(r.Context(), p.TenantID, req)
 	if err != nil {

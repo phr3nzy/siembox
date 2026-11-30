@@ -40,6 +40,7 @@ const (
 	MappingKindDASTHost       = "dast_host"
 	MappingKindCloudARNPrefix = "cloud_arn_prefix"
 	MappingKindDBHost         = "db_host"
+	MappingKindRepo           = "repo"
 )
 
 const (
@@ -69,7 +70,8 @@ func ValidMappingKind(kind string) bool {
 		MappingKindWAFWebACL,
 		MappingKindDASTHost,
 		MappingKindCloudARNPrefix,
-		MappingKindDBHost:
+		MappingKindDBHost,
+		MappingKindRepo:
 		return true
 	default:
 		return false

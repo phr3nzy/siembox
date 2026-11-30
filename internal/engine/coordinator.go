@@ -137,15 +137,19 @@ type Coordinator struct {
 	k2Producer   atomic.Pointer[ingest.K2Producer]
 	k2ProdCancel context.CancelFunc
 
+	cleanupTokMu sync.Mutex
+	cleanupToks  map[string]cleanupConfirmRecord
+
 	flushNotify chan struct{}
 	webhookCh   chan webhookDispatchJob
 	bgCtx       context.Context
 	bgCancel    context.CancelFunc
 	bgWG        sync.WaitGroup
 
-	mu      sync.Mutex
-	started bool
-	closed  bool
+	mu        sync.Mutex
+	started   bool
+	closed    bool
+	startedAt time.Time
 }
 
 // NewCoordinator constructs and initializes all core Siembox subsystems under cfg.DataDir.
@@ -169,6 +173,7 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 	if err != nil {
 		return nil, err
 	}
+	metaStore.SetVault(vault)
 
 	w, err := wal.Open(filepath.Join(cfg.DataDir, "wal"), 500*time.Millisecond)
 	if err != nil {
@@ -187,32 +192,63 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 	storEngine := storage.NewEngine(localBlob, metaStore, cfg)
 
 	var activeBlob storage.BlobStore = localBlob
-	if (cfg.StorageBackend == "s3" || cfg.StorageBackend == "r2") &&
-		strings.TrimSpace(cfg.S3Endpoint) != "" && strings.TrimSpace(cfg.S3Bucket) != "" {
-		s3Cfg := storage.S3Config{
-			Endpoint:     cfg.S3Endpoint,
-			Region:       cfg.S3Region,
-			Bucket:       cfg.S3Bucket,
-			Prefix:       cfg.S3Prefix,
-			AccessKey:    cfg.S3AccessKey,
-			SecretKey:    cfg.S3SecretKey,
-			SessionToken: cfg.S3SessionToken,
-			UsePathStyle: cfg.S3PathStyle,
+	effectiveBackend := cfg.StorageBackend
+	effectiveS3Cfg := storage.S3Config{
+		Endpoint:     cfg.S3Endpoint,
+		Region:       cfg.S3Region,
+		Bucket:       cfg.S3Bucket,
+		Prefix:       cfg.S3Prefix,
+		AccessKey:    cfg.S3AccessKey,
+		SecretKey:    cfg.S3SecretKey,
+		SessionToken: cfg.S3SessionToken,
+		UsePathStyle: cfg.S3PathStyle,
+	}
+	effectiveCacheBytes := cfg.ObjectCacheBytes
+	if effectiveBackend == "local" && strings.TrimSpace(effectiveS3Cfg.Endpoint) == "" && strings.TrimSpace(effectiveS3Cfg.Bucket) == "" {
+		if savedIS, sErr := metaStore.GetInstanceSettings(context.Background()); sErr == nil && savedIS != nil {
+			if (savedIS.StorageBackend == "s3" || savedIS.StorageBackend == "r2") && strings.TrimSpace(savedIS.S3Bucket) != "" {
+				ep := strings.TrimSpace(savedIS.S3Endpoint)
+				if ep == "" && savedIS.StorageBackend == "s3" && strings.TrimSpace(savedIS.S3Region) != "" && !strings.EqualFold(strings.TrimSpace(savedIS.S3Region), "auto") {
+					ep = "https://s3." + strings.TrimSpace(savedIS.S3Region) + ".amazonaws.com"
+				}
+				if ep != "" {
+					effectiveBackend = savedIS.StorageBackend
+					effectiveS3Cfg = storage.S3Config{
+						Endpoint:     ep,
+						Region:       savedIS.S3Region,
+						Bucket:       savedIS.S3Bucket,
+						Prefix:       savedIS.S3Prefix,
+						AccessKey:    savedIS.S3AccessKey,
+						SecretKey:    savedIS.S3SecretKey,
+						SessionToken: savedIS.S3SessionToken,
+						UsePathStyle: savedIS.S3PathStyle,
+					}
+					if savedIS.ObjectCacheBytes > 0 {
+						effectiveCacheBytes = savedIS.ObjectCacheBytes
+					}
+				}
+			}
 		}
-		s3Store, sErr := storage.NewS3StoreWithConfig(s3Cfg)
+	}
+	if effectiveBackend == "s3" && strings.TrimSpace(effectiveS3Cfg.Endpoint) == "" && strings.TrimSpace(effectiveS3Cfg.Region) != "" && !strings.EqualFold(strings.TrimSpace(effectiveS3Cfg.Region), "auto") {
+		effectiveS3Cfg.Endpoint = "https://s3." + strings.TrimSpace(effectiveS3Cfg.Region) + ".amazonaws.com"
+	}
+	if (effectiveBackend == "s3" || effectiveBackend == "r2") &&
+		strings.TrimSpace(effectiveS3Cfg.Endpoint) != "" && strings.TrimSpace(effectiveS3Cfg.Bucket) != "" {
+		s3Store, sErr := storage.NewS3StoreWithConfig(effectiveS3Cfg)
 		if sErr != nil {
 			_ = w.Close()
 			_ = metaStore.Close()
 			return nil, sErr
 		}
-		cacheDir := filepath.Join(cfg.DataDir, "cache", "blobs", blobCacheNamespace(cfg.StorageBackend, s3Cfg))
-		cached, cErr := storage.NewCachedBlobStore(s3Store, cacheDir, cfg.ObjectCacheBytes)
+		cacheDir := filepath.Join(cfg.DataDir, "cache", "blobs", blobCacheNamespace(effectiveBackend, effectiveS3Cfg))
+		cached, cErr := storage.NewCachedBlobStore(s3Store, cacheDir, effectiveCacheBytes)
 		if cErr != nil {
 			_ = w.Close()
 			_ = metaStore.Close()
 			return nil, cErr
 		}
-		if err := storEngine.SwitchBackend(cfg.StorageBackend, cached); err != nil {
+		if err := storEngine.SwitchBackend(effectiveBackend, cached); err != nil {
 			_ = w.Close()
 			_ = metaStore.Close()
 			return nil, err
@@ -255,8 +291,10 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 		pendingAssets: make(map[runtimeAssetKey]*model.RuntimeAsset),
 		pendingWAF:    make(map[pendingWAFKey]*pendingWAFCounts),
 		k2Consumers:   make(map[string]*k2ConsumerHandle),
+		cleanupToks:   make(map[string]cleanupConfirmRecord),
 		flushNotify:   make(chan struct{}, 1),
 		webhookCh:     make(chan webhookDispatchJob, 256),
+		startedAt:     time.Now().UTC(),
 	}, nil
 }
 
@@ -388,6 +426,9 @@ func (c *Coordinator) Close() error {
 	if c.siem != nil {
 		_ = c.siem.CheckpointAll(ctx)
 	}
+	if c.tenants != nil {
+		_ = c.tenants.FlushLastUsed(ctx)
+	}
 	if c.wal != nil {
 		if err := c.wal.Close(); err != nil && firstErr == nil {
 			firstErr = err
@@ -464,6 +505,14 @@ func (c *Coordinator) Stories() *siem.StoryCorrelator             { return c.sto
 func (c *Coordinator) WebhookDispatcher() *siem.WebhookDispatcher { return c.webhooks }
 func (c *Coordinator) Metrics() *metrics.Aggregator               { return c.metrics }
 func (c *Coordinator) BootstrapResult() *tenant.BootstrapResult   { return c.bootstrap }
+func (c *Coordinator) WebhookDrops() uint64                       { return c.webhookDrops.Load() }
+func (c *Coordinator) StartedAt() time.Time                       { return c.startedAt }
+func (c *Coordinator) ActiveStorageBackend() string {
+	if c == nil || c.storage == nil {
+		return "local"
+	}
+	return c.storage.ActiveBackend()
+}
 
 // CommandEpoch returns a monotonic per-tenant invalidation counter for Command Center fleet snapshots.
 func (c *Coordinator) CommandEpoch(tenantID string) uint64 {
@@ -1543,11 +1592,14 @@ func (c *Coordinator) maintenanceLoop(ctx context.Context) {
 		case <-commandTicker.C:
 			_ = c.FlushCommandBuffers(ctx)
 		case <-compactTicker.C:
-			_, _ = c.storage.CompactOnce(ctx, "")
 			_, _ = c.storage.EnforceRetention(ctx, "", time.Now().UTC())
+			_, _ = c.storage.CompactOnce(ctx, "")
 			_ = c.meta.PruneCommandState(ctx, time.Now().UTC().UnixNano())
 		case <-checkpointTicker.C:
 			_ = c.siem.CheckpointAll(ctx)
+			if c.tenants != nil {
+				_ = c.tenants.FlushLastUsed(ctx)
+			}
 		}
 	}
 }

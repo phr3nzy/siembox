@@ -581,7 +581,7 @@ func (s *Store) UpsertAssetMapping(ctx context.Context, m model.AssetMapping) (*
 		return nil, errors.New("meta: tenant_id is required")
 	}
 	if !model.ValidMappingKind(m.MatchKind) {
-		return nil, errors.New("meta: invalid match_kind (expected waf_host, waf_webacl, dast_host, cloud_arn_prefix, or db_host)")
+		return nil, errors.New("meta: invalid match_kind (expected waf_host, waf_webacl, dast_host, cloud_arn_prefix, db_host, or repo)")
 	}
 	if m.Pattern == "" || m.TargetAssetID == "" {
 		return nil, errors.New("meta: pattern and target_asset_id are required")

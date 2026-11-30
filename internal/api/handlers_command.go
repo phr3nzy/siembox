@@ -105,6 +105,7 @@ type commandAssetDossier struct {
 	RecentSignals      []model.SecuritySignal       `json:"recent_signals"`
 	RecentTraces       []commandTraceSummary        `json:"recent_traces"`
 	Mappings           []model.AssetMapping         `json:"mappings"`
+	LinkedRepos        []string                     `json:"linked_repos,omitempty"`
 }
 
 // --- Range parsing ---
@@ -370,6 +371,11 @@ func (s *Server) buildCommandFleetUncached(ctx context.Context, tenantID, rangeL
 			posture[cat]++
 		}
 		svcKey := strings.ToLower(strings.TrimSpace(f.Service))
+		if svcKey == "" && f.Repo != "" {
+			if mappedType, mappedID, ok := meta.MatchAssetMapping(mappings, model.MappingKindRepo, f.Repo); ok && mappedType == model.AssetTypeService {
+				svcKey = strings.ToLower(mappedID)
+			}
+		}
 		if svcKey == "" && f.EndpointURL != "" {
 			h := extractHostFromEndpoint(f.EndpointURL)
 			if mappedType, mappedID, ok := meta.MatchAssetMapping(mappings, model.MappingKindDASTHost, h); ok && mappedType == model.AssetTypeService {
@@ -677,16 +683,18 @@ func (s *Server) buildCommandFleetUncached(ctx context.Context, tenantID, rangeL
 
 // --- HTTP Handlers ---
 
-func (s *Server) handleCommandSitrep(w http.ResponseWriter, r *http.Request) {
-	p := principalFromContext(r.Context())
-	q := r.URL.Query()
-	snap, err := s.buildCommandFleet(r.Context(), p.TenantID, q.Get("range"))
+// GetSitrep builds the Command Center posture sitrep for a tenant (shared by HTTP and MCP).
+func (s *Server) GetSitrep(ctx context.Context, tenantID, rawRange string) (any, error) {
+	return s.buildSitrepPayload(ctx, tenantID, rawRange, "")
+}
+
+func (s *Server) buildSitrepPayload(ctx context.Context, tenantID, rawRange, section string) (map[string]any, error) {
+	snap, err := s.buildCommandFleet(ctx, tenantID, rawRange)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, err
 	}
 
-	section := strings.ToLower(strings.TrimSpace(q.Get("section")))
+	section = strings.ToLower(strings.TrimSpace(section))
 	stories := snap.stories
 	if stories == nil {
 		stories = []model.AttackStory{}
@@ -713,6 +721,17 @@ func (s *Server) handleCommandSitrep(w http.ResponseWriter, r *http.Request) {
 		resp["summary"] = snap.summary
 		resp["stories"] = stories
 		resp["toxic_combinations"] = toxics
+	}
+	return resp, nil
+}
+
+func (s *Server) handleCommandSitrep(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	q := r.URL.Query()
+	resp, err := s.buildSitrepPayload(r.Context(), p.TenantID, q.Get("range"), q.Get("section"))
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -1230,6 +1249,16 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 	}
 }
 
+// InspectAsset builds the full Code-to-Runtime Asset Inspector dossier (shared by HTTP and MCP).
+func (s *Server) InspectAsset(ctx context.Context, tenantID, assetType, assetID, rawRange string) (any, error) {
+	assetType = strings.ToLower(strings.TrimSpace(assetType))
+	rawID := strings.TrimSpace(assetID)
+	if assetType == "" || rawID == "" {
+		return nil, errors.New("assetType and assetId are required")
+	}
+	return s.buildAssetDossier(ctx, tenantID, assetType, rawID, rawRange)
+}
+
 func (s *Server) handleCommandAssetDossier(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	assetType := strings.ToLower(strings.TrimSpace(chi.URLParam(r, "assetType")))
@@ -1242,11 +1271,18 @@ func (s *Server) handleCommandAssetDossier(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	ctx := r.Context()
-	snap, err := s.buildCommandFleet(ctx, p.TenantID, r.URL.Query().Get("range"))
+	dossier, err := s.buildAssetDossier(r.Context(), p.TenantID, assetType, rawID, r.URL.Query().Get("range"))
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	writeJSON(w, http.StatusOK, dossier)
+}
+
+func (s *Server) buildAssetDossier(ctx context.Context, tenantID, assetType, rawID, rawRange string) (commandAssetDossier, error) {
+	snap, err := s.buildCommandFleet(ctx, tenantID, rawRange)
+	if err != nil {
+		return commandAssetDossier{}, err
 	}
 
 	// Resolve explicit ARN / host / db_host mapping when callers deep-link with a cloud ARN or external host.
@@ -1277,9 +1313,9 @@ func (s *Server) handleCommandAssetDossier(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	asset, _ := s.coord.Meta().GetRuntimeAsset(ctx, p.TenantID, effectiveType, effectiveID)
+	asset, _ := s.coord.Meta().GetRuntimeAsset(ctx, tenantID, effectiveType, effectiveID)
 	if asset == nil && effectiveID != rawID {
-		asset, _ = s.coord.Meta().GetRuntimeAsset(ctx, p.TenantID, assetType, rawID)
+		asset, _ = s.coord.Meta().GetRuntimeAsset(ctx, tenantID, assetType, rawID)
 	}
 
 	dossier := commandAssetDossier{
@@ -1305,6 +1341,9 @@ func (s *Server) handleCommandAssetDossier(w http.ResponseWriter, r *http.Reques
 		if (strings.EqualFold(m.TargetAssetType, effectiveType) && strings.EqualFold(m.TargetAssetID, effectiveID)) ||
 			strings.EqualFold(m.Pattern, rawID) {
 			dossier.Mappings = append(dossier.Mappings, m)
+			if m.MatchKind == model.MappingKindRepo && m.Pattern != "" {
+				dossier.LinkedRepos = appendUniqueStrSlice(dossier.LinkedRepos, m.Pattern)
+			}
 		}
 	}
 
@@ -1348,14 +1387,14 @@ func (s *Server) handleCommandAssetDossier(w http.ResponseWriter, r *http.Reques
 			v := verdict
 			dossier.Drift = &v
 		} else {
-			v, _ := s.coord.Meta().ComputeServiceDrift(ctx, p.TenantID, effectiveID, snap.nowNS)
+			v, _ := s.coord.Meta().ComputeServiceDrift(ctx, tenantID, effectiveID, snap.nowNS)
 			dossier.Drift = &v
 		}
 		if tc, ok := snap.toxicBySvc[strings.ToLower(effectiveID)]; ok {
 			tCopy := tc
 			dossier.Toxic = &tCopy
 		}
-		if ctrs, err := s.coord.Meta().ListActiveContainersForService(ctx, p.TenantID, effectiveID, snap.nowNS); err == nil && len(ctrs) > 0 {
+		if ctrs, err := s.coord.Meta().ListActiveContainersForService(ctx, tenantID, effectiveID, snap.nowNS); err == nil && len(ctrs) > 0 {
 			dossier.Containers = ctrs
 		}
 
@@ -1449,7 +1488,7 @@ func (s *Server) handleCommandAssetDossier(w http.ResponseWriter, r *http.Reques
 	// Fetch recent spans on demand for dossier-level code.filepath/route correlation and recent traces.
 	var dossierSpans []model.SpanRecord
 	if effectiveType == model.AssetTypeService || effectiveType == model.AssetTypeDatastore {
-		dossierSpans, _ = s.coord.FetchTenantSpans(ctx, p.TenantID, snap.sinceNS, snap.nowNS+int64(time.Minute))
+		dossierSpans, _ = s.coord.FetchTenantSpans(ctx, tenantID, snap.sinceNS, snap.nowNS+int64(time.Minute))
 		sort.Slice(dossierSpans, func(i, j int) bool {
 			return dossierSpans[i].Timestamp < dossierSpans[j].Timestamp
 		})
@@ -1487,11 +1526,16 @@ func (s *Server) handleCommandAssetDossier(w http.ResponseWriter, r *http.Reques
 		case model.AssetTypeService:
 			if strings.EqualFold(f.Service, effectiveID) {
 				matched = true
-			} else if f.ImageDigest != "" && ctrDigests[strings.ToLower(f.ImageDigest)] {
+			} else if f.Service == "" && f.Repo != "" {
+				if mt, mid, ok := meta.MatchAssetMapping(snap.mappings, model.MappingKindRepo, f.Repo); ok && mt == model.AssetTypeService && strings.EqualFold(mid, effectiveID) {
+					matched = true
+				}
+			}
+			if !matched && f.ImageDigest != "" && ctrDigests[strings.ToLower(f.ImageDigest)] {
 				matched = true
-			} else if f.CommitSHA != "" && commitSHAs[strings.ToLower(f.CommitSHA)] && f.Service == "" {
+			} else if !matched && f.CommitSHA != "" && commitSHAs[strings.ToLower(f.CommitSHA)] && f.Service == "" {
 				matched = true
-			} else if f.ResourceID != "" {
+			} else if !matched && f.ResourceID != "" {
 				if mt, mid, ok := meta.MatchAssetMapping(snap.mappings, model.MappingKindCloudARNPrefix, f.ResourceID); ok && mt == model.AssetTypeService && strings.EqualFold(mid, effectiveID) {
 					matched = true
 				}
@@ -1636,7 +1680,7 @@ func (s *Server) handleCommandAssetDossier(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	writeJSON(w, http.StatusOK, dossier)
+	return dossier, nil
 }
 
 func (s *Server) handleListCommandStories(w http.ResponseWriter, r *http.Request) {
@@ -1694,6 +1738,7 @@ func (s *Server) handleUpdateCommandStoryStatus(w http.ResponseWriter, r *http.R
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.recordAudit(r, p, "story.triage", "attack_story", id, "ok", nil, map[string]any{"status": updated.Status})
 	writeJSON(w, http.StatusOK, map[string]any{"story": updated})
 }
 
@@ -1720,6 +1765,7 @@ func (s *Server) handlePromoteCommandStory(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	story, _ := s.coord.Meta().GetAttackStory(r.Context(), p.TenantID, id)
+	s.recordAudit(r, p, "story.promote", "attack_story", id, "ok", nil, map[string]any{"case_id": c.ID, "assignee": assignee})
 	writeJSON(w, http.StatusOK, map[string]any{"case": c, "story": story})
 }
 
@@ -1760,6 +1806,11 @@ func (s *Server) handleTrustCommandBaseline(w http.ResponseWriter, r *http.Reque
 			}
 		}
 	}
+	s.recordAudit(r, p, "baseline.trust", "tenant_baseline", b.ScopeKey+"/"+b.Kind, "ok", nil, map[string]any{
+		"scope_key": b.ScopeKey,
+		"kind":      b.Kind,
+		"value":     b.Value,
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"baseline": b})
 }
 
@@ -1799,6 +1850,7 @@ func (s *Server) handleUpsertCommandMapping(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.recordAudit(r, p, "mapping.upsert", "asset_mapping", m.ID, "ok", nil, m)
 	writeJSON(w, http.StatusCreated, map[string]any{"mapping": m})
 }
 
@@ -1813,6 +1865,7 @@ func (s *Server) handleDeleteCommandMapping(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.recordAudit(r, p, "mapping.delete", "asset_mapping", id, "ok", nil, nil)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

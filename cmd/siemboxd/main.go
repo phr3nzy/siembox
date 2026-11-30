@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -60,10 +61,21 @@ func main() {
 		fmt.Printf("siemboxd: demo workspace enabled (readonly key = %s)\n", tenant.DemoPublicAPIKey)
 	}
 
+	apiSrv := api.NewServer(coord, cfg)
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           api.NewServer(coord, cfg).Handler(),
+		Handler:           apiSrv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	var metricsSrv *http.Server
+	metricsAddr := strings.TrimSpace(cfg.MetricsAddr)
+	if metricsAddr != "" {
+		metricsSrv = &http.Server{
+			Addr:              metricsAddr,
+			Handler:           apiSrv.PrometheusHandler(),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
 	}
 
 	grpcLn, err := net.Listen("tcp", cfg.GRPCAddr)
@@ -73,13 +85,21 @@ func main() {
 	}
 	grpcSrv := ingest.NewOTLPGRPCServer(coord, coord.Tenants(), coord.Meta())
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	go func() {
 		log.Printf("siemboxd %s: HTTP/OTLP/SPA listening on %s (data_dir=%s)", version, cfg.ListenAddr, cfg.DataDir)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("http server: %w", err)
 		}
 	}()
+	if metricsSrv != nil {
+		go func() {
+			log.Printf("siemboxd: Prometheus self-metrics listening on %s/metrics", metricsAddr)
+			if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("metrics server: %w", err)
+			}
+		}()
+	}
 	go func() {
 		log.Printf("siemboxd: OTLP gRPC listening on %s", cfg.GRPCAddr)
 		if err := grpcSrv.Serve(grpcLn); err != nil {
@@ -97,6 +117,9 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
+	if metricsSrv != nil {
+		_ = metricsSrv.Shutdown(shutdownCtx)
+	}
 	grpcSrv.GracefulStop()
 	if err := coord.Close(); err != nil {
 		log.Printf("siemboxd: close error: %v", err)

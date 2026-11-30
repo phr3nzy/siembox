@@ -15,12 +15,13 @@ const (
 	SignalSecurity SignalType = "signals"
 	SignalFindings SignalType = "findings"
 	SignalStories  SignalType = "stories"
+	SignalAudit    SignalType = "audit"
 )
 
 // Valid reports whether s is a known SignalType.
 func (s SignalType) Valid() bool {
 	switch s {
-	case SignalLogs, SignalSpans, SignalMetrics, SignalSecurity, SignalFindings, SignalStories:
+	case SignalLogs, SignalSpans, SignalMetrics, SignalSecurity, SignalFindings, SignalStories, SignalAudit:
 		return true
 	default:
 		return false
@@ -42,6 +43,8 @@ func (s SignalType) Byte() byte {
 		return 5
 	case SignalStories:
 		return 6
+	case SignalAudit:
+		return 7
 	default:
 		return 0
 	}
@@ -62,6 +65,8 @@ func SignalFromByte(b byte) (SignalType, error) {
 		return SignalFindings, nil
 	case 6:
 		return SignalStories, nil
+	case 7:
+		return SignalAudit, nil
 	default:
 		return "", fmt.Errorf("model: unknown signal byte %d", b)
 	}
@@ -82,6 +87,8 @@ func ParseSignalType(raw string) (SignalType, error) {
 		return SignalFindings, nil
 	case "stories", "story", "attack_stories":
 		return SignalStories, nil
+	case "audit", "audit_log", "audit_logs":
+		return SignalAudit, nil
 	default:
 		return "", fmt.Errorf("model: unknown signal type %q", raw)
 	}

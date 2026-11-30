@@ -14,12 +14,16 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/phr3nzy/siembox/internal/crypto"
 	"github.com/phr3nzy/siembox/internal/model"
 	_ "modernc.org/sqlite"
 )
 
 // ErrNotFound is returned when a requested control-plane or SIEM record does not exist.
 var ErrNotFound = errors.New("meta: record not found")
+
+// ErrLastActiveOwner is returned when an operation would demote, disable, or delete the sole active owner of a tenant.
+var ErrLastActiveOwner = errors.New("meta: cannot demote, disable, or delete the last active owner")
 
 // SignalFilter aliases model.SignalFilter for ergonomic callers in either package.
 type SignalFilter = model.SignalFilter
@@ -33,6 +37,7 @@ type Store struct {
 	readStmts      *stmtCache
 	writeStmts     *stmtCache
 	cache          *metaReadCache
+	vault          atomic.Pointer[crypto.Vault]
 	writeMu        sync.Mutex
 	storageBytesMu sync.RWMutex
 	storageBytes   map[string]int64
@@ -126,12 +131,56 @@ func Open(dbPath string) (*Store, error) {
 	}, nil
 }
 
-// APIKeyEpoch returns a monotonic counter incremented whenever an API key is revoked.
+// SetVault configures the AES-256-GCM secret vault used for encrypting sensitive columns at rest.
+func (s *Store) SetVault(v *crypto.Vault) {
+	if s != nil {
+		s.vault.Store(v)
+	}
+}
+
+// Vault returns the configured secret vault, or nil if encryption at rest is not wired.
+func (s *Store) Vault() *crypto.Vault {
+	if s == nil {
+		return nil
+	}
+	return s.vault.Load()
+}
+
+func (s *Store) encryptField(plain string) (string, error) {
+	if plain == "" || crypto.IsEncrypted(plain) {
+		return plain, nil
+	}
+	v := s.Vault()
+	if v == nil {
+		return plain, nil
+	}
+	return v.Encrypt(plain)
+}
+
+func (s *Store) decryptField(raw string) (string, error) {
+	if raw == "" || !crypto.IsEncrypted(raw) {
+		return raw, nil
+	}
+	v := s.Vault()
+	if v == nil {
+		return "", errors.New("meta: encrypted field requires initialized crypto vault")
+	}
+	return v.Decrypt(raw)
+}
+
+// APIKeyEpoch returns a monotonic counter incremented whenever an API key or owner-bootstrap state changes.
 func (s *Store) APIKeyEpoch() uint64 {
 	if s == nil {
 		return 0
 	}
 	return s.apiKeyEpoch.Load()
+}
+
+// BumpAPIKeyEpoch increments the API key cache invalidation epoch.
+func (s *Store) BumpAPIKeyEpoch() {
+	if s != nil {
+		s.apiKeyEpoch.Add(1)
+	}
 }
 
 // SessionEpoch returns a monotonic counter incremented whenever sessions or user auth state changes.
@@ -207,6 +256,11 @@ func buildFallbackReadDSN(dbPath string) string {
 
 func migrate(db *sql.DB) error {
 	const schema = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+	name       TEXT PRIMARY KEY,
+	applied_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tenants (
 	id          TEXT PRIMARY KEY,
 	slug        TEXT NOT NULL UNIQUE,
@@ -219,12 +273,16 @@ CREATE TABLE IF NOT EXISTS tenants (
 CREATE TABLE IF NOT EXISTS users (
 	id            TEXT PRIMARY KEY,
 	tenant_id     TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-	email         TEXT NOT NULL UNIQUE,
+	email         TEXT NOT NULL,
 	password_hash TEXT NOT NULL,
 	role          TEXT NOT NULL,
-	created_at    INTEGER NOT NULL
+	created_at    INTEGER NOT NULL,
+	disabled_at   INTEGER NOT NULL DEFAULT 0,
+	last_login_at INTEGER NOT NULL DEFAULT 0,
+	UNIQUE(tenant_id, email)
 );
 CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_users_tenant_email ON users(tenant_id, email);
 
 CREATE TABLE IF NOT EXISTS sessions (
 	token_hash TEXT PRIMARY KEY,
@@ -528,9 +586,85 @@ CREATE TABLE IF NOT EXISTS alert_webhooks (
 	PRIMARY KEY (tenant_id, id)
 );
 CREATE INDEX IF NOT EXISTS idx_alert_webhooks_tenant ON alert_webhooks(tenant_id, enabled);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+	id            TEXT PRIMARY KEY,
+	tenant_id     TEXT NOT NULL,
+	seq           INTEGER NOT NULL,
+	timestamp     INTEGER NOT NULL,
+	actor_type    TEXT NOT NULL,
+	actor_id      TEXT NOT NULL DEFAULT '',
+	actor_name    TEXT NOT NULL DEFAULT '',
+	role          TEXT NOT NULL DEFAULT '',
+	action        TEXT NOT NULL,
+	resource_type TEXT NOT NULL DEFAULT '',
+	resource_id   TEXT NOT NULL DEFAULT '',
+	status        TEXT NOT NULL DEFAULT 'ok',
+	ip            TEXT NOT NULL DEFAULT '',
+	before_json   TEXT NOT NULL DEFAULT '',
+	after_json    TEXT NOT NULL DEFAULT '',
+	prev_hash     TEXT NOT NULL,
+	entry_hash    TEXT NOT NULL,
+	UNIQUE(tenant_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_ts ON audit_logs(tenant_id, timestamp DESC, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_actor ON audit_logs(tenant_id, actor_type, actor_id, seq DESC);
+
+CREATE TABLE IF NOT EXISTS integrations (
+	id              TEXT NOT NULL,
+	tenant_id       TEXT NOT NULL,
+	provider        TEXT NOT NULL,
+	name            TEXT NOT NULL,
+	config_json     TEXT NOT NULL DEFAULT '{}',
+	secret_enc      TEXT NOT NULL DEFAULT '',
+	status          TEXT NOT NULL DEFAULT 'pending',
+	last_sync_ts    INTEGER NOT NULL DEFAULT 0,
+	last_error      TEXT NOT NULL DEFAULT '',
+	discovered_json TEXT NOT NULL DEFAULT '[]',
+	selected_json   TEXT NOT NULL DEFAULT '[]',
+	created_at      INTEGER NOT NULL,
+	updated_at      INTEGER NOT NULL,
+	PRIMARY KEY (tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_integrations_tenant_provider ON integrations(tenant_id, provider);
+
+CREATE TABLE IF NOT EXISTS tenant_settings (
+	tenant_id              TEXT PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+	retention_logs_days    INTEGER NOT NULL DEFAULT 30,
+	retention_spans_days   INTEGER NOT NULL DEFAULT 30,
+	retention_metrics_days INTEGER NOT NULL DEFAULT 90,
+	onboarding_completed   INTEGER NOT NULL DEFAULT 0,
+	k2_consume_enabled     INTEGER NOT NULL DEFAULT 0,
+	k2_stream_id           TEXT NOT NULL DEFAULT '',
+	k2_endpoint            TEXT NOT NULL DEFAULT '',
+	k2_subscription        TEXT NOT NULL DEFAULT '',
+	k2_start_at            TEXT NOT NULL DEFAULT 'latest',
+	k2_token_enc           TEXT NOT NULL DEFAULT '',
+	k2_produce_enabled     INTEGER NOT NULL DEFAULT 0,
+	k2_mirror_signals_json TEXT NOT NULL DEFAULT '["signals","stories"]',
+	updated_at             INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS instance_settings (
+	id                  INTEGER PRIMARY KEY CHECK (id = 1),
+	storage_backend     TEXT NOT NULL DEFAULT 'local',
+	s3_endpoint         TEXT NOT NULL DEFAULT '',
+	s3_region           TEXT NOT NULL DEFAULT 'auto',
+	s3_bucket           TEXT NOT NULL DEFAULT '',
+	s3_prefix           TEXT NOT NULL DEFAULT '',
+	s3_access_key_enc   TEXT NOT NULL DEFAULT '',
+	s3_secret_key_enc   TEXT NOT NULL DEFAULT '',
+	s3_session_tok_enc  TEXT NOT NULL DEFAULT '',
+	s3_path_style       INTEGER,
+	object_cache_bytes  INTEGER NOT NULL DEFAULT 1073741824,
+	updated_at          INTEGER NOT NULL DEFAULT 0
+);
 `
 	if _, err := db.Exec(schema); err != nil {
 		return fmt.Errorf("meta: migrate schema: %w", err)
+	}
+	if err := migrateUsersTableV2(db); err != nil {
+		return err
 	}
 	if err := ensureColumnExists(db, "segments", "raw_bytes", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
@@ -549,6 +683,11 @@ CREATE INDEX IF NOT EXISTS idx_alert_webhooks_tenant ON alert_webhooks(tenant_id
 		{"scan_findings", "endpoint_url", "TEXT NOT NULL DEFAULT ''"},
 		{"scan_findings", "resource_id", "TEXT NOT NULL DEFAULT ''"},
 		{"scan_findings", "remediation", "TEXT NOT NULL DEFAULT ''"},
+		{"api_keys", "agent_name", "TEXT NOT NULL DEFAULT ''"},
+		{"api_keys", "agent_permissions", "TEXT NOT NULL DEFAULT 'read'"},
+		{"api_keys", "expires_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"api_keys", "rate_limit_rpm", "INTEGER NOT NULL DEFAULT 120"},
+		{"api_keys", "created_by_user_id", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumnExists(db, col.table, col.name, col.def); err != nil {
 			return err
@@ -599,6 +738,90 @@ func ensureColumnExists(db *sql.DB, table, column, colDef string) error {
 	}
 	if _, err := db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s;", table, column, colDef)); err != nil {
 		return fmt.Errorf("meta: alter table %s add column %s: %w", table, column, err)
+	}
+	return nil
+}
+
+func migrateUsersTableV2(db *sql.DB) error {
+	const migrationName = "v2_users_rbac_migrated"
+
+	if err := ensureColumnExists(db, "users", "disabled_at", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumnExists(db, "users", "last_login_at", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+
+	var alreadyApplied int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE name = ?`, migrationName).Scan(&alreadyApplied); err != nil {
+		return fmt.Errorf("meta: check migration %s: %w", migrationName, err)
+	}
+	if alreadyApplied > 0 {
+		return nil
+	}
+
+	var tableSQL string
+	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'`).Scan(&tableSQL); err != nil {
+		return fmt.Errorf("meta: inspect users schema: %w", err)
+	}
+	compact := strings.ToLower(strings.Join(strings.Fields(tableSQL), " "))
+	hasCompositeUnique := strings.Contains(compact, "unique(tenant_id, email)") || strings.Contains(compact, "unique (tenant_id, email)")
+
+	nowNS := time.Now().UTC().UnixNano()
+	if hasCompositeUnique {
+		if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations (name, applied_at) VALUES (?, ?)`, migrationName, nowNS); err != nil {
+			return fmt.Errorf("meta: record migration %s: %w", migrationName, err)
+		}
+		return nil
+	}
+
+	// Legacy pre-v2.0.0 schema: rebuild users with UNIQUE(tenant_id, email) while preserving sessions
+	// and upgrading legacy role='admin' operators to role='owner'.
+	if _, err := db.Exec(`PRAGMA foreign_keys=OFF;`); err != nil {
+		return fmt.Errorf("meta: disable foreign_keys for users v2 migration: %w", err)
+	}
+	defer func() {
+		_, _ = db.Exec(`PRAGMA foreign_keys=ON;`)
+	}()
+
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("meta: begin users v2 migration: %w", err)
+	}
+	defer tx.Rollback()
+
+	stmts := []string{
+		`CREATE TABLE users_v2 (
+			id            TEXT PRIMARY KEY,
+			tenant_id     TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+			email         TEXT NOT NULL,
+			password_hash TEXT NOT NULL,
+			role          TEXT NOT NULL,
+			created_at    INTEGER NOT NULL,
+			disabled_at   INTEGER NOT NULL DEFAULT 0,
+			last_login_at INTEGER NOT NULL DEFAULT 0,
+			UNIQUE(tenant_id, email)
+		);`,
+		`INSERT INTO users_v2 (id, tenant_id, email, password_hash, role, created_at, disabled_at, last_login_at)
+		 SELECT id, tenant_id, LOWER(TRIM(email)), password_hash,
+		        CASE WHEN LOWER(TRIM(role)) = 'admin' THEN 'owner' ELSE LOWER(TRIM(role)) END,
+		        created_at, COALESCE(disabled_at, 0), COALESCE(last_login_at, 0)
+		 FROM users;`,
+		`DROP TABLE users;`,
+		`ALTER TABLE users_v2 RENAME TO users;`,
+		`CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_users_tenant_email ON users(tenant_id, email);`,
+	}
+	for _, st := range stmts {
+		if _, err := tx.Exec(st); err != nil {
+			return fmt.Errorf("meta: users v2 migration step: %w", err)
+		}
+	}
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO schema_migrations (name, applied_at) VALUES (?, ?)`, migrationName, nowNS); err != nil {
+		return fmt.Errorf("meta: record migration %s: %w", migrationName, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("meta: commit users v2 migration: %w", err)
 	}
 	return nil
 }
@@ -691,6 +914,46 @@ func (s *Store) ListTenants(ctx context.Context) ([]model.Tenant, error) {
 	return out, rows.Err()
 }
 
+// UpdateTenantQuota updates the persisted byte quota guardrail for tenantID.
+func (s *Store) UpdateTenantQuota(ctx context.Context, tenantID string, quotaBytes int64) error {
+	if strings.TrimSpace(tenantID) == "" || quotaBytes <= 0 {
+		return errors.New("meta: tenant_id and positive quota_bytes are required")
+	}
+	res, err := s.execWrite(ctx, `UPDATE tenants SET quota_bytes = ? WHERE id = ?`, quotaBytes, tenantID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateTenantName updates the display name for tenantID.
+func (s *Store) UpdateTenantName(ctx context.Context, tenantID, name string) error {
+	tenantID = strings.TrimSpace(tenantID)
+	name = strings.TrimSpace(name)
+	if tenantID == "" || name == "" {
+		return errors.New("meta: tenant_id and name are required")
+	}
+	res, err := s.execWrite(ctx, `UPDATE tenants SET name = ? WHERE id = ?`, name, tenantID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func scanTenant(row *sql.Row) (*model.Tenant, error) {
 	var t model.Tenant
 	var isDemo int
@@ -714,16 +977,32 @@ func (s *Store) CreateUser(ctx context.Context, u model.User) error {
 		u.CreatedAt = time.Now().UnixNano()
 	}
 	email := strings.ToLower(strings.TrimSpace(u.Email))
+	role := model.NormalizeRole(u.Role)
+	if role == "" {
+		role = model.RoleViewer
+	}
 	_, err := s.execWrite(ctx,
-		`INSERT INTO users (id, tenant_id, email, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		u.ID, u.TenantID, email, u.PasswordHash, u.Role, u.CreatedAt,
+		`INSERT INTO users (id, tenant_id, email, password_hash, role, created_at, disabled_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		u.ID, u.TenantID, email, u.PasswordHash, role, u.CreatedAt, u.DisabledAt, u.LastLoginAt,
 	)
+	if err == nil {
+		s.sessionEpoch.Add(1)
+		s.apiKeyEpoch.Add(1)
+	}
 	return err
 }
 
 func (s *Store) GetUser(ctx context.Context, id string) (*model.User, error) {
 	row := s.queryRowRead(ctx,
-		`SELECT id, tenant_id, email, password_hash, role, created_at FROM users WHERE id = ?`, id,
+		`SELECT id, tenant_id, email, password_hash, role, created_at, disabled_at, last_login_at FROM users WHERE id = ?`, id,
+	)
+	return scanUser(row)
+}
+
+func (s *Store) GetUserByTenant(ctx context.Context, tenantID, userID string) (*model.User, error) {
+	row := s.queryRowRead(ctx,
+		`SELECT id, tenant_id, email, password_hash, role, created_at, disabled_at, last_login_at FROM users WHERE tenant_id = ? AND id = ?`,
+		tenantID, userID,
 	)
 	return scanUser(row)
 }
@@ -731,14 +1010,238 @@ func (s *Store) GetUser(ctx context.Context, id string) (*model.User, error) {
 func (s *Store) GetUserByEmail(ctx context.Context, email string) (*model.User, error) {
 	norm := strings.ToLower(strings.TrimSpace(email))
 	row := s.queryRowRead(ctx,
-		`SELECT id, tenant_id, email, password_hash, role, created_at FROM users WHERE email = ?`, norm,
+		`SELECT id, tenant_id, email, password_hash, role, created_at, disabled_at, last_login_at FROM users WHERE email = ? ORDER BY created_at ASC LIMIT 1`, norm,
 	)
 	return scanUser(row)
 }
 
+func (s *Store) GetUserByTenantAndEmail(ctx context.Context, tenantID, email string) (*model.User, error) {
+	norm := strings.ToLower(strings.TrimSpace(email))
+	row := s.queryRowRead(ctx,
+		`SELECT id, tenant_id, email, password_hash, role, created_at, disabled_at, last_login_at FROM users WHERE tenant_id = ? AND email = ?`,
+		tenantID, norm,
+	)
+	return scanUser(row)
+}
+
+func (s *Store) ListUsers(ctx context.Context, tenantID string) ([]model.User, error) {
+	if strings.TrimSpace(tenantID) == "" {
+		return nil, errors.New("meta: tenant_id is required")
+	}
+	rows, err := s.queryRead(ctx,
+		`SELECT id, tenant_id, email, password_hash, role, created_at, disabled_at, last_login_at
+		 FROM users WHERE tenant_id = ? ORDER BY created_at ASC, email ASC`,
+		tenantID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []model.User
+	for rows.Next() {
+		var u model.User
+		if err := rows.Scan(&u.ID, &u.TenantID, &u.Email, &u.PasswordHash, &u.Role, &u.CreatedAt, &u.DisabledAt, &u.LastLoginAt); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateUser(ctx context.Context, tenantID, userID, role string, disabledAt int64) error {
+	role = model.NormalizeRole(role)
+	if !model.ValidRole(role) {
+		return fmt.Errorf("meta: invalid role %q", role)
+	}
+	err := s.withWriteTxPost(ctx, func(tx *sql.Tx) error {
+		var curRole string
+		var curDisabled int64
+		if err := tx.QueryRowContext(ctx,
+			`SELECT role, disabled_at FROM users WHERE tenant_id = ? AND id = ?`,
+			tenantID, userID,
+		).Scan(&curRole, &curDisabled); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if model.NormalizeRole(curRole) == model.RoleOwner && curDisabled == 0 && (role != model.RoleOwner || disabledAt > 0) {
+			var activeOwners int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM users WHERE tenant_id = ? AND role = ? AND disabled_at = 0`,
+				tenantID, model.RoleOwner,
+			).Scan(&activeOwners); err != nil {
+				return err
+			}
+			if activeOwners <= 1 {
+				return ErrLastActiveOwner
+			}
+		}
+		res, err := tx.ExecContext(ctx,
+			`UPDATE users SET role = ?, disabled_at = ? WHERE tenant_id = ? AND id = ?`,
+			role, disabledAt, tenantID, userID,
+		)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrNotFound
+		}
+		if disabledAt > 0 {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE tenant_id = ? AND user_id = ?`, tenantID, userID); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, func() {
+		s.sessionEpoch.Add(1)
+		s.apiKeyEpoch.Add(1)
+	})
+	return err
+}
+
+func (s *Store) UpdateUserPassword(ctx context.Context, tenantID, userID, passwordHash string) error {
+	err := s.withWriteTxPost(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE users SET password_hash = ? WHERE tenant_id = ? AND id = ?`,
+			passwordHash, tenantID, userID,
+		)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrNotFound
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE tenant_id = ? AND user_id = ?`, tenantID, userID); err != nil {
+			return err
+		}
+		return nil
+	}, func() {
+		s.sessionEpoch.Add(1)
+	})
+	return err
+}
+
+func (s *Store) UpdateUserLastLogin(ctx context.Context, tenantID, userID string, ts int64) error {
+	if ts <= 0 {
+		ts = time.Now().UTC().UnixNano()
+	}
+	_, err := s.execWriteCached(ctx,
+		`UPDATE users SET last_login_at = ? WHERE tenant_id = ? AND id = ?`,
+		ts, tenantID, userID,
+	)
+	return err
+}
+
+func (s *Store) DeleteUser(ctx context.Context, tenantID, userID string) error {
+	return s.withWriteTxPost(ctx, func(tx *sql.Tx) error {
+		var curRole string
+		var curDisabled int64
+		if err := tx.QueryRowContext(ctx,
+			`SELECT role, disabled_at FROM users WHERE tenant_id = ? AND id = ?`,
+			tenantID, userID,
+		).Scan(&curRole, &curDisabled); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if model.NormalizeRole(curRole) == model.RoleOwner && curDisabled == 0 {
+			var activeOwners int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM users WHERE tenant_id = ? AND role = ? AND disabled_at = 0`,
+				tenantID, model.RoleOwner,
+			).Scan(&activeOwners); err != nil {
+				return err
+			}
+			if activeOwners <= 1 {
+				return ErrLastActiveOwner
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE tenant_id = ? AND user_id = ?`, tenantID, userID); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM users WHERE tenant_id = ? AND id = ?`, tenantID, userID)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	}, func() {
+		s.sessionEpoch.Add(1)
+		s.apiKeyEpoch.Add(1)
+	})
+}
+
+func (s *Store) DeleteUserSessions(ctx context.Context, tenantID, userID string) error {
+	_, err := s.execWrite(ctx, `DELETE FROM sessions WHERE tenant_id = ? AND user_id = ?`, tenantID, userID)
+	if err == nil {
+		s.sessionEpoch.Add(1)
+	}
+	return err
+}
+
+func (s *Store) CountActiveOwners(ctx context.Context, tenantID string) (int, error) {
+	if strings.TrimSpace(tenantID) == "" {
+		return 0, errors.New("meta: tenant_id is required")
+	}
+	var count int
+	if err := s.queryRowRead(ctx,
+		`SELECT COUNT(*) FROM users WHERE tenant_id = ? AND role = ? AND disabled_at = 0`,
+		tenantID, model.RoleOwner,
+	).Scan(&count); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func (s *Store) CountUsers(ctx context.Context, tenantID string) (int, error) {
+	if strings.TrimSpace(tenantID) == "" {
+		return 0, errors.New("meta: tenant_id is required")
+	}
+	var count int
+	if err := s.queryRowRead(ctx,
+		`SELECT COUNT(*) FROM users WHERE tenant_id = ?`,
+		tenantID,
+	).Scan(&count); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func (s *Store) PruneExpiredSessions(ctx context.Context, nowNS int64) (int64, error) {
+	if nowNS <= 0 {
+		nowNS = time.Now().UTC().UnixNano()
+	}
+	res, err := s.execWrite(ctx, `DELETE FROM sessions WHERE expires_at <= ?`, nowNS)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		s.sessionEpoch.Add(1)
+	}
+	return n, nil
+}
+
 func scanUser(row *sql.Row) (*model.User, error) {
 	var u model.User
-	if err := row.Scan(&u.ID, &u.TenantID, &u.Email, &u.PasswordHash, &u.Role, &u.CreatedAt); err != nil {
+	if err := row.Scan(&u.ID, &u.TenantID, &u.Email, &u.PasswordHash, &u.Role, &u.CreatedAt, &u.DisabledAt, &u.LastLoginAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -786,7 +1289,7 @@ func (s *Store) GetSessionWithUserAndTenant(ctx context.Context, tokenHash strin
 	)
 	err := s.queryRowRead(ctx, `
 		SELECT s.token_hash, s.user_id, s.tenant_id, s.expires_at, s.created_at,
-		       u.id, u.tenant_id, u.email, u.password_hash, u.role, u.created_at,
+		       u.id, u.tenant_id, u.email, u.password_hash, u.role, u.created_at, u.disabled_at, u.last_login_at,
 		       t.id, t.slug, t.name, t.quota_bytes, t.is_demo, t.created_at
 		FROM sessions s
 		JOIN users u ON u.id = s.user_id
@@ -794,7 +1297,7 @@ func (s *Store) GetSessionWithUserAndTenant(ctx context.Context, tokenHash strin
 		WHERE s.token_hash = ?
 	`, tokenHash).Scan(
 		&sess.TokenHash, &sess.UserID, &sess.TenantID, &sess.ExpiresAt, &sess.CreatedAt,
-		&u.ID, &u.TenantID, &u.Email, &u.PasswordHash, &u.Role, &u.CreatedAt,
+		&u.ID, &u.TenantID, &u.Email, &u.PasswordHash, &u.Role, &u.CreatedAt, &u.DisabledAt, &u.LastLoginAt,
 		&t.ID, &t.Slug, &t.Name, &t.QuotaBytes, &isDemo, &t.CreatedAt,
 	)
 	if err != nil {
@@ -824,17 +1327,30 @@ func (s *Store) CreateAPIKeyRecord(ctx context.Context, rec model.APIKey) error 
 	if rec.CreatedAt == 0 {
 		rec.CreatedAt = time.Now().UnixNano()
 	}
+	if rec.AgentPermissions == "" {
+		rec.AgentPermissions = model.AgentPermRead
+	}
+	if rec.RateLimitRPM <= 0 {
+		rec.RateLimitRPM = 120
+	}
 	_, err := s.execWrite(ctx,
-		`INSERT INTO api_keys (id, tenant_id, name, prefix, key_hash, scope, created_at, revoked_at, last_used_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		rec.ID, rec.TenantID, rec.Name, rec.Prefix, rec.KeyHash, string(rec.Scope), rec.CreatedAt, rec.RevokedAt, rec.LastUsedAt,
+		`INSERT INTO api_keys (
+			id, tenant_id, name, prefix, key_hash, scope,
+			agent_name, agent_permissions, expires_at, rate_limit_rpm, created_by_user_id,
+			created_at, revoked_at, last_used_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ID, rec.TenantID, rec.Name, rec.Prefix, rec.KeyHash, string(rec.Scope),
+		rec.AgentName, rec.AgentPermissions, rec.ExpiresAt, rec.RateLimitRPM, rec.CreatedByUserID,
+		rec.CreatedAt, rec.RevokedAt, rec.LastUsedAt,
 	)
 	return err
 }
 
 func (s *Store) ListAPIKeyRecordsByPrefix(ctx context.Context, prefix string) ([]model.APIKey, error) {
 	rows, err := s.queryRead(ctx,
-		`SELECT id, tenant_id, name, prefix, key_hash, scope, created_at, revoked_at, last_used_at
+		`SELECT id, tenant_id, name, prefix, key_hash, scope,
+		        agent_name, agent_permissions, expires_at, rate_limit_rpm, created_by_user_id,
+		        created_at, revoked_at, last_used_at
 		 FROM api_keys WHERE prefix = ?`,
 		prefix,
 	)
@@ -843,6 +1359,30 @@ func (s *Store) ListAPIKeyRecordsByPrefix(ctx context.Context, prefix string) ([
 	}
 	defer rows.Close()
 	return scanAPIKeys(rows)
+}
+
+func (s *Store) GetAPIKey(ctx context.Context, tenantID, keyID string) (*model.APIKey, error) {
+	var k model.APIKey
+	var scope string
+	err := s.queryRowRead(ctx,
+		`SELECT id, tenant_id, name, prefix, key_hash, scope,
+		        agent_name, agent_permissions, expires_at, rate_limit_rpm, created_by_user_id,
+		        created_at, revoked_at, last_used_at
+		 FROM api_keys WHERE tenant_id = ? AND id = ?`,
+		tenantID, keyID,
+	).Scan(
+		&k.ID, &k.TenantID, &k.Name, &k.Prefix, &k.KeyHash, &scope,
+		&k.AgentName, &k.AgentPermissions, &k.ExpiresAt, &k.RateLimitRPM, &k.CreatedByUserID,
+		&k.CreatedAt, &k.RevokedAt, &k.LastUsedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	k.Scope = model.KeyScope(scope)
+	return &k, nil
 }
 
 func (s *Store) RevokeAPIKey(ctx context.Context, tenantID, keyID string) error {
@@ -866,7 +1406,9 @@ func (s *Store) RevokeAPIKey(ctx context.Context, tenantID, keyID string) error 
 
 func (s *Store) ListAPIKeysForTenant(ctx context.Context, tenantID string) ([]model.APIKey, error) {
 	rows, err := s.queryRead(ctx,
-		`SELECT id, tenant_id, name, prefix, key_hash, scope, created_at, revoked_at, last_used_at
+		`SELECT id, tenant_id, name, prefix, key_hash, scope,
+		        agent_name, agent_permissions, expires_at, rate_limit_rpm, created_by_user_id,
+		        created_at, revoked_at, last_used_at
 		 FROM api_keys WHERE tenant_id = ? ORDER BY created_at DESC, id ASC`,
 		tenantID,
 	)
@@ -877,12 +1419,39 @@ func (s *Store) ListAPIKeysForTenant(ctx context.Context, tenantID string) ([]mo
 	return scanAPIKeys(rows)
 }
 
+// BatchUpdateAPIKeyLastUsed flushes queued last_used_at timestamps in a single SQLite write transaction.
+func (s *Store) BatchUpdateAPIKeyLastUsed(ctx context.Context, updates map[string]int64) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		stmt, err := tx.PrepareContext(ctx, `UPDATE api_keys SET last_used_at = MAX(last_used_at, ?) WHERE id = ?`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for keyID, ts := range updates {
+			if keyID == "" || ts <= 0 {
+				continue
+			}
+			if _, err := stmt.ExecContext(ctx, ts, keyID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 func scanAPIKeys(rows *sql.Rows) ([]model.APIKey, error) {
 	var out []model.APIKey
 	for rows.Next() {
 		var k model.APIKey
 		var scope string
-		if err := rows.Scan(&k.ID, &k.TenantID, &k.Name, &k.Prefix, &k.KeyHash, &scope, &k.CreatedAt, &k.RevokedAt, &k.LastUsedAt); err != nil {
+		if err := rows.Scan(
+			&k.ID, &k.TenantID, &k.Name, &k.Prefix, &k.KeyHash, &scope,
+			&k.AgentName, &k.AgentPermissions, &k.ExpiresAt, &k.RateLimitRPM, &k.CreatedByUserID,
+			&k.CreatedAt, &k.RevokedAt, &k.LastUsedAt,
+		); err != nil {
 			return nil, err
 		}
 		k.Scope = model.KeyScope(scope)
