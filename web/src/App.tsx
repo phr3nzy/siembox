@@ -570,7 +570,7 @@ export function App() {
           <span className="sbx-brand-mark">SB</span>
           <span>Siembox</span>
         </div>
-        <span className="sbx-version-tag">v1.6.0</span>
+        <span className="sbx-version-tag">v1.6.1</span>
       </div>
 
       <nav className="sbx-nav">
