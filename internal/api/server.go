@@ -134,6 +134,12 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 			authed.With(requireMutate).Get("/admin/keys", s.handleListKeys)
 			authed.With(requireMutate).Post("/admin/keys", s.handleCreateKey)
 			authed.With(requireMutate).Delete("/admin/keys/{id}", s.handleRevokeKey)
+
+			// Admin-only Outbound Alert Webhooks
+			authed.With(requireMutate).Get("/admin/webhooks", s.handleListAlertWebhooks)
+			authed.With(requireMutate).Post("/admin/webhooks", s.handleCreateAlertWebhook)
+			authed.With(requireMutate).Delete("/admin/webhooks/{id}", s.handleDeleteAlertWebhook)
+			authed.With(requireMutate).Post("/admin/webhooks/{id}/test", s.handleTestAlertWebhook)
 		})
 
 		// Platform-admin multi-tenant management routes (requires AdminBootstrapToken)
