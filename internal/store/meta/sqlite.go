@@ -321,12 +321,140 @@ CREATE TABLE IF NOT EXISTS scan_findings (
 );
 CREATE INDEX IF NOT EXISTS idx_scan_findings_posture ON scan_findings(tenant_id, status, severity, last_seen_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_scan_findings_scope ON scan_findings(tenant_id, repo, branch, scanner, target);
+
+CREATE TABLE IF NOT EXISTS runtime_assets (
+	tenant_id                 TEXT NOT NULL,
+	asset_type                TEXT NOT NULL,
+	asset_id                  TEXT NOT NULL,
+	service                   TEXT NOT NULL DEFAULT '',
+	environment               TEXT NOT NULL DEFAULT '',
+	host                      TEXT NOT NULL DEFAULT '',
+	region                    TEXT NOT NULL DEFAULT '',
+	cloud_account             TEXT NOT NULL DEFAULT '',
+	container_id              TEXT NOT NULL DEFAULT '',
+	ecs_task_arn              TEXT NOT NULL DEFAULT '',
+	image_name                TEXT NOT NULL DEFAULT '',
+	image_digest              TEXT NOT NULL DEFAULT '',
+	commit_sha                TEXT NOT NULL DEFAULT '',
+	version                   TEXT NOT NULL DEFAULT '',
+	internet_facing           INTEGER NOT NULL DEFAULT 0,
+	observed_hosts_json       TEXT NOT NULL DEFAULT '[]',
+	observed_egress_json      TEXT NOT NULL DEFAULT '[]',
+	observed_tls_issuers_json TEXT NOT NULL DEFAULT '[]',
+	first_seen_ts             INTEGER NOT NULL,
+	last_seen_ts              INTEGER NOT NULL,
+	attrs                     TEXT NOT NULL DEFAULT '{}',
+	PRIMARY KEY (tenant_id, asset_type, asset_id)
+);
+CREATE INDEX IF NOT EXISTS idx_runtime_assets_tenant_seen ON runtime_assets(tenant_id, asset_type, last_seen_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_runtime_assets_service ON runtime_assets(tenant_id, service, asset_type);
+
+CREATE TABLE IF NOT EXISTS waf_hourly_stats (
+	tenant_id     TEXT NOT NULL,
+	hour_ts       INTEGER NOT NULL,
+	waf_id        TEXT NOT NULL,
+	service       TEXT NOT NULL,
+	blocked_count INTEGER NOT NULL DEFAULT 0,
+	allowed_count INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (tenant_id, hour_ts, waf_id, service)
+);
+CREATE INDEX IF NOT EXISTS idx_waf_hourly_window ON waf_hourly_stats(tenant_id, hour_ts DESC);
+
+CREATE TABLE IF NOT EXISTS asset_mappings (
+	id                TEXT NOT NULL,
+	tenant_id         TEXT NOT NULL,
+	match_kind        TEXT NOT NULL,
+	pattern           TEXT NOT NULL,
+	target_asset_type TEXT NOT NULL,
+	target_asset_id   TEXT NOT NULL,
+	created_at        INTEGER NOT NULL,
+	PRIMARY KEY (tenant_id, id),
+	UNIQUE (tenant_id, match_kind, pattern)
+);
+CREATE INDEX IF NOT EXISTS idx_asset_mappings_tenant_kind ON asset_mappings(tenant_id, match_kind);
+
+CREATE TABLE IF NOT EXISTS tenant_baselines (
+	tenant_id     TEXT NOT NULL,
+	scope_key     TEXT NOT NULL,
+	kind          TEXT NOT NULL,
+	value         TEXT NOT NULL,
+	state         TEXT NOT NULL DEFAULT 'baseline',
+	first_seen_ts INTEGER NOT NULL,
+	last_seen_ts  INTEGER NOT NULL,
+	last_alert_ts INTEGER NOT NULL DEFAULT 0,
+	hit_count     INTEGER NOT NULL DEFAULT 1,
+	PRIMARY KEY (tenant_id, scope_key, kind, value)
+);
+CREATE INDEX IF NOT EXISTS idx_tenant_baselines_scope ON tenant_baselines(tenant_id, scope_key, kind);
+
+CREATE TABLE IF NOT EXISTS attack_stories (
+	id                TEXT NOT NULL,
+	tenant_id         TEXT NOT NULL,
+	cluster_key       TEXT NOT NULL,
+	title             TEXT NOT NULL,
+	severity          TEXT NOT NULL,
+	status            TEXT NOT NULL DEFAULT 'open',
+	suppressed_until  INTEGER NOT NULL DEFAULT 0,
+	primary_actor     TEXT NOT NULL DEFAULT '',
+	affected_services TEXT NOT NULL DEFAULT '[]',
+	affected_assets   TEXT NOT NULL DEFAULT '[]',
+	mitre_tactics     TEXT NOT NULL DEFAULT '[]',
+	mitre_techniques  TEXT NOT NULL DEFAULT '[]',
+	signal_ids        TEXT NOT NULL DEFAULT '[]',
+	trace_ids         TEXT NOT NULL DEFAULT '[]',
+	finding_ids       TEXT NOT NULL DEFAULT '[]',
+	timeline_json     TEXT NOT NULL DEFAULT '[]',
+	signal_count      INTEGER NOT NULL DEFAULT 0,
+	first_seen_ts     INTEGER NOT NULL,
+	last_seen_ts      INTEGER NOT NULL,
+	case_id           TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_attack_stories_active ON attack_stories(tenant_id, status, last_seen_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_attack_stories_cluster ON attack_stories(tenant_id, cluster_key);
+
+CREATE TABLE IF NOT EXISTS alert_webhooks (
+	id               TEXT NOT NULL,
+	tenant_id        TEXT NOT NULL,
+	name             TEXT NOT NULL,
+	provider         TEXT NOT NULL,
+	url              TEXT NOT NULL,
+	secret_enc       TEXT NOT NULL DEFAULT '',
+	min_severity     TEXT NOT NULL DEFAULT 'high',
+	events           TEXT NOT NULL DEFAULT '[]',
+	enabled          INTEGER NOT NULL DEFAULT 1,
+	last_status_code INTEGER NOT NULL DEFAULT 0,
+	last_error       TEXT NOT NULL DEFAULT '',
+	last_sent_ts     INTEGER NOT NULL DEFAULT 0,
+	created_at       INTEGER NOT NULL,
+	PRIMARY KEY (tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_alert_webhooks_tenant ON alert_webhooks(tenant_id, enabled);
 `
 	if _, err := db.Exec(schema); err != nil {
 		return fmt.Errorf("meta: migrate schema: %w", err)
 	}
 	if err := ensureColumnExists(db, "segments", "raw_bytes", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
+	}
+	for _, col := range []struct {
+		table string
+		name  string
+		def   string
+	}{
+		{"scan_runs", "artifact_type", "TEXT NOT NULL DEFAULT ''"},
+		{"scan_findings", "code_snippet", "TEXT NOT NULL DEFAULT ''"},
+		{"scan_findings", "snippet_start_line", "INTEGER NOT NULL DEFAULT 0"},
+		{"scan_findings", "endpoint_url", "TEXT NOT NULL DEFAULT ''"},
+		{"scan_findings", "resource_id", "TEXT NOT NULL DEFAULT ''"},
+		{"scan_findings", "remediation", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if err := ensureColumnExists(db, col.table, col.name, col.def); err != nil {
+			return err
+		}
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_scan_runs_container_lookup ON scan_runs(tenant_id, service, environment, artifact_type, timestamp DESC);`); err != nil {
+		return fmt.Errorf("meta: create idx_scan_runs_container_lookup: %w", err)
 	}
 	return nil
 }

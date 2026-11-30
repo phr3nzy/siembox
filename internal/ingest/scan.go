@@ -21,7 +21,7 @@ type ScanSink interface {
 	IngestScan(ctx context.Context, tenantID string, meta model.ScanIngestMetadata, rawPayload []byte) (*model.ScanIngestResult, error)
 }
 
-// ScanHandler serves HTTP security scan ingestion (SARIF 2.1.0, Trivy, Semgrep, Gitleaks).
+// ScanHandler serves HTTP security scan ingestion (SARIF 2.1.0, Trivy, Semgrep, Gitleaks, Nuclei, ZAP, Checkov, Prowler, ASFF).
 type ScanHandler struct {
 	base     *OTLPHTTPHandler
 	scanSink ScanSink

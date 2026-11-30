@@ -1,14 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/phr3nzy/siembox/internal/model"
+	"github.com/phr3nzy/siembox/internal/scans"
 	"github.com/phr3nzy/siembox/pkg/sdk"
 	"github.com/spf13/cobra"
 )
@@ -16,28 +21,29 @@ import (
 func newScanCmd(opts *cliOpts) *cobra.Command {
 	scanCmd := &cobra.Command{
 		Use:   "scan",
-		Short: "Upload and inspect CI/CD security scan reports (SARIF, Trivy, Semgrep, Gitleaks)",
+		Short: "Upload and inspect CI/CD security scan reports (SARIF, Trivy, Semgrep, Gitleaks, Nuclei, ZAP, Checkov, Prowler, ASFF)",
 	}
 
 	var (
-		format      string
-		scanner     string
-		repo        string
-		branch      string
-		commit      string
-		pipelineID  string
-		service     string
-		environment string
-		target      string
-		imageDigest string
-		reconcile   bool
-		failOn      string
+		format       string
+		scanner      string
+		repo         string
+		branch       string
+		commit       string
+		pipelineID   string
+		service      string
+		environment  string
+		target       string
+		imageDigest  string
+		reconcile    bool
+		attachSource bool
+		failOn       string
 	)
 
 	uploadCmd := &cobra.Command{
 		Use:     "upload <report-file|-> [more-files...]",
 		Aliases: []string{"push", "ingest"},
-		Short:   "Upload SARIF 2.1.0, Trivy, Semgrep, or Gitleaks JSON reports to Siembox",
+		Short:   "Upload SARIF 2.1.0, Trivy, Semgrep, Gitleaks, Nuclei, ZAP, Checkov, Prowler, or ASFF reports to Siembox",
 		Args:    cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := validateFailOnThreshold(failOn); err != nil {
@@ -45,6 +51,11 @@ func newScanCmd(opts *cliOpts) *cobra.Command {
 			}
 
 			cli := sdk.New(opts.url, opts.token, sdk.WithGzip(true))
+
+			var reconcilePtr *bool
+			if cmd.Flags().Changed("reconcile") {
+				reconcilePtr = &reconcile
+			}
 
 			baseMeta := autoPopulateCIMetadata(model.ScanIngestMetadata{
 				Format:      format,
@@ -57,7 +68,7 @@ func newScanCmd(opts *cliOpts) *cobra.Command {
 				Environment: environment,
 				Target:      target,
 				ImageDigest: imageDigest,
-				Reconcile:   &reconcile,
+				Reconcile:   reconcilePtr,
 			})
 
 			var results []*sdk.ScanUploadResponse
@@ -77,7 +88,18 @@ func newScanCmd(opts *cliOpts) *cobra.Command {
 					return fmt.Errorf("read %s: %w", pathArg, err)
 				}
 
-				res, err := cli.UploadScan(cmd.Context(), baseMeta, raw)
+				uploadBody := raw
+				if attachSource {
+					baseDir := "."
+					if pathArg != "-" {
+						baseDir = filepath.Dir(pathArg)
+					}
+					if wrapped, wErr := wrapWithLocalSnippets(baseMeta, raw, baseDir); wErr == nil && len(wrapped) > 0 {
+						uploadBody = wrapped
+					}
+				}
+
+				res, err := cli.UploadScan(cmd.Context(), baseMeta, uploadBody)
 				if err != nil {
 					return fmt.Errorf("upload %s: %w", pathArg, err)
 				}
@@ -106,8 +128,8 @@ func newScanCmd(opts *cliOpts) *cobra.Command {
 		},
 	}
 
-	uploadCmd.Flags().StringVar(&format, "format", "auto", "Report format: auto|sarif|trivy|semgrep|gitleaks")
-	uploadCmd.Flags().StringVar(&scanner, "scanner", "", "Override scanner name (e.g. trivy, semgrep, gitleaks)")
+	uploadCmd.Flags().StringVar(&format, "format", "auto", "Report format: auto|sarif|trivy|semgrep|gitleaks|nuclei|zap|checkov|prowler|asff")
+	uploadCmd.Flags().StringVar(&scanner, "scanner", "", "Override scanner name (e.g. trivy, semgrep, gitleaks, nuclei, prowler)")
 	uploadCmd.Flags().StringVar(&repo, "repo", "", "Repository slug (auto-detected from GITHUB_REPOSITORY / CI_PROJECT_PATH)")
 	uploadCmd.Flags().StringVar(&branch, "branch", "", "Git branch or ref (auto-detected from GITHUB_REF_NAME / CI_COMMIT_REF_NAME)")
 	uploadCmd.Flags().StringVar(&commit, "commit", "", "Git commit SHA (auto-detected from GITHUB_SHA / CI_COMMIT_SHA)")
@@ -116,7 +138,8 @@ func newScanCmd(opts *cliOpts) *cobra.Command {
 	uploadCmd.Flags().StringVar(&environment, "env", "", "Deployment environment (e.g. prod, staging, ci)")
 	uploadCmd.Flags().StringVar(&target, "target", "", "Scanned target identifier (defaults to repo or artifact)")
 	uploadCmd.Flags().StringVar(&imageDigest, "image-digest", "", "Container image sha256 digest")
-	uploadCmd.Flags().BoolVar(&reconcile, "reconcile", true, "Auto-resolve prior open findings absent from this target scan")
+	uploadCmd.Flags().BoolVar(&reconcile, "reconcile", true, "Auto-resolve prior open findings absent from this target scan (defaults false for nuclei/zap/prowler/asff)")
+	uploadCmd.Flags().BoolVar(&attachSource, "attach-source", false, "Attach redacted ±3-line local source excerpts when scanner omits code snippets")
 	uploadCmd.Flags().StringVar(&failOn, "fail-on", "none", "Exit non-zero when active findings >= threshold: critical|high|medium|low|none")
 
 	var (
@@ -229,4 +252,92 @@ func exceedsFailOnThreshold(failOn string, res *sdk.ScanUploadResponse) bool {
 	default:
 		return false
 	}
+}
+
+func wrapWithLocalSnippets(meta model.ScanIngestMetadata, raw []byte, baseDir string) ([]byte, error) {
+	parsed, err := scans.Parse(meta, raw, time.Now().UTC())
+	if err != nil || parsed == nil {
+		return nil, err
+	}
+	snippets := make(map[string]scans.SnippetAttachment)
+	fileLinesCache := make(map[string][]string)
+
+	for _, f := range parsed.Findings {
+		if f.CodeSnippet != "" || f.FilePath == "" || f.StartLine <= 0 {
+			continue
+		}
+		lines, ok := fileLinesCache[f.FilePath]
+		if !ok {
+			loaded := readLocalSourceLines(f.FilePath, baseDir)
+			fileLinesCache[f.FilePath] = loaded
+			lines = loaded
+		}
+		if len(lines) == 0 {
+			continue
+		}
+		start := f.StartLine - 3
+		if start < 1 {
+			start = 1
+		}
+		end := f.StartLine + 3
+		if end > len(lines) {
+			end = len(lines)
+		}
+		if start > len(lines) {
+			continue
+		}
+		rawExcerpt := strings.Join(lines[start-1:end], "\n")
+		redacted := scans.RedactCodeSnippet(rawExcerpt, 1024)
+		if redacted == "" {
+			continue
+		}
+		att := scans.SnippetAttachment{
+			CodeSnippet:      redacted,
+			SnippetStartLine: start,
+		}
+		if f.Fingerprint != "" {
+			snippets[f.Fingerprint] = att
+		}
+		locKey := strings.TrimPrefix(strings.ReplaceAll(f.FilePath, "\\", "/"), "./") + ":" + strconv.Itoa(f.StartLine)
+		snippets[locKey] = att
+	}
+
+	if len(snippets) == 0 {
+		return nil, nil
+	}
+
+	trimmed := bytes.TrimSpace(raw)
+	var reportVal any
+	if json.Valid(trimmed) {
+		reportVal = json.RawMessage(trimmed)
+	} else {
+		reportVal = string(trimmed)
+	}
+
+	env := map[string]any{
+		"report":   reportVal,
+		"snippets": snippets,
+	}
+	return json.Marshal(env)
+}
+
+func readLocalSourceLines(relPath, baseDir string) []string {
+	clean := strings.TrimPrefix(strings.ReplaceAll(relPath, "\\", "/"), "./")
+	candidates := []string{
+		filepath.Clean(relPath),
+		filepath.Join(baseDir, filepath.FromSlash(clean)),
+	}
+	for _, cand := range candidates {
+		info, err := os.Stat(cand)
+		if err != nil || info.IsDir() || info.Size() > 2<<20 {
+			continue
+		}
+		b, err := os.ReadFile(cand)
+		if err != nil {
+			continue
+		}
+		text := strings.ReplaceAll(string(b), "\r\n", "\n")
+		return strings.Split(text, "\n")
+	}
+	return nil
 }

@@ -163,3 +163,96 @@ func TestScanCLIUploadMultiFileStdinFailOnAndList(t *testing.T) {
 		t.Fatalf("unexpected scan list table output:\n%s", outBuf.String())
 	}
 }
+
+func TestCLIScanUploadAttachSourceRedactsAndSendsSnippets(t *testing.T) {
+	var receivedBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var reader io.Reader = r.Body
+		if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
+			gr, err := gzip.NewReader(r.Body)
+			if err != nil {
+				t.Fatalf("gzip reader: %v", err)
+			}
+			defer gr.Close()
+			reader = gr
+		}
+		var err error
+		receivedBody, err = io.ReadAll(reader)
+		if err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ingested_findings": 1,
+			"new_findings":      1,
+			"critical_count":    1,
+			"gate_failed":       true,
+		})
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	srcRel := filepath.Join("apps", "b2b-platform-api", "src", "orders.ts")
+	srcAbs := filepath.Join(tmpDir, srcRel)
+	if err := os.MkdirAll(filepath.Dir(srcAbs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rawSecret := "sk_" + "live_" + "99887766554433221100AABBCCDD"
+	srcContent := strings.Join([]string{
+		"export async function listOrders(req: Request) {",
+		"  const tenant = req.headers['x-tenant'];",
+		`  const stripeKey = "` + rawSecret + `";`,
+		"  const id = req.query.id;",
+		"  const rows = await db.raw(`SELECT * FROM orders WHERE id = ${id}`);",
+		"  return { rows, tenant, ok: Boolean(stripeKey) };",
+		"}",
+	}, "\n")
+	if err := os.WriteFile(srcAbs, []byte(srcContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	semgrepPath := filepath.Join(tmpDir, "semgrep.json")
+	semgrepJSON := `{
+		"version": "1.104.0",
+		"results": [{
+			"check_id": "ts.security.raw-sql",
+			"path": "apps/b2b-platform-api/src/orders.ts",
+			"start": {"line": 5},
+			"end": {"line": 5},
+			"extra": {
+				"message": "Raw SQL query",
+				"severity": "ERROR",
+				"lines": "requires login",
+				"fingerprint": "requires login",
+				"metadata": {"impact": "HIGH", "likelihood": "HIGH"}
+			}
+		}]
+	}`
+	if err := os.WriteFile(semgrepPath, []byte(semgrepJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var outBuf bytes.Buffer
+	root := newRootCmd()
+	root.SetOut(&outBuf)
+	root.SetErr(&outBuf)
+	root.SetArgs([]string{
+		"--url", srv.URL,
+		"scan", "upload",
+		"--repo", "twig/mono",
+		"--branch", "main",
+		"--attach-source",
+		semgrepPath,
+	})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("scan upload --attach-source failed: %v\n%s", err, outBuf.String())
+	}
+
+	bodyStr := string(receivedBody)
+	if !strings.Contains(bodyStr, `"snippets"`) || !strings.Contains(bodyStr, "SELECT * FROM orders") {
+		t.Fatalf("expected attached source snippet in upload envelope, got:\n%s", bodyStr)
+	}
+	if strings.Contains(bodyStr, rawSecret) {
+		t.Fatalf("SECURITY BUG: raw secret leaked in --attach-source upload envelope:\n%s", bodyStr)
+	}
+}
