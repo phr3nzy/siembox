@@ -1816,7 +1816,7 @@ export function CommandView({
                 className="sbx-input mono"
                 required
                 disabled={isDemo}
-                placeholder="b2b-platform-api or rds-postgres"
+                placeholder="checkout-api or orders-db"
                 value={newTargetId}
                 onChange={(e) => setNewTargetId(e.target.value)}
               />

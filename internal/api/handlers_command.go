@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/phr3nzy/siembox/internal/engine"
 	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/store/meta"
 	"github.com/phr3nzy/siembox/internal/traces"
@@ -121,6 +122,23 @@ func parseCommandRange(raw string) (string, time.Duration) {
 
 // --- Shared Fleet Computation ---
 
+const (
+	fleetCacheTTL     = 5 * time.Second
+	fleetCacheMaxSize = 256
+)
+
+type fleetCacheKey struct {
+	tenantID   string
+	rangeLabel string
+}
+
+type fleetCacheEntry struct {
+	cmdEpoch  uint64
+	metaEpoch uint64
+	expiresAt int64
+	snap      *commandFleetSnapshot
+}
+
 type commandFleetSnapshot struct {
 	rangeLabel    string
 	nowNS         int64
@@ -133,7 +151,7 @@ type commandFleetSnapshot struct {
 	stories       []model.AttackStory
 	signals24h    []model.SecuritySignal
 	baselines     []model.TenantBaseline
-	spans         []model.SpanRecord
+	dbHints       []engine.SpanDatastoreHint
 	topo          *traces.ServiceGraph
 	driftBySvc    map[string]model.DriftVerdict
 	toxicList     []model.ToxicCombination
@@ -143,6 +161,62 @@ type commandFleetSnapshot struct {
 
 func (s *Server) buildCommandFleet(ctx context.Context, tenantID, rawRange string) (*commandFleetSnapshot, error) {
 	rangeLabel, dur := parseCommandRange(rawRange)
+	key := fleetCacheKey{tenantID: tenantID, rangeLabel: rangeLabel}
+	cmdEpoch := s.coord.CommandEpoch(tenantID)
+	metaEpoch := s.coord.Meta().WriteEpoch()
+	nowNS := time.Now().UTC().UnixNano()
+
+	if s.fleetCache != nil {
+		s.fleetCacheMu.RLock()
+		if ent, ok := s.fleetCache[key]; ok && ent.cmdEpoch == cmdEpoch && ent.metaEpoch == metaEpoch && nowNS < ent.expiresAt {
+			s.fleetCacheMu.RUnlock()
+			return ent.snap, nil
+		}
+		s.fleetCacheMu.RUnlock()
+	}
+
+	sfKey := tenantID + "\x00" + rangeLabel
+	v, err, _ := s.fleetSF.Do(sfKey, func() (any, error) {
+		curCmd := s.coord.CommandEpoch(tenantID)
+		curMeta := s.coord.Meta().WriteEpoch()
+		curNow := time.Now().UTC().UnixNano()
+		if s.fleetCache != nil {
+			s.fleetCacheMu.RLock()
+			if ent, ok := s.fleetCache[key]; ok && ent.cmdEpoch == curCmd && ent.metaEpoch == curMeta && curNow < ent.expiresAt {
+				s.fleetCacheMu.RUnlock()
+				return ent.snap, nil
+			}
+			s.fleetCacheMu.RUnlock()
+		}
+
+		buildCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		snap, err := s.buildCommandFleetUncached(buildCtx, tenantID, rangeLabel, dur)
+		if err != nil {
+			return nil, err
+		}
+		if s.fleetCache != nil {
+			s.fleetCacheMu.Lock()
+			if len(s.fleetCache) >= fleetCacheMaxSize {
+				clear(s.fleetCache)
+			}
+			s.fleetCache[key] = fleetCacheEntry{
+				cmdEpoch:  curCmd,
+				metaEpoch: curMeta,
+				expiresAt: time.Now().UTC().UnixNano() + int64(fleetCacheTTL),
+				snap:      snap,
+			}
+			s.fleetCacheMu.Unlock()
+		}
+		return snap, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.(*commandFleetSnapshot), nil
+}
+
+func (s *Server) buildCommandFleetUncached(ctx context.Context, tenantID, rangeLabel string, dur time.Duration) (*commandFleetSnapshot, error) {
 	now := time.Now().UTC()
 	nowNS := now.UnixNano()
 	sinceNS := now.Add(-dur).UnixNano()
@@ -154,16 +228,16 @@ func (s *Server) buildCommandFleet(ctx context.Context, tenantID, rawRange strin
 	}
 	wafStats, _ := s.coord.Meta().QueryWAFStatsWindow(ctx, tenantID, sinceNS)
 	mappings, _ := s.coord.Meta().ListAssetMappings(ctx, tenantID)
-	openFinds, _ := s.coord.Meta().ListScanFindings(ctx, tenantID, model.FindingFilter{Status: model.FindingStatusOpen, Limit: 2000})
-	triagingFinds, _ := s.coord.Meta().ListScanFindings(ctx, tenantID, model.FindingFilter{Status: model.FindingStatusTriaging, Limit: 1000})
-	allActiveFinds := append(openFinds, triagingFinds...)
+	allActiveFinds, _ := s.coord.Meta().ListScanFindings(ctx, tenantID, model.FindingFilter{Status: "active", Limit: 3000})
 
 	stories, _ := s.coord.Meta().ListAttackStories(ctx, tenantID, model.StoryFilter{Status: "active", Limit: 100})
 	signals24h, _ := s.coord.Meta().ListSignals(ctx, tenantID, model.SignalFilter{MinTS: since24h, Limit: 1000})
 	baselines, _ := s.coord.Meta().ListBaselinesForScope(ctx, tenantID, "", "")
 
-	spans, _ := s.coord.FetchTenantSpans(ctx, tenantID, sinceNS, nowNS+int64(time.Minute))
-	topo := traces.BuildServiceTopology(spans)
+	topo, dbHints, _ := s.coord.ServiceTopologyWithHints(ctx, tenantID, sinceNS, nowNS+int64(time.Minute))
+	if topo == nil {
+		topo = &traces.ServiceGraph{Nodes: []traces.ServiceNode{}, Edges: []traces.ServiceEdge{}}
+	}
 
 	snap := &commandFleetSnapshot{
 		rangeLabel: rangeLabel,
@@ -176,7 +250,7 @@ func (s *Server) buildCommandFleet(ctx context.Context, tenantID, rawRange strin
 		stories:    stories,
 		signals24h: signals24h,
 		baselines:  baselines,
-		spans:      spans,
+		dbHints:    dbHints,
 		topo:       topo,
 		driftBySvc: make(map[string]model.DriftVerdict),
 		toxicBySvc: make(map[string]model.ToxicCombination),
@@ -203,7 +277,7 @@ func (s *Server) buildCommandFleet(ctx context.Context, tenantID, rawRange strin
 		if datastores[ln] {
 			continue
 		}
-		if strings.Contains(ln, "postgres") || strings.Contains(ln, "redis") || strings.HasSuffix(ln, "-db") || strings.HasPrefix(ln, "rds-") {
+		if strings.Contains(ln, "postgres") || strings.Contains(ln, "redis") || strings.HasSuffix(ln, "-db") || strings.HasSuffix(ln, "-cache") || strings.HasPrefix(ln, "rds-") {
 			datastores[ln] = true
 			if canonicalName[ln] == "" {
 				canonicalName[ln] = n.Service
@@ -236,19 +310,19 @@ func (s *Server) buildCommandFleet(ctx context.Context, tenantID, rawRange strin
 	for _, e := range topo.Edges {
 		addEdge(e.Source, e.Target)
 	}
-	// Also infer service -> datastore edges from explicit db_host mappings and span db.name / db.system attrs.
-	for _, sp := range spans {
-		if sp.Service == "" || len(sp.Attrs) == 0 {
+	// Also infer service -> datastore edges from explicit db_host mappings and streaming span datastore hints.
+	for _, h := range dbHints {
+		if h.Service == "" {
 			continue
 		}
-		ds := resolveSpanDatastoreName(sp, mappings)
-		if ds != "" && !strings.EqualFold(ds, sp.Service) {
+		ds := resolveDatastoreHintName(h, mappings)
+		if ds != "" && !strings.EqualFold(ds, h.Service) {
 			lowDS := strings.ToLower(ds)
 			datastores[lowDS] = true
 			if canonicalName[lowDS] == "" {
 				canonicalName[lowDS] = ds
 			}
-			addEdge(sp.Service, ds)
+			addEdge(h.Service, ds)
 		}
 	}
 
@@ -366,12 +440,23 @@ func (s *Server) buildCommandFleet(ctx context.Context, tenantID, rawRange strin
 		}
 	}
 
+	svcNames := make([]string, 0, len(serviceAssets))
+	for lowSvc, a := range serviceAssets {
+		if !datastores[lowSvc] {
+			svcNames = append(svcNames, a.AssetID)
+		}
+	}
+	allDrifts, _ := s.coord.Meta().ComputeAllServiceDrifts(ctx, tenantID, svcNames, nowNS)
+
 	for lowSvc, a := range serviceAssets {
 		if datastores[lowSvc] {
 			continue
 		}
 		svcName := a.AssetID
-		verdict, _ := s.coord.Meta().ComputeServiceDrift(ctx, tenantID, svcName, nowNS)
+		verdict, ok := allDrifts[svcName]
+		if !ok {
+			verdict = model.DriftVerdict{Service: svcName, Status: model.DriftStatusUnknown}
+		}
 		snap.driftBySvc[lowSvc] = verdict
 		switch verdict.Status {
 		case model.DriftStatusDrifted:
@@ -687,7 +772,7 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 	}
 	for _, n := range snap.topo.Nodes {
 		ln := strings.ToLower(n.Service)
-		if strings.Contains(ln, "postgres") || strings.Contains(ln, "redis") || strings.HasSuffix(ln, "-db") || strings.HasPrefix(ln, "rds-") {
+		if strings.Contains(ln, "postgres") || strings.Contains(ln, "redis") || strings.HasSuffix(ln, "-db") || strings.HasSuffix(ln, "-cache") || strings.HasPrefix(ln, "rds-") {
 			datastores[ln] = true
 		}
 	}
@@ -1069,14 +1154,14 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 			P99MS:  e.P99MS,
 		}
 	}
-	// Also link services to datastores observed via explicit db_host mappings or span db.name / db.system attrs.
-	for _, sp := range snap.spans {
-		if sp.Service == "" || len(sp.Attrs) == 0 {
+	// Also link services to datastores observed via explicit db_host mappings or streaming span datastore hints.
+	for _, h := range snap.dbHints {
+		if h.Service == "" {
 			continue
 		}
-		ds := resolveSpanDatastoreName(sp, snap.mappings)
-		if ds != "" && !strings.EqualFold(ds, sp.Service) {
-			ensureServiceNode(sp.Service, nil)
+		ds := resolveDatastoreHintName(h, snap.mappings)
+		if ds != "" && !strings.EqualFold(ds, h.Service) {
+			ensureServiceNode(h.Service, nil)
 			dsNodeID := "datastore:" + ds
 			if _, ok := nodeMap[dsNodeID]; !ok {
 				red := redBySvc[strings.ToLower(ds)]
@@ -1093,8 +1178,8 @@ func buildCommandGraph(snap *commandFleetSnapshot) commandGraphResponse {
 					P99MS:     red.P99MS,
 				}
 			}
-			srcID := "service:" + sp.Service
-			if datastores[strings.ToLower(sp.Service)] {
+			srcID := "service:" + h.Service
+			if datastores[strings.ToLower(h.Service)] {
 				continue
 			}
 			ek := srcID + "->" + dsNodeID
@@ -1361,10 +1446,19 @@ func (s *Server) handleCommandAssetDossier(w http.ResponseWriter, r *http.Reques
 			obsHosts[strings.ToLower(h)] = true
 		}
 	}
+	// Fetch recent spans on demand for dossier-level code.filepath/route correlation and recent traces.
+	var dossierSpans []model.SpanRecord
+	if effectiveType == model.AssetTypeService || effectiveType == model.AssetTypeDatastore {
+		dossierSpans, _ = s.coord.FetchTenantSpans(ctx, p.TenantID, snap.sinceNS, snap.nowNS+int64(time.Minute))
+		sort.Slice(dossierSpans, func(i, j int) bool {
+			return dossierSpans[i].Timestamp < dossierSpans[j].Timestamp
+		})
+	}
+
 	var spanFileHints []string
 	spanRoutes := make(map[string]bool)
 	if effectiveType == model.AssetTypeService {
-		for _, sp := range snap.spans {
+		for _, sp := range dossierSpans {
 			if !strings.EqualFold(sp.Service, effectiveID) || len(sp.Attrs) == 0 {
 				continue
 			}
@@ -1518,8 +1612,8 @@ func (s *Server) handleCommandAssetDossier(w http.ResponseWriter, r *http.Reques
 	// Recent traces (up to 12, prioritizing error spans).
 	seenTrace := make(map[string]bool)
 	for _, errOnly := range []bool{true, false} {
-		for i := len(snap.spans) - 1; i >= 0 && len(dossier.RecentTraces) < 12; i-- {
-			sp := snap.spans[i]
+		for i := len(dossierSpans) - 1; i >= 0 && len(dossier.RecentTraces) < 12; i-- {
+			sp := dossierSpans[i]
 			if sp.TraceID == "" || seenTrace[sp.TraceID] {
 				continue
 			}
@@ -1784,6 +1878,28 @@ func findTwoHopDatastores(start string, fwdAdj map[string][]string, datastores m
 	}
 	sort.Strings(found)
 	return found, firstDesc
+}
+
+func resolveDatastoreHintName(h engine.SpanDatastoreHint, mappings []model.AssetMapping) string {
+	for _, rawHost := range []string{h.DBHost, h.ServerAddr, h.NetPeerName} {
+		rawHost = strings.TrimSpace(rawHost)
+		if rawHost != "" {
+			host := extractHostFromEndpoint(rawHost)
+			if host == "" {
+				host = strings.ToLower(rawHost)
+			}
+			if mt, mid, ok := meta.MatchAssetMapping(mappings, model.MappingKindDBHost, host); ok && mt == model.AssetTypeDatastore && mid != "" {
+				return mid
+			}
+		}
+	}
+	if h.DBName != "" {
+		return h.DBName
+	}
+	if h.DBHost != "" {
+		return h.DBHost
+	}
+	return h.DBSystem
 }
 
 func resolveSpanDatastoreName(sp model.SpanRecord, mappings []model.AssetMapping) string {

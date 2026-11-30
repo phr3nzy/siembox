@@ -390,7 +390,7 @@ semgrep scan --config auto --json --output semgrep.json .
 gitleaks detect --redact --report-format json --report-path gitleaks.json
 
 siembox --url https://ingest.siembox.com scan upload \\
-  --service b2b-platform-api \\
+  --service checkout-api \\
   --fail-on critical \\
   trivy.json semgrep.json gitleaks.json`,
       },
@@ -411,7 +411,7 @@ siembox --url https://ingest.siembox.com scan upload \\
           -H "X-Siembox-Branch: $CI_COMMIT_REF_NAME" \\
           -H "X-Siembox-Commit: $CI_COMMIT_SHA" \\
           -H "X-Siembox-Pipeline: $CI_PIPELINE_ID" \\
-          -H "X-Siembox-Service: b2b-platform-api" \\
+          -H "X-Siembox-Service: checkout-api" \\
           --data-binary "@$report"
       done`,
       },

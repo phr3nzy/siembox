@@ -76,7 +76,7 @@ func (s *Store) UpsertAttackStory(ctx context.Context, st model.AttackStory) err
 
 // GetAttackStory retrieves a single AttackStory by (tenantID, id).
 func (s *Store) GetAttackStory(ctx context.Context, tenantID, id string) (*model.AttackStory, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRowRead(ctx, `
 		SELECT id, tenant_id, cluster_key, title, severity, status, suppressed_until,
 		       primary_actor, affected_services, affected_assets,
 		       mitre_tactics, mitre_techniques, signal_ids, trace_ids, finding_ids,
@@ -150,7 +150,7 @@ func (s *Store) ListAttackStories(ctx context.Context, tenantID string, filter m
 			last_seen_ts DESC
 		LIMIT ?
 	`
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.readDB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -185,7 +185,7 @@ func (s *Store) ListAttackStories(ctx context.Context, tenantID string, filter m
 
 // ListActiveStoriesWindow returns open/investigating stories for tenantID updated at or after sinceNS.
 func (s *Store) ListActiveStoriesWindow(ctx context.Context, tenantID string, sinceNS int64) ([]model.AttackStory, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.queryRead(ctx, `
 		SELECT id, tenant_id, cluster_key, title, severity, status, suppressed_until,
 		       primary_actor, affected_services, affected_assets,
 		       mitre_tactics, mitre_techniques, signal_ids, trace_ids, finding_ids,
@@ -251,7 +251,7 @@ func (s *Store) IsStoryClusterSuppressed(ctx context.Context, tenantID, clusterK
 		return false, nil
 	}
 	var count int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.queryRowRead(ctx, `
 		SELECT COUNT(1)
 		FROM attack_stories
 		WHERE tenant_id = ? AND cluster_key = ? AND suppressed_until > ?

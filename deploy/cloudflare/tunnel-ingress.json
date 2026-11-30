@@ -1,5 +1,5 @@
 {
-  "tunnel_id": "c22fa7d0-890d-44bf-b490-9d907a296834",
+  "tunnel_id": "<YOUR_TUNNEL_ID>",
   "config": {
     "ingress": [
       {

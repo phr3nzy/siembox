@@ -98,8 +98,10 @@ type BootstrapResult struct {
 }
 
 const (
-	apiKeyCacheTTL     = 5 * time.Second
-	apiKeyCacheMaxSize = 4096
+	apiKeyCacheTTL      = 5 * time.Second
+	apiKeyCacheMaxSize  = 4096
+	sessionCacheTTL     = 10 * time.Second
+	sessionCacheMaxSize = 4096
 )
 
 type cachedAPIKey struct {
@@ -108,14 +110,23 @@ type cachedAPIKey struct {
 	expiresAtNS int64
 }
 
+type cachedSession struct {
+	principal      Principal
+	epoch          uint64
+	sessionExpAtNS int64
+	cacheExpiresNS int64
+}
+
 // Service manages multi-tenant workspaces, Argon2id operator accounts, scoped API keys,
 // per-tenant token-bucket rate limits, and storage byte quotas.
 type Service struct {
-	store      *meta.Store
-	cfg        *config.Config
-	limiter    *RateLimiter
-	keyCacheMu sync.RWMutex
-	keyCache   map[[sha256.Size]byte]cachedAPIKey
+	store       *meta.Store
+	cfg         *config.Config
+	limiter     *RateLimiter
+	keyCacheMu  sync.RWMutex
+	keyCache    map[[sha256.Size]byte]cachedAPIKey
+	sessCacheMu sync.RWMutex
+	sessCache   map[[sha256.Size]byte]cachedSession
 }
 
 // NewService constructs a multi-tenant authentication and quota service.
@@ -124,10 +135,11 @@ func NewService(store *meta.Store, cfg *config.Config) *Service {
 		cfg = config.Default()
 	}
 	return &Service{
-		store:    store,
-		cfg:      cfg,
-		limiter:  NewRateLimiter(cfg.TenantIngestBytesPerSec, cfg.TenantIngestBurstBytes),
-		keyCache: make(map[[sha256.Size]byte]cachedAPIKey),
+		store:     store,
+		cfg:       cfg,
+		limiter:   NewRateLimiter(cfg.TenantIngestBytesPerSec, cfg.TenantIngestBurstBytes),
+		keyCache:  make(map[[sha256.Size]byte]cachedAPIKey),
+		sessCache: make(map[[sha256.Size]byte]cachedSession),
 	}
 }
 
@@ -224,31 +236,36 @@ func (s *Service) AuthenticateUser(ctx context.Context, email, password string) 
 	return u, plainToken, nil
 }
 
-// VerifySession validates a session token and resolves its Principal.
+// VerifySession validates a session token and resolves its Principal via a single-JOIN
+// prepared query backed by a 10s epoch-invalidated in-memory cache.
 func (s *Service) VerifySession(ctx context.Context, sessionToken string) (*Principal, error) {
 	tok := stripBearer(sessionToken)
 	if !strings.HasPrefix(tok, "sbx_ses_") {
 		return nil, ErrUnauthorized
 	}
-	tokenHash := sha256Hex(tok)
-	sess, err := s.store.GetSession(ctx, tokenHash)
+
+	gotSum := sha256.Sum256([]byte(tok))
+	epoch := s.store.SessionEpoch()
+	nowNS := time.Now().UnixNano()
+
+	s.sessCacheMu.RLock()
+	if ent, ok := s.sessCache[gotSum]; ok && ent.epoch == epoch && nowNS < ent.cacheExpiresNS && nowNS < ent.sessionExpAtNS {
+		p := ent.principal
+		s.sessCacheMu.RUnlock()
+		return &p, nil
+	}
+	s.sessCacheMu.RUnlock()
+
+	tokenHash := hex.EncodeToString(gotSum[:])
+	sess, u, ten, err := s.store.GetSessionWithUserAndTenant(ctx, tokenHash)
 	if err != nil {
 		if errors.Is(err, meta.ErrNotFound) {
 			return nil, ErrUnauthorized
 		}
 		return nil, err
 	}
-	if sess.ExpiresAt <= time.Now().UnixNano() {
+	if sess.ExpiresAt <= nowNS {
 		_ = s.store.DeleteSession(ctx, tokenHash)
-		return nil, ErrUnauthorized
-	}
-
-	u, err := s.store.GetUser(ctx, sess.UserID)
-	if err != nil {
-		return nil, ErrUnauthorized
-	}
-	ten, err := s.store.GetTenant(ctx, sess.TenantID)
-	if err != nil {
 		return nil, ErrUnauthorized
 	}
 
@@ -258,14 +275,28 @@ func (s *Service) VerifySession(ctx context.Context, sessionToken string) (*Prin
 	} else if ten.IsDemo {
 		scope = ScopeReadOnlyDemo
 	}
-	return &Principal{
+	p := Principal{
 		TenantID: ten.ID,
 		Scope:    scope,
 		UserID:   u.ID,
 		Email:    u.Email,
 		Role:     u.Role,
 		IsDemo:   ten.IsDemo,
-	}, nil
+	}
+
+	s.sessCacheMu.Lock()
+	if len(s.sessCache) >= sessionCacheMaxSize {
+		clear(s.sessCache)
+	}
+	s.sessCache[gotSum] = cachedSession{
+		principal:      p,
+		epoch:          epoch,
+		sessionExpAtNS: sess.ExpiresAt,
+		cacheExpiresNS: nowNS + int64(sessionCacheTTL),
+	}
+	s.sessCacheMu.Unlock()
+
+	return &p, nil
 }
 
 // LogoutSession invalidates an active operator session token.

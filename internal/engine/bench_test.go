@@ -95,3 +95,79 @@ func BenchmarkCoordinatorIngestLogsParallel(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkLookupTraceHotRing(b *testing.B) {
+	cfg := config.Default()
+	cfg.DataDir = b.TempDir()
+	cfg.FlushInterval = time.Hour
+	cfg.FlushMaxBytes = 512 << 20
+	coord, err := engine.NewCoordinator(cfg)
+	if err != nil {
+		b.Fatalf("NewCoordinator: %v", err)
+	}
+	ctx := context.Background()
+	if err := coord.Start(ctx); err != nil {
+		_ = coord.Close()
+		b.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = coord.Close() }()
+
+	baseTS := time.Now().UTC().UnixNano()
+	const numTraces = 1000
+	spans := make([]model.SpanRecord, 0, numTraces*4)
+	logs := make([]model.LogRecord, 0, numTraces*2)
+	for t := 0; t < numTraces; t++ {
+		tid := fmt.Sprintf("4bf92f3577b34da6%016x", t)
+		rootSpan := fmt.Sprintf("%016x", t*10+1)
+		for s := 0; s < 4; s++ {
+			sid := fmt.Sprintf("%016x", t*10+s+1)
+			parent := ""
+			if s > 0 {
+				parent = rootSpan
+			}
+			spans = append(spans, model.SpanRecord{
+				Timestamp:    baseTS + int64(t*10+s)*int64(time.Millisecond),
+				EndTimestamp: baseTS + int64(t*10+s+5)*int64(time.Millisecond),
+				DurationNS:   5 * int64(time.Millisecond),
+				TraceID:      tid,
+				SpanID:       sid,
+				ParentSpanID: parent,
+				Service:      fmt.Sprintf("svc-%d", s),
+				Operation:    "GET /work",
+				Kind:         "SERVER",
+				StatusCode:   "OK",
+				Host:         "node-01",
+				Attrs:        map[string]string{"http.status_code": "200"},
+			})
+		}
+		for l := 0; l < 2; l++ {
+			logs = append(logs, model.LogRecord{
+				Timestamp: baseTS + int64(t*10+l)*int64(time.Millisecond),
+				IngestTS:  baseTS + int64(t*10+l)*int64(time.Millisecond),
+				TraceID:   tid,
+				SpanID:    rootSpan,
+				Severity:  "INFO",
+				Service:   "svc-0",
+				Host:      "node-01",
+				Body:      "trace correlated log",
+				Attrs:     map[string]string{"http.status_code": "200"},
+			})
+		}
+	}
+	if err := coord.IngestSpans(ctx, "bench-tenant", spans); err != nil {
+		b.Fatalf("IngestSpans: %v", err)
+	}
+	if err := coord.IngestLogs(ctx, "bench-tenant", logs); err != nil {
+		b.Fatalf("IngestLogs: %v", err)
+	}
+
+	targetTraceID := fmt.Sprintf("4bf92f3577b34da6%016x", numTraces/2)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		gotSpans, gotLogs, err := coord.LookupTrace(ctx, "bench-tenant", targetTraceID)
+		if err != nil || len(gotSpans) != 4 || len(gotLogs) != 2 {
+			b.Fatalf("LookupTrace got spans=%d logs=%d err=%v", len(gotSpans), len(gotLogs), err)
+		}
+	}
+}

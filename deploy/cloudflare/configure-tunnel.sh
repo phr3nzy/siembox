@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-TUNNEL_ID="c22fa7d0-890d-44bf-b490-9d907a296834"
+TUNNEL_ID="${CF_TUNNEL_ID:-<YOUR_TUNNEL_ID>}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INGRESS_FILE="${SCRIPT_DIR}/tunnel-ingress.json"
 APPLY=false

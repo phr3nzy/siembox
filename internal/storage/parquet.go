@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"sync"
 
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/compress"
@@ -16,20 +17,92 @@ import (
 )
 
 const (
-	DefaultRowsPerRowGroup = 4096
+	DefaultRowsPerRowGroup = 1024
 	attrsBinMagic          = byte(0x01)
+	parquetPageBufBytes    = 256 * 1024
 )
 
 var (
-	parquetZstdL0 = &pzstd.Codec{Level: pzstd.SpeedFastest}
+	parquetZstdL0 = &pzstd.Codec{Level: pzstd.SpeedDefault}
 	parquetZstdL1 = &parquet.Zstd
+
+	logWriterPoolL0    = newGenericWriterPool[parquetLogRow](0)
+	logWriterPoolL1    = newGenericWriterPool[parquetLogRow](1)
+	spanWriterPoolL0   = newGenericWriterPool[parquetSpanRow](0)
+	spanWriterPoolL1   = newGenericWriterPool[parquetSpanRow](1)
+	metricWriterPoolL0 = newGenericWriterPool[parquetMetricRow](0)
+	metricWriterPoolL1 = newGenericWriterPool[parquetMetricRow](1)
+
+	logReadBatchPool     = sync.Pool{New: func() any { s := make([]parquetLogRow, 256); return &s }}
+	logCoreReadBatchPool = sync.Pool{New: func() any { s := make([]parquetLogCoreRow, 512); return &s }}
+	logNoAttrBatchPool   = sync.Pool{New: func() any { s := make([]parquetLogNoAttrsRow, 256); return &s }}
+	spanReadBatchPool    = sync.Pool{New: func() any { s := make([]parquetSpanRow, 256); return &s }}
+	spanCoreBatchPool    = sync.Pool{New: func() any { s := make([]parquetSpanCoreRow, 512); return &s }}
+	metricReadBatchPool  = sync.Pool{New: func() any { s := make([]parquetMetricRow, 256); return &s }}
 )
+
+func newGenericWriterPool[T any](level int) *sync.Pool {
+	return &sync.Pool{
+		New: func() any {
+			return parquet.NewGenericWriter[T](
+				io.Discard,
+				parquet.Compression(parquetCodecForLevel(level)),
+				parquet.MaxRowsPerRowGroup(int64(DefaultRowsPerRowGroup)),
+				parquet.PageBufferSize(parquetPageBufBytes),
+			)
+		},
+	}
+}
 
 func parquetCodecForLevel(level int) compress.Codec {
 	if level == 0 {
 		return parquetZstdL0
 	}
 	return parquetZstdL1
+}
+
+// Projected Parquet row schemas allow parquet-go to skip reading and decompressing
+// unneeded heavy columns (body, attrs_json, trace_id, span_id, events_json).
+type parquetLogCoreRow struct {
+	TenantID    string `parquet:"tenant_id"`
+	Seq         uint64 `parquet:"seq"`
+	Timestamp   int64  `parquet:"timestamp"`
+	Severity    string `parquet:"severity"`
+	SeverityNum int32  `parquet:"severity_num"`
+	Service     string `parquet:"service"`
+	Host        string `parquet:"host"`
+}
+
+type parquetLogNoAttrsRow struct {
+	TenantID    string `parquet:"tenant_id"`
+	Seq         uint64 `parquet:"seq"`
+	Timestamp   int64  `parquet:"timestamp"`
+	IngestTS    int64  `parquet:"ingest_ts"`
+	TraceID     string `parquet:"trace_id"`
+	SpanID      string `parquet:"span_id"`
+	Severity    string `parquet:"severity"`
+	SeverityNum int32  `parquet:"severity_num"`
+	Service     string `parquet:"service"`
+	Host        string `parquet:"host"`
+	Body        string `parquet:"body"`
+	User        string `parquet:"user"`
+	SrcIP       string `parquet:"src_ip"`
+}
+
+type parquetSpanCoreRow struct {
+	TenantID     string `parquet:"tenant_id"`
+	Seq          uint64 `parquet:"seq"`
+	Timestamp    int64  `parquet:"timestamp"`
+	EndTimestamp int64  `parquet:"end_timestamp"`
+	DurationNS   int64  `parquet:"duration_ns"`
+	TraceID      string `parquet:"trace_id"`
+	SpanID       string `parquet:"span_id"`
+	ParentSpanID string `parquet:"parent_span_id"`
+	Service      string `parquet:"service"`
+	Operation    string `parquet:"operation"`
+	Kind         string `parquet:"kind"`
+	StatusCode   string `parquet:"status_code"`
+	Host         string `parquet:"host"`
 }
 
 type parquetLogRow struct {
@@ -186,6 +259,205 @@ func decodeAttrs(raw string) (map[string]string, error) {
 	return m, nil
 }
 
+// attrsRawLookupKey searches binary-encoded attrs without allocating a map.
+// Falls back to decodeAttrs for legacy JSON-encoded attrs.
+func attrsRawLookupKey(raw, key string) (string, bool) {
+	if raw == "" {
+		return "", false
+	}
+	if raw[0] == attrsBinMagic {
+		count, off, ok := readUvarintString(raw, 1)
+		if !ok || count == 0 {
+			return "", false
+		}
+		for i := uint64(0); i < count; i++ {
+			kLen, nextOff, ok := readUvarintString(raw, off)
+			if !ok || kLen > uint64(len(raw)-nextOff) {
+				return "", false
+			}
+			off = nextOff
+			k := raw[off : off+int(kLen)]
+			off += int(kLen)
+
+			vLen, nextOff, ok := readUvarintString(raw, off)
+			if !ok || vLen > uint64(len(raw)-nextOff) {
+				return "", false
+			}
+			off = nextOff
+			v := raw[off : off+int(vLen)]
+			off += int(vLen)
+
+			if k == key {
+				return v, true
+			}
+		}
+		return "", false
+	}
+	m, err := decodeAttrs(raw)
+	if err != nil {
+		return "", false
+	}
+	v, ok := m[key]
+	return v, ok
+}
+
+func attrsRawMatchValues(raw string, keys []string, target string) bool {
+	if raw == "" {
+		return target == ""
+	}
+	if raw[0] == attrsBinMagic {
+		count, off, ok := readUvarintString(raw, 1)
+		if !ok {
+			return false
+		}
+		anyNonEmpty := false
+		for i := uint64(0); i < count; i++ {
+			kLen, nextOff, ok := readUvarintString(raw, off)
+			if !ok || kLen > uint64(len(raw)-nextOff) {
+				return false
+			}
+			off = nextOff
+			k := raw[off : off+int(kLen)]
+			off += int(kLen)
+
+			vLen, nextOff, ok := readUvarintString(raw, off)
+			if !ok || vLen > uint64(len(raw)-nextOff) {
+				return false
+			}
+			off = nextOff
+			v := raw[off : off+int(vLen)]
+			off += int(vLen)
+
+			for _, wantKey := range keys {
+				if k == wantKey {
+					if v == target {
+						return true
+					}
+					if v != "" {
+						anyNonEmpty = true
+					}
+				}
+			}
+		}
+		return target == "" && !anyNonEmpty
+	}
+	m, err := decodeAttrs(raw)
+	if err != nil {
+		return false
+	}
+	return matchAttrValues(m, keys, target)
+}
+
+func attrsRawHasToken(raw, lowerTok string, tokASCII bool) bool {
+	if raw == "" {
+		return false
+	}
+	if raw[0] == attrsBinMagic {
+		count, off, ok := readUvarintString(raw, 1)
+		if !ok || count == 0 {
+			return false
+		}
+		for i := uint64(0); i < count; i++ {
+			kLen, nextOff, ok := readUvarintString(raw, off)
+			if !ok || kLen > uint64(len(raw)-nextOff) {
+				return false
+			}
+			off = nextOff
+			k := raw[off : off+int(kLen)]
+			off += int(kLen)
+
+			vLen, nextOff, ok := readUvarintString(raw, off)
+			if !ok || vLen > uint64(len(raw)-nextOff) {
+				return false
+			}
+			off = nextOff
+			v := raw[off : off+int(vLen)]
+			off += int(vLen)
+
+			if textHasToken(k, lowerTok, tokASCII) || textHasToken(v, lowerTok, tokASCII) {
+				return true
+			}
+		}
+		return false
+	}
+	m, err := decodeAttrs(raw)
+	if err != nil {
+		return false
+	}
+	for k, v := range m {
+		if textHasToken(k, lowerTok, tokASCII) || textHasToken(v, lowerTok, tokASCII) {
+			return true
+		}
+	}
+	return false
+}
+
+func acquireLogWriter(dst io.Writer, rowsPerRG, level int) (*parquet.GenericWriter[parquetLogRow], func()) {
+	if rowsPerRG == DefaultRowsPerRowGroup {
+		pool := logWriterPoolL1
+		if level == 0 {
+			pool = logWriterPoolL0
+		}
+		pw := pool.Get().(*parquet.GenericWriter[parquetLogRow])
+		pw.Reset(dst)
+		return pw, func() {
+			pw.Reset(io.Discard)
+			pool.Put(pw)
+		}
+	}
+	pw := parquet.NewGenericWriter[parquetLogRow](
+		dst,
+		parquet.Compression(parquetCodecForLevel(level)),
+		parquet.MaxRowsPerRowGroup(int64(rowsPerRG)),
+		parquet.PageBufferSize(parquetPageBufBytes),
+	)
+	return pw, func() {}
+}
+
+func acquireSpanWriter(dst io.Writer, rowsPerRG, level int) (*parquet.GenericWriter[parquetSpanRow], func()) {
+	if rowsPerRG == DefaultRowsPerRowGroup {
+		pool := spanWriterPoolL1
+		if level == 0 {
+			pool = spanWriterPoolL0
+		}
+		pw := pool.Get().(*parquet.GenericWriter[parquetSpanRow])
+		pw.Reset(dst)
+		return pw, func() {
+			pw.Reset(io.Discard)
+			pool.Put(pw)
+		}
+	}
+	pw := parquet.NewGenericWriter[parquetSpanRow](
+		dst,
+		parquet.Compression(parquetCodecForLevel(level)),
+		parquet.MaxRowsPerRowGroup(int64(rowsPerRG)),
+		parquet.PageBufferSize(parquetPageBufBytes),
+	)
+	return pw, func() {}
+}
+
+func acquireMetricWriter(dst io.Writer, rowsPerRG, level int) (*parquet.GenericWriter[parquetMetricRow], func()) {
+	if rowsPerRG == DefaultRowsPerRowGroup {
+		pool := metricWriterPoolL1
+		if level == 0 {
+			pool = metricWriterPoolL0
+		}
+		pw := pool.Get().(*parquet.GenericWriter[parquetMetricRow])
+		pw.Reset(dst)
+		return pw, func() {
+			pw.Reset(io.Discard)
+			pool.Put(pw)
+		}
+	}
+	pw := parquet.NewGenericWriter[parquetMetricRow](
+		dst,
+		parquet.Compression(parquetCodecForLevel(level)),
+		parquet.MaxRowsPerRowGroup(int64(rowsPerRG)),
+		parquet.PageBufferSize(parquetPageBufBytes),
+	)
+	return pw, func() {}
+}
+
 func encodeLogSegmentData(rows []model.LogRecord, rowsPerRG, level int) ([]byte, []byte, error) {
 	if rowsPerRG <= 0 {
 		rowsPerRG = DefaultRowsPerRowGroup
@@ -195,11 +467,8 @@ func encodeLogSegmentData(rows []model.LogRecord, rowsPerRG, level int) ([]byte,
 
 	var buf bytes.Buffer
 	buf.Grow(max(4096, len(rows)*48))
-	pw := parquet.NewGenericWriter[parquetLogRow](
-		&buf,
-		parquet.Compression(parquetCodecForLevel(level)),
-		parquet.MaxRowsPerRowGroup(int64(rowsPerRG)),
-	)
+	pw, release := acquireLogWriter(&buf, rowsPerRG, level)
+	defer release()
 
 	chunkCap := min(len(rows), rowsPerRG)
 	chunk := make([]parquetLogRow, 0, chunkCap)
@@ -283,11 +552,8 @@ func encodeSpanSegmentData(rows []model.SpanRecord, rowsPerRG, level int) ([]byt
 
 	var buf bytes.Buffer
 	buf.Grow(max(4096, len(rows)*48))
-	pw := parquet.NewGenericWriter[parquetSpanRow](
-		&buf,
-		parquet.Compression(parquetCodecForLevel(level)),
-		parquet.MaxRowsPerRowGroup(int64(rowsPerRG)),
-	)
+	pw, release := acquireSpanWriter(&buf, rowsPerRG, level)
+	defer release()
 
 	chunkCap := min(len(rows), rowsPerRG)
 	chunk := make([]parquetSpanRow, 0, chunkCap)
@@ -392,11 +658,8 @@ func encodeMetricSegmentData(rows []model.MetricPoint, rowsPerRG, level int) ([]
 
 	var buf bytes.Buffer
 	buf.Grow(max(4096, len(rows)*48))
-	pw := parquet.NewGenericWriter[parquetMetricRow](
-		&buf,
-		parquet.Compression(parquetCodecForLevel(level)),
-		parquet.MaxRowsPerRowGroup(int64(rowsPerRG)),
-	)
+	pw, release := acquireMetricWriter(&buf, rowsPerRG, level)
+	defer release()
 
 	chunkCap := min(len(rows), rowsPerRG)
 	chunk := make([]parquetMetricRow, 0, chunkCap)

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/phr3nzy/siembox/internal/model"
-	"github.com/phr3nzy/siembox/internal/traces"
 )
 
 type webhookDispatchJob struct {
@@ -110,6 +109,7 @@ func (c *Coordinator) correlateSignalsAndDispatch(ctx context.Context, tenantID 
 		} else {
 			c.enqueueWebhookEvent(tenantID, "signal", sig.Severity, sig)
 		}
+		c.enqueueK2Mirror(tenantID, "signals", sig)
 
 		if c.stories == nil {
 			continue
@@ -167,27 +167,19 @@ func (c *Coordinator) correlateSignalsAndDispatch(ctx context.Context, tenantID 
 		story, escalated, err := c.stories.IngestSignal(ctx, sig, linkedFindings, enrichEvents, downstreamDS)
 		if err == nil && story != nil && escalated {
 			c.enqueueWebhookEvent(tenantID, "attack_story", story.Severity, *story)
+			c.enqueueK2Mirror(tenantID, "stories", *story)
 		}
 	}
 }
 
 func (c *Coordinator) inferDownstreamDatastores(tenantID, svc string, traceIDs []string, refTS int64) []string {
-	if c == nil || c.ring == nil || (svc == "" && len(traceIDs) == 0) {
+	if c == nil || (svc == "" && len(traceIDs) == 0) {
 		return nil
 	}
 	if refTS <= 0 {
 		refTS = time.Now().UTC().UnixNano()
 	}
-	spans := c.ring.SnapshotSpans(tenantID, refTS-int64(15*time.Minute), refTS+int64(time.Minute), 0)
-	if len(spans) == 0 {
-		return nil
-	}
-	traceSet := make(map[string]bool, len(traceIDs))
-	for _, tid := range traceIDs {
-		if tid != "" {
-			traceSet[tid] = true
-		}
-	}
+
 	seen := make(map[string]bool)
 	var out []string
 	addDS := func(name string) {
@@ -202,28 +194,46 @@ func (c *Coordinator) inferDownstreamDatastores(tenantID, svc string, traceIDs [
 		seen[low] = true
 		out = append(out, name)
 	}
-	for _, sp := range spans {
-		if len(sp.Attrs) == 0 {
-			continue
-		}
-		inScope := (svc != "" && strings.EqualFold(sp.Service, svc)) || (sp.TraceID != "" && traceSet[sp.TraceID])
-		if !inScope {
-			continue
-		}
-		if ds := strings.TrimSpace(sp.Attrs["db.name"]); ds != "" {
-			addDS(ds)
-		} else if ds := strings.TrimSpace(sp.Attrs["db.system"]); ds != "" && !strings.EqualFold(ds, sp.Service) {
-			addDS(ds)
+
+	// Fast O(1)-per-trace lookup in HotRing trace index for matched traces.
+	if c.ring != nil && len(traceIDs) > 0 {
+		for _, tid := range traceIDs {
+			if tid == "" {
+				continue
+			}
+			spans, _ := c.ring.SnapshotTrace(tenantID, tid)
+			for _, sp := range spans {
+				if len(sp.Attrs) == 0 {
+					continue
+				}
+				if ds := strings.TrimSpace(sp.Attrs["db.name"]); ds != "" {
+					addDS(ds)
+				} else if ds := strings.TrimSpace(sp.Attrs["db.system"]); ds != "" && !strings.EqualFold(ds, sp.Service) {
+					addDS(ds)
+				}
+			}
 		}
 	}
-	if svc != "" {
-		topo := traces.BuildServiceTopology(spans)
+
+	// Query incremental streaming topology & datastore hints for svc over the trailing 15m window.
+	if svc != "" && c.topo != nil {
+		topo, hints := c.topo.tenantState(tenantID).query(refTS-int64(15*time.Minute), refTS+int64(time.Minute))
+		for _, h := range hints {
+			if !strings.EqualFold(h.Service, svc) {
+				continue
+			}
+			if h.DBName != "" {
+				addDS(h.DBName)
+			} else if h.DBSystem != "" && !strings.EqualFold(h.DBSystem, h.Service) {
+				addDS(h.DBSystem)
+			}
+		}
 		for _, e := range topo.Edges {
 			if !strings.EqualFold(e.Source, svc) {
 				continue
 			}
 			lt := strings.ToLower(e.Target)
-			if strings.Contains(lt, "postgres") || strings.Contains(lt, "redis") || strings.HasSuffix(lt, "-db") || strings.HasPrefix(lt, "rds-") {
+			if strings.Contains(lt, "postgres") || strings.Contains(lt, "redis") || strings.HasSuffix(lt, "-db") || strings.HasSuffix(lt, "-cache") || strings.HasPrefix(lt, "rds-") {
 				addDS(e.Target)
 			}
 		}
@@ -231,8 +241,13 @@ func (c *Coordinator) inferDownstreamDatastores(tenantID, svc string, traceIDs [
 	return out
 }
 
-// EnsureDemoCommandBootstrap idempotently seeds v1.6.0 demo asset_mappings and pre-warmed baselines.
-// Returns alreadySeededV160=true when the workspace has already been upgraded to v1.6.0 demo state.
+const demoV200MarkerPattern = "arn:aws:rds:eu-west-1:123456789012:db:orders-prod"
+const demoV200MarkerTarget = "orders-db"
+
+// EnsureDemoCommandBootstrap idempotently seeds v2.0.0 demo asset_mappings and pre-warmed baselines.
+// When upgrading a pre-v2.0.0 "demo" workspace lacking the v2.0.0 marker, it performs a one-time
+// cleanup of legacy demo rows, cold segments, and in-memory buffers before seeding the v2.0.0 stack.
+// Returns alreadySeededV200=true when the workspace has already been upgraded to v2.0.0 demo state.
 func (c *Coordinator) EnsureDemoCommandBootstrap(
 	ctx context.Context,
 	tenantID string,
@@ -245,7 +260,7 @@ func (c *Coordinator) EnsureDemoCommandBootstrap(
 	existingMaps, _ := c.meta.ListAssetMappings(ctx, tenantID)
 	hasMarkerMap := false
 	for _, m := range existingMaps {
-		if m.Pattern == "arn:aws:rds:eu-west-1:123456789012:db:twig-prod" {
+		if m.Pattern == demoV200MarkerPattern && m.TargetAssetID == demoV200MarkerTarget {
 			hasMarkerMap = true
 			break
 		}
@@ -253,6 +268,44 @@ func (c *Coordinator) EnsureDemoCommandBootstrap(
 	prowlerRuns, _ := c.meta.ListScanRuns(ctx, tenantID, "", "prowler", 1)
 	if hasMarkerMap && len(prowlerRuns) > 0 {
 		return true, nil
+	}
+
+	if tenantID == "demo" {
+		deletedSegs, err := c.meta.DeleteTenantDemoState(ctx, tenantID)
+		if err != nil {
+			return false, err
+		}
+		if c.storage != nil {
+			for _, seg := range deletedSegs {
+				c.storage.DeleteSegmentBlobs(ctx, seg)
+			}
+		}
+		if c.ring != nil {
+			c.ring.PurgeTenant(tenantID)
+		}
+		if c.topo != nil {
+			c.topo.PurgeTenant(tenantID)
+		}
+		c.BumpCommandEpoch(tenantID)
+		c.l0Mu.Lock()
+		for k := range c.l0 {
+			if k.tenantID == tenantID {
+				delete(c.l0, k)
+			}
+		}
+		c.l0Mu.Unlock()
+		c.cmdBufMu.Lock()
+		for k := range c.pendingAssets {
+			if k.tenantID == tenantID {
+				delete(c.pendingAssets, k)
+			}
+		}
+		for k := range c.pendingWAF {
+			if k.tenantID == tenantID {
+				delete(c.pendingWAF, k)
+			}
+		}
+		c.cmdBufMu.Unlock()
 	}
 
 	for _, m := range mappings {

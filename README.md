@@ -73,7 +73,7 @@ res, err := cli.Query(ctx, `logs | where service == "checkout-api" | limit 50`)
 
 - **Docker Compose (`siemboxd` + `cloudflared` sidecar):** `deploy/docker/docker-compose.yml`
 - **Systemd unit:** `deploy/systemd/siemboxd.service`
-- **Cloudflare Tunnel ingress (`c22fa7d0-890d-44bf-b490-9d907a296834`):** `deploy/cloudflare/tunnel-ingress.json` and `deploy/cloudflare/configure-tunnel.sh` (dry-run by default; pass `--apply` to push)
+- **Cloudflare Tunnel ingress (`<YOUR_TUNNEL_ID>`):** `deploy/cloudflare/tunnel-ingress.json` and `deploy/cloudflare/configure-tunnel.sh` (dry-run by default; pass `--apply` to push)
 - **Marketing Static Assets (`siembox.com`):** `site/cloudflare.config.ts`
 
 ## License

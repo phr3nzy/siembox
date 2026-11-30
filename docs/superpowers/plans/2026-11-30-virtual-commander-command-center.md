@@ -27,7 +27,7 @@
 - **Drained ECS tasks and feature-branch CI scans poisoning production drift**: Stopped rolling-deploy containers silent `>15m` must not flag a service `drifted`/`unscanned`, and PR/feature-branch container scans must not overwrite authoritative `main`/prod passing digest verification. (Pinned in Task 3.)
 - **Cross-service attack chains vs. unrelated scanners on the same endpoint**: Multi-hop traces (`WAF -> web -> api -> redis`) with different actors/tactics must fuse via `trace_id`, actor-less post-compromise anomalies (`egress_first_seen`, `tls_issuer_change`) must attach to active stories on the same service, static `ci_security_scan` signals must never spawn runtime stories, and two distinct external attacker IPs hitting the same endpoint must never merge into one story. (Pinned in Task 5.)
 - **SSRF & bearer-URL leakage on Alert Webhooks**: `POST /api/v1/admin/webhooks` targeting loopback/RFC1918/IMDS (`169.254.169.254`) must be rejected when `--allow-private-webhooks` is false; `GET /api/v1/admin/webhooks` must return `403` for demo/query tokens and mask Slack/Discord path tokens and PagerDuty routing keys for admins. (Pinned in Task 6.)
-- **Slash-bearing AWS ARNs & deep-link reload on `/command`**: Direct navigation or hard refresh to `/command?asset=datastore:arn:aws:rds:eu-west-1:123456789012:db:twig-prod` or `/command?story=<id>&range=7d` must decode cleanly through Chi wildcard routing, open the right-hand Tactical Dossier / Kill-Chain Timeline with `0px` horizontal table overflow across `1024px`–`1920px`, and restore prior state on Browser Back. (Pinned in Tasks 7 & 9.)
+- **Slash-bearing AWS ARNs & deep-link reload on `/command`**: Direct navigation or hard refresh to `/command?asset=datastore:arn:aws:rds:eu-west-1:123456789012:db:orders-prod` or `/command?story=<id>&range=7d` must decode cleanly through Chi wildcard routing, open the right-hand Tactical Dossier / Kill-Chain Timeline with `0px` horizontal table overflow across `1024px`–`1920px`, and restore prior state on Browser Back. (Pinned in Tasks 7 & 9.)
 
 ---
 
@@ -52,7 +52,7 @@
 - Create: `internal/store/meta/webhooks.go`, `internal/api/handlers_webhooks.go` & modify `internal/siem/webhook.go`, `internal/siem/webhook_test.go` — persisted `alert_webhooks`, Slack/Discord/PagerDuty/Generic formatters, URL masking, bounded async dispatcher, admin-only CRUD + test endpoint.
 - Create: `internal/api/handlers_command.go`, `internal/api/command_test.go` & modify `internal/api/server.go` — `/api/v1/command/{sitrep,graph,assets/*,stories,stories/{id},stories/{id}/promote,baselines/trust,mappings}` + 2-hop Toxic Combination scorer.
 - Modify: `internal/siql/executor.go` — `stories` SiQL source + `endpoint_url`, `resource_id`, `has_snippet` fields on `findings`.
-- Modify: `internal/demo/generator.go`, `internal/demo/generator_test.go` — `v1.6.0` idempotent Virtual Commander demo (`twig` fleet, 7-pillar findings with `LoC` snippets, image drift, rogue TLS CA, 2 Attack Stories, 3 Toxic Combinations, `asset_mappings`).
+- Modify: `internal/demo/generator.go`, `internal/demo/generator_test.go` — `v1.6.0` idempotent Virtual Commander demo (`acme` fleet, 7-pillar findings with `LoC` snippets, image drift, rogue TLS CA, 2 Attack Stories, 3 Toxic Combinations, `asset_mappings`).
 
 **Milestone 3 (`feat/command-center-ui`)**
 - Modify: `web/src/types.ts`, `web/src/api/client.ts`, `web/src/utils/router.ts`, `web/src/utils/siql.ts`, `web/src/App.tsx` — `/command` route (`Nav 1`, chord `G+V`, `?asset=&story=&focus=&range=`), `/siem/webhooks` tab, `stories` SiQL completions.
@@ -157,7 +157,7 @@
   - `(*meta.Store).PruneCommandState(ctx context.Context, nowNS int64) error` (containers `>7d`, WAF hourly & closed stories `>30d`)
 
 - [ ] **Step 1: Write failing tests in `internal/store/meta/assets_test.go` and `internal/engine/assets_test.go`**
-  - `TestAssetMappingsPrecedenceAndAWSWAFHostExtraction`: verifies explicit `asset_mappings` (`cloud_arn_prefix`, `waf_host`, `waf_webacl`, `dast_host`) override heuristics, and verifies `internal/ingest/ndjson.go` extracts `Host` from AWS WAFv2 `httpRequest.headers` JSON array (`[{"name":"Host","value":"api.twig.app"}]`) into `attrs["http.host"]`.
+  - `TestAssetMappingsPrecedenceAndAWSWAFHostExtraction`: verifies explicit `asset_mappings` (`cloud_arn_prefix`, `waf_host`, `waf_webacl`, `dast_host`) override heuristics, and verifies `internal/ingest/ndjson.go` extracts `Host` from AWS WAFv2 `httpRequest.headers` JSON array (`[{"name":"Host","value":"api.acme-shop.app"}]`) into `attrs["http.host"]`.
   - `TestStrictImageDriftIgnoresDrainedContainersAndPRScans` *(Review Focus #2)*: creates an active container (`last_seen = now - 2m`) with passing `main`/`prod` container scan (`verified`), adds a drained old container (`last_seen = now - 20m`) with an unscanned digest AND a feature-branch (`branch="feat/wip"`) container scan with a newer digest — asserts `ComputeServiceDrift` still returns `verified`. Then switches active container to a `gate_failed=true` digest (asserts `drifted`), an older superseded digest (asserts `drifted`), and an unknown digest (asserts `unscanned`).
   - `TestMaintenanceLoopPrunesExpiredCommandState`: verifies `PruneCommandState` deletes inactive `container` rows `>7d`, `waf_hourly_stats >30d`, and closed `attack_stories >30d` while keeping active rows intact.
 - [ ] **Step 2: Run failing tests**
@@ -196,7 +196,7 @@
   - `config.Config.AnomalyWarmupEvents` (default `50`), `config.Config.AnomalyWarmupDuration` (default `10 * time.Minute`)
 
 - [ ] **Step 1: Write failing tests in `internal/siem/anomaly_test.go`**
-  - `TestEgressAndTLSIssuerUnblessedUntilTrusted`: feeds 50 warm-up events for `b2b-platform-api` (asserting 0 alerts during warm-up), then sends a novel egress host (`45.155.205.42`) and rogue TLS CA on upstream `payments.vendor.com|CN=Rogue-CA`: asserts `siembox-anomaly-egress-first-seen` and `siembox-anomaly-tls-issuer-change` fire once, suppress during 1h cooldown while incrementing `hit_count`, re-fire after 1h because `state == "anomalous"`, and stop firing permanently once `TrustBaseline` transitions `state == "trusted"`. Also verifies `CN=Let's Encrypt` trusted on `upstream-a` still alerts if substituted on `upstream-b` when `upstream-b` only saw `CN=DigiCert`.
+  - `TestEgressAndTLSIssuerUnblessedUntilTrusted`: feeds 50 warm-up events for `checkout-api` (asserting 0 alerts during warm-up), then sends a novel egress host (`45.155.205.42`) and rogue TLS CA on upstream `payments.vendor.com|CN=Rogue-CA`: asserts `siembox-anomaly-egress-first-seen` and `siembox-anomaly-tls-issuer-change` fire once, suppress during 1h cooldown while incrementing `hit_count`, re-fire after 1h because `state == "anomalous"`, and stop firing permanently once `TrustBaseline` transitions `state == "trusted"`. Also verifies `CN=Let's Encrypt` trusted on `upstream-a` still alerts if substituted on `upstream-b` when `upstream-b` only saw `CN=DigiCert`.
   - `TestImageDriftBypassesWarmupAndWAFPenetrationFires`: verifies a brand-new service with 0 prior warm-up events immediately fires `siembox-anomaly-unscanned-image-drift` for unscanned, `gate_failed=true`, or stale rolled-back digests; and verifies `waf.action=BLOCK` followed within 10m by an `ERROR` span from the same `src_ip` fires `siembox-anomaly-waf-to-origin-penetration`.
 - [ ] **Step 2: Run failing tests**
   - Run: `CGO_ENABLED=0 go test -v -run 'TestEgressAndTLSIssuer|TestImageDriftBypasses' ./internal/siem/...`
@@ -230,10 +230,10 @@
 
 - [ ] **Step 1: Write failing tests in `internal/siem/stories_test.go`**
   - `TestStoryClusteringFusesTraceAndAnomaliesNeverMergesDistinctActors` *(Review Focus #3)*:
-    1. Emits 3 signals across `b2b-platform-web` (`ip:198.51.100.140`, `TA0001`), `b2b-platform-api` (`user:usr_compromised_09`, `TA0004`), and `elasticache-redis` (`host:redis-prod-01`, `TA0040`) sharing `trace_id="tr-chain-1"` -> asserts all 3 fuse into **1** Attack Story.
-    2. Emits an actor-less `egress_first_seen` anomaly (`TA0011`) on `b2b-platform-api` -> asserts it attaches to that same story.
+    1. Emits 3 signals across `storefront-web` (`ip:198.51.100.140`, `TA0001`), `checkout-api` (`user:usr_compromised_09`, `TA0004`), and `elasticache-redis` (`host:redis-prod-01`, `TA0040`) sharing `trace_id="tr-chain-1"` -> asserts all 3 fuse into **1** Attack Story.
+    2. Emits an actor-less `egress_first_seen` anomaly (`TA0011`) on `checkout-api` -> asserts it attaches to that same story.
     3. Emits a static `ci_security_scan` signal (rule #31) -> asserts it is excluded and spawns 0 stories.
-    4. Emits a signal from a distinct attacker `ip:203.0.113.99` hitting `b2b-platform-web` (`TA0001`) -> asserts a **separate** 2nd story is created (never merged with `198.51.100.140`).
+    4. Emits a signal from a distinct attacker `ip:203.0.113.99` hitting `storefront-web` (`TA0001`) -> asserts a **separate** 2nd story is created (never merged with `198.51.100.140`).
   - `TestStoryFalsePositiveSuppressionContainedReopenAndIdempotentPromote`: marks story `false_positive` -> asserts `suppressed_until` blocks duplicate story creation for 24h, marks constituent signals `benign`, and trusts constituent anomaly baseline; marks another story `contained` -> verifies renewed attack opens a fresh story; calls `PromoteToCase` twice -> verifies idempotent return of the same `case_id`.
 - [ ] **Step 2: Run failing tests**
   - Run: `CGO_ENABLED=0 go test -v -run 'TestStoryClustering|TestStoryFalsePositive' ./internal/siem/...`
@@ -302,14 +302,14 @@
   - SiQL `stories` source (`status`, `severity`, `primary_actor`, `signal_count`, `affected_services`, `title`, `first_seen_ts`, `last_seen_ts`) and `findings` additions (`endpoint_url`, `resource_id`, `has_snippet`).
 
 - [ ] **Step 1: Write failing tests in `internal/api/command_test.go` and `internal/demo/generator_test.go`**
-  - `TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN` *(Review Focus #5 backend)*: seeds a 3-tier `aws-waf -> b2b-platform-web -> b2b-platform-api -> rds-postgres` fleet with `asset_mappings` binding `arn:aws:rds:eu-west-1:123456789012:db:twig-prod -> datastore:rds-postgres`, verifies `GET /api/v1/command/sitrep` returns 7-pillar posture + 2-hop Toxic Combinations (`>= 55` with explicit `factors[]`), `GET /api/v1/command/assets/datastore/arn:aws:rds:eu-west-1:123456789012:db:twig-prod` returns `200` with linked Prowler misconfig, `POST /api/v1/query` executes `stories | where status == "open"`, and demo token gets `403` on all command mutating routes.
-  - `TestDemoWorkspaceV160VirtualCommanderIdempotent`: runs demo bootstrap + `EmitCycle` twice (simulating daemon restart on an upgraded `v1.5.1` DB) and asserts 7-pillar findings with redacted `LoC` snippets, image digest drift on `b2b-platform-api`, rogue TLS CA anomaly, `>= 2` active Attack Stories, `>= 3` Toxic Combinations, `asset_mappings` present, and zero duplicate stories/runs on restart.
+  - `TestCommandSitrepGraphDossierToxicCombinationsAndWildcardARN` *(Review Focus #5 backend)*: seeds a 3-tier `aws-waf -> storefront-web -> checkout-api -> rds-postgres` fleet with `asset_mappings` binding `arn:aws:rds:eu-west-1:123456789012:db:orders-prod -> datastore:rds-postgres`, verifies `GET /api/v1/command/sitrep` returns 7-pillar posture + 2-hop Toxic Combinations (`>= 55` with explicit `factors[]`), `GET /api/v1/command/assets/datastore/arn:aws:rds:eu-west-1:123456789012:db:orders-prod` returns `200` with linked Prowler misconfig, `POST /api/v1/query` executes `stories | where status == "open"`, and demo token gets `403` on all command mutating routes.
+  - `TestDemoWorkspaceV160VirtualCommanderIdempotent`: runs demo bootstrap + `EmitCycle` twice (simulating daemon restart on an upgraded `v1.5.1` DB) and asserts 7-pillar findings with redacted `LoC` snippets, image digest drift on `checkout-api`, rogue TLS CA anomaly, `>= 2` active Attack Stories, `>= 3` Toxic Combinations, `asset_mappings` present, and zero duplicate stories/runs on restart.
 - [ ] **Step 2: Run failing tests**
   - Run: `CGO_ENABLED=0 go test -v -run 'TestCommandSitrep|TestDemoWorkspaceV160' ./internal/api/... ./internal/demo/...`
   - Expected: FAIL.
 - [ ] **Step 3: Implement `handlers_command.go`, SiQL `stories` source, and `v1.6.0` demo generator**
   - Implement 2-hop BFS Toxic Combination scorer (`+25` internet-facing, `+25` active critical/high story, `+20` critical/high finding across all 7 categories, `+15` behavioral anomaly or strict `drifted`/`unscanned`, `+15` 2-hop datastore reachability).
-  - Update `internal/demo/generator.go` with `v1.6.0` idempotent seed marker and full `twig` scenario.
+  - Update `internal/demo/generator.go` with `v1.6.0` idempotent seed marker and full `acme` scenario.
 - [ ] **Step 4: Run full Milestone 2 verification (including `-race`)**
   - Run: `CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./... && CGO_ENABLED=1 go test -race -count=1 ./internal/...`
   - Expected: PASS (0 races, 0 failures).
@@ -339,7 +339,7 @@
   - `SiemboxApiClient` methods: `getCommandSitrep`, `getCommandGraph`, `getCommandAssetDossier`, `listCommandStories`, `updateCommandStoryStatus`, `promoteCommandStory`, `trustCommandBaseline`, `listCommandMappings`, `createCommandMapping`, `deleteCommandMapping`, `listAlertWebhooks`, `createAlertWebhook`, `deleteAlertWebhook`, `testAlertWebhook`.
 
 - [ ] **Step 1: Write failing tests in `web/src/__tests__/siqlEditor.test.tsx` and `web/src/__tests__/routingAndUx.test.tsx`**
-  - Verify `parseConsoleUrl('/command', '?asset=service:b2b-platform-api&range=24h')` & `buildConsoleUrl(...)` round-trip cleanly (including slash-bearing ARNs), `/siem/webhooks` parses to `{ view: 'siem', siemTab: 'webhooks' }`, `/` still resolves to `overview`, and `<SiqlEditor />` suggests `stories` source and its fields (`primary_actor`, `signal_count`, `affected_services`).
+  - Verify `parseConsoleUrl('/command', '?asset=service:checkout-api&range=24h')` & `buildConsoleUrl(...)` round-trip cleanly (including slash-bearing ARNs), `/siem/webhooks` parses to `{ view: 'siem', siemTab: 'webhooks' }`, `/` still resolves to `overview`, and `<SiqlEditor />` suggests `stories` source and its fields (`primary_actor`, `signal_count`, `affected_services`).
 - [ ] **Step 2: Run failing tests**
   - Run: `pnpm --dir web test --run`
   - Expected: FAIL.
@@ -372,7 +372,7 @@
 
 - [ ] **Step 1: Write failing tests in `web/src/__tests__/commandView.test.tsx`** *(Review Focus #5 frontend)*
   - `renders Command Center progressively with skeletons, 7-pillar posture, Toxic Combinations, and opens Tactical Dossier with highlighted LoC snippet on node click`
-  - `deep-links directly to /command?asset=datastore:arn:aws:rds:eu-west-1:123456789012:db:twig-prod and /command?story=... and restores selection on Browser Back`
+  - `deep-links directly to /command?asset=datastore:arn:aws:rds:eu-west-1:123456789012:db:orders-prod and /command?story=... and restores selection on Browser Back`
   - `clicks Trust in Baseline, updates Attack Story status, promotes Story to Case, and manages Asset Mappings`
   - `renders admin Webhooks tab at /siem/webhooks with masked URLs, test delivery, and read-only lock for demo sessions`
 - [ ] **Step 2: Run failing tests**
@@ -406,7 +406,7 @@
   - Run `pnpm --dir web build && rm -rf internal/api/ui/dist/* && cp -r web/dist/* internal/api/ui/dist/ && pnpm --dir site build && make build`.
 - [ ] **Step 2: Run full Go (`-race`), Vitest, and real Headless Chromium CDP audit against `./bin/siemboxd --demo-workspace`**
   - Verify `CGO_ENABLED=0 go vet ./...`, `CGO_ENABLED=0 go test -count=1 ./...`, `CGO_ENABLED=1 go test -race -count=1 ./...`, `pnpm --dir web test --run`.
-  - Launch `./bin/siemboxd --demo-workspace` on a temp data dir + port, open `/command`, `/command?asset=service:b2b-platform-api`, `/command?story=...`, and `/siem/webhooks` in `/usr/bin/google-chrome --headless=new` across `1024x900`, `1280x900`, `1440x950`, and `1920x1080`: verify `0px` horizontal clipping on all tables, `0px` drag lag on Tactical Graph nodes, zero edge-pill overlaps, clean highlighted `LoC` code rendering, and zero console/page errors.
+  - Launch `./bin/siemboxd --demo-workspace` on a temp data dir + port, open `/command`, `/command?asset=service:checkout-api`, `/command?story=...`, and `/siem/webhooks` in `/usr/bin/google-chrome --headless=new` across `1024x900`, `1280x900`, `1440x950`, and `1920x1080`: verify `0px` horizontal clipping on all tables, `0px` drag lag on Tactical Graph nodes, zero edge-pill overlaps, clean highlighted `LoC` code rendering, and zero console/page errors.
 - [ ] **Step 3: Push Milestone 3 PR (`feat/command-center-ui`), watch all 4 CI checks pass, squash-merge to `main`**
 - [ ] **Step 4: Tag `v1.6.0`, push tag to GitHub, deploy `site/` to Cloudflare (`npx wrangler deploy`), rebuild `bin/siembox{,d}` on `main`, and deploy to `siemboxd.service` (or report sudo command if password required)**
   - Verify `https://siembox.com/` (`200`), `https://app.siembox.com/healthz` (`200`), and GitHub Actions `CI` + `Release v1.6.0` runs.

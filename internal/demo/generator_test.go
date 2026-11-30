@@ -7,7 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/phr3nzy/siembox/internal/config"
 	"github.com/phr3nzy/siembox/internal/demo"
+	"github.com/phr3nzy/siembox/internal/engine"
 	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/traces"
 )
@@ -127,5 +129,159 @@ func TestGeneratorEmitCycleAttackChainsAndRun(t *testing.T) {
 	defer cancel()
 	if err := gen.Run(ctx, 10*time.Millisecond); err != nil {
 		t.Fatalf("Run returned unexpected error on context cancellation: %v", err)
+	}
+}
+
+func TestDemoUpgradePurgesLegacyWorkReferences(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	legacySvc := "legacy-v1-api"
+	legacyARN := "arn:aws:rds:eu-west-1:123456789012:db:legacy-v1-db"
+
+	// Phase 1: Seed a pre-v2.0.0 demo DB lacking the v2.0.0 marker mapping.
+	cfg1 := config.Default()
+	cfg1.DataDir = dataDir
+	cfg1.SingleOrg = false
+	cfg1.DemoWorkspace = false
+	c1, err := engine.NewCoordinator(cfg1)
+	if err != nil {
+		t.Fatalf("NewCoordinator phase 1: %v", err)
+	}
+	if err := c1.Start(ctx); err != nil {
+		t.Fatalf("Start phase 1: %v", err)
+	}
+	if _, err := c1.Tenants().BootstrapDemoWorkspace(ctx); err != nil {
+		t.Fatalf("BootstrapDemoWorkspace: %v", err)
+	}
+	nowNS := time.Now().UTC().UnixNano()
+	if _, err := c1.Meta().UpsertAssetMapping(ctx, model.AssetMapping{
+		TenantID:        "demo",
+		MatchKind:       model.MappingKindCloudARNPrefix,
+		Pattern:         legacyARN,
+		TargetAssetType: model.AssetTypeDatastore,
+		TargetAssetID:   "legacy-db",
+		CreatedAt:       nowNS,
+	}); err != nil {
+		t.Fatalf("seed legacy mapping: %v", err)
+	}
+	if _, err := c1.IngestScan(ctx, "demo", model.ScanIngestMetadata{
+		Format:  "gitleaks",
+		Repo:    "legacy/repo",
+		Service: legacySvc,
+		Target:  "legacy-secrets",
+	}, []byte(`[{"RuleID":"legacy-key","Description":"Legacy secret","StartLine":1,"EndLine":1,"Match":"REDACTED","Secret":"REDACTED","File":"apps/legacy/a.env","Commit":"abc","Fingerprint":"legacy-fp-1"}]`)); err != nil {
+		t.Fatalf("seed legacy scan: %v", err)
+	}
+	if err := c1.Meta().UpsertAttackStory(ctx, model.AttackStory{
+		ID:               "story-legacy-1",
+		TenantID:         "demo",
+		Title:            "Legacy Incident on " + legacySvc,
+		Severity:         "high",
+		Status:           model.StoryStatusOpen,
+		PrimaryActor:     "198.51.100.1",
+		AffectedServices: []string{legacySvc},
+		AffectedAssets:   []string{"service:" + legacySvc},
+		FirstSeenTS:      nowNS,
+		LastSeenTS:       nowNS,
+	}); err != nil {
+		t.Fatalf("seed legacy story: %v", err)
+	}
+	if err := c1.IngestLogs(ctx, "demo", []model.LogRecord{{
+		Timestamp: nowNS,
+		IngestTS:  nowNS,
+		Severity:  "INFO",
+		Service:   legacySvc,
+		Host:      "legacy-host",
+		Body:      "legacy log line",
+	}}); err != nil {
+		t.Fatalf("seed legacy log: %v", err)
+	}
+	if err := c1.FlushAll(ctx); err != nil {
+		t.Fatalf("FlushAll phase 1: %v", err)
+	}
+	if err := c1.Close(); err != nil {
+		t.Fatalf("Close phase 1: %v", err)
+	}
+
+	// Phase 2: Restart with --demo-workspace enabled (v2.0.0 upgrade path).
+	cfg2 := config.Default()
+	cfg2.DataDir = dataDir
+	cfg2.SingleOrg = false
+	cfg2.DemoWorkspace = true
+	c2, err := engine.NewCoordinator(cfg2)
+	if err != nil {
+		t.Fatalf("NewCoordinator phase 2: %v", err)
+	}
+	if err := c2.Start(ctx); err != nil {
+		t.Fatalf("Start phase 2: %v", err)
+	}
+
+	// Verify all legacy pre-v2.0.0 rows were purged.
+	maps, err := c2.Meta().ListAssetMappings(ctx, "demo")
+	if err != nil {
+		t.Fatalf("ListAssetMappings: %v", err)
+	}
+	hasOrdersMarker := false
+	for _, m := range maps {
+		if m.Pattern == legacyARN || m.TargetAssetID == "legacy-db" {
+			t.Fatalf("legacy asset mapping survived v2.0.0 upgrade: %+v", m)
+		}
+		if m.Pattern == "arn:aws:rds:eu-west-1:123456789012:db:orders-prod" && m.TargetAssetID == "orders-db" {
+			hasOrdersMarker = true
+		}
+	}
+	if !hasOrdersMarker {
+		t.Fatalf("expected v2.0.0 orders-prod -> orders-db marker mapping, got %+v", maps)
+	}
+
+	runs, err := c2.Meta().ListScanRuns(ctx, "demo", "", "", 50)
+	if err != nil {
+		t.Fatalf("ListScanRuns: %v", err)
+	}
+	seenServices := map[string]bool{}
+	for _, r := range runs {
+		if r.Service == legacySvc {
+			t.Fatalf("legacy scan run survived v2.0.0 upgrade: %+v", r)
+		}
+		seenServices[r.Service] = true
+	}
+	if !seenServices["checkout-api"] || !seenServices["storefront-web"] {
+		t.Fatalf("expected v2.0.0 commerce services seeded in scan runs, got %v", seenServices)
+	}
+
+	stories, err := c2.Meta().ListAttackStories(ctx, "demo", model.StoryFilter{Limit: 50})
+	if err != nil {
+		t.Fatalf("ListAttackStories: %v", err)
+	}
+	for _, st := range stories {
+		if st.ID == "story-legacy-1" || strings.Contains(st.Title, legacySvc) {
+			t.Fatalf("legacy attack story survived v2.0.0 upgrade: %+v", st)
+		}
+	}
+	runCountAfterUpgrade := len(runs)
+	if err := c2.Close(); err != nil {
+		t.Fatalf("Close phase 2: %v", err)
+	}
+
+	// Phase 3: Restart again and verify v2.0.0 bootstrap is idempotent (no duplicate scan runs).
+	cfg3 := config.Default()
+	cfg3.DataDir = dataDir
+	cfg3.SingleOrg = false
+	cfg3.DemoWorkspace = true
+	c3, err := engine.NewCoordinator(cfg3)
+	if err != nil {
+		t.Fatalf("NewCoordinator phase 3: %v", err)
+	}
+	if err := c3.Start(ctx); err != nil {
+		t.Fatalf("Start phase 3: %v", err)
+	}
+	defer c3.Close()
+
+	runsAfterRestart, err := c3.Meta().ListScanRuns(ctx, "demo", "", "", 50)
+	if err != nil {
+		t.Fatalf("ListScanRuns phase 3: %v", err)
+	}
+	if len(runsAfterRestart) != runCountAfterUpgrade {
+		t.Fatalf("expected idempotent demo scan run count %d after restart, got %d", runCountAfterUpgrade, len(runsAfterRestart))
 	}
 }

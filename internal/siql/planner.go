@@ -106,19 +106,136 @@ func BuildPlan(ast *QueryAST, req model.QueryRequest, now time.Time) (*Plan, err
 		sort.Strings(searchTokens)
 	}
 
+	skipAttrs, projFields := deriveProjectionHints(ast)
+
 	return &Plan{
 		ReqMinTS: reqMinTS,
 		ReqMaxTS: reqMaxTS,
 		MinTS:    minTS,
 		MaxTS:    maxTS,
 		ScanOpts: storage.ScanOptions{
-			MinTS:        minTS,
-			MaxTS:        maxTS,
-			BloomEquals:  bloomEquals,
-			SearchTokens: searchTokens,
+			MinTS:           minTS,
+			MaxTS:           maxTS,
+			BloomEquals:     bloomEquals,
+			SearchTokens:    searchTokens,
+			SkipAttrs:       skipAttrs,
+			ProjectedFields: projFields,
 		},
 		Impossible: impossible,
 	}, nil
+}
+
+func deriveProjectionHints(ast *QueryAST) (skipAttrs bool, projected []string) {
+	if ast == nil || (ast.Source != model.SignalLogs && ast.Source != model.SignalSpans) {
+		return false, nil
+	}
+	// Find whether a StatsStage or FieldsStage bounds the needed columns without intervening search/parse/json.
+	hasBoundedProjection := false
+	refs := make(map[string]struct{})
+	for _, st := range ast.Stages {
+		switch s := st.(type) {
+		case SearchStage, ParseStage, JSONStage:
+			return false, nil
+		case WhereStage:
+			collectExprFields(s.Expr, refs)
+		case StatsStage:
+			hasBoundedProjection = true
+			for _, gb := range s.GroupBy {
+				if gb.IsBin {
+					refs["timestamp"] = struct{}{}
+				} else if gb.Field != "" {
+					refs[strings.ToLower(gb.Field)] = struct{}{}
+				}
+			}
+			for _, agg := range s.Aggs {
+				if agg.Field != "" {
+					refs[strings.ToLower(agg.Field)] = struct{}{}
+				}
+				if agg.Func == "rate" {
+					refs["timestamp"] = struct{}{}
+				}
+			}
+			// Stages after stats operate on aggregated output, not raw Parquet columns.
+			goto checkRefs
+		case FieldsStage:
+			hasBoundedProjection = true
+			for _, f := range s.Fields {
+				if f != "" {
+					refs[strings.ToLower(f)] = struct{}{}
+				}
+			}
+		case SortStage:
+			for _, k := range s.Keys {
+				if k.Field != "" {
+					refs[strings.ToLower(k.Field)] = struct{}{}
+				}
+			}
+		}
+	}
+checkRefs:
+	if !hasBoundedProjection {
+		return false, nil
+	}
+	out := make([]string, 0, len(refs))
+	for f := range refs {
+		if strings.HasPrefix(f, "attrs") {
+			return false, nil
+		}
+		if ast.Source == model.SignalLogs {
+			switch f {
+			case "tenant_id", "seq", "timestamp", "ts", "ingest_ts", "trace_id", "span_id",
+				"severity", "severity_num", "service", "host", "body":
+				out = append(out, f)
+			default:
+				return false, nil
+			}
+		} else {
+			switch f {
+			case "tenant_id", "seq", "timestamp", "ts", "end_timestamp", "duration_ns",
+				"trace_id", "span_id", "parent_span_id", "service", "operation", "kind", "status_code", "host":
+				out = append(out, f)
+			default:
+				return false, nil
+			}
+		}
+	}
+	if len(out) == 0 {
+		return true, []string{"seq"}
+	}
+	sort.Strings(out)
+	return true, out
+}
+
+func collectExprFields(expr Expr, refs map[string]struct{}) {
+	if expr == nil {
+		return
+	}
+	switch e := expr.(type) {
+	case BinaryLogicExpr:
+		collectExprFields(e.Left, refs)
+		collectExprFields(e.Right, refs)
+	case NotExpr:
+		collectExprFields(e.Expr, refs)
+	case CompareExpr:
+		collectExprFields(e.Left, refs)
+		collectExprFields(e.Right, refs)
+	case InExpr:
+		collectExprFields(e.Left, refs)
+		for _, v := range e.Values {
+			collectExprFields(v, refs)
+		}
+	case CIDRExpr:
+		collectExprFields(e.Field, refs)
+	case UnaryMinusExpr:
+		collectExprFields(e.Expr, refs)
+	case ArithExpr:
+		collectExprFields(e.Left, refs)
+		collectExprFields(e.Right, refs)
+	case FieldExpr:
+		if e.Path != "" {
+			refs[strings.ToLower(e.Path)] = struct{}{}
+		}
+	}
 }
 
 type timeRange struct {

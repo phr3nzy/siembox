@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -16,15 +17,19 @@ import (
 	"github.com/phr3nzy/siembox/internal/ingest"
 	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/tenant"
+	"golang.org/x/sync/singleflight"
 )
 
 type principalCtxKey struct{}
 
 // Server exposes the unified Siembox HTTP, OTLP, WebSocket, and embedded SPA API.
 type Server struct {
-	coord  *engine.Coordinator
-	cfg    *config.Config
-	router chi.Router
+	coord        *engine.Coordinator
+	cfg          *config.Config
+	router       chi.Router
+	fleetCacheMu sync.RWMutex
+	fleetCache   map[fleetCacheKey]fleetCacheEntry
+	fleetSF      singleflight.Group
 }
 
 // NewServer builds a Chi router wiring ingest, query, traces, metrics, SIEM, admin, and embedded SPA routes.
@@ -37,8 +42,9 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 	}
 
 	s := &Server{
-		coord: coord,
-		cfg:   cfg,
+		coord:      coord,
+		cfg:        cfg,
+		fleetCache: make(map[fleetCacheKey]fleetCacheEntry, 16),
 	}
 
 	r := chi.NewRouter()

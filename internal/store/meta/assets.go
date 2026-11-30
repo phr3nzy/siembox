@@ -33,7 +33,8 @@ func (s *Store) UpsertRuntimeAssetsBatch(ctx context.Context, assets []model.Run
 	}
 	nowNS := time.Now().UTC().UnixNano()
 
-	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+	touchedTenants := make(map[string]struct{}, 2)
+	return s.withWriteTxPost(ctx, func(tx *sql.Tx) error {
 		stmtSel, err := tx.PrepareContext(ctx, `
 			SELECT service, environment, host, region, cloud_account,
 			       container_id, ecs_task_arn, image_name, image_digest, commit_sha, version,
@@ -169,14 +170,19 @@ func (s *Store) UpsertRuntimeAssetsBatch(ctx context.Context, assets []model.Run
 			); err != nil {
 				return err
 			}
+			touchedTenants[merged.TenantID] = struct{}{}
 		}
 		return nil
+	}, func() {
+		for tid := range touchedTenants {
+			s.cache.invalidateAssets(tid)
+		}
 	})
 }
 
 // GetRuntimeAsset retrieves a single runtime asset by (tenantID, assetType, assetID).
 func (s *Store) GetRuntimeAsset(ctx context.Context, tenantID, assetType, assetID string) (*model.RuntimeAsset, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRowRead(ctx, `
 		SELECT tenant_id, asset_type, asset_id, service, environment, host, region, cloud_account,
 		       container_id, ecs_task_arn, image_name, image_digest, commit_sha, version,
 		       internet_facing, observed_hosts_json, observed_egress_json, observed_tls_issuers_json,
@@ -199,21 +205,23 @@ func (s *Store) ListActiveRuntimeAssets(ctx context.Context, tenantID string, no
 	ctrCutoff := nowNS - ActiveContainerWindow.Nanoseconds()
 	assetCutoff := nowNS - ActiveAssetWindow.Nanoseconds()
 
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT tenant_id, asset_type, asset_id, service, environment, host, region, cloud_account,
-		       container_id, ecs_task_arn, image_name, image_digest, commit_sha, version,
-		       internet_facing, observed_hosts_json, observed_egress_json, observed_tls_issuers_json,
-		       first_seen_ts, last_seen_ts, attrs
-		FROM runtime_assets
-		WHERE tenant_id = ?
-		  AND ((asset_type = 'container' AND last_seen_ts >= ?) OR (asset_type != 'container' AND last_seen_ts >= ?))
-		ORDER BY asset_type ASC, last_seen_ts DESC, asset_id ASC
-	`, tenantID, ctrCutoff, assetCutoff)
+	cached, err := s.loadTenantRuntimeAssets(ctx, tenantID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	return scanRuntimeAssetRows(rows)
+	out := make([]model.RuntimeAsset, 0, len(cached.all))
+	for i := range cached.all {
+		a := cached.all[i]
+		if a.AssetType == model.AssetTypeContainer {
+			if a.LastSeenTS < ctrCutoff {
+				continue
+			}
+		} else if a.LastSeenTS < assetCutoff {
+			continue
+		}
+		out = append(out, cloneRuntimeAsset(a))
+	}
+	return out, nil
 }
 
 // ListActiveContainersForService returns containers belonging to service seen within the trailing 15m window.
@@ -226,13 +234,13 @@ func (s *Store) ListActiveContainersForService(ctx context.Context, tenantID, se
 	}
 	ctrCutoff := nowNS - ActiveContainerWindow.Nanoseconds()
 
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.queryRead(ctx, `
 		SELECT tenant_id, asset_type, asset_id, service, environment, host, region, cloud_account,
 		       container_id, ecs_task_arn, image_name, image_digest, commit_sha, version,
 		       internet_facing, observed_hosts_json, observed_egress_json, observed_tls_issuers_json,
 		       first_seen_ts, last_seen_ts, attrs
 		FROM runtime_assets
-		WHERE tenant_id = ? AND asset_type = 'container' AND LOWER(service) = LOWER(?) AND last_seen_ts >= ?
+		WHERE tenant_id = ? AND asset_type = 'container' AND service = ? COLLATE NOCASE AND last_seen_ts >= ?
 		ORDER BY last_seen_ts DESC, asset_id ASC
 	`, tenantID, strings.TrimSpace(service), ctrCutoff)
 	if err != nil {
@@ -240,6 +248,171 @@ func (s *Store) ListActiveContainersForService(ctx context.Context, tenantID, se
 	}
 	defer rows.Close()
 	return scanRuntimeAssetRows(rows)
+}
+
+type driftContainerInfo struct {
+	environment string
+	imageDigest string
+	lastSeenTS  int64
+}
+
+type driftScanInfo struct {
+	id          string
+	timestamp   int64
+	imageDigest string
+	gateFailed  bool
+}
+
+type driftScanIndex struct {
+	latestByEnv map[string]*driftScanInfo // envLower -> newest authoritative scan
+	latestAny   *driftScanInfo
+	digestByEnv map[string]*driftScanInfo // envLower+"\x00"+digestLower -> newest scan
+	digestAny   map[string]*driftScanInfo // digestLower -> newest scan
+}
+
+func (idx *driftScanIndex) add(env, digest string, info *driftScanInfo) {
+	envLow := strings.ToLower(strings.TrimSpace(env))
+	digLow := strings.ToLower(strings.TrimSpace(digest))
+	if idx.latestAny == nil {
+		idx.latestAny = info
+	}
+	if envLow != "" {
+		if idx.latestByEnv == nil {
+			idx.latestByEnv = make(map[string]*driftScanInfo, 4)
+		}
+		if _, ok := idx.latestByEnv[envLow]; !ok {
+			idx.latestByEnv[envLow] = info
+		}
+	}
+	if digLow != "" {
+		if idx.digestAny == nil {
+			idx.digestAny = make(map[string]*driftScanInfo, 4)
+		}
+		if _, ok := idx.digestAny[digLow]; !ok {
+			idx.digestAny[digLow] = info
+		}
+		if envLow != "" {
+			if idx.digestByEnv == nil {
+				idx.digestByEnv = make(map[string]*driftScanInfo, 4)
+			}
+			k := envLow + "\x00" + digLow
+			if _, ok := idx.digestByEnv[k]; !ok {
+				idx.digestByEnv[k] = info
+			}
+		}
+	}
+}
+
+func driftStatusRank(st string) int {
+	switch st {
+	case model.DriftStatusUnscanned:
+		return 4
+	case model.DriftStatusDrifted:
+		return 3
+	case model.DriftStatusVerified:
+		return 2
+	default:
+		return 1
+	}
+}
+
+func evalServiceDrift(service string, containers []driftContainerInfo, fallback *driftContainerInfo, ctrCutoff int64, scans *driftScanIndex) model.DriftVerdict {
+	verdict := model.DriftVerdict{
+		Service: service,
+		Status:  model.DriftStatusUnknown,
+	}
+
+	activeCount := 0
+	for i := range containers {
+		if containers[i].lastSeenTS >= ctrCutoff {
+			activeCount++
+		}
+	}
+	useFallback := false
+	if activeCount == 0 && fallback != nil && fallback.imageDigest != "" && fallback.lastSeenTS >= ctrCutoff {
+		activeCount = 1
+		useFallback = true
+	}
+	verdict.ActiveContainers = activeCount
+	if activeCount == 0 {
+		return verdict
+	}
+
+	evalOne := func(ctr driftContainerInfo) {
+		digest := strings.TrimSpace(ctr.imageDigest)
+		if digest == "" {
+			return
+		}
+		envLow := strings.ToLower(strings.TrimSpace(ctr.environment))
+		digLow := strings.ToLower(digest)
+
+		var latestAuth, digestScan *driftScanInfo
+		if scans != nil {
+			if envLow != "" {
+				latestAuth = scans.latestByEnv[envLow]
+			}
+			if latestAuth == nil {
+				latestAuth = scans.latestAny
+			}
+			if envLow != "" {
+				digestScan = scans.digestByEnv[envLow+"\x00"+digLow]
+			}
+			if digestScan == nil {
+				digestScan = scans.digestAny[digLow]
+			}
+		}
+
+		var (
+			ctrStatus string
+			ctrReason string
+		)
+		switch {
+		case digestScan == nil:
+			ctrStatus = model.DriftStatusUnscanned
+			ctrReason = "running image digest has no authoritative container scan"
+			verdict.UnscannedContainers++
+		case digestScan.gateFailed:
+			ctrStatus = model.DriftStatusDrifted
+			ctrReason = "running image digest failed container security gate"
+			verdict.DriftedContainers++
+		case latestAuth != nil && latestAuth.imageDigest != "" && !strings.EqualFold(latestAuth.imageDigest, digest):
+			ctrStatus = model.DriftStatusDrifted
+			ctrReason = "running image digest differs from latest authoritative container scan"
+			verdict.DriftedContainers++
+		case latestAuth != nil && latestAuth.gateFailed:
+			ctrStatus = model.DriftStatusDrifted
+			ctrReason = "latest authoritative container scan failed gate"
+			verdict.DriftedContainers++
+		default:
+			ctrStatus = model.DriftStatusVerified
+			ctrReason = "running image digest matches latest passing container scan"
+		}
+
+		if driftStatusRank(ctrStatus) > driftStatusRank(verdict.Status) || (verdict.RunningDigest == "" && digest != "") {
+			if driftStatusRank(ctrStatus) >= driftStatusRank(verdict.Status) {
+				verdict.Status = ctrStatus
+				verdict.Reason = ctrReason
+				verdict.RunningDigest = digest
+			}
+		}
+		if latestAuth != nil && verdict.ExpectedDigest == "" {
+			verdict.ExpectedDigest = latestAuth.imageDigest
+			verdict.LastScanID = latestAuth.id
+			verdict.LastScanTS = latestAuth.timestamp
+		}
+	}
+
+	if useFallback {
+		evalOne(*fallback)
+		return verdict
+	}
+	for i := range containers {
+		if containers[i].lastSeenTS < ctrCutoff {
+			continue
+		}
+		evalOne(containers[i])
+	}
+	return verdict
 }
 
 // ComputeServiceDrift computes strict container image digest verification rolled up across active
@@ -256,93 +429,64 @@ func (s *Store) ComputeServiceDrift(ctx context.Context, tenantID, service strin
 	if nowNS <= 0 {
 		nowNS = time.Now().UTC().UnixNano()
 	}
+	ctrCutoff := nowNS - ActiveContainerWindow.Nanoseconds()
 
-	containers, err := s.ListActiveContainersForService(ctx, tenantID, service, nowNS)
+	assets, err := s.loadTenantRuntimeAssets(ctx, tenantID)
 	if err != nil {
 		return verdict, err
 	}
-	if len(containers) == 0 {
-		// Fall back to service asset row if telemetry emitted image_digest directly on service without container.id.
-		if svcAsset, sErr := s.GetRuntimeAsset(ctx, tenantID, model.AssetTypeService, service); sErr == nil && svcAsset != nil && svcAsset.ImageDigest != "" && svcAsset.LastSeenTS >= nowNS-ActiveContainerWindow.Nanoseconds() {
-			containers = []model.RuntimeAsset{*svcAsset}
-		}
+	scansBySvc, err := s.loadTenantContainerScans(ctx, tenantID)
+	if err != nil {
+		return verdict, err
 	}
-
-	verdict.ActiveContainers = len(containers)
-	if len(containers) == 0 {
-		return verdict, nil
+	svcLow := strings.ToLower(service)
+	var fbPtr *driftContainerInfo
+	if fb, ok := assets.fallbackByAsset[service]; ok {
+		fbPtr = &fb
 	}
+	return evalServiceDrift(service, assets.containersBySvc[svcLow], fbPtr, ctrCutoff, scansBySvc[svcLow]), nil
+}
 
-	rank := func(st string) int {
-		switch st {
-		case model.DriftStatusUnscanned:
-			return 4
-		case model.DriftStatusDrifted:
-			return 3
-		case model.DriftStatusVerified:
-			return 2
-		default:
-			return 1
-		}
-	}
-
-	for _, ctr := range containers {
-		digest := strings.TrimSpace(ctr.ImageDigest)
-		if digest == "" {
-			continue
-		}
-		env := strings.TrimSpace(ctr.Environment)
-
-		latestAuth, _ := s.LatestAuthoritativeContainerScan(ctx, tenantID, service, env)
-		if latestAuth == nil && env != "" {
-			latestAuth, _ = s.LatestAuthoritativeContainerScan(ctx, tenantID, service, "")
-		}
-		digestScan, _ := s.HasContainerScanForDigest(ctx, tenantID, service, env, digest)
-		if digestScan == nil && env != "" {
-			digestScan, _ = s.HasContainerScanForDigest(ctx, tenantID, service, "", digest)
-		}
-
-		var (
-			ctrStatus string
-			ctrReason string
-		)
-		switch {
-		case digestScan == nil:
-			ctrStatus = model.DriftStatusUnscanned
-			ctrReason = "running image digest has no authoritative container scan"
-			verdict.UnscannedContainers++
-		case digestScan.GateFailed:
-			ctrStatus = model.DriftStatusDrifted
-			ctrReason = "running image digest failed container security gate"
-			verdict.DriftedContainers++
-		case latestAuth != nil && latestAuth.ImageDigest != "" && !strings.EqualFold(latestAuth.ImageDigest, digest):
-			ctrStatus = model.DriftStatusDrifted
-			ctrReason = "running image digest differs from latest authoritative container scan"
-			verdict.DriftedContainers++
-		case latestAuth != nil && latestAuth.GateFailed:
-			ctrStatus = model.DriftStatusDrifted
-			ctrReason = "latest authoritative container scan failed gate"
-			verdict.DriftedContainers++
-		default:
-			ctrStatus = model.DriftStatusVerified
-			ctrReason = "running image digest matches latest passing container scan"
-		}
-
-		if rank(ctrStatus) > rank(verdict.Status) || (verdict.RunningDigest == "" && digest != "") {
-			if rank(ctrStatus) >= rank(verdict.Status) {
-				verdict.Status = ctrStatus
-				verdict.Reason = ctrReason
-				verdict.RunningDigest = digest
+// ComputeAllServiceDrifts evaluates container digest verification for every requested service
+// in a tenant using cached batched read-pool queries instead of N+1 per-service SQL round-trips.
+func (s *Store) ComputeAllServiceDrifts(ctx context.Context, tenantID string, services []string, nowNS int64) (map[string]model.DriftVerdict, error) {
+	out := make(map[string]model.DriftVerdict, len(services))
+	if tenantID == "" || len(services) == 0 {
+		for _, svc := range services {
+			clean := strings.TrimSpace(svc)
+			if clean != "" {
+				out[clean] = model.DriftVerdict{Service: clean, Status: model.DriftStatusUnknown}
 			}
 		}
-		if latestAuth != nil && verdict.ExpectedDigest == "" {
-			verdict.ExpectedDigest = latestAuth.ImageDigest
-			verdict.LastScanID = latestAuth.ID
-			verdict.LastScanTS = latestAuth.Timestamp
-		}
+		return out, nil
+	}
+	if nowNS <= 0 {
+		nowNS = time.Now().UTC().UnixNano()
+	}
+	ctrCutoff := nowNS - ActiveContainerWindow.Nanoseconds()
+
+	assets, err := s.loadTenantRuntimeAssets(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	scansBySvc, err := s.loadTenantContainerScans(ctx, tenantID)
+	if err != nil {
+		return nil, err
 	}
 
-	return verdict, nil
+	for _, rawSvc := range services {
+		svc := strings.TrimSpace(rawSvc)
+		if svc == "" {
+			continue
+		}
+		svcLow := strings.ToLower(svc)
+		var fbPtr *driftContainerInfo
+		if fb, ok := assets.fallbackByAsset[svc]; ok {
+			fbPtr = &fb
+		}
+		out[svc] = evalServiceDrift(svc, assets.containersBySvc[svcLow], fbPtr, ctrCutoff, scansBySvc[svcLow])
+	}
+	return out, nil
 }
 
 // --- Windowed WAF Hourly Stats ---
@@ -352,14 +496,25 @@ func (s *Store) RecordWAFHourlyDeltas(ctx context.Context, deltas []model.WAFHou
 	if len(deltas) == 0 {
 		return nil
 	}
+	const q = `
+		INSERT INTO waf_hourly_stats (tenant_id, hour_ts, waf_id, service, blocked_count, allowed_count)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT (tenant_id, hour_ts, waf_id, service) DO UPDATE SET
+			blocked_count = waf_hourly_stats.blocked_count + excluded.blocked_count,
+			allowed_count = waf_hourly_stats.allowed_count + excluded.allowed_count
+	`
+	if len(deltas) == 1 {
+		d := deltas[0]
+		if strings.TrimSpace(d.TenantID) == "" || d.HourTS <= 0 {
+			return nil
+		}
+		wafID := pickNonEmpty(d.WAFID, "waf")
+		svc := strings.TrimSpace(d.Service)
+		_, err := s.execWriteCached(ctx, q, d.TenantID, d.HourTS, wafID, svc, d.BlockedCount, d.AllowedCount)
+		return err
+	}
 	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
-		stmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO waf_hourly_stats (tenant_id, hour_ts, waf_id, service, blocked_count, allowed_count)
-			VALUES (?, ?, ?, ?, ?, ?)
-			ON CONFLICT (tenant_id, hour_ts, waf_id, service) DO UPDATE SET
-				blocked_count = waf_hourly_stats.blocked_count + excluded.blocked_count,
-				allowed_count = waf_hourly_stats.allowed_count + excluded.allowed_count
-		`)
+		stmt, err := tx.PrepareContext(ctx, q)
 		if err != nil {
 			return err
 		}
@@ -390,7 +545,7 @@ func (s *Store) QueryWAFStatsWindow(ctx context.Context, tenantID string, sinceN
 	if querySince > 0 {
 		querySince = time.Unix(0, querySince).UTC().Truncate(time.Hour).UnixNano()
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.queryRead(ctx, `
 		SELECT tenant_id, hour_ts, waf_id, service, blocked_count, allowed_count
 		FROM waf_hourly_stats
 		WHERE tenant_id = ? AND hour_ts >= ?
@@ -454,7 +609,7 @@ func (s *Store) UpsertAssetMapping(ctx context.Context, m model.AssetMapping) (*
 
 	// Re-read canonical row ID in case ON CONFLICT updated an existing binding.
 	var stored model.AssetMapping
-	err = s.db.QueryRowContext(ctx, `
+	err = s.queryRowRead(ctx, `
 		SELECT id, tenant_id, match_kind, pattern, target_asset_type, target_asset_id, created_at
 		FROM asset_mappings
 		WHERE tenant_id = ? AND match_kind = ? AND pattern = ?
@@ -473,7 +628,7 @@ func (s *Store) ListAssetMappings(ctx context.Context, tenantID string) ([]model
 	if tenantID == "" {
 		return nil, errors.New("meta: tenant_id is required")
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.queryRead(ctx, `
 		SELECT id, tenant_id, match_kind, pattern, target_asset_type, target_asset_id, created_at
 		FROM asset_mappings
 		WHERE tenant_id = ?
@@ -573,7 +728,7 @@ func (s *Store) ResolveMappedAsset(ctx context.Context, tenantID, matchKind, raw
 		return "", "", false
 	}
 	kind := strings.ToLower(strings.TrimSpace(matchKind))
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.queryRead(ctx, `
 		SELECT pattern, target_asset_type, target_asset_id
 		FROM asset_mappings
 		WHERE tenant_id = ? AND match_kind = ?
@@ -604,7 +759,7 @@ func (s *Store) PruneCommandState(ctx context.Context, nowNS int64) error {
 	ctrCutoff := nowNS - PruneContainerAge.Nanoseconds()
 	oldCutoff := nowNS - PruneWAFAndStoryAge.Nanoseconds()
 
-	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+	return s.withWriteTxPost(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM runtime_assets WHERE asset_type = 'container' AND last_seen_ts < ?`, ctrCutoff); err != nil {
 			return err
 		}
@@ -615,6 +770,8 @@ func (s *Store) PruneCommandState(ctx context.Context, nowNS int64) error {
 			return err
 		}
 		return nil
+	}, func() {
+		s.cache.invalidateAssets("")
 	})
 }
 

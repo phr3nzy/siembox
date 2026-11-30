@@ -10,15 +10,13 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/store/meta"
-	"github.com/phr3nzy/siembox/internal/traces"
 )
 
 func (s *Server) buildRuntimeExposureIndex(ctx context.Context, tenantID string) (map[string]bool, map[string]int) {
 	activeServices := make(map[string]bool)
 	signalsByEntity := make(map[string]int)
 
-	if spans, err := s.coord.FetchTenantSpans(ctx, tenantID, 0, 0); err == nil {
-		topo := traces.BuildServiceTopology(spans)
+	if topo, err := s.coord.ServiceTopology(ctx, tenantID, 0, 0); err == nil && topo != nil {
 		for _, n := range topo.Nodes {
 			if n.Service != "" {
 				activeServices[strings.ToLower(n.Service)] = true

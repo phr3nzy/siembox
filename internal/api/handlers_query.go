@@ -293,8 +293,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 
 	services := []serviceRED{}
 	if wantServices {
-		spans, _ := s.coord.FetchTenantSpans(ctx, p.TenantID, 0, 0)
-		topo := traces.BuildServiceTopology(spans)
+		topo, _ := s.coord.ServiceTopology(ctx, p.TenantID, 0, 0)
+		if topo == nil {
+			topo = &traces.ServiceGraph{}
+		}
 		serviceEdges = len(topo.Edges)
 		services = make([]serviceRED, 0, len(topo.Nodes))
 		for _, n := range topo.Nodes {
@@ -496,13 +498,14 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 	startNS := parseInt64Param(q.Get("start_ns"), 0)
 	endNS := parseInt64Param(q.Get("end_ns"), 0)
 
-	spans, err := s.coord.FetchTenantSpans(r.Context(), p.TenantID, startNS, endNS)
+	graph, err := s.coord.ServiceTopology(r.Context(), p.TenantID, startNS, endNS)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-
-	graph := traces.BuildServiceTopology(spans)
+	if graph == nil {
+		graph = &traces.ServiceGraph{}
+	}
 	nodes := make([]topologyNodeDTO, 0, len(graph.Nodes))
 	for _, n := range graph.Nodes {
 		nodes = append(nodes, topologyNodeDTO{

@@ -8,7 +8,7 @@ fi
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OWNER_HOME="${SUDO_USER:+$(getent passwd "$SUDO_USER" | cut -d: -f6)}"
-OWNER_HOME="${OWNER_HOME:-/home/phr3nzy}"
+OWNER_HOME="${OWNER_HOME:-${HOME}}"
 TOKEN_FILE="${OWNER_HOME}/.cloudflared/siembox.token"
 
 echo "=== 1. Stopping manual background processes (if any) ==="

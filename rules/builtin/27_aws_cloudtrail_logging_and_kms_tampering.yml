@@ -30,8 +30,8 @@ detection:
   sel_falco_rules:
     falco.rule:
       - CloudTrail Logging Disabled
-      - Increo Security Logging Modified
-      - Increo KMS Key Disable Or Delete
+      - AWS Security Logging Modified
+      - AWS KMS Key Disable Or Delete
   filter_denied:
     cloud.error_code|contains:
       - AccessDenied

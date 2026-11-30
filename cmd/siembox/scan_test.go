@@ -65,8 +65,8 @@ func TestScanCLIUploadMultiFileStdinFailOnAndList(t *testing.T) {
 						"scanner":         "trivy",
 						"category":        "sca",
 						"rule_id":         "CVE-2025-29927",
-						"repo":            "increo/b2b-mono",
-						"service":         "b2b-platform-api",
+						"repo":            "acme/commerce-mono",
+						"service":         "checkout-api",
 						"runtime_exposed": true,
 					},
 				},
@@ -86,7 +86,7 @@ func TestScanCLIUploadMultiFileStdinFailOnAndList(t *testing.T) {
 	t.Setenv("GITHUB_REF_NAME", "")
 	t.Setenv("GITHUB_SHA", "")
 	t.Setenv("GITHUB_RUN_ID", "")
-	t.Setenv("CI_PROJECT_PATH", "increo/b2b-mono")
+	t.Setenv("CI_PROJECT_PATH", "acme/commerce-mono")
 	t.Setenv("CI_COMMIT_REF_NAME", "main")
 	t.Setenv("CI_COMMIT_SHA", "deadbeef99")
 	t.Setenv("CI_PIPELINE_ID", "4242")
@@ -111,7 +111,7 @@ func TestScanCLIUploadMultiFileStdinFailOnAndList(t *testing.T) {
 	root.SetArgs([]string{
 		"--endpoint", srv.URL,
 		"scan", "upload",
-		"--service", "b2b-platform-api",
+		"--service", "checkout-api",
 		"--fail-on", "critical",
 		trivyPath, semgrepPath,
 	})
@@ -122,7 +122,7 @@ func TestScanCLIUploadMultiFileStdinFailOnAndList(t *testing.T) {
 	if len(receivedHeaders) != 2 {
 		t.Fatalf("expected 2 uploaded reports, got %d", len(receivedHeaders))
 	}
-	if !strings.Contains(receivedQueries[0], "repo=increo%2Fb2b-mono") || !strings.Contains(receivedQueries[0], "commit=deadbeef99") {
+	if !strings.Contains(receivedQueries[0], "repo=acme%2Fcommerce-mono") || !strings.Contains(receivedQueries[0], "commit=deadbeef99") {
 		t.Fatalf("expected auto-detected GitLab CI query params, got %q", receivedQueries[0])
 	}
 	if got := receivedHeaders[0].Get("Authorization"); got != "Bearer sbx_ing_test_token" {
@@ -192,7 +192,7 @@ func TestCLIScanUploadAttachSourceRedactsAndSendsSnippets(t *testing.T) {
 	defer srv.Close()
 
 	tmpDir := t.TempDir()
-	srcRel := filepath.Join("apps", "b2b-platform-api", "src", "orders.ts")
+	srcRel := filepath.Join("apps", "checkout-api", "src", "orders.ts")
 	srcAbs := filepath.Join(tmpDir, srcRel)
 	if err := os.MkdirAll(filepath.Dir(srcAbs), 0o755); err != nil {
 		t.Fatal(err)
@@ -216,7 +216,7 @@ func TestCLIScanUploadAttachSourceRedactsAndSendsSnippets(t *testing.T) {
 		"version": "1.104.0",
 		"results": [{
 			"check_id": "ts.security.raw-sql",
-			"path": "apps/b2b-platform-api/src/orders.ts",
+			"path": "apps/checkout-api/src/orders.ts",
 			"start": {"line": 5},
 			"end": {"line": 5},
 			"extra": {
@@ -239,7 +239,7 @@ func TestCLIScanUploadAttachSourceRedactsAndSendsSnippets(t *testing.T) {
 	root.SetArgs([]string{
 		"--url", srv.URL,
 		"scan", "upload",
-		"--repo", "twig/mono",
+		"--repo", "acme/commerce-mono",
 		"--branch", "main",
 		"--attach-source",
 		semgrepPath,
