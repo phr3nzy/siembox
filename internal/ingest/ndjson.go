@@ -128,6 +128,8 @@ func ParseNDJSONLine(tenantID string, rawLine []byte, now time.Time) (model.LogR
 	}
 	if v, ok := popAttr(attrs, "WAFAction"); ok {
 		attrs["cf.waf_action"] = v
+		attrs["waf.action"] = strings.ToUpper(v)
+		attrs["waf.webacl"] = "cloudflare-edge"
 		isCF = true
 	}
 	if v, ok := popAttr(attrs, "ClientRequestMethod"); ok {
@@ -360,13 +362,32 @@ func enrichStructuredLogAttrs(
 	// AWS WAFv2 Regional / CloudFront JSON logs
 	if attrs["webaclId"] != "" || attrs["httpRequest.clientIp"] != "" || attrs["terminatingRuleId"] != "" {
 		setIfMissing("src_ip", attrs["httpRequest.clientIp"])
-		setIfMissing("aws.waf.action", strings.ToUpper(attrs["action"]))
+		wafAction := strings.ToUpper(strings.TrimSpace(attrs["action"]))
+		setIfMissing("aws.waf.action", wafAction)
+		setIfMissing("waf.action", wafAction)
 		setIfMissing("aws.waf.rule_id", attrs["terminatingRuleId"])
 		setIfMissing("aws.waf.rule_type", attrs["terminatingRuleType"])
 		setIfMissing("aws.waf.webacl_id", attrs["webaclId"])
+		setIfMissing("waf.webacl", attrs["webaclId"])
 		setIfMissing("http.method", attrs["httpRequest.httpMethod"])
 		setIfMissing("http.target", attrs["httpRequest.uri"])
 		setIfMissing("geo.country", attrs["httpRequest.country"])
+		if rawHdrs := strings.TrimSpace(attrs["httpRequest.headers"]); strings.HasPrefix(rawHdrs, "[") {
+			var hdrs []struct {
+				Name  string `json:"name"`
+				Value string `json:"value"`
+			}
+			if err := json.Unmarshal([]byte(rawHdrs), &hdrs); err == nil {
+				for _, h := range hdrs {
+					switch strings.ToLower(strings.TrimSpace(h.Name)) {
+					case "host":
+						setIfMissing("http.host", h.Value)
+					case "user-agent":
+						setIfMissing("http.user_agent", h.Value)
+					}
+				}
+			}
+		}
 		if isDefaultService(*service) {
 			*service = "aws-waf"
 		}

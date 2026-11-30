@@ -116,6 +116,10 @@ type Coordinator struct {
 	rateMu sync.Mutex
 	rates  map[string]*tenantRateRing
 
+	cmdBufMu      sync.Mutex
+	pendingAssets map[runtimeAssetKey]*model.RuntimeAsset
+	pendingWAF    map[pendingWAFKey]*pendingWAFCounts
+
 	flushNotify chan struct{}
 	bgCancel    context.CancelFunc
 	bgWG        sync.WaitGroup
@@ -178,9 +182,11 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 		siql:        siqlEngine,
 		siem:        siemEngine,
 		metrics:     metricsAgg,
-		l0:          make(map[tenantSignalKey]*l0Buffer),
-		rates:       make(map[string]*tenantRateRing),
-		flushNotify: make(chan struct{}, 1),
+		l0:            make(map[tenantSignalKey]*l0Buffer),
+		rates:         make(map[string]*tenantRateRing),
+		pendingAssets: make(map[runtimeAssetKey]*model.RuntimeAsset),
+		pendingWAF:    make(map[pendingWAFKey]*pendingWAFCounts),
+		flushNotify:   make(chan struct{}, 1),
 	}, nil
 }
 
@@ -285,8 +291,13 @@ func (c *Coordinator) Close() error {
 	defer ctxCancel()
 
 	var firstErr error
-	if err := c.FlushAll(ctx); err != nil && !errors.Is(err, wal.ErrClosed) {
+	if err := c.FlushCommandBuffers(ctx); err != nil {
 		firstErr = err
+	}
+	if err := c.FlushAll(ctx); err != nil && !errors.Is(err, wal.ErrClosed) {
+		if firstErr == nil {
+			firstErr = err
+		}
 	}
 	if c.siem != nil {
 		_ = c.siem.CheckpointAll(ctx)
@@ -499,6 +510,7 @@ func (c *Coordinator) IngestLogs(ctx context.Context, tenantID string, rows []mo
 	tmu.Unlock()
 
 	c.observeIngestSignal(tenantID, model.SignalLogs, int64(len(batch)), payloadLen)
+	c.observeLogsForCommand(tenantID, batch)
 
 	if sigs, err := c.siem.ProcessLogs(ctx, tenantID, batch); err == nil && len(sigs) > 0 {
 		c.ring.PushSignals(tenantID, sigs)
@@ -564,6 +576,7 @@ func (c *Coordinator) IngestSpans(ctx context.Context, tenantID string, rows []m
 	tmu.Unlock()
 
 	c.observeIngestSignal(tenantID, model.SignalSpans, int64(len(batch)), payloadLen)
+	c.observeSpansForCommand(tenantID, batch)
 
 	if redPts := traces.DeriveREDMetrics(batch); len(redPts) > 0 {
 		c.metrics.Record(tenantID, redPts)
@@ -1206,16 +1219,21 @@ func (c *Coordinator) maintenanceLoop(ctx context.Context) {
 	defer c.bgWG.Done()
 	compactTicker := time.NewTicker(1 * time.Minute)
 	checkpointTicker := time.NewTicker(30 * time.Second)
+	commandTicker := time.NewTicker(5 * time.Second)
 	defer compactTicker.Stop()
 	defer checkpointTicker.Stop()
+	defer commandTicker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-commandTicker.C:
+			_ = c.FlushCommandBuffers(ctx)
 		case <-compactTicker.C:
 			_, _ = c.storage.CompactOnce(ctx, "")
 			_, _ = c.storage.EnforceRetention(ctx, "", time.Now().UTC())
+			_ = c.meta.PruneCommandState(ctx, time.Now().UTC().UnixNano())
 		case <-checkpointTicker.C:
 			_ = c.siem.CheckpointAll(ctx)
 		}
