@@ -9,6 +9,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/phr3nzy/siembox/internal/hotring"
 	"github.com/phr3nzy/siembox/internal/model"
+	"github.com/phr3nzy/siembox/internal/siql"
 	"github.com/phr3nzy/siembox/internal/traces"
 )
 
@@ -367,6 +368,12 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeDecodeJSONError(w, "invalid query JSON: ", err)
 		return
+	}
+	if ast, parseErr := siql.Parse(req.Query); parseErr == nil && ast.Source == model.SignalAudit {
+		if !p.CanQueryAudit() {
+			writeJSONError(w, http.StatusForbidden, "audit queries require owner, admin, or analyst role")
+			return
+		}
 	}
 	res, err := s.coord.SIQL().Execute(r.Context(), p.TenantID, req)
 	if err != nil {

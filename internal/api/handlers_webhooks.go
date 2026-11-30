@@ -75,7 +75,15 @@ func (s *Server) handleCreateAlertWebhook(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"webhook": sanitizeWebhookForAPI(*created)})
+	sanitized := sanitizeWebhookForAPI(*created)
+	s.recordAudit(r, p, "webhook.create", "alert_webhook", created.ID, "ok", nil, map[string]any{
+		"name":         sanitized.Name,
+		"provider":     sanitized.Provider,
+		"url":          sanitized.URL,
+		"min_severity": sanitized.MinSeverity,
+		"enabled":      sanitized.Enabled,
+	})
+	writeJSON(w, http.StatusCreated, map[string]any{"webhook": sanitized})
 }
 
 func (s *Server) handleDeleteAlertWebhook(w http.ResponseWriter, r *http.Request) {
@@ -89,6 +97,7 @@ func (s *Server) handleDeleteAlertWebhook(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.recordAudit(r, p, "webhook.delete", "alert_webhook", id, "ok", nil, nil)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -123,6 +132,7 @@ func (s *Server) handleTestAlertWebhook(w http.ResponseWriter, r *http.Request) 
 	_ = s.coord.Meta().RecordWebhookDelivery(r.Context(), p.TenantID, hook.ID, code, errText, time.Now().UTC().UnixNano())
 
 	if sendErr != nil {
+		s.recordAudit(r, p, "webhook.test", "alert_webhook", hook.ID, "error", nil, map[string]any{"status_code": code, "error": errText})
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"ok":          false,
 			"status_code": code,
@@ -130,6 +140,7 @@ func (s *Server) handleTestAlertWebhook(w http.ResponseWriter, r *http.Request) 
 		})
 		return
 	}
+	s.recordAudit(r, p, "webhook.test", "alert_webhook", hook.ID, "ok", nil, map[string]any{"status_code": code})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
 		"status_code": code,

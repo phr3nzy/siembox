@@ -71,6 +71,7 @@ func newRootCmd() *cobra.Command {
 		newRulesCmd(),
 		newScanCmd(opts),
 		newOrgsCmd(opts),
+		newUsersCmd(opts),
 		newTokensCmd(opts),
 		newBenchCmd(opts),
 	)
@@ -293,6 +294,77 @@ func newOrgsCmd(opts *cliOpts) *cobra.Command {
 	createCmd.Flags().StringVar(&name, "name", "", "Human-readable organization name")
 	orgsCmd.AddCommand(createCmd)
 	return orgsCmd
+}
+
+func newUsersCmd(opts *cliOpts) *cobra.Command {
+	usersCmd := &cobra.Command{
+		Use:   "users",
+		Short: "Manage multi-user RBAC accounts",
+	}
+
+	var (
+		tenantRef string
+		email     string
+		password  string
+		role      string
+	)
+	createCmd := &cobra.Command{
+		Use:   "create",
+		Short: "Create an RBAC user account (online via --token or offline via --data-dir)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			email = strings.ToLower(strings.TrimSpace(email))
+			role = model.NormalizeRole(role)
+			if email == "" || password == "" {
+				return errors.New("--email and --password are required")
+			}
+			if !model.ValidRole(role) {
+				return fmt.Errorf("invalid --role %q (expected owner, admin, operator, analyst, or viewer)", role)
+			}
+
+			if opts.token != "" {
+				respBody, err := doAPIRequest(cmd.Context(), http.MethodPost, opts.url+"/api/v1/admin/users", opts.token, map[string]string{
+					"email":    email,
+					"password": password,
+					"role":     role,
+				})
+				if err != nil {
+					return err
+				}
+				fmt.Println(string(respBody))
+				return nil
+			}
+
+			store, svc, err := openLocalTenantService(opts.dataDir)
+			if err != nil {
+				return err
+			}
+			defer store.Close()
+
+			ten, err := store.GetTenantBySlug(cmd.Context(), tenantRef)
+			if err != nil {
+				ten, err = store.GetTenant(cmd.Context(), tenantRef)
+				if err != nil {
+					return fmt.Errorf("resolve tenant %q: %w", tenantRef, err)
+				}
+			}
+			u, err := svc.CreateUser(cmd.Context(), ten.ID, email, password, role)
+			if err != nil {
+				return err
+			}
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(map[string]any{"user": u})
+		},
+	}
+	createCmd.Flags().StringVar(&tenantRef, "tenant", "default", "Tenant slug or ID (offline mode)")
+	createCmd.Flags().StringVar(&email, "email", "", "User email address")
+	createCmd.Flags().StringVar(&password, "password", "", "User password")
+	createCmd.Flags().StringVar(&role, "role", model.RoleOwner, "RBAC role: owner|admin|operator|analyst|viewer")
+	_ = createCmd.MarkFlagRequired("email")
+	_ = createCmd.MarkFlagRequired("password")
+
+	usersCmd.AddCommand(createCmd)
+	return usersCmd
 }
 
 func newTokensCmd(opts *cliOpts) *cobra.Command {

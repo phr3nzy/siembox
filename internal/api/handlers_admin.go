@@ -13,8 +13,12 @@ import (
 
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	var principal *tenant.Principal
-	if extractToken(r) != "" || r.Header.Get("X-Siembox-Demo") == "1" {
+	if tok := extractToken(r); tok != "" || r.Header.Get("X-Siembox-Demo") == "1" {
 		if p, err := s.resolvePrincipal(r, true); err == nil {
+			if p != nil && p.Scope == model.ScopeAgent {
+				writeJSONError(w, http.StatusForbidden, "agent keys are restricted to /mcp")
+				return
+			}
 			principal = p
 		}
 	}
@@ -39,9 +43,10 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Email    string `json:"email"`
-		Password string `json:"password"`
-		APIKey   string `json:"api_key"`
+		TenantSlug string `json:"tenant_slug"`
+		Email      string `json:"email"`
+		Password   string `json:"password"`
+		APIKey     string `json:"api_key"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeDecodeJSONError(w, "", err)
@@ -58,6 +63,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		if p.Scope == model.ScopeAgent {
+			s.recordAudit(r, p, "auth.login", "session", p.KeyID, "denied", nil, map[string]any{"reason": "agent_key_disallowed_on_login"})
+			writeJSONError(w, http.StatusForbidden, "agent keys are restricted to /mcp")
+			return
+		}
+		s.recordAudit(r, p, "auth.login", "session", p.KeyID, "ok", nil, map[string]any{"method": "api_key"})
 		writeJSON(w, http.StatusOK, map[string]any{
 			"token":     apiKey,
 			"principal": p,
@@ -65,10 +76,21 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	u, tok, err := s.coord.Tenants().AuthenticateUser(r.Context(), body.Email, body.Password)
+	tenantSlug := strings.ToLower(strings.TrimSpace(body.TenantSlug))
+	if !s.cfg.SingleOrg {
+		if tenantSlug == "" {
+			// Reject before any user lookup to prevent cross-tenant email existence leakage.
+			writeJSONError(w, http.StatusBadRequest, "tenant_slug is required in multi-tenant mode")
+			return
+		}
+	} else if tenantSlug == "" {
+		tenantSlug = "default"
+	}
+
+	u, tok, err := s.coord.Tenants().AuthenticateUserInTenant(r.Context(), tenantSlug, body.Email, body.Password)
 	if err != nil {
 		if errors.Is(err, tenant.ErrUnauthorized) {
-			writeJSONError(w, http.StatusUnauthorized, "invalid email or password")
+			writeJSONError(w, http.StatusUnauthorized, "invalid credentials")
 			return
 		}
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -81,11 +103,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	role := model.NormalizeRole(u.Role)
 	scope := model.ScopeQuery
-	if u.Role == "admin" && !ten.IsDemo {
-		scope = model.ScopeAdmin
-	} else if ten.IsDemo {
+	if ten.IsDemo {
 		scope = model.ScopeReadOnlyDemo
+	} else if role == model.RoleOwner || role == model.RoleAdmin {
+		scope = model.ScopeAdmin
 	}
 
 	p := &tenant.Principal{
@@ -93,9 +116,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Scope:    scope,
 		UserID:   u.ID,
 		Email:    u.Email,
-		Role:     u.Role,
+		Role:     role,
 		IsDemo:   ten.IsDemo,
 	}
+	s.recordAudit(r, p, "auth.login", "session", u.ID, "ok", nil, map[string]any{
+		"email":       u.Email,
+		"role":        role,
+		"tenant_slug": ten.Slug,
+	})
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token":     tok,
@@ -104,8 +132,19 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if tok := extractToken(r); strings.HasPrefix(tok, "sbx_ses_") {
-		_ = s.coord.Tenants().LogoutSession(r.Context(), tok)
+	if tok := extractToken(r); tok != "" {
+		if strings.HasPrefix(tok, "sbx_agt_") {
+			if p, err := s.coord.Tenants().VerifyAPIKey(r.Context(), tok); err == nil && p != nil && p.Scope == model.ScopeAgent {
+				writeJSONError(w, http.StatusForbidden, "agent keys are restricted to /mcp")
+				return
+			}
+		}
+		if strings.HasPrefix(tok, "sbx_ses_") {
+			if p, err := s.coord.Tenants().VerifySession(r.Context(), tok); err == nil && p != nil {
+				s.recordAudit(r, p, "auth.logout", "session", p.UserID, "ok", nil, nil)
+			}
+			_ = s.coord.Tenants().LogoutSession(r.Context(), tok)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -133,11 +172,21 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		writeDecodeJSONError(w, "", err)
 		return
 	}
+	if body.Scope == model.ScopeAdmin && !p.CanManageOwners() {
+		s.recordAudit(r, p, "api_key.create", "api_key", body.Name, "denied", nil, map[string]any{"scope": body.Scope})
+		writeJSONError(w, http.StatusForbidden, "owner role required to mint admin keys")
+		return
+	}
 	plainKey, rec, err := s.coord.Tenants().CreateAPIKey(r.Context(), p.TenantID, body.Name, body.Scope)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.recordAudit(r, p, "api_key.create", "api_key", rec.ID, "ok", nil, map[string]any{
+		"name":   rec.Name,
+		"scope":  rec.Scope,
+		"prefix": rec.Prefix,
+	})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"plain_key": plainKey,
 		"record":    rec,
@@ -155,6 +204,7 @@ func (s *Server) handleRevokeKey(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.recordAudit(r, p, "api_key.revoke", "api_key", id, "ok", nil, nil)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

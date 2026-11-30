@@ -174,5 +174,6 @@ func (s *Server) handleUpdateScanFindingStatus(w http.ResponseWriter, r *http.Re
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.recordAudit(r, p, "finding.triage", "scan_finding", id, "ok", nil, map[string]any{"status": body.Status})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

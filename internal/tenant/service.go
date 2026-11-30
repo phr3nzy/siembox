@@ -34,6 +34,7 @@ const (
 	ScopeQuery        KeyScope = model.ScopeQuery
 	ScopeAdmin        KeyScope = model.ScopeAdmin
 	ScopeReadOnlyDemo KeyScope = model.ScopeReadOnlyDemo
+	ScopeAgent        KeyScope = model.ScopeAgent
 
 	// DemoPublicAPIKey is the deterministic read-only showcase API key provisioned when --demo-workspace is enabled.
 	DemoPublicAPIKey = "sbx_dem_000000000000000000000000000000000000000000000000"
@@ -56,18 +57,22 @@ var (
 
 // Principal describes the authenticated caller identity and authorization scope.
 type Principal struct {
-	TenantID string   `json:"tenant_id"`
-	Scope    KeyScope `json:"scope"`
-	KeyID    string   `json:"key_id,omitempty"`
-	UserID   string   `json:"user_id,omitempty"`
-	Email    string   `json:"email,omitempty"`
-	Role     string   `json:"role,omitempty"`
-	IsDemo   bool     `json:"is_demo,omitempty"`
+	TenantID         string   `json:"tenant_id"`
+	Scope            KeyScope `json:"scope"`
+	KeyID            string   `json:"key_id,omitempty"`
+	UserID           string   `json:"user_id,omitempty"`
+	Email            string   `json:"email,omitempty"`
+	Role             string   `json:"role,omitempty"`
+	IsDemo           bool     `json:"is_demo,omitempty"`
+	BootstrapOwner   bool     `json:"bootstrap_owner,omitempty"`
+	AgentName        string   `json:"agent_name,omitempty"`
+	AgentPermissions string   `json:"agent_permissions,omitempty"`
+	RateLimitRPM     int      `json:"rate_limit_rpm,omitempty"`
 }
 
 // CanIngest reports whether the principal may append telemetry batches.
 func (p *Principal) CanIngest() bool {
-	if p == nil || p.IsDemo || p.Scope == ScopeReadOnlyDemo {
+	if p == nil || p.IsDemo || p.Scope == ScopeReadOnlyDemo || p.Scope == ScopeAgent {
 		return false
 	}
 	return p.Scope == ScopeIngest || p.Scope == ScopeAdmin
@@ -75,18 +80,105 @@ func (p *Principal) CanIngest() bool {
 
 // CanQuery reports whether the principal may run SiQL queries, inspect traces, or view SIEM views.
 func (p *Principal) CanQuery() bool {
-	if p == nil {
+	if p == nil || p.Scope == ScopeAgent || p.Scope == ScopeIngest {
 		return false
 	}
 	return p.Scope == ScopeQuery || p.Scope == ScopeAdmin || p.Scope == ScopeReadOnlyDemo
 }
 
-// CanMutate reports whether the principal may modify rules, cases, keys, or tenant settings.
+// CanTriage reports whether the principal may triage signals, findings, stories, cases, and behavioral baselines.
+func (p *Principal) CanTriage() bool {
+	if p == nil || p.IsDemo || p.Scope == ScopeReadOnlyDemo || p.Scope == ScopeAgent || p.Scope == ScopeIngest {
+		return false
+	}
+	if p.UserID != "" {
+		switch model.NormalizeRole(p.Role) {
+		case model.RoleOwner, model.RoleAdmin, model.RoleAnalyst:
+			return true
+		default:
+			return false
+		}
+	}
+	return p.Scope == ScopeAdmin
+}
+
+// CanOperate reports whether the principal may sync integrations, manage asset_mappings, and run maintenance cleanup.
+func (p *Principal) CanOperate() bool {
+	if p == nil || p.IsDemo || p.Scope == ScopeReadOnlyDemo || p.Scope == ScopeAgent || p.Scope == ScopeIngest {
+		return false
+	}
+	if p.UserID != "" {
+		switch model.NormalizeRole(p.Role) {
+		case model.RoleOwner, model.RoleAdmin, model.RoleOperator:
+			return true
+		default:
+			return false
+		}
+	}
+	return p.Scope == ScopeAdmin
+}
+
+// CanAdmin reports whether the principal may manage non-owner users, integrations, webhooks, rules, settings, and keys.
+func (p *Principal) CanAdmin() bool {
+	if p == nil || p.IsDemo || p.Scope == ScopeReadOnlyDemo || p.Scope == ScopeAgent || p.Scope == ScopeIngest {
+		return false
+	}
+	if p.UserID != "" {
+		switch model.NormalizeRole(p.Role) {
+		case model.RoleOwner, model.RoleAdmin:
+			return true
+		default:
+			return false
+		}
+	}
+	return p.Scope == ScopeAdmin
+}
+
+// CanManageOwners reports whether the principal may create/edit/delete owner or admin users,
+// mint ScopeAdmin keys, or perform owner-only instance storage switchovers.
+func (p *Principal) CanManageOwners() bool {
+	if p == nil || p.IsDemo || p.Scope == ScopeReadOnlyDemo || p.Scope == ScopeAgent || p.Scope == ScopeIngest {
+		return false
+	}
+	if p.UserID != "" {
+		return model.NormalizeRole(p.Role) == model.RoleOwner
+	}
+	return p.Scope == ScopeAdmin && p.BootstrapOwner
+}
+
+// CanQueryAudit reports whether the principal may read the tenant audit log or run SiQL against `audit`.
+func (p *Principal) CanQueryAudit() bool {
+	if p == nil || p.Scope == ScopeAgent || p.Scope == ScopeIngest {
+		return false
+	}
+	if p.IsDemo || p.Scope == ScopeReadOnlyDemo {
+		return true
+	}
+	if p.UserID != "" {
+		switch model.NormalizeRole(p.Role) {
+		case model.RoleOwner, model.RoleAdmin, model.RoleAnalyst:
+			return true
+		default:
+			return false
+		}
+	}
+	return p.Scope == ScopeAdmin
+}
+
+// CanMutate reports whether the principal holds administrative mutation privileges.
 func (p *Principal) CanMutate() bool {
+	return p.CanAdmin()
+}
+
+// CanUseMCP reports whether the principal may authenticate against the /mcp JSON-RPC endpoint.
+func (p *Principal) CanUseMCP() bool {
 	if p == nil || p.IsDemo || p.Scope == ScopeReadOnlyDemo {
 		return false
 	}
-	return p.Scope == ScopeAdmin
+	if p.Scope == ScopeAgent {
+		return true
+	}
+	return p.CanAdmin()
 }
 
 // BootstrapResult summarizes the outcome of idempotent --single-org provisioning.
@@ -117,16 +209,23 @@ type cachedSession struct {
 	cacheExpiresNS int64
 }
 
+type cachedQuota struct {
+	quotaBytes int64
+	writeEpoch uint64
+}
+
 // Service manages multi-tenant workspaces, Argon2id operator accounts, scoped API keys,
 // per-tenant token-bucket rate limits, and storage byte quotas.
 type Service struct {
-	store       *meta.Store
-	cfg         *config.Config
-	limiter     *RateLimiter
-	keyCacheMu  sync.RWMutex
-	keyCache    map[[sha256.Size]byte]cachedAPIKey
-	sessCacheMu sync.RWMutex
-	sessCache   map[[sha256.Size]byte]cachedSession
+	store        *meta.Store
+	cfg          *config.Config
+	limiter      *RateLimiter
+	keyCacheMu   sync.RWMutex
+	keyCache     map[[sha256.Size]byte]cachedAPIKey
+	sessCacheMu  sync.RWMutex
+	sessCache    map[[sha256.Size]byte]cachedSession
+	quotaCacheMu sync.RWMutex
+	quotaCache   map[string]cachedQuota
 }
 
 // NewService constructs a multi-tenant authentication and quota service.
@@ -135,11 +234,12 @@ func NewService(store *meta.Store, cfg *config.Config) *Service {
 		cfg = config.Default()
 	}
 	return &Service{
-		store:     store,
-		cfg:       cfg,
-		limiter:   NewRateLimiter(cfg.TenantIngestBytesPerSec, cfg.TenantIngestBurstBytes),
-		keyCache:  make(map[[sha256.Size]byte]cachedAPIKey),
-		sessCache: make(map[[sha256.Size]byte]cachedSession),
+		store:      store,
+		cfg:        cfg,
+		limiter:    NewRateLimiter(cfg.TenantIngestBytesPerSec, cfg.TenantIngestBurstBytes),
+		keyCache:   make(map[[sha256.Size]byte]cachedAPIKey),
+		sessCache:  make(map[[sha256.Size]byte]cachedSession),
+		quotaCache: make(map[string]cachedQuota),
 	}
 }
 
@@ -164,14 +264,26 @@ func (s *Service) CreateTenant(ctx context.Context, slug, name string) (*Tenant,
 	return &t, nil
 }
 
+// HashPassword hashes a plaintext password with Argon2id.
+func HashPassword(password string) (string, error) {
+	if password == "" {
+		return "", errors.New("tenant: password is required")
+	}
+	return hashPasswordArgon2id(password)
+}
+
 // CreateUser registers an operator account with an Argon2id password hash.
 func (s *Service) CreateUser(ctx context.Context, tenantID, email, password, role string) (*User, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if tenantID == "" || email == "" || password == "" {
 		return nil, errors.New("tenant: tenantID, email, and password are required")
 	}
-	if strings.TrimSpace(role) == "" {
-		role = "admin"
+	role = model.NormalizeRole(role)
+	if role == "" {
+		role = model.RoleViewer
+	}
+	if !model.ValidRole(role) {
+		return nil, fmt.Errorf("tenant: invalid role %q (expected owner, admin, operator, analyst, or viewer)", role)
 	}
 
 	hash, err := hashPasswordArgon2id(password)
@@ -194,6 +306,7 @@ func (s *Service) CreateUser(ctx context.Context, tenantID, email, password, rol
 }
 
 // AuthenticateUser verifies an operator's email + password in constant time and issues a session token.
+// In multi-tenant deployments, prefer AuthenticateUserInTenant to disambiguate tenant-scoped emails.
 func (s *Service) AuthenticateUser(ctx context.Context, email, password string) (*User, string, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" || password == "" {
@@ -203,11 +316,52 @@ func (s *Service) AuthenticateUser(ctx context.Context, email, password string) 
 	u, err := s.store.GetUserByEmail(ctx, email)
 	if err != nil {
 		if errors.Is(err, meta.ErrNotFound) {
-			// Burn equivalent Argon2id work against a fixed salt to reduce user-enumeration timing skew.
 			_ = argon2.IDKey([]byte(password), dummySHA256[:16], argonTime, argonMemory, argonThreads, argonKeyLen)
 			return nil, "", ErrUnauthorized
 		}
 		return nil, "", err
+	}
+	return s.completeUserAuth(ctx, u, password)
+}
+
+// AuthenticateUserInTenant verifies an operator's credentials strictly scoped to a single tenant slug or ID
+// without leaking tenant or email existence via timing or error messages.
+func (s *Service) AuthenticateUserInTenant(ctx context.Context, tenantSlugOrID, email, password string) (*User, string, error) {
+	slug := strings.ToLower(strings.TrimSpace(tenantSlugOrID))
+	email = strings.ToLower(strings.TrimSpace(email))
+	if slug == "" || email == "" || password == "" {
+		return nil, "", ErrUnauthorized
+	}
+
+	ten, err := s.store.GetTenantBySlug(ctx, slug)
+	if err != nil {
+		if errors.Is(err, meta.ErrNotFound) {
+			ten, err = s.store.GetTenant(ctx, slug)
+		}
+		if err != nil {
+			if errors.Is(err, meta.ErrNotFound) {
+				_ = argon2.IDKey([]byte(password), dummySHA256[:16], argonTime, argonMemory, argonThreads, argonKeyLen)
+				return nil, "", ErrUnauthorized
+			}
+			return nil, "", err
+		}
+	}
+
+	u, err := s.store.GetUserByTenantAndEmail(ctx, ten.ID, email)
+	if err != nil {
+		if errors.Is(err, meta.ErrNotFound) {
+			_ = argon2.IDKey([]byte(password), dummySHA256[:16], argonTime, argonMemory, argonThreads, argonKeyLen)
+			return nil, "", ErrUnauthorized
+		}
+		return nil, "", err
+	}
+	return s.completeUserAuth(ctx, u, password)
+}
+
+func (s *Service) completeUserAuth(ctx context.Context, u *User, password string) (*User, string, error) {
+	if u == nil || u.DisabledAt > 0 {
+		_ = argon2.IDKey([]byte(password), dummySHA256[:16], argonTime, argonMemory, argonThreads, argonKeyLen)
+		return nil, "", ErrUnauthorized
 	}
 
 	ok, err := verifyPasswordArgon2id(password, u.PasswordHash)
@@ -233,6 +387,8 @@ func (s *Service) AuthenticateUser(ctx context.Context, email, password string) 
 	if err := s.store.CreateSession(ctx, sess); err != nil {
 		return nil, "", err
 	}
+	_ = s.store.UpdateUserLastLogin(ctx, u.TenantID, u.ID, now.UnixNano())
+	u.LastLoginAt = now.UnixNano()
 	return u, plainToken, nil
 }
 
@@ -264,23 +420,28 @@ func (s *Service) VerifySession(ctx context.Context, sessionToken string) (*Prin
 		}
 		return nil, err
 	}
+	if u.DisabledAt > 0 {
+		_ = s.store.DeleteSession(ctx, tokenHash)
+		return nil, ErrUnauthorized
+	}
 	if sess.ExpiresAt <= nowNS {
 		_ = s.store.DeleteSession(ctx, tokenHash)
 		return nil, ErrUnauthorized
 	}
 
+	role := model.NormalizeRole(u.Role)
 	scope := ScopeQuery
-	if u.Role == "admin" && !ten.IsDemo {
-		scope = ScopeAdmin
-	} else if ten.IsDemo {
+	if ten.IsDemo {
 		scope = ScopeReadOnlyDemo
+	} else if role == model.RoleOwner || role == model.RoleAdmin {
+		scope = ScopeAdmin
 	}
 	p := Principal{
 		TenantID: ten.ID,
 		Scope:    scope,
 		UserID:   u.ID,
 		Email:    u.Email,
-		Role:     u.Role,
+		Role:     role,
 		IsDemo:   ten.IsDemo,
 	}
 
@@ -415,6 +576,16 @@ func (s *Service) VerifyAPIKey(ctx context.Context, bearerToken string) (*Princi
 		KeyID:    matched.ID,
 		IsDemo:   ten.IsDemo,
 	}
+	if !ten.IsDemo && scope == ScopeAdmin {
+		owners, oErr := s.store.CountActiveOwners(ctx, ten.ID)
+		if oErr == nil && owners == 0 {
+			p.BootstrapOwner = true
+			p.Role = model.RoleOwner
+		} else {
+			p.BootstrapOwner = false
+			p.Role = model.RoleAdmin
+		}
+	}
 
 	s.keyCacheMu.Lock()
 	if len(s.keyCache) >= apiKeyCacheMaxSize {
@@ -447,6 +618,9 @@ func (s *Service) BootstrapSingleOrg(ctx context.Context) (*BootstrapResult, err
 	}
 	if existing != nil {
 		if err := s.ensureAdminBootstrapKey(ctx, existing.ID); err != nil {
+			return nil, err
+		}
+		if err := s.ensureAdminEnvOwner(ctx, existing.ID); err != nil {
 			return nil, err
 		}
 		return &BootstrapResult{
@@ -485,6 +659,9 @@ func (s *Service) BootstrapSingleOrg(ctx context.Context) (*BootstrapResult, err
 	if err != nil {
 		return nil, err
 	}
+	if err := s.ensureAdminEnvOwner(ctx, ten.ID); err != nil {
+		return nil, err
+	}
 
 	return &BootstrapResult{
 		Tenant:       ten,
@@ -492,6 +669,21 @@ func (s *Service) BootstrapSingleOrg(ctx context.Context) (*BootstrapResult, err
 		IngestAPIKey: ingestPlain,
 		Created:      true,
 	}, nil
+}
+
+func (s *Service) ensureAdminEnvOwner(ctx context.Context, tenantID string) error {
+	email := strings.ToLower(strings.TrimSpace(s.cfg.AdminEmail))
+	password := s.cfg.AdminPassword
+	if email == "" || password == "" {
+		return nil
+	}
+	if _, err := s.store.GetUserByTenantAndEmail(ctx, tenantID, email); err == nil {
+		return nil
+	} else if !errors.Is(err, meta.ErrNotFound) {
+		return err
+	}
+	_, err := s.CreateUser(ctx, tenantID, email, password, model.RoleOwner)
+	return err
 }
 
 const adminBootstrapKeyName = "admin-bootstrap-token"
@@ -573,7 +765,44 @@ func (s *Service) BootstrapDemoWorkspace(ctx context.Context) (*Tenant, error) {
 	return &demoTen, nil
 }
 
-// AllowIngest enforces hard per-tenant disk quotas and per-tenant byte-rate token buckets.
+// EffectiveQuotaBytes returns the effective byte quota for tenantID,
+// strictly clamped to <= the platform ceiling (cfg.TenantDiskQuotaBytes).
+func (s *Service) EffectiveQuotaBytes(tenantID string) int64 {
+	ceiling := s.cfg.TenantDiskQuotaBytes
+	if ceiling <= 0 {
+		ceiling = 10 << 30
+	}
+	if s.store == nil || tenantID == "" {
+		return ceiling
+	}
+	epoch := s.store.WriteEpoch()
+	s.quotaCacheMu.RLock()
+	if ent, ok := s.quotaCache[tenantID]; ok && ent.writeEpoch == epoch {
+		s.quotaCacheMu.RUnlock()
+		return ent.quotaBytes
+	}
+	s.quotaCacheMu.RUnlock()
+
+	effective := ceiling
+	if ten, err := s.store.GetTenant(context.Background(), tenantID); err == nil && ten != nil && ten.QuotaBytes > 0 {
+		if ten.QuotaBytes < effective {
+			effective = ten.QuotaBytes
+		}
+	}
+
+	s.quotaCacheMu.Lock()
+	if len(s.quotaCache) >= 4096 {
+		clear(s.quotaCache)
+	}
+	s.quotaCache[tenantID] = cachedQuota{
+		quotaBytes: effective,
+		writeEpoch: epoch,
+	}
+	s.quotaCacheMu.Unlock()
+	return effective
+}
+
+// AllowIngest enforces hard per-tenant disk quotas (clamped <= platform ceiling) and per-tenant byte-rate token buckets.
 func (s *Service) AllowIngest(tenantID string, bytes int64, currentDiskBytes int64) error {
 	if tenantID == "" {
 		return ErrUnauthorized
@@ -582,10 +811,7 @@ func (s *Service) AllowIngest(tenantID string, bytes int64, currentDiskBytes int
 		return errors.New("tenant: ingest and disk byte counts must not be negative")
 	}
 
-	quota := s.cfg.TenantDiskQuotaBytes
-	if quota <= 0 {
-		quota = 10 << 30
-	}
+	quota := s.EffectiveQuotaBytes(tenantID)
 	if currentDiskBytes >= quota || bytes > quota-currentDiskBytes {
 		return ErrQuotaExceeded
 	}
@@ -605,6 +831,8 @@ func scopeKeyPrefix(scope KeyScope) (string, error) {
 		return "sbx_adm_", nil
 	case ScopeReadOnlyDemo:
 		return "sbx_dem_", nil
+	case ScopeAgent:
+		return "sbx_agt_", nil
 	default:
 		return "", fmt.Errorf("tenant: unsupported key scope %q", scope)
 	}

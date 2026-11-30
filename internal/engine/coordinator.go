@@ -143,9 +143,10 @@ type Coordinator struct {
 	bgCancel    context.CancelFunc
 	bgWG        sync.WaitGroup
 
-	mu      sync.Mutex
-	started bool
-	closed  bool
+	mu        sync.Mutex
+	started   bool
+	closed    bool
+	startedAt time.Time
 }
 
 // NewCoordinator constructs and initializes all core Siembox subsystems under cfg.DataDir.
@@ -169,6 +170,7 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 	if err != nil {
 		return nil, err
 	}
+	metaStore.SetVault(vault)
 
 	w, err := wal.Open(filepath.Join(cfg.DataDir, "wal"), 500*time.Millisecond)
 	if err != nil {
@@ -257,6 +259,7 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 		k2Consumers:   make(map[string]*k2ConsumerHandle),
 		flushNotify:   make(chan struct{}, 1),
 		webhookCh:     make(chan webhookDispatchJob, 256),
+		startedAt:     time.Now().UTC(),
 	}, nil
 }
 
@@ -464,6 +467,14 @@ func (c *Coordinator) Stories() *siem.StoryCorrelator             { return c.sto
 func (c *Coordinator) WebhookDispatcher() *siem.WebhookDispatcher { return c.webhooks }
 func (c *Coordinator) Metrics() *metrics.Aggregator               { return c.metrics }
 func (c *Coordinator) BootstrapResult() *tenant.BootstrapResult   { return c.bootstrap }
+func (c *Coordinator) WebhookDrops() uint64                       { return c.webhookDrops.Load() }
+func (c *Coordinator) StartedAt() time.Time                       { return c.startedAt }
+func (c *Coordinator) ActiveStorageBackend() string {
+	if c == nil || c.storage == nil {
+		return "local"
+	}
+	return c.storage.ActiveBackend()
+}
 
 // CommandEpoch returns a monotonic per-tenant invalidation counter for Command Center fleet snapshots.
 func (c *Coordinator) CommandEpoch(tenantID string) uint64 {

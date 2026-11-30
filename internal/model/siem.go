@@ -1,5 +1,7 @@
 package model
 
+import "strings"
+
 // KeyScope defines the authorization capability of a tenant API key.
 type KeyScope string
 
@@ -8,7 +10,32 @@ const (
 	ScopeQuery        KeyScope = "query"
 	ScopeAdmin        KeyScope = "admin"
 	ScopeReadOnlyDemo KeyScope = "readonly_demo"
+	ScopeAgent        KeyScope = "agent"
 )
+
+// Role constants define the 5-tier enterprise RBAC model.
+const (
+	RoleOwner    = "owner"
+	RoleAdmin    = "admin"
+	RoleOperator = "operator"
+	RoleAnalyst  = "analyst"
+	RoleViewer   = "viewer"
+)
+
+// ValidRole reports whether role is one of the 5 supported RBAC roles.
+func ValidRole(role string) bool {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case RoleOwner, RoleAdmin, RoleOperator, RoleAnalyst, RoleViewer:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeRole returns the canonical lowercase role string.
+func NormalizeRole(role string) string {
+	return strings.ToLower(strings.TrimSpace(role))
+}
 
 // Tenant represents an isolated organization workspace.
 type Tenant struct {
@@ -28,6 +55,49 @@ type User struct {
 	PasswordHash string `json:"-"`
 	Role         string `json:"role"`
 	CreatedAt    int64  `json:"created_at"`
+	DisabledAt   int64  `json:"disabled_at,omitempty"`
+	LastLoginAt  int64  `json:"last_login_at,omitempty"`
+}
+
+// AuditLog is an immutable, SHA-256 hash-chained tenant governance record.
+type AuditLog struct {
+	ID           string `json:"id"`
+	TenantID     string `json:"tenant_id"`
+	Seq          int64  `json:"seq"`
+	Timestamp    int64  `json:"timestamp"`
+	ActorType    string `json:"actor_type"`
+	ActorID      string `json:"actor_id"`
+	ActorName    string `json:"actor_name"`
+	Role         string `json:"role"`
+	Action       string `json:"action"`
+	ResourceType string `json:"resource_type"`
+	ResourceID   string `json:"resource_id"`
+	Status       string `json:"status"`
+	IP           string `json:"ip,omitempty"`
+	BeforeJSON   string `json:"before_json,omitempty"`
+	AfterJSON    string `json:"after_json,omitempty"`
+	PrevHash     string `json:"prev_hash"`
+	EntryHash    string `json:"entry_hash"`
+}
+
+// AuditFilter scopes queries against the immutable tenant audit log.
+type AuditFilter struct {
+	ActorType    string
+	ActorID      string
+	Action       string
+	ResourceType string
+	Status       string
+	MinTS        int64
+	MaxTS        int64
+	Limit        int
+}
+
+// AuditVerifyResult reports the integrity verification result of a tenant's SHA-256 audit chain.
+type AuditVerifyResult struct {
+	Valid          bool   `json:"valid"`
+	CheckedEntries int    `json:"checked_entries"`
+	BrokenAtSeq    int64  `json:"broken_at_seq"`
+	Reason         string `json:"reason,omitempty"`
 }
 
 // Session represents an authenticated operator browser/CLI session.

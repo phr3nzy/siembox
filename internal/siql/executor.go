@@ -222,6 +222,9 @@ func (e *Engine) scanSource(
 	if source == model.SignalStories {
 		return e.scanStories(ctx, tenantID, plan, stats, emit)
 	}
+	if source == model.SignalAudit {
+		return e.scanAuditLogs(ctx, tenantID, plan, stats, emit)
+	}
 
 	var (
 		maxFlushedSeq uint64
@@ -912,6 +915,37 @@ func (e *Engine) scanStories(
 			continue
 		}
 		if !emit(storyToEvalRow(st)) {
+			return nil
+		}
+	}
+	return nil
+}
+
+func (e *Engine) scanAuditLogs(
+	ctx context.Context,
+	tenantID string,
+	plan *Plan,
+	stats *model.QueryStats,
+	emit func(*evalRow) bool,
+) error {
+	if plan.Impossible || e.meta == nil {
+		return nil
+	}
+	rows, err := e.meta.ListAuditLogs(ctx, tenantID, model.AuditFilter{
+		MinTS: plan.MinTS,
+		MaxTS: plan.MaxTS,
+		Limit: 10000,
+	})
+	if err != nil {
+		return err
+	}
+	stats.RowsScanned += int64(len(rows))
+	for i := range rows {
+		rec := &rows[i]
+		if rec.TenantID != tenantID {
+			continue
+		}
+		if !emit(auditToEvalRow(rec)) {
 			return nil
 		}
 	}
@@ -1670,6 +1704,31 @@ func storyToEvalRow(r *model.AttackStory) *evalRow {
 	}
 }
 
+func auditToEvalRow(r *model.AuditLog) *evalRow {
+	return &evalRow{
+		primaryText: strings.TrimSpace(r.ActorType + " " + r.ActorName + " " + r.Action + " " + r.ResourceType + " " + r.ResourceID + " " + r.Status),
+		fields: map[string]any{
+			"id":            r.ID,
+			"tenant_id":     r.TenantID,
+			"seq":           r.Seq,
+			"timestamp":     r.Timestamp,
+			"actor_type":    r.ActorType,
+			"actor_id":      r.ActorID,
+			"actor_name":    r.ActorName,
+			"role":          r.Role,
+			"action":        r.Action,
+			"resource_type": r.ResourceType,
+			"resource_id":   r.ResourceID,
+			"status":        r.Status,
+			"ip":            r.IP,
+			"before_json":   r.BeforeJSON,
+			"after_json":    r.AfterJSON,
+			"prev_hash":     r.PrevHash,
+			"entry_hash":    r.EntryHash,
+		},
+	}
+}
+
 func recordToEvalMap(signal model.SignalType, rec any) (*evalRow, bool) {
 	switch signal {
 	case model.SignalLogs:
@@ -1731,6 +1790,16 @@ func recordToEvalMap(signal model.SignalType, rec any) (*evalRow, bool) {
 				return nil, false
 			}
 			return storyToEvalRow(v), true
+		}
+	case model.SignalAudit:
+		switch v := rec.(type) {
+		case model.AuditLog:
+			return auditToEvalRow(&v), true
+		case *model.AuditLog:
+			if v == nil {
+				return nil, false
+			}
+			return auditToEvalRow(v), true
 		}
 	}
 	return nil, false
@@ -2838,6 +2907,8 @@ func defaultColumns(source model.SignalType, extra map[string]struct{}) []string
 		base = []string{"timestamp", "severity", "status", "scanner", "category", "rule_id", "title", "package", "fixed_version", "file_path", "endpoint_url", "resource_id", "has_snippet", "repo", "branch", "service", "runtime_exposed", "attrs"}
 	case model.SignalStories:
 		base = []string{"timestamp", "id", "severity", "status", "title", "primary_actor", "signal_count", "affected_services", "mitre_tactics", "case_id"}
+	case model.SignalAudit:
+		base = []string{"timestamp", "seq", "actor_type", "actor_id", "actor_name", "role", "action", "resource_type", "resource_id", "status", "ip", "entry_hash"}
 	}
 	if len(extra) > 0 {
 		extras := make([]string, 0, len(extra))

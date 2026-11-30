@@ -54,6 +54,7 @@ func (s *Server) handleUpdateSignalStatus(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.recordAudit(r, p, "signal.triage", "signal", id, "ok", nil, map[string]any{"status": body.Status})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -173,6 +174,7 @@ func (s *Server) handleSaveRule(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.recordAudit(r, p, "rule.save", "siem_rule", info.ID, "ok", nil, map[string]any{"title": info.Title, "enabled": info.Enabled})
 	writeJSON(w, http.StatusOK, map[string]any{"rule": toRuleDTO(*info)})
 }
 
@@ -272,6 +274,7 @@ func (s *Server) handleCreateCase(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	s.recordAudit(r, p, "case.create", "case", c.ID, "ok", nil, map[string]any{"title": c.Title, "severity": c.Severity, "assignee": c.Assignee})
 	writeJSON(w, http.StatusCreated, map[string]any{"case": c})
 }
 
@@ -318,6 +321,7 @@ func (s *Server) handleUpdateCaseStatus(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.recordAudit(r, p, "case.update", "case", id, "ok", nil, map[string]any{"status": body.Status})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

@@ -1694,6 +1694,7 @@ func (s *Server) handleUpdateCommandStoryStatus(w http.ResponseWriter, r *http.R
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.recordAudit(r, p, "story.triage", "attack_story", id, "ok", nil, map[string]any{"status": updated.Status})
 	writeJSON(w, http.StatusOK, map[string]any{"story": updated})
 }
 
@@ -1720,6 +1721,7 @@ func (s *Server) handlePromoteCommandStory(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	story, _ := s.coord.Meta().GetAttackStory(r.Context(), p.TenantID, id)
+	s.recordAudit(r, p, "story.promote", "attack_story", id, "ok", nil, map[string]any{"case_id": c.ID, "assignee": assignee})
 	writeJSON(w, http.StatusOK, map[string]any{"case": c, "story": story})
 }
 
@@ -1760,6 +1762,11 @@ func (s *Server) handleTrustCommandBaseline(w http.ResponseWriter, r *http.Reque
 			}
 		}
 	}
+	s.recordAudit(r, p, "baseline.trust", "tenant_baseline", b.ScopeKey+"/"+b.Kind, "ok", nil, map[string]any{
+		"scope_key": b.ScopeKey,
+		"kind":      b.Kind,
+		"value":     b.Value,
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"baseline": b})
 }
 
@@ -1799,6 +1806,7 @@ func (s *Server) handleUpsertCommandMapping(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.recordAudit(r, p, "mapping.upsert", "asset_mapping", m.ID, "ok", nil, m)
 	writeJSON(w, http.StatusCreated, map[string]any{"mapping": m})
 }
 
@@ -1813,6 +1821,7 @@ func (s *Server) handleDeleteCommandMapping(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.recordAudit(r, p, "mapping.delete", "asset_mapping", id, "ok", nil, nil)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
