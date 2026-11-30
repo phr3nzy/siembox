@@ -26,6 +26,7 @@ import {
   IconSearch,
   IconSiem,
   IconTraces,
+  SiemboxLogo,
 } from './components/Icons';
 import { CommandPalette } from './components/CommandPalette';
 import { AuthModal } from './components/AuthModal';
@@ -33,7 +34,7 @@ import { Drawer } from './components/Dialog';
 import { Tooltip } from './components/Tooltip';
 import { ToastHost, toast } from './components/ToastHost';
 import { WorkspaceSkeleton } from './components/Skeleton';
-import { CommandView, type CommandRouteSync } from './views/CommandView';
+import { PostureView, type PostureRouteSync } from './views/PostureView';
 import { OverviewView } from './views/OverviewView';
 import { ExplorerView, type ExplorerRouteSync } from './views/ExplorerView';
 import { TracesView, type TracesRouteSync } from './views/TracesView';
@@ -56,9 +57,13 @@ export function App() {
   const chordTimerRef = useRef<number | null>(null);
 
   // URL-driven stateful routing & transition trigger state
-  const [route, setRoute] = useState<ConsoleRouteState>(() =>
-    parseConsoleUrl(window.location.pathname, window.location.search)
-  );
+  const [route, setRoute] = useState<ConsoleRouteState>(() => {
+    const parsed = parseConsoleUrl(window.location.pathname, window.location.search);
+    if (window.location.pathname.toLowerCase().startsWith('/command')) {
+      window.history.replaceState(null, '', buildConsoleUrl(parsed));
+    }
+    return parsed;
+  });
   const [stageInstant, setStageInstant] = useState(false);
 
   const commitRoute = useCallback(
@@ -90,7 +95,11 @@ export function App() {
   useEffect(() => {
     const onPopState = () => {
       setStageInstant(false);
-      setRoute(parseConsoleUrl(window.location.pathname, window.location.search));
+      const parsed = parseConsoleUrl(window.location.pathname, window.location.search);
+      if (window.location.pathname.toLowerCase().startsWith('/command')) {
+        window.history.replaceState(null, '', buildConsoleUrl(parsed));
+      }
+      setRoute(parsed);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -185,7 +194,8 @@ export function App() {
       const key = e.key.toLowerCase();
       if (chordArmed) {
         const chordMap: Record<string, ConsoleViewId> = {
-          v: 'command',
+          p: 'posture',
+          v: 'posture',
           o: 'overview',
           e: 'explorer',
           t: 'traces',
@@ -210,7 +220,7 @@ export function App() {
       }
 
       const directView: Record<string, ConsoleViewId> = {
-        '1': 'command',
+        '1': 'posture',
         '2': 'overview',
         '3': 'explorer',
         '4': 'traces',
@@ -372,7 +382,7 @@ export function App() {
     (opts?: { asset?: string; storyId?: string; focus?: CommandFocus }, instant = false) => {
       commitRoute(
         {
-          view: 'command',
+          view: 'posture',
           commandAsset: opts?.asset,
           commandStoryId: opts?.storyId,
           commandFocus: opts?.focus,
@@ -385,11 +395,11 @@ export function App() {
 
   // Per-view URL state synchronizers
   const syncCommandRoute = useCallback(
-    (next: CommandRouteSync) => {
+    (next: PostureRouteSync) => {
       commitRoute(
         (prev) => ({
           ...prev,
-          view: 'command',
+          view: 'posture',
           commandAsset:
             next.asset === null
               ? undefined
@@ -551,7 +561,7 @@ export function App() {
     shortcut: string;
     icon: React.ReactNode;
   }> = [
-    { id: 'command', label: 'Command', shortcut: '1', icon: <IconCommand /> },
+    { id: 'posture', label: 'Posture', shortcut: '1', icon: <IconCommand /> },
     { id: 'overview', label: 'Overview', shortcut: '2', icon: <IconOverview /> },
     { id: 'explorer', label: 'Explorer', shortcut: '3', icon: <IconExplorer /> },
     { id: 'traces', label: 'Traces', shortcut: '4', icon: <IconTraces /> },
@@ -567,7 +577,7 @@ export function App() {
     <>
       <div className="sbx-brand">
         <div className="sbx-brand-logo">
-          <span className="sbx-brand-mark">SB</span>
+          <SiemboxLogo size={22} />
           <span>Siembox</span>
         </div>
         <span className="sbx-version-tag">v1.6.1</span>
@@ -642,7 +652,7 @@ export function App() {
             {isDemoMode && <span className="sbx-demo-banner">READ-ONLY DEMO</span>}
             {chordArmed && (
               <span className="sbx-chord-pill" role="status">
-                G … (V / O / E / T / M / S / C / K)
+                G … (P / O / E / T / M / S / C / K)
               </span>
             )}
           </div>
@@ -699,8 +709,8 @@ export function App() {
               className="sbx-view-stage"
               data-instant={stageInstant ? 'true' : 'false'}
             >
-              {activeView === 'command' && (
-                <CommandView
+              {activeView === 'posture' && (
+                <PostureView
                   api={api}
                   isDemo={isDemoMode}
                   initialAsset={route.commandAsset}
@@ -833,6 +843,7 @@ export function App() {
       <AuthModal
         open={authModalOpen || authRequiredGate}
         required={authRequiredGate}
+        singleOrg={authStatus?.single_org ?? true}
         onClose={() => setAuthModalOpen(false)}
         onLogin={handleLogin}
       />

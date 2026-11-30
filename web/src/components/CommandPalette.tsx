@@ -6,7 +6,7 @@ import { SiqlEditor } from './SiqlEditor';
 
 export interface PaletteCommand {
   id: string;
-  group: 'Views' | 'Command' | 'SIEM' | 'SiQL presets' | 'Session';
+  group: 'Views' | 'Posture' | 'SIEM' | 'SiQL presets' | 'Session';
   label: string;
   hint: string;
   siqlPreview?: string;
@@ -21,6 +21,8 @@ interface CommandPaletteProps {
   onNavigateSiem: (tab: SiemTabId) => void;
   onRunSiqlPreset: (query: string) => void;
   onOpenAuthModal: () => void;
+  onOpenSettings?: () => void;
+  onOpenSetupWizard?: () => void;
 }
 
 export function CommandPalette({
@@ -31,6 +33,8 @@ export function CommandPalette({
   onNavigateSiem,
   onRunSiqlPreset,
   onOpenAuthModal,
+  onOpenSettings,
+  onOpenSetupWizard,
 }: CommandPaletteProps) {
   const [search, setSearch] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
@@ -39,11 +43,11 @@ export function CommandPalette({
   const commands: PaletteCommand[] = useMemo(
     () => [
       {
-        id: 'nav-command',
+        id: 'nav-posture',
         group: 'Views',
-        label: 'Command Center',
-        hint: 'G V',
-        action: () => onNavigate('command'),
+        label: 'Posture',
+        hint: 'G P',
+        action: () => onNavigate('posture'),
       },
       {
         id: 'nav-overview',
@@ -96,17 +100,17 @@ export function CommandPalette({
       },
       {
         id: 'cmd-stories',
-        group: 'Command',
+        group: 'Posture',
         label: 'Active Attack Stories',
         hint: 'Stories',
-        action: () => (onNavigateCommand ? onNavigateCommand('stories') : onNavigate('command')),
+        action: () => (onNavigateCommand ? onNavigateCommand('stories') : onNavigate('posture')),
       },
       {
         id: 'cmd-toxic',
-        group: 'Command',
+        group: 'Posture',
         label: 'Toxic Combinations',
         hint: 'Risk',
-        action: () => (onNavigateCommand ? onNavigateCommand('toxic') : onNavigate('command')),
+        action: () => (onNavigateCommand ? onNavigateCommand('toxic') : onNavigate('posture')),
       },
       {
         id: 'siem-mitre',
@@ -145,6 +149,13 @@ export function CommandPalette({
           onRunSiqlPreset('stories | where status != "false_positive" | sort by last_seen_ts desc | limit 100'),
       },
       {
+        id: 'siql-audit',
+        group: 'SiQL presets',
+        label: 'AI Agent & Governance Audit Trail',
+        hint: 'SiQL',
+        action: () => onRunSiqlPreset('audit | sort by seq desc | limit 100'),
+      },
+      {
         id: 'siql-errors',
         group: 'SiQL presets',
         label: 'Error logs across services',
@@ -172,6 +183,28 @@ export function CommandPalette({
             'findings | where status == "open" and (severity == "critical" or severity == "high") | sort by timestamp desc | limit 200'
           ),
       },
+      ...(onOpenSettings
+        ? [
+            {
+              id: 'session-settings',
+              group: 'Session' as const,
+              label: 'Workspace Settings',
+              hint: 'Ctrl+,',
+              action: () => onOpenSettings(),
+            },
+          ]
+        : []),
+      ...(onOpenSetupWizard
+        ? [
+            {
+              id: 'session-wizard',
+              group: 'Session' as const,
+              label: 'Guided Setup Wizard',
+              hint: 'Setup',
+              action: () => onOpenSetupWizard(),
+            },
+          ]
+        : []),
       {
         id: 'session-login',
         group: 'Session',
@@ -180,7 +213,15 @@ export function CommandPalette({
         action: () => onOpenAuthModal(),
       },
     ],
-    [onNavigate, onNavigateCommand, onNavigateSiem, onRunSiqlPreset, onOpenAuthModal]
+    [
+      onNavigate,
+      onNavigateCommand,
+      onNavigateSiem,
+      onRunSiqlPreset,
+      onOpenAuthModal,
+      onOpenSettings,
+      onOpenSetupWizard,
+    ]
   );
 
   const filtered: PaletteCommand[] = useMemo(() => {

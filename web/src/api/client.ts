@@ -1,20 +1,27 @@
 import type {
   APIKeyRecord,
+  AgentPermissions,
   AlertWebhook,
   AssetMapping,
   AttackStory,
+  AuditLogEntry,
+  AuditVerifyResult,
   AuthStatusResponse,
   CaseComment,
   CaseDetailResponse,
   CaseRecord,
   CaseStatus,
+  CleanupResult,
   CommandAssetDossier,
   CommandGraphResponse,
   CommandRange,
   CommandSitrepResponse,
   CreateKeyResponse,
+  DiscoveryResult,
   EntityRisk,
   FindingStatus,
+  Integration,
+  IntegrationProvider,
   KeyScope,
   LoginRequest,
   LoginResponse,
@@ -22,14 +29,19 @@ import type {
   MappingKind,
   MetricSeriesResponse,
   OverviewResponse,
+  PatchSettingsRequest,
+  PatchSettingsResponse,
   QueryRequest,
   QueryResult,
   ReplayRequest,
   ReplayResponse,
+  RoleType,
   ScanFinding,
   ScanRun,
   ScanSummaryResponse,
   SecuritySignal,
+  SelectedResource,
+  SettingsResponse,
   SiemRule,
   SignalStatus,
   SignalType,
@@ -39,6 +51,7 @@ import type {
   TopologyResponse,
   TraceDetailResponse,
   TraceSummary,
+  UserRecord,
   WebhookProvider,
 } from '../types';
 
@@ -389,10 +402,26 @@ export class SiemboxApiClient {
     return this.request<{ keys: APIKeyRecord[] }>('/api/v1/admin/keys');
   }
 
-  async createKey(name: string, scope: KeyScope): Promise<CreateKeyResponse> {
+  async createKey(
+    name: string,
+    scope: KeyScope,
+    options?: {
+      agent_name?: string;
+      agent_permissions?: AgentPermissions;
+      expires_in_days?: number;
+      rate_limit_rpm?: number;
+    }
+  ): Promise<CreateKeyResponse> {
     return this.request<CreateKeyResponse>('/api/v1/admin/keys', {
       method: 'POST',
-      body: JSON.stringify({ name, scope }),
+      body: JSON.stringify({
+        name,
+        scope,
+        ...(options?.agent_name ? { agent_name: options.agent_name } : {}),
+        ...(options?.agent_permissions ? { agent_permissions: options.agent_permissions } : {}),
+        ...(options?.expires_in_days ? { expires_in_days: options.expires_in_days } : {}),
+        ...(options?.rate_limit_rpm ? { rate_limit_rpm: options.rate_limit_rpm } : {}),
+      }),
     });
   }
 
@@ -641,6 +670,159 @@ export class SiemboxApiClient {
     return this.request<{ ok: boolean; status_code: number; error?: string }>(
       `/api/v1/admin/webhooks/${encodeURIComponent(id)}/test`,
       { method: 'POST' }
+    );
+  }
+
+  // --- v2.0.0 Native Integrations, Settings, Cleanup, Users & Audit Log APIs ---
+
+  async listIntegrations(opts?: {
+    signal?: AbortSignal;
+  }): Promise<{ integrations: Integration[] }> {
+    return this.request<{ integrations: Integration[] }>(
+      '/api/v1/integrations',
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
+  }
+
+  async createIntegration(payload: {
+    provider: IntegrationProvider | string;
+    name: string;
+    config?: Record<string, unknown>;
+    secrets?: Record<string, string>;
+    selected?: SelectedResource[];
+  }): Promise<{ integration: Integration; synced_mappings: number; k2_attached: boolean }> {
+    return this.request<{
+      integration: Integration;
+      synced_mappings: number;
+      k2_attached: boolean;
+    }>('/api/v1/integrations', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async updateIntegration(
+    id: string,
+    payload: {
+      name?: string;
+      config?: Record<string, unknown>;
+      secrets?: Record<string, string>;
+      selected?: SelectedResource[];
+    }
+  ): Promise<{ integration: Integration; synced_mappings: number; k2_attached: boolean }> {
+    return this.request<{
+      integration: Integration;
+      synced_mappings: number;
+      k2_attached: boolean;
+    }>(`/api/v1/integrations/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async deleteIntegration(id: string): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(`/api/v1/integrations/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async discoverIntegration(
+    id: string
+  ): Promise<{ integration: Integration; discovery: DiscoveryResult }> {
+    return this.request<{ integration: Integration; discovery: DiscoveryResult }>(
+      `/api/v1/integrations/${encodeURIComponent(id)}/discover`,
+      { method: 'POST' }
+    );
+  }
+
+  async getSettings(opts?: { signal?: AbortSignal }): Promise<SettingsResponse> {
+    return this.request<SettingsResponse>(
+      '/api/v1/settings',
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
+  }
+
+  async patchSettings(payload: PatchSettingsRequest): Promise<PatchSettingsResponse> {
+    return this.request<PatchSettingsResponse>('/api/v1/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async runCleanup(payload: {
+    dry_run: boolean;
+    confirm_token?: string;
+  }): Promise<CleanupResult> {
+    return this.request<CleanupResult>('/api/v1/settings/cleanup', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async listUsers(opts?: { signal?: AbortSignal }): Promise<{ users: UserRecord[] }> {
+    return this.request<{ users: UserRecord[] }>(
+      '/api/v1/admin/users',
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
+  }
+
+  async createUser(payload: {
+    email: string;
+    password: string;
+    role: RoleType | string;
+  }): Promise<{ user: UserRecord }> {
+    return this.request<{ user: UserRecord }>('/api/v1/admin/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async updateUser(
+    id: string,
+    payload: {
+      role?: RoleType | string;
+      disabled?: boolean;
+      password?: string;
+    }
+  ): Promise<{ user: UserRecord }> {
+    return this.request<{ user: UserRecord }>(`/api/v1/admin/users/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async deleteUser(id: string): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(`/api/v1/admin/users/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async listAuditLogs(params?: {
+    actor_type?: string;
+    actor_id?: string;
+    action?: string;
+    resource_type?: string;
+    status?: string;
+    limit?: number;
+    signal?: AbortSignal;
+  }): Promise<{ entries: AuditLogEntry[] }> {
+    const qs = new URLSearchParams();
+    if (params?.actor_type && params.actor_type !== 'all') qs.set('actor_type', params.actor_type);
+    if (params?.actor_id) qs.set('actor_id', params.actor_id);
+    if (params?.action) qs.set('action', params.action);
+    if (params?.resource_type) qs.set('resource_type', params.resource_type);
+    if (params?.status) qs.set('status', params.status);
+    qs.set('limit', String(params?.limit ?? 100));
+    return this.request<{ entries: AuditLogEntry[] }>(
+      `/api/v1/admin/audit?${qs.toString()}`,
+      params?.signal ? { signal: params.signal } : undefined
+    );
+  }
+
+  async verifyAuditChain(opts?: { signal?: AbortSignal }): Promise<AuditVerifyResult> {
+    return this.request<AuditVerifyResult>(
+      '/api/v1/admin/audit/verify',
+      opts?.signal ? { signal: opts.signal } : undefined
     );
   }
 }

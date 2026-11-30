@@ -1,17 +1,25 @@
 import React, { useState } from 'react';
 import type { LoginRequest } from '../types';
-import { IconClose, IconLock } from './Icons';
+import { IconClose, SiemboxLogo } from './Icons';
 import { Modal } from './Dialog';
 
 interface AuthModalProps {
   open: boolean;
   required: boolean;
+  singleOrg?: boolean;
   onClose: () => void;
   onLogin: (req: LoginRequest) => Promise<void>;
 }
 
-export function AuthModal({ open, required, onClose, onLogin }: AuthModalProps) {
+export function AuthModal({
+  open,
+  required,
+  singleOrg = true,
+  onClose,
+  onLogin,
+}: AuthModalProps) {
   const [mode, setMode] = useState<'credentials' | 'apikey'>('credentials');
+  const [tenantSlug, setTenantSlug] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [apiKey, setApiKey] = useState('');
@@ -24,7 +32,11 @@ export function AuthModal({ open, required, onClose, onLogin }: AuthModalProps) 
     setSubmitting(true);
     try {
       if (mode === 'credentials') {
-        await onLogin({ email: email.trim(), password });
+        await onLogin({
+          email: email.trim(),
+          password,
+          ...(!singleOrg && tenantSlug.trim() ? { tenant_slug: tenantSlug.trim() } : {}),
+        });
       } else {
         await onLogin({ api_key: apiKey.trim() });
       }
@@ -46,7 +58,7 @@ export function AuthModal({ open, required, onClose, onLogin }: AuthModalProps) 
     >
       <div className="sbx-panel-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <IconLock size={14} />
+          <SiemboxLogo size={20} />
           <span className="sbx-panel-title">Sign in</span>
         </div>
         {!required && (
@@ -83,6 +95,25 @@ export function AuthModal({ open, required, onClose, onLogin }: AuthModalProps) 
 
         {mode === 'credentials' ? (
           <>
+            {!singleOrg && (
+              <div style={{ display: 'grid', gap: 4 }}>
+                <label
+                  htmlFor="sbx-auth-tenant"
+                  style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}
+                >
+                  Workspace Slug
+                </label>
+                <input
+                  id="sbx-auth-tenant"
+                  className="sbx-input mono"
+                  type="text"
+                  required
+                  placeholder="acme-prod"
+                  value={tenantSlug}
+                  onChange={(e) => setTenantSlug(e.target.value)}
+                />
+              </div>
+            )}
             <div style={{ display: 'grid', gap: 4 }}>
               <label htmlFor="sbx-auth-email" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
                 Email

@@ -117,6 +117,20 @@ describe('SiQL Highlighting & Context-Aware Autocomplete Engine', () => {
     expect(highlightSiql('stories | where status == "open"')).toContain(
       '<span class="tok-source">stories</span>'
     );
+
+    // 11. v2.0.0 immutable audit log source & fields
+    const auditSrc = getSiqlCompletions('au', 2, { mode: 'query' });
+    expect(auditSrc.items[0]?.label).toBe('audit');
+    const auditActor = getSiqlCompletions('audit | where actor_', 20, { mode: 'query' });
+    expect(auditActor.items.map((i) => i.label)).toContain('actor_type');
+    expect(auditActor.items.map((i) => i.label)).toContain('actor_name');
+    const auditHash = getSiqlCompletions('audit | where entry_', 20, { mode: 'query' });
+    expect(auditHash.items[0]?.label).toBe('entry_hash');
+    const auditActorVal = getSiqlCompletions('audit | where actor_type == "ag', 31, { mode: 'query' });
+    expect(auditActorVal.items[0]?.insertText).toBe('agent"');
+    expect(highlightSiql('audit | where actor_type == "agent"')).toContain(
+      '<span class="tok-source">audit</span>'
+    );
   });
 
   it('supports Tab completion, ArrowDown+Enter selection, plain Enter submit, Ctrl+Space snap, and Escape dismiss', () => {
