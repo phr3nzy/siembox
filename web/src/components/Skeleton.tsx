@@ -318,3 +318,53 @@ export function WorkspaceSkeleton() {
     </div>
   );
 }
+
+export function CommandSitrepSkeleton() {
+  return (
+    <div
+      className="sbx-posture-strip"
+      aria-busy="true"
+      aria-label="Loading command sitrep"
+    >
+      <div className="sbx-posture-primary" style={{ minHeight: 122 }}>
+        <SkeletonBar width={112} height={11} />
+        <SkeletonBar width={56} height={30} radius={5} />
+        <div style={{ display: 'flex', gap: 6 }}>
+          <SkeletonBar width={58} height={18} radius={4} />
+          <SkeletonBar width={52} height={18} radius={4} />
+        </div>
+      </div>
+      {[0, 1, 2].map((idx) => (
+        <div key={idx} className="sbx-posture-cell" style={{ minHeight: 122 }}>
+          <SkeletonBar width={96} height={11} />
+          <SkeletonBar width={82} height={22} radius={5} />
+          <SkeletonBar width="80%" height={11} />
+          <SkeletonBar width="64%" height={11} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function DossierSkeleton() {
+  return (
+    <div
+      className="sbx-panel-body"
+      aria-busy="true"
+      aria-label="Loading asset dossier"
+      style={{ display: 'grid', gap: 12 }}
+    >
+      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+        <SkeletonBar width="58%" height={18} />
+        <SkeletonBar width={68} height={20} radius={4} />
+      </div>
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+        <SkeletonBar width={104} height={20} radius={4} />
+        <SkeletonBar width={94} height={20} radius={4} />
+        <SkeletonBar width={116} height={20} radius={4} />
+      </div>
+      <SkeletonBar width="100%" height={92} radius={6} />
+      <SkeletonBar width="100%" height={68} radius={6} />
+    </div>
+  );
+}

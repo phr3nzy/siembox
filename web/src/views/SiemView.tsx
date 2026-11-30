@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { SiemboxApiClient } from '../api/client';
+import { ApiError, type SiemboxApiClient } from '../api/client';
 import type {
+  AlertWebhook,
   CaseComment,
   CaseRecord,
   CaseStatus,
@@ -14,6 +15,7 @@ import type {
   SiemTabId,
   SignalStatus,
   SpanRecord,
+  WebhookProvider,
 } from '../types';
 import { formatCompactCount, formatNsTimestamp, formatNumber, severityRank } from '../utils/format';
 import { collectObservedSchema, evaluateSiqlFilter } from '../utils/siql';
@@ -118,6 +120,7 @@ const SAMPLE_REPLAY_LOGS: LogRecord[] = [
 
 export function SiemView({
   api,
+  isDemo = false,
   initialTab = 'signals',
   initialSeverity = 'all',
   initialStatus = 'all',
@@ -166,6 +169,25 @@ export function SiemView({
     comments: CaseComment[];
   } | null>(null);
   const [caseDetailLoading, setCaseDetailLoading] = useState(Boolean(initialCaseId));
+
+  // Section 6: Admin-only Alert Webhooks (lazy-loaded on Webhooks tab visit)
+  const [webhooks, setWebhooks] = useState<AlertWebhook[] | null>(null);
+  const [webhooksLoading, setWebhooksLoading] = useState(initialTab === 'webhooks' && !isDemo);
+  const [webhooksForbidden, setWebhooksForbidden] = useState(isDemo);
+  const webhooksFetchedRef = useRef(false);
+  const [whName, setWhName] = useState('');
+  const [whProvider, setWhProvider] = useState<WebhookProvider>('slack');
+  const [whUrl, setWhUrl] = useState('');
+  const [whSecret, setWhSecret] = useState('');
+  const [whMinSev, setWhMinSev] = useState('high');
+  const [whEvents, setWhEvents] = useState<string[]>([
+    'attack_story',
+    'behavioral_anomaly',
+    'ci_gate_failed',
+  ]);
+  const [whBusy, setWhBusy] = useState(false);
+  const [whError, setWhError] = useState<string | null>(null);
+  const [whTestResult, setWhTestResult] = useState<Record<string, string>>({});
 
   // Rule Studio & Replay state
   const [ruleYaml, setRuleYaml] = useState(SAMPLE_SEQUENCE_RULE_YAML);
@@ -332,7 +354,35 @@ export function SiemView({
     }
   }, [api, initialCaseId]);
 
-  // Fire lightweight badge-count sections independently; lazy-load heavy MITRE & Rules tabs on demand
+  // Section 6: Alert Webhooks (strictly admin-only)
+  const loadWebhooks = useCallback(async () => {
+    webhooksFetchedRef.current = true;
+    if (isDemo) {
+      setWebhooksForbidden(true);
+      setWebhooksLoading(false);
+      setWebhooks([]);
+      return;
+    }
+    setWebhooksLoading(true);
+    setWhError(null);
+    try {
+      const res = await api.listAlertWebhooks();
+      setWebhooks(res.webhooks ?? []);
+      setWebhooksForbidden(false);
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        setWebhooksForbidden(true);
+        setWebhooks([]);
+      } else {
+        setWhError(err instanceof Error ? err.message : 'Failed to load alert webhooks.');
+        setWebhooks((prev) => prev ?? []);
+      }
+    } finally {
+      setWebhooksLoading(false);
+    }
+  }, [api, isDemo]);
+
+  // Fire lightweight badge-count sections independently; lazy-load heavy MITRE, Rules & Webhooks tabs on demand
   useEffect(() => {
     void loadEntities();
     void loadCases();
@@ -343,12 +393,15 @@ export function SiemView({
   }, [api]);
 
   useEffect(() => {
+    setWebhooksForbidden(isDemo);
     if (tab === 'mitre' && !mitreFetchedRef.current) {
       void loadMitre();
     } else if (tab === 'rules' && !rulesFetchedRef.current) {
       void loadRules();
+    } else if (tab === 'webhooks' && !webhooksFetchedRef.current) {
+      void loadWebhooks();
     }
-  }, [tab, loadMitre, loadRules]);
+  }, [tab, isDemo, loadMitre, loadRules, loadWebhooks]);
 
   // Signals loader reacts only to signal filters
   useEffect(() => {
@@ -603,8 +656,77 @@ export function SiemView({
     }
   };
 
+  const handleCreateWebhook = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (webhooksForbidden || !whName.trim() || !whUrl.trim()) return;
+    setWhBusy(true);
+    setWhError(null);
+    try {
+      const res = await api.createAlertWebhook({
+        name: whName.trim(),
+        provider: whProvider,
+        url: whUrl.trim(),
+        secret: whSecret.trim() || undefined,
+        min_severity: whMinSev,
+        events: whEvents,
+        enabled: true,
+      });
+      setWebhooks((prev) => [res.webhook, ...(prev ?? [])]);
+      setWhName('');
+      setWhUrl('');
+      setWhSecret('');
+      toast.success(`Webhook "${res.webhook.name}" saved`);
+    } catch (err) {
+      setWhError(err instanceof Error ? err.message : 'Failed to create alert webhook.');
+    } finally {
+      setWhBusy(false);
+    }
+  };
+
+  const handleDeleteWebhook = async (id: string) => {
+    if (webhooksForbidden) return;
+    setWhBusy(true);
+    try {
+      await api.deleteAlertWebhook(id);
+      setWebhooks((prev) => (prev ?? []).filter((w) => w.id !== id));
+      toast.info('Alert webhook deleted');
+    } catch (err) {
+      setWhError(err instanceof Error ? err.message : 'Failed to delete alert webhook.');
+    } finally {
+      setWhBusy(false);
+    }
+  };
+
+  const handleTestWebhook = async (id: string) => {
+    if (webhooksForbidden) return;
+    setWhBusy(true);
+    setWhError(null);
+    try {
+      const res = await api.testAlertWebhook(id);
+      setWhTestResult((prev) => ({ ...prev, [id]: `HTTP ${res.status_code} OK` }));
+      toast.success(`Test sitrep delivered (HTTP ${res.status_code})`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Delivery failed';
+      setWhTestResult((prev) => ({ ...prev, [id]: msg }));
+      toast.error(msg);
+    } finally {
+      setWhBusy(false);
+    }
+  };
+
+  const toggleWhEvent = (ev: string) => {
+    setWhEvents((prev) =>
+      prev.includes(ev) ? prev.filter((item) => item !== ev) : [...prev, ev]
+    );
+  };
+
   const anyLoading =
-    signalsLoading || mitreLoading || entitiesLoading || rulesLoading || casesLoading;
+    signalsLoading ||
+    mitreLoading ||
+    entitiesLoading ||
+    rulesLoading ||
+    casesLoading ||
+    webhooksLoading;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
@@ -628,6 +750,7 @@ export function SiemView({
                   id: 'cases',
                   label: `Caseboard (${cases === null && casesLoading ? '…' : formatCompactCount(caseList.length)})`,
                 },
+                { id: 'webhooks', label: 'Alert Webhooks' },
               ] as Array<{ id: SiemTabId; label: string }>
             ).map((t, idx, arr) => (
               <button
@@ -1631,6 +1754,242 @@ export function SiemView({
                   </form>
                 </div>
               </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 6. ALERT WEBHOOKS (Admin-Only Masked Destinations) */}
+      {tab === 'webhooks' && (
+        <div
+          key="webhooks"
+          className="sbx-panel sbx-tab-stage"
+          data-instant={tabInstant ? 'true' : 'false'}
+        >
+          <div className="sbx-panel-header">
+            <span className="sbx-panel-title">Outbound Alert Webhooks</span>
+            <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              Slack · Discord · PagerDuty · Generic HMAC-SHA256
+            </span>
+          </div>
+
+          <div className="sbx-panel-body" style={{ display: 'grid', gap: 14 }}>
+            {webhooksForbidden ? (
+              <div
+                data-testid="siem-webhooks-readonly-lock"
+                className="sbx-readonly-notice"
+              >
+                <strong>Admin access required.</strong> Alert webhook destinations and bearer URLs
+                are restricted to authenticated admin sessions.
+              </div>
+            ) : (
+              <>
+                {whError && <div className="sbx-toast">{whError}</div>}
+
+                <div className="sbx-table-wrap">
+                  <table className="sbx-table sbx-table-compact">
+                    <thead>
+                      <tr>
+                        <th>Name</th>
+                        <th>Provider</th>
+                        <th>Masked URL</th>
+                        <th>Severity</th>
+                        <th>Events</th>
+                        <th>Last Delivery</th>
+                        <th />
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {webhooksLoading && webhooks === null ? (
+                        <TableSkeleton columns={7} rows={3} />
+                      ) : (webhooks ?? []).length === 0 ? (
+                        <tr>
+                          <td
+                            colSpan={7}
+                            style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 18 }}
+                          >
+                            No outbound alert webhooks configured yet.
+                          </td>
+                        </tr>
+                      ) : (
+                        (webhooks ?? []).map((hook) => (
+                          <tr key={hook.id}>
+                            <td style={{ fontWeight: 500 }}>{hook.name}</td>
+                            <td>
+                              <span className="sbx-badge sbx-badge-low mono">
+                                {hook.provider.toUpperCase()}
+                              </span>
+                            </td>
+                            <td className="mono" style={{ fontSize: 11.5 }}>
+                              {hook.url}
+                            </td>
+                            <td>
+                              <span className="sbx-badge sbx-badge-high">
+                                {hook.min_severity.toUpperCase()}
+                              </span>
+                            </td>
+                            <td className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                              {(hook.events ?? []).join(', ')}
+                            </td>
+                            <td className="mono" style={{ fontSize: 11 }}>
+                              {whTestResult[hook.id] ? (
+                                <span style={{ color: 'var(--sev-ok)' }}>{whTestResult[hook.id]}</span>
+                              ) : hook.last_status_code ? (
+                                <span
+                                  style={{
+                                    color:
+                                      hook.last_status_code >= 200 && hook.last_status_code < 300
+                                        ? 'var(--sev-ok)'
+                                        : 'var(--sev-critical)',
+                                  }}
+                                >
+                                  HTTP {hook.last_status_code}
+                                </span>
+                              ) : (
+                                <span style={{ color: 'var(--text-muted)' }}>Never sent</span>
+                              )}
+                            </td>
+                            <td>
+                              <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                                <button
+                                  type="button"
+                                  className="sbx-btn sbx-btn-xs"
+                                  disabled={whBusy}
+                                  onClick={() => void handleTestWebhook(hook.id)}
+                                >
+                                  Send Test Sitrep
+                                </button>
+                                <button
+                                  type="button"
+                                  className="sbx-btn sbx-btn-xs"
+                                  disabled={whBusy}
+                                  onClick={() => void handleDeleteWebhook(hook.id)}
+                                >
+                                  Delete
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                <form
+                  onSubmit={(e) => void handleCreateWebhook(e)}
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+                    gap: 10,
+                    borderTop: '1px solid var(--border-hairline)',
+                    paddingTop: 12,
+                  }}
+                >
+                  <label style={{ display: 'grid', gap: 4 }}>
+                    <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>Webhook Name</span>
+                    <input
+                      aria-label="Webhook Name"
+                      className="sbx-input"
+                      required
+                      placeholder="SOC Slack"
+                      value={whName}
+                      onChange={(e) => setWhName(e.target.value)}
+                    />
+                  </label>
+
+                  <label style={{ display: 'grid', gap: 4 }}>
+                    <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>Provider</span>
+                    <Select
+                      ariaLabel="Webhook Provider"
+                      value={whProvider}
+                      options={[
+                        { value: 'slack', label: 'Slack (Block Kit)' },
+                        { value: 'discord', label: 'Discord (Embed)' },
+                        { value: 'pagerduty', label: 'PagerDuty (Events v2)' },
+                        { value: 'generic', label: 'Generic (HMAC-SHA256)' },
+                      ]}
+                      onChange={(val) => setWhProvider(val as WebhookProvider)}
+                    />
+                  </label>
+
+                  <label style={{ display: 'grid', gap: 4 }}>
+                    <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>Destination URL</span>
+                    <input
+                      aria-label="Destination URL"
+                      className="sbx-input mono"
+                      required
+                      placeholder="https://hooks.slack.com/services/..."
+                      value={whUrl}
+                      onChange={(e) => setWhUrl(e.target.value)}
+                    />
+                  </label>
+
+                  <label style={{ display: 'grid', gap: 4 }}>
+                    <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                      Min Severity
+                    </span>
+                    <Select
+                      ariaLabel="Webhook Min Severity"
+                      value={whMinSev}
+                      options={[
+                        { value: 'critical', label: 'Critical' },
+                        { value: 'high', label: 'High' },
+                        { value: 'medium', label: 'Medium' },
+                        { value: 'low', label: 'Low' },
+                      ]}
+                      onChange={setWhMinSev}
+                    />
+                  </label>
+
+                  <label style={{ display: 'grid', gap: 4 }}>
+                    <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                      Signing Secret / Routing Key (optional)
+                    </span>
+                    <input
+                      aria-label="Webhook Secret"
+                      type="password"
+                      className="sbx-input mono"
+                      placeholder="HMAC secret or PagerDuty routing key"
+                      value={whSecret}
+                      onChange={(e) => setWhSecret(e.target.value)}
+                    />
+                  </label>
+
+                  <div style={{ gridColumn: '1 / -1', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
+                      {(
+                        [
+                          { id: 'attack_story', label: 'Attack Stories' },
+                          { id: 'behavioral_anomaly', label: 'Behavioral Anomalies' },
+                          { id: 'ci_gate_failed', label: 'CI Gate Failures' },
+                          { id: 'signal', label: 'SIEM Signals' },
+                        ] as const
+                      ).map((ev) => (
+                        <label
+                          key={ev.id}
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, cursor: 'pointer' }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={whEvents.includes(ev.id)}
+                            onChange={() => toggleWhEvent(ev.id)}
+                          />
+                          <span>{ev.label}</span>
+                        </label>
+                      ))}
+                    </div>
+
+                    <button
+                      type="submit"
+                      className="sbx-btn sbx-btn-primary"
+                      disabled={whBusy}
+                    >
+                      Add Webhook
+                    </button>
+                  </div>
+                </form>
+              </>
             )}
           </div>
         </div>
