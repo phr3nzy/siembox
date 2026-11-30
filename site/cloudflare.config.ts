@@ -20,6 +20,7 @@ export interface CloudflareStaticAssetsConfig {
   };
   vars: {
     CONSOLE_URL: string;
+    DOCS_URL: string;
     INGEST_URL: string;
     GITHUB_REPO_URL: string;
   };
@@ -42,6 +43,7 @@ export const cloudflareConfig: CloudflareStaticAssetsConfig = {
   },
   vars: {
     CONSOLE_URL: 'https://app.siembox.com',
+    DOCS_URL: 'https://docs.siembox.com',
     INGEST_URL: 'https://ingest.siembox.com',
     GITHUB_REPO_URL: 'https://github.com/phr3nzy/siembox',
   },
