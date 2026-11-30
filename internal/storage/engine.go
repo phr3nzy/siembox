@@ -39,9 +39,13 @@ type ScanOptions struct {
 	ProjectedFields []string // optional minimal field list enabling Parquet column projection
 }
 
-// Engine manages Zstandard Parquet segments, .sbidx Bloom/posting sidecars, compaction, and retention.
+// Engine manages Zstandard Parquet segments, .sbidx Bloom/posting sidecars, compaction, and retention
+// across pluggable storage backends (local, s3, r2) with seamless local read fallback.
 type Engine struct {
+	backendMu       sync.RWMutex
+	activeBackend   string
 	blob            BlobStore
+	backends        map[string]BlobStore
 	meta            *meta.Store
 	cfg             *config.Config
 	sbidxCache      *sbidxLRU
@@ -55,13 +59,141 @@ func NewEngine(blob BlobStore, metaStore *meta.Store, cfg *config.Config) *Engin
 		cfg = config.Default()
 	}
 	e := &Engine{
-		blob:       blob,
-		meta:       metaStore,
-		cfg:        cfg,
-		sbidxCache: newSBIDXLRU(defaultSBIDXCacheBytes),
+		activeBackend: "local",
+		blob:          blob,
+		backends:      map[string]BlobStore{"local": blob},
+		meta:          metaStore,
+		cfg:           cfg,
+		sbidxCache:    newSBIDXLRU(defaultSBIDXCacheBytes),
 	}
 	e.rowsPerRowGroup.Store(DefaultRowsPerRowGroup)
 	return e
+}
+
+func normalizeBackendName(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "s3":
+		return "s3"
+	case "r2":
+		return "r2"
+	default:
+		return "local"
+	}
+}
+
+// RegisterBackend registers a named BlobStore ("local", "s3", or "r2") for reading existing segments
+// without changing the active writer backend.
+func (e *Engine) RegisterBackend(name string, store BlobStore) {
+	if e == nil || store == nil {
+		return
+	}
+	b := normalizeBackendName(name)
+	e.backendMu.Lock()
+	if e.backends == nil {
+		e.backends = make(map[string]BlobStore, 3)
+	}
+	e.backends[b] = store
+	e.backendMu.Unlock()
+}
+
+// SwitchBackend atomically switches the active writer backend ("local" | "s3" | "r2") for new
+// segment flushes while preserving previously registered backends (including "local") for reads.
+func (e *Engine) SwitchBackend(name string, store BlobStore) error {
+	if e == nil {
+		return errors.New("storage: engine is nil")
+	}
+	if store == nil {
+		return errors.New("storage: backend BlobStore must not be nil")
+	}
+	b := strings.ToLower(strings.TrimSpace(name))
+	if b != "local" && b != "s3" && b != "r2" {
+		return fmt.Errorf("storage: unsupported backend %q (expected local, s3, or r2)", name)
+	}
+	e.backendMu.Lock()
+	if e.backends == nil {
+		e.backends = make(map[string]BlobStore, 3)
+	}
+	e.backends[b] = store
+	e.activeBackend = b
+	e.blob = store
+	e.backendMu.Unlock()
+	return nil
+}
+
+// ActiveBackend returns the name of the currently active writer backend ("local", "s3", or "r2").
+func (e *Engine) ActiveBackend() string {
+	e.backendMu.RLock()
+	b := e.activeBackend
+	e.backendMu.RUnlock()
+	return normalizeBackendName(b)
+}
+
+func (e *Engine) activeWriter() (BlobStore, string) {
+	e.backendMu.RLock()
+	store := e.blob
+	name := e.activeBackend
+	e.backendMu.RUnlock()
+	return store, normalizeBackendName(name)
+}
+
+func (e *Engine) storeForBackend(backend string) (primary BlobStore, localFallback BlobStore) {
+	b := normalizeBackendName(backend)
+	e.backendMu.RLock()
+	primary = e.backends[b]
+	if primary == nil {
+		primary = e.blob
+	}
+	localFallback = e.backends["local"]
+	e.backendMu.RUnlock()
+	if localFallback == primary {
+		localFallback = nil
+	}
+	return primary, localFallback
+}
+
+// DeleteSegmentBlobs removes a segment's Parquet and .sbidx blobs from its recorded storage backend
+// and evicts its .sbidx entry from the in-memory LRU cache.
+func (e *Engine) DeleteSegmentBlobs(ctx context.Context, seg model.SegmentMeta) {
+	primary, localFallback := e.storeForBackend(seg.StorageBackend)
+	if primary != nil {
+		if seg.ObjectKey != "" {
+			_ = primary.Delete(ctx, seg.ObjectKey)
+		}
+		if seg.IndexKey != "" {
+			_ = primary.Delete(ctx, seg.IndexKey)
+		}
+	}
+	if localFallback != nil && normalizeBackendName(seg.StorageBackend) == "local" {
+		if seg.ObjectKey != "" {
+			_ = localFallback.Delete(ctx, seg.ObjectKey)
+		}
+		if seg.IndexKey != "" {
+			_ = localFallback.Delete(ctx, seg.IndexKey)
+		}
+	}
+	if seg.IndexKey != "" {
+		e.InvalidateIndexCache(seg.IndexKey)
+	}
+}
+
+func openFromStore(ctx context.Context, store BlobStore, key string) (io.ReaderAt, int64, func(), error) {
+	if opener, ok := store.(ReaderAtOpener); ok {
+		return opener.OpenReaderAt(ctx, key, 0)
+	}
+	rc, size, err := store.Get(ctx, key)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	return toReaderAt(rc, size)
+}
+
+func (e *Engine) openSegmentReaderAt(ctx context.Context, seg model.SegmentMeta) (io.ReaderAt, int64, func(), error) {
+	primary, localFallback := e.storeForBackend(seg.StorageBackend)
+	ra, raSize, closeFn, err := openFromStore(ctx, primary, seg.ObjectKey)
+	if err != nil && isMissingBlobErr(err) && localFallback != nil {
+		return openFromStore(ctx, localFallback, seg.ObjectKey)
+	}
+	return ra, raSize, closeFn, err
 }
 
 // SetRowsPerRowGroup configures the target Parquet row-group cardinality for subsequent segment writes.
@@ -78,8 +210,7 @@ func (e *Engine) WriteLogSegment(ctx context.Context, tenantID string, level int
 		return nil, err
 	}
 	if err := e.meta.RegisterSegment(ctx, *seg); err != nil {
-		_ = e.blob.Delete(ctx, seg.ObjectKey)
-		_ = e.blob.Delete(ctx, seg.IndexKey)
+		e.DeleteSegmentBlobs(ctx, *seg)
 		return nil, err
 	}
 	return seg, nil
@@ -92,8 +223,7 @@ func (e *Engine) WriteSpanSegment(ctx context.Context, tenantID string, level in
 		return nil, err
 	}
 	if err := e.meta.RegisterSegment(ctx, *seg); err != nil {
-		_ = e.blob.Delete(ctx, seg.ObjectKey)
-		_ = e.blob.Delete(ctx, seg.IndexKey)
+		e.DeleteSegmentBlobs(ctx, *seg)
 		return nil, err
 	}
 	return seg, nil
@@ -106,8 +236,7 @@ func (e *Engine) WriteMetricSegment(ctx context.Context, tenantID string, level 
 		return nil, err
 	}
 	if err := e.meta.RegisterSegment(ctx, *seg); err != nil {
-		_ = e.blob.Delete(ctx, seg.ObjectKey)
-		_ = e.blob.Delete(ctx, seg.IndexKey)
+		e.DeleteSegmentBlobs(ctx, *seg)
 		return nil, err
 	}
 	return seg, nil
@@ -298,28 +427,30 @@ func (e *Engine) putSegmentBlobs(
 	objectKey := baseKey + ".parquet"
 	indexKey := baseKey + ".sbidx"
 
-	if err := e.blob.Put(ctx, objectKey, bytes.NewReader(pBytes), int64(len(pBytes))); err != nil {
+	store, backendName := e.activeWriter()
+	if err := store.Put(ctx, objectKey, bytes.NewReader(pBytes), int64(len(pBytes))); err != nil {
 		return nil, err
 	}
-	if err := e.blob.Put(ctx, indexKey, bytes.NewReader(iBytes), int64(len(iBytes))); err != nil {
-		_ = e.blob.Delete(ctx, objectKey)
+	if err := store.Put(ctx, indexKey, bytes.NewReader(iBytes), int64(len(iBytes))); err != nil {
+		_ = store.Delete(ctx, objectKey)
 		return nil, err
 	}
 
 	return &model.SegmentMeta{
-		ID:        id,
-		TenantID:  tenantID,
-		Signal:    signal,
-		Level:     level,
-		MinTS:     minTS,
-		MaxTS:     maxTS,
-		MinSeq:    minSeq,
-		MaxSeq:    maxSeq,
-		RowCount:  rowCount,
-		SizeBytes: int64(len(pBytes) + len(iBytes)),
-		RawBytes:  rawBytes,
-		ObjectKey: objectKey,
-		IndexKey:  indexKey,
+		ID:             id,
+		TenantID:       tenantID,
+		Signal:         signal,
+		Level:          level,
+		MinTS:          minTS,
+		MaxTS:          maxTS,
+		MinSeq:         minSeq,
+		MaxSeq:         maxSeq,
+		RowCount:       rowCount,
+		SizeBytes:      int64(len(pBytes) + len(iBytes)),
+		RawBytes:       rawBytes,
+		ObjectKey:      objectKey,
+		IndexKey:       indexKey,
+		StorageBackend: backendName,
 	}, nil
 }
 
@@ -419,15 +550,11 @@ func (e *Engine) ScanLogs(ctx context.Context, seg model.SegmentMeta, opts ScanO
 		return 0, true, nil
 	}
 
-	rc, size, err := e.blob.Get(ctx, seg.ObjectKey)
+	ra, raSize, closeFn, err := e.openSegmentReaderAt(ctx, seg)
 	if err != nil {
 		if isMissingBlobErr(err) {
 			return 0, true, nil
 		}
-		return 0, false, err
-	}
-	ra, raSize, closeFn, err := toReaderAt(rc, size)
-	if err != nil {
 		return 0, false, err
 	}
 	defer closeFn()
@@ -669,15 +796,11 @@ func (e *Engine) ScanSpans(ctx context.Context, seg model.SegmentMeta, opts Scan
 		return 0, true, nil
 	}
 
-	rc, size, err := e.blob.Get(ctx, seg.ObjectKey)
+	ra, raSize, closeFn, err := e.openSegmentReaderAt(ctx, seg)
 	if err != nil {
 		if isMissingBlobErr(err) {
 			return 0, true, nil
 		}
-		return 0, false, err
-	}
-	ra, raSize, closeFn, err := toReaderAt(rc, size)
-	if err != nil {
 		return 0, false, err
 	}
 	defer closeFn()
@@ -809,15 +932,11 @@ func (e *Engine) ScanMetrics(ctx context.Context, seg model.SegmentMeta, opts Sc
 		return 0, true, nil
 	}
 
-	rc, size, err := e.blob.Get(ctx, seg.ObjectKey)
+	ra, raSize, closeFn, err := e.openSegmentReaderAt(ctx, seg)
 	if err != nil {
 		if isMissingBlobErr(err) {
 			return 0, true, nil
 		}
-		return 0, false, err
-	}
-	ra, raSize, closeFn, err := toReaderAt(rc, size)
-	if err != nil {
 		return 0, false, err
 	}
 	defer closeFn()
@@ -970,7 +1089,7 @@ func (e *Engine) evaluateIndexPruning(ctx context.Context, seg model.SegmentMeta
 		return nil, false
 	}
 
-	idx, ok := e.loadSegmentIndex(ctx, seg.IndexKey)
+	idx, ok := e.loadSegmentIndex(ctx, seg)
 	if !ok {
 		// Graceful fallback: .sbidx missing or CRC32C-corrupted -> scan all Parquet row groups.
 		return nil, false
@@ -1008,7 +1127,8 @@ func (e *Engine) evaluateIndexPruning(ctx context.Context, seg model.SegmentMeta
 	return nil, false
 }
 
-func (e *Engine) loadSegmentIndex(ctx context.Context, indexKey string) (*SegmentIndex, bool) {
+func (e *Engine) loadSegmentIndex(ctx context.Context, seg model.SegmentMeta) (*SegmentIndex, bool) {
+	indexKey := seg.IndexKey
 	if indexKey == "" {
 		return nil, false
 	}
@@ -1017,7 +1137,11 @@ func (e *Engine) loadSegmentIndex(ctx context.Context, indexKey string) (*Segmen
 			return idx, true
 		}
 	}
-	rc, _, err := e.blob.Get(ctx, indexKey)
+	primary, localFallback := e.storeForBackend(seg.StorageBackend)
+	rc, _, err := primary.Get(ctx, indexKey)
+	if err != nil && isMissingBlobErr(err) && localFallback != nil {
+		rc, _, err = localFallback.Get(ctx, indexKey)
+	}
 	if err != nil {
 		return nil, false
 	}

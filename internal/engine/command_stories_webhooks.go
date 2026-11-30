@@ -109,6 +109,7 @@ func (c *Coordinator) correlateSignalsAndDispatch(ctx context.Context, tenantID 
 		} else {
 			c.enqueueWebhookEvent(tenantID, "signal", sig.Severity, sig)
 		}
+		c.enqueueK2Mirror(tenantID, "signals", sig)
 
 		if c.stories == nil {
 			continue
@@ -166,6 +167,7 @@ func (c *Coordinator) correlateSignalsAndDispatch(ctx context.Context, tenantID 
 		story, escalated, err := c.stories.IngestSignal(ctx, sig, linkedFindings, enrichEvents, downstreamDS)
 		if err == nil && story != nil && escalated {
 			c.enqueueWebhookEvent(tenantID, "attack_story", story.Severity, *story)
+			c.enqueueK2Mirror(tenantID, "stories", *story)
 		}
 	}
 }
@@ -273,14 +275,9 @@ func (c *Coordinator) EnsureDemoCommandBootstrap(
 		if err != nil {
 			return false, err
 		}
-		if c.blob != nil {
+		if c.storage != nil {
 			for _, seg := range deletedSegs {
-				if seg.ObjectKey != "" {
-					_ = c.blob.Delete(ctx, seg.ObjectKey)
-				}
-				if seg.IndexKey != "" {
-					_ = c.blob.Delete(ctx, seg.IndexKey)
-				}
+				c.storage.DeleteSegmentBlobs(ctx, seg)
 			}
 		}
 		if c.ring != nil {

@@ -136,17 +136,12 @@ func (e *Engine) mergeSegmentBatch(ctx context.Context, tenantID string, sig mod
 	}
 
 	if err := e.meta.ReplaceCompactedSegments(ctx, tenantID, oldIDs, *newSeg); err != nil {
-		_ = e.blob.Delete(ctx, newSeg.ObjectKey)
-		_ = e.blob.Delete(ctx, newSeg.IndexKey)
+		e.DeleteSegmentBlobs(ctx, *newSeg)
 		return err
 	}
 
 	for _, old := range batch {
-		_ = e.blob.Delete(ctx, old.ObjectKey)
-		if old.IndexKey != "" {
-			_ = e.blob.Delete(ctx, old.IndexKey)
-			e.InvalidateIndexCache(old.IndexKey)
-		}
+		e.DeleteSegmentBlobs(ctx, old)
 	}
 	return nil
 }
@@ -213,11 +208,7 @@ func (e *Engine) EnforceRetention(ctx context.Context, tenantID string, now time
 				if seg.TenantID != tID {
 					continue
 				}
-				_ = e.blob.Delete(ctx, seg.ObjectKey)
-				if seg.IndexKey != "" {
-					_ = e.blob.Delete(ctx, seg.IndexKey)
-					e.InvalidateIndexCache(seg.IndexKey)
-				}
+				e.DeleteSegmentBlobs(ctx, seg)
 			}
 			deletedTotal += len(ids)
 		}

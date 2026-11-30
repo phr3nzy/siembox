@@ -535,6 +535,9 @@ CREATE INDEX IF NOT EXISTS idx_alert_webhooks_tenant ON alert_webhooks(tenant_id
 	if err := ensureColumnExists(db, "segments", "raw_bytes", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
+	if err := ensureColumnExists(db, "segments", "storage_backend", "TEXT NOT NULL DEFAULT 'local'"); err != nil {
+		return err
+	}
 	for _, col := range []struct {
 		table string
 		name  string
@@ -916,12 +919,21 @@ type TenantStorageSummary struct {
 	BySignal     map[model.SignalType]SignalStorageStats `json:"by_signal"`
 }
 
+func normalizeStorageBackend(raw string) string {
+	b := strings.ToLower(strings.TrimSpace(raw))
+	if b == "" {
+		return "local"
+	}
+	return b
+}
+
 func (s *Store) RegisterSegment(ctx context.Context, seg model.SegmentMeta) error {
 	if seg.ID == "" || seg.TenantID == "" || seg.Signal == "" {
 		return errors.New("meta: segment id, tenant_id, and signal are required")
 	}
-	const q = `INSERT INTO segments (id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	backend := normalizeStorageBackend(seg.StorageBackend)
+	const q = `INSERT INTO segments (id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key, storage_backend, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -929,12 +941,12 @@ func (s *Store) RegisterSegment(ctx context.Context, seg model.SegmentMeta) erro
 	if st, pErr := s.writeStmts.get(q); pErr == nil {
 		_, err = st.ExecContext(ctx,
 			seg.ID, seg.TenantID, string(seg.Signal), seg.Level, seg.MinTS, seg.MaxTS,
-			int64(seg.MinSeq), int64(seg.MaxSeq), seg.RowCount, seg.SizeBytes, seg.RawBytes, seg.ObjectKey, seg.IndexKey, time.Now().UnixNano(),
+			int64(seg.MinSeq), int64(seg.MaxSeq), seg.RowCount, seg.SizeBytes, seg.RawBytes, seg.ObjectKey, seg.IndexKey, backend, time.Now().UnixNano(),
 		)
 	} else {
 		_, err = s.db.ExecContext(ctx, q,
 			seg.ID, seg.TenantID, string(seg.Signal), seg.Level, seg.MinTS, seg.MaxTS,
-			int64(seg.MinSeq), int64(seg.MaxSeq), seg.RowCount, seg.SizeBytes, seg.RawBytes, seg.ObjectKey, seg.IndexKey, time.Now().UnixNano(),
+			int64(seg.MinSeq), int64(seg.MaxSeq), seg.RowCount, seg.SizeBytes, seg.RawBytes, seg.ObjectKey, seg.IndexKey, backend, time.Now().UnixNano(),
 		)
 	}
 	if err != nil {
@@ -964,7 +976,7 @@ func (s *Store) ListSegmentsDesc(ctx context.Context, tenantID string, signal mo
 	)
 	if signal == "" {
 		rows, err = s.queryRead(ctx,
-			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
+			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key, storage_backend
 			 FROM segments
 			 WHERE tenant_id = ? AND max_ts >= ? AND min_ts <= ?
 			 ORDER BY max_ts DESC, max_seq DESC, id DESC`,
@@ -972,7 +984,7 @@ func (s *Store) ListSegmentsDesc(ctx context.Context, tenantID string, signal mo
 		)
 	} else {
 		rows, err = s.queryRead(ctx,
-			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
+			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key, storage_backend
 			 FROM segments
 			 WHERE tenant_id = ? AND signal = ? AND max_ts >= ? AND min_ts <= ?
 			 ORDER BY max_ts DESC, max_seq DESC, id DESC`,
@@ -1000,7 +1012,7 @@ func (s *Store) ListSegments(ctx context.Context, tenantID string, signal model.
 	)
 	if signal == "" {
 		rows, err = s.queryRead(ctx,
-			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
+			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key, storage_backend
 			 FROM segments
 			 WHERE tenant_id = ? AND max_ts >= ? AND min_ts <= ?
 			 ORDER BY min_ts ASC, min_seq ASC, id ASC`,
@@ -1008,7 +1020,7 @@ func (s *Store) ListSegments(ctx context.Context, tenantID string, signal model.
 		)
 	} else {
 		rows, err = s.queryRead(ctx,
-			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
+			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key, storage_backend
 			 FROM segments
 			 WHERE tenant_id = ? AND signal = ? AND max_ts >= ? AND min_ts <= ?
 			 ORDER BY min_ts ASC, min_seq ASC, id ASC`,
@@ -1032,6 +1044,7 @@ func (s *Store) ReplaceCompactedSegments(ctx context.Context, tenantID string, o
 	if newSeg.TenantID != tenantID {
 		return fmt.Errorf("meta: new segment tenant_id %q does not match %q", newSeg.TenantID, tenantID)
 	}
+	backend := normalizeStorageBackend(newSeg.StorageBackend)
 	return s.withWriteTxPost(ctx, func(tx *sql.Tx) error {
 		for _, oldID := range oldIDs {
 			res, err := tx.ExecContext(ctx, `DELETE FROM segments WHERE tenant_id = ? AND id = ?`, tenantID, oldID)
@@ -1047,10 +1060,10 @@ func (s *Store) ReplaceCompactedSegments(ctx context.Context, tenantID string, o
 			}
 		}
 		_, err := tx.ExecContext(ctx,
-			`INSERT INTO segments (id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO segments (id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key, storage_backend, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			newSeg.ID, newSeg.TenantID, string(newSeg.Signal), newSeg.Level, newSeg.MinTS, newSeg.MaxTS,
-			int64(newSeg.MinSeq), int64(newSeg.MaxSeq), newSeg.RowCount, newSeg.SizeBytes, newSeg.RawBytes, newSeg.ObjectKey, newSeg.IndexKey, time.Now().UnixNano(),
+			int64(newSeg.MinSeq), int64(newSeg.MaxSeq), newSeg.RowCount, newSeg.SizeBytes, newSeg.RawBytes, newSeg.ObjectKey, newSeg.IndexKey, backend, time.Now().UnixNano(),
 		)
 		return err
 	}, func() {
@@ -1088,7 +1101,7 @@ func (s *Store) ListExpiredSegments(ctx context.Context, tenantID string, signal
 	)
 	if signal == "" {
 		rows, err = s.queryRead(ctx,
-			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
+			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key, storage_backend
 			 FROM segments
 			 WHERE tenant_id = ? AND max_ts < ?
 			 ORDER BY max_ts ASC, id ASC`,
@@ -1096,7 +1109,7 @@ func (s *Store) ListExpiredSegments(ctx context.Context, tenantID string, signal
 		)
 	} else {
 		rows, err = s.queryRead(ctx,
-			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
+			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key, storage_backend
 			 FROM segments
 			 WHERE tenant_id = ? AND signal = ? AND max_ts < ?
 			 ORDER BY max_ts ASC, id ASC`,
@@ -1116,7 +1129,7 @@ func (s *Store) ListSegmentsMissingRawBytes(ctx context.Context, limit int) ([]m
 		limit = 5000
 	}
 	rows, err := s.queryRead(ctx,
-		`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
+		`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key, storage_backend
 		 FROM segments
 		 WHERE raw_bytes <= 0
 		 ORDER BY created_at ASC, id ASC
@@ -1271,13 +1284,14 @@ func scanSegments(rows *sql.Rows) ([]model.SegmentMeta, error) {
 		var minSeq, maxSeq int64
 		if err := rows.Scan(
 			&seg.ID, &seg.TenantID, &sig, &seg.Level, &seg.MinTS, &seg.MaxTS,
-			&minSeq, &maxSeq, &seg.RowCount, &seg.SizeBytes, &seg.RawBytes, &seg.ObjectKey, &seg.IndexKey,
+			&minSeq, &maxSeq, &seg.RowCount, &seg.SizeBytes, &seg.RawBytes, &seg.ObjectKey, &seg.IndexKey, &seg.StorageBackend,
 		); err != nil {
 			return nil, err
 		}
 		seg.Signal = model.SignalType(sig)
 		seg.MinSeq = uint64(minSeq)
 		seg.MaxSeq = uint64(maxSeq)
+		seg.StorageBackend = normalizeStorageBackend(seg.StorageBackend)
 		out = append(out, seg)
 	}
 	return out, rows.Err()
@@ -2062,7 +2076,7 @@ func (s *Store) DeleteTenantDemoState(ctx context.Context, tenantID string) ([]m
 	defer s.writeMu.Unlock()
 
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
+		`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key, storage_backend
 		 FROM segments WHERE tenant_id = ?`,
 		tenantID,
 	)

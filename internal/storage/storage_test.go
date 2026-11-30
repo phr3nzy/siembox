@@ -46,6 +46,14 @@ func (c *countingBlobStore) Get(ctx context.Context, key string) (io.ReadCloser,
 	return c.inner.Get(ctx, key)
 }
 
+func (c *countingBlobStore) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	return c.inner.GetRange(ctx, key, offset, length)
+}
+
+func (c *countingBlobStore) Stat(ctx context.Context, key string) (int64, error) {
+	return c.inner.Stat(ctx, key)
+}
+
 func (c *countingBlobStore) Delete(ctx context.Context, key string) error {
 	return c.inner.Delete(ctx, key)
 }

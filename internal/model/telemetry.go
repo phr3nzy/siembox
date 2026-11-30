@@ -168,6 +168,7 @@ type SegmentMeta struct {
 	RowCount  int64      `json:"row_count"`
 	SizeBytes int64      `json:"size_bytes"`
 	RawBytes  int64      `json:"raw_bytes"`
-	ObjectKey string     `json:"object_key"`
-	IndexKey  string     `json:"index_key"`
+	ObjectKey      string     `json:"object_key"`
+	IndexKey       string     `json:"index_key"`
+	StorageBackend string     `json:"storage_backend,omitempty"`
 }

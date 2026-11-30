@@ -17,8 +17,10 @@ import (
 	"time"
 
 	"github.com/phr3nzy/siembox/internal/config"
+	"github.com/phr3nzy/siembox/internal/crypto"
 	"github.com/phr3nzy/siembox/internal/demo"
 	"github.com/phr3nzy/siembox/internal/hotring"
+	"github.com/phr3nzy/siembox/internal/ingest"
 	"github.com/phr3nzy/siembox/internal/metrics"
 	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/scans"
@@ -94,10 +96,12 @@ type tenantRateRing struct {
 // Multi-tenancy, and optional Demo generation into a single unified engine implementing ingest.Sink.
 type Coordinator struct {
 	cfg       *config.Config
+	vault     *crypto.Vault
 	meta      *meta.Store
 	tenants   *tenant.Service
 	wal       *wal.WAL
 	ring      *hotring.Ring
+	localBlob *storage.LocalFSStore
 	blob      storage.BlobStore
 	storage   *storage.Engine
 	siql      *siql.Engine
@@ -126,8 +130,14 @@ type Coordinator struct {
 	pendingAssets map[runtimeAssetKey]*model.RuntimeAsset
 	pendingWAF    map[pendingWAFKey]*pendingWAFCounts
 
+	k2Mu         sync.Mutex
+	k2Consumers  map[string]*k2ConsumerHandle
+	k2Producer   atomic.Pointer[ingest.K2Producer]
+	k2ProdCancel context.CancelFunc
+
 	flushNotify chan struct{}
 	webhookCh   chan webhookDispatchJob
+	bgCtx       context.Context
 	bgCancel    context.CancelFunc
 	bgWG        sync.WaitGroup
 
@@ -148,6 +158,11 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 		return nil, fmt.Errorf("engine: mkdir data dir %s: %w", cfg.DataDir, err)
 	}
 
+	vault, err := crypto.NewVault(cfg.EncryptionKey, cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+
 	metaStore, err := meta.Open(filepath.Join(cfg.DataDir, "meta.db"))
 	if err != nil {
 		return nil, err
@@ -159,7 +174,7 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 		return nil, err
 	}
 
-	blobStore, err := storage.NewLocalFSStore(filepath.Join(cfg.DataDir, "segments"))
+	localBlob, err := storage.NewLocalFSStore(filepath.Join(cfg.DataDir, "segments"))
 	if err != nil {
 		_ = w.Close()
 		_ = metaStore.Close()
@@ -167,7 +182,40 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 	}
 
 	ring := hotring.New(cfg.GlobalHotRingBytes, cfg.TenantHotRingBytes)
-	storEngine := storage.NewEngine(blobStore, metaStore, cfg)
+	storEngine := storage.NewEngine(localBlob, metaStore, cfg)
+
+	var activeBlob storage.BlobStore = localBlob
+	if (cfg.StorageBackend == "s3" || cfg.StorageBackend == "r2") &&
+		strings.TrimSpace(cfg.S3Endpoint) != "" && strings.TrimSpace(cfg.S3Bucket) != "" {
+		s3Store, sErr := storage.NewS3StoreWithConfig(storage.S3Config{
+			Endpoint:     cfg.S3Endpoint,
+			Region:       cfg.S3Region,
+			Bucket:       cfg.S3Bucket,
+			Prefix:       cfg.S3Prefix,
+			AccessKey:    cfg.S3AccessKey,
+			SecretKey:    cfg.S3SecretKey,
+			SessionToken: cfg.S3SessionToken,
+			UsePathStyle: cfg.S3PathStyle,
+		})
+		if sErr != nil {
+			_ = w.Close()
+			_ = metaStore.Close()
+			return nil, sErr
+		}
+		cached, cErr := storage.NewCachedBlobStore(s3Store, filepath.Join(cfg.DataDir, "cache", "blobs"), cfg.ObjectCacheBytes)
+		if cErr != nil {
+			_ = w.Close()
+			_ = metaStore.Close()
+			return nil, cErr
+		}
+		if err := storEngine.SwitchBackend(cfg.StorageBackend, cached); err != nil {
+			_ = w.Close()
+			_ = metaStore.Close()
+			return nil, err
+		}
+		activeBlob = cached
+	}
+
 	tenantSvc := tenant.NewService(metaStore, cfg)
 	siqlEngine := siql.New(metaStore, ring, storEngine)
 	siemEngine, err := siem.New(metaStore, cfg)
@@ -183,11 +231,13 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 
 	return &Coordinator{
 		cfg:           cfg,
+		vault:         vault,
 		meta:          metaStore,
 		tenants:       tenantSvc,
 		wal:           w,
 		ring:          ring,
-		blob:          blobStore,
+		localBlob:     localBlob,
+		blob:          activeBlob,
 		storage:       storEngine,
 		siql:          siqlEngine,
 		siem:          siemEngine,
@@ -200,6 +250,7 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 		rates:         make(map[string]*tenantRateRing),
 		pendingAssets: make(map[runtimeAssetKey]*model.RuntimeAsset),
 		pendingWAF:    make(map[pendingWAFKey]*pendingWAFCounts),
+		k2Consumers:   make(map[string]*k2ConsumerHandle),
 		flushNotify:   make(chan struct{}, 1),
 		webhookCh:     make(chan webhookDispatchJob, 256),
 	}, nil
@@ -252,7 +303,10 @@ func (c *Coordinator) Start(ctx context.Context) error {
 	}
 
 	bgCtx, cancel := context.WithCancel(context.Background())
+	c.mu.Lock()
+	c.bgCtx = bgCtx
 	c.bgCancel = cancel
+	c.mu.Unlock()
 
 	if moreRawBackfill {
 		c.bgWG.Add(1)
@@ -284,6 +338,16 @@ func (c *Coordinator) Start(ctx context.Context) error {
 
 	c.bgWG.Add(1)
 	go c.webhookWorkerLoop(bgCtx)
+
+	if err := c.startConfiguredK2(ctx); err != nil {
+		cancel()
+		c.bgWG.Wait()
+		c.mu.Lock()
+		c.bgCancel = nil
+		c.started = false
+		c.mu.Unlock()
+		return err
+	}
 
 	return nil
 }
@@ -335,11 +399,49 @@ func (c *Coordinator) Close() error {
 
 // Accessors for api, cmd, and tests.
 func (c *Coordinator) Config() *config.Config            { return c.cfg }
+func (c *Coordinator) Vault() *crypto.Vault              { return c.vault }
 func (c *Coordinator) Meta() *meta.Store                 { return c.meta }
 func (c *Coordinator) Tenants() *tenant.Service          { return c.tenants }
 func (c *Coordinator) WAL() *wal.WAL                     { return c.wal }
 func (c *Coordinator) Ring() *hotring.Ring               { return c.ring }
 func (c *Coordinator) Storage() *storage.Engine          { return c.storage }
+func (c *Coordinator) LocalBlob() *storage.LocalFSStore  { return c.localBlob }
+
+// SwitchStorageBackend hot-swaps the active cold storage writer ("local", "s3", or "r2")
+// while preserving local read fallback for pre-existing local segments.
+func (c *Coordinator) SwitchStorageBackend(backend string, s3Cfg storage.S3Config) error {
+	b := strings.ToLower(strings.TrimSpace(backend))
+	if b == "" || b == "local" {
+		if c.localBlob == nil {
+			return errors.New("engine: local blob store not initialized")
+		}
+		if err := c.storage.SwitchBackend("local", c.localBlob); err != nil {
+			return err
+		}
+		c.mu.Lock()
+		c.blob = c.localBlob
+		c.mu.Unlock()
+		return nil
+	}
+	if b != "s3" && b != "r2" {
+		return fmt.Errorf("engine: unsupported storage backend %q", backend)
+	}
+	s3Store, err := storage.NewS3StoreWithConfig(s3Cfg)
+	if err != nil {
+		return err
+	}
+	cached, err := storage.NewCachedBlobStore(s3Store, filepath.Join(c.cfg.DataDir, "cache", "blobs"), c.cfg.ObjectCacheBytes)
+	if err != nil {
+		return err
+	}
+	if err := c.storage.SwitchBackend(b, cached); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.blob = cached
+	c.mu.Unlock()
+	return nil
+}
 func (c *Coordinator) SIQL() *siql.Engine                { return c.siql }
 func (c *Coordinator) SIEM() *siem.Engine                     { return c.siem }
 func (c *Coordinator) Anomalies() *siem.AnomalyDetector       { return c.anomalies }
@@ -561,6 +663,11 @@ func (c *Coordinator) IngestLogs(ctx context.Context, tenantID string, rows []mo
 	c.observeIngestSignal(tenantID, model.SignalLogs, int64(len(batch)), payloadLen)
 	c.observeLogsForCommand(tenantID, batch)
 	c.BumpCommandEpoch(tenantID)
+	if prod := c.k2Producer.Load(); prod != nil {
+		for i := range batch {
+			prod.Enqueue(tenantID, "logs", batch[i])
+		}
+	}
 
 	if sigs, err := c.siem.ProcessLogs(ctx, tenantID, batch); err == nil && len(sigs) > 0 {
 		c.ring.PushSignals(tenantID, sigs)

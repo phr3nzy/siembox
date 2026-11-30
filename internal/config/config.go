@@ -35,6 +35,30 @@ type Config struct {
 	AnomalyWarmupDuration   time.Duration `yaml:"anomaly_warmup_duration"`
 	AdminBootstrapToken     string        `yaml:"admin_bootstrap_token"`
 	AllowedOrigins          []string      `yaml:"allowed_origins"`
+	EncryptionKey           string        `yaml:"encryption_key"`
+
+	// Tiered cold object storage (local | s3 | r2) with bounded local LRU disk cache.
+	StorageBackend   string `yaml:"storage_backend"`
+	S3Endpoint       string `yaml:"s3_endpoint"`
+	S3Region         string `yaml:"s3_region"`
+	S3Bucket         string `yaml:"s3_bucket"`
+	S3Prefix         string `yaml:"s3_prefix"`
+	S3AccessKey      string `yaml:"s3_access_key"`
+	S3SecretKey      string `yaml:"s3_secret_key"`
+	S3SessionToken   string `yaml:"s3_session_token"`
+	S3PathStyle      *bool  `yaml:"s3_path_style"`
+	ObjectCacheBytes int64  `yaml:"object_cache_bytes"`
+
+	// Optional Cloudflare K2 Streams durable log consumer & mirror producer.
+	K2StreamID       string   `yaml:"k2_stream_id"`
+	K2Endpoint       string   `yaml:"k2_endpoint"`
+	K2Token          string   `yaml:"k2_token"`
+	K2TenantSlug     string   `yaml:"k2_tenant_slug"`
+	K2Subscription   string   `yaml:"k2_subscription"`
+	K2StartAt        string   `yaml:"k2_start_at"`
+	K2ConsumeEnabled bool     `yaml:"k2_consume_enabled"`
+	K2ProduceEnabled bool     `yaml:"k2_produce_enabled"`
+	K2MirrorSignals  []string `yaml:"k2_mirror_signals"`
 }
 
 // DefaultAllowedOrigins returns the default CORS and WebSocket allowed origin list.
@@ -72,6 +96,11 @@ func Default() *Config {
 		AnomalyWarmupDuration:   10 * time.Minute,
 		AdminBootstrapToken:     "",
 		AllowedOrigins:          DefaultAllowedOrigins(),
+		StorageBackend:          "local",
+		S3Region:                "auto",
+		ObjectCacheBytes:        1 << 30, // 1 GiB
+		K2StartAt:               "latest",
+		K2MirrorSignals:         []string{"signals", "stories"},
 	}
 }
 
@@ -152,6 +181,20 @@ func (c *Config) Validate() error {
 	}
 	if c.AnomalyWarmupEvents < 0 || c.AnomalyWarmupDuration < 0 {
 		return errors.New("config: anomaly warmup thresholds must be >= 0")
+	}
+	backend := strings.ToLower(strings.TrimSpace(c.StorageBackend))
+	if backend == "" {
+		c.StorageBackend = "local"
+	} else if backend != "local" && backend != "s3" && backend != "r2" {
+		return fmt.Errorf("config: unsupported storage_backend %q (expected local, s3, or r2)", c.StorageBackend)
+	} else {
+		c.StorageBackend = backend
+	}
+	if c.ObjectCacheBytes < 0 {
+		return errors.New("config: object_cache_bytes must be >= 0")
+	}
+	if c.ObjectCacheBytes == 0 {
+		c.ObjectCacheBytes = 1 << 30
 	}
 	return nil
 }
@@ -287,6 +330,50 @@ func applyEnv(cfg *Config, env func(string) string) error {
 		}
 		cfg.AnomalyWarmupDuration = d
 	}
+
+	setStr("SIEMBOX_ENCRYPTION_KEY", &cfg.EncryptionKey)
+	setStr("SIEMBOX_STORAGE_BACKEND", &cfg.StorageBackend)
+	setStr("SIEMBOX_S3_ENDPOINT", &cfg.S3Endpoint)
+	setStr("SIEMBOX_S3_REGION", &cfg.S3Region)
+	setStr("SIEMBOX_S3_BUCKET", &cfg.S3Bucket)
+	setStr("SIEMBOX_S3_PREFIX", &cfg.S3Prefix)
+	setStr("SIEMBOX_S3_ACCESS_KEY", &cfg.S3AccessKey)
+	setStr("SIEMBOX_S3_SECRET_KEY", &cfg.S3SecretKey)
+	setStr("SIEMBOX_S3_SESSION_TOKEN", &cfg.S3SessionToken)
+	if v := strings.TrimSpace(env("SIEMBOX_S3_PATH_STYLE")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("config: invalid bool for SIEMBOX_S3_PATH_STYLE=%q: %w", v, err)
+		}
+		cfg.S3PathStyle = &b
+	}
+	if err := setInt64("SIEMBOX_OBJECT_CACHE_BYTES", &cfg.ObjectCacheBytes); err != nil {
+		return err
+	}
+
+	setStr("SIEMBOX_K2_STREAM_ID", &cfg.K2StreamID)
+	setStr("SIEMBOX_K2_ENDPOINT", &cfg.K2Endpoint)
+	setStr("SIEMBOX_K2_TOKEN", &cfg.K2Token)
+	setStr("SIEMBOX_K2_TENANT_SLUG", &cfg.K2TenantSlug)
+	setStr("SIEMBOX_K2_SUBSCRIPTION", &cfg.K2Subscription)
+	setStr("SIEMBOX_K2_START_AT", &cfg.K2StartAt)
+	if err := setBool("SIEMBOX_K2_CONSUME_ENABLED", &cfg.K2ConsumeEnabled); err != nil {
+		return err
+	}
+	if err := setBool("SIEMBOX_K2_PRODUCE_ENABLED", &cfg.K2ProduceEnabled); err != nil {
+		return err
+	}
+	if rawMirrors := strings.TrimSpace(env("SIEMBOX_K2_MIRROR_SIGNALS")); rawMirrors != "" {
+		var sigs []string
+		for _, part := range strings.Split(rawMirrors, ",") {
+			if p := strings.ToLower(strings.TrimSpace(part)); p != "" {
+				sigs = append(sigs, p)
+			}
+		}
+		if len(sigs) > 0 {
+			cfg.K2MirrorSignals = sigs
+		}
+	}
 	return nil
 }
 
@@ -318,6 +405,8 @@ func applyFlags(cfg *Config, args []string) error {
 	fs.IntVar(&cfg.AnomalyWarmupEvents, "anomaly-warmup-events", cfg.AnomalyWarmupEvents, "events per service baseline scope before firing behavioral anomalies")
 	fs.DurationVar(&cfg.AnomalyWarmupDuration, "anomaly-warmup-duration", cfg.AnomalyWarmupDuration, "elapsed warm-up duration per service baseline scope before firing behavioral anomalies")
 	fs.StringVar(&cfg.AdminBootstrapToken, "admin-bootstrap-token", cfg.AdminBootstrapToken, "deterministic admin bootstrap API key")
+	fs.StringVar(&cfg.StorageBackend, "storage-backend", cfg.StorageBackend, "cold storage backend: local, s3, or r2")
+	fs.Int64Var(&cfg.ObjectCacheBytes, "object-cache-bytes", cfg.ObjectCacheBytes, "local disk LRU cache cap for S3/R2 cold objects in bytes")
 
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("config: parse flags: %w", err)
