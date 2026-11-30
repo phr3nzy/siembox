@@ -3,10 +3,15 @@ package meta
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"sync"
 )
 
-// stmtCache maintains a thread-safe registry of prepared *sql.Stmt instances for a *sql.DB pool,
+const maxCachedStmts = 256
+
+var errStmtCacheFull = errors.New("meta: prepared statement cache full")
+
+// stmtCache maintains a bounded thread-safe registry of prepared *sql.Stmt instances for a *sql.DB pool,
 // eliminating repeated pure-Go SQLite SQL parsing (_sqlite3Prepare) on hot paths.
 type stmtCache struct {
 	db    *sql.DB
@@ -36,6 +41,9 @@ func (c *stmtCache) get(query string) (*sql.Stmt, error) {
 	defer c.mu.Unlock()
 	if st, ok := c.stmts[query]; ok {
 		return st, nil
+	}
+	if len(c.stmts) >= maxCachedStmts {
+		return nil, errStmtCacheFull
 	}
 	st, err := c.db.Prepare(query)
 	if err != nil {

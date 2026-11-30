@@ -2,7 +2,9 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -66,14 +68,14 @@ type IngestRateStats struct {
 
 // L0BufferStats reports strictly tenant-isolated unflushed L0 buffer and WAL frame state.
 type L0BufferStats struct {
-	BufferedRows   int64 `json:"buffered_rows"`
-	BufferedBytes  int64 `json:"buffered_bytes"`
-	WALBytes       int64 `json:"wal_bytes"`
-	LogsRows       int64 `json:"logs_rows"`
-	SpansRows      int64 `json:"spans_rows"`
-	MetricsRows    int64 `json:"metrics_rows"`
-	LogsRawBytes   int64 `json:"logs_raw_bytes"`
-	SpansRawBytes  int64 `json:"spans_raw_bytes"`
+	BufferedRows    int64 `json:"buffered_rows"`
+	BufferedBytes   int64 `json:"buffered_bytes"`
+	WALBytes        int64 `json:"wal_bytes"`
+	LogsRows        int64 `json:"logs_rows"`
+	SpansRows       int64 `json:"spans_rows"`
+	MetricsRows     int64 `json:"metrics_rows"`
+	LogsRawBytes    int64 `json:"logs_raw_bytes"`
+	SpansRawBytes   int64 `json:"spans_raw_bytes"`
 	MetricsRawBytes int64 `json:"metrics_raw_bytes"`
 }
 
@@ -187,7 +189,7 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 	var activeBlob storage.BlobStore = localBlob
 	if (cfg.StorageBackend == "s3" || cfg.StorageBackend == "r2") &&
 		strings.TrimSpace(cfg.S3Endpoint) != "" && strings.TrimSpace(cfg.S3Bucket) != "" {
-		s3Store, sErr := storage.NewS3StoreWithConfig(storage.S3Config{
+		s3Cfg := storage.S3Config{
 			Endpoint:     cfg.S3Endpoint,
 			Region:       cfg.S3Region,
 			Bucket:       cfg.S3Bucket,
@@ -196,13 +198,15 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 			SecretKey:    cfg.S3SecretKey,
 			SessionToken: cfg.S3SessionToken,
 			UsePathStyle: cfg.S3PathStyle,
-		})
+		}
+		s3Store, sErr := storage.NewS3StoreWithConfig(s3Cfg)
 		if sErr != nil {
 			_ = w.Close()
 			_ = metaStore.Close()
 			return nil, sErr
 		}
-		cached, cErr := storage.NewCachedBlobStore(s3Store, filepath.Join(cfg.DataDir, "cache", "blobs"), cfg.ObjectCacheBytes)
+		cacheDir := filepath.Join(cfg.DataDir, "cache", "blobs", blobCacheNamespace(cfg.StorageBackend, s3Cfg))
+		cached, cErr := storage.NewCachedBlobStore(s3Store, cacheDir, cfg.ObjectCacheBytes)
 		if cErr != nil {
 			_ = w.Close()
 			_ = metaStore.Close()
@@ -398,14 +402,14 @@ func (c *Coordinator) Close() error {
 }
 
 // Accessors for api, cmd, and tests.
-func (c *Coordinator) Config() *config.Config            { return c.cfg }
-func (c *Coordinator) Vault() *crypto.Vault              { return c.vault }
-func (c *Coordinator) Meta() *meta.Store                 { return c.meta }
-func (c *Coordinator) Tenants() *tenant.Service          { return c.tenants }
-func (c *Coordinator) WAL() *wal.WAL                     { return c.wal }
-func (c *Coordinator) Ring() *hotring.Ring               { return c.ring }
-func (c *Coordinator) Storage() *storage.Engine          { return c.storage }
-func (c *Coordinator) LocalBlob() *storage.LocalFSStore  { return c.localBlob }
+func (c *Coordinator) Config() *config.Config           { return c.cfg }
+func (c *Coordinator) Vault() *crypto.Vault             { return c.vault }
+func (c *Coordinator) Meta() *meta.Store                { return c.meta }
+func (c *Coordinator) Tenants() *tenant.Service         { return c.tenants }
+func (c *Coordinator) WAL() *wal.WAL                    { return c.wal }
+func (c *Coordinator) Ring() *hotring.Ring              { return c.ring }
+func (c *Coordinator) Storage() *storage.Engine         { return c.storage }
+func (c *Coordinator) LocalBlob() *storage.LocalFSStore { return c.localBlob }
 
 // SwitchStorageBackend hot-swaps the active cold storage writer ("local", "s3", or "r2")
 // while preserving local read fallback for pre-existing local segments.
@@ -430,7 +434,8 @@ func (c *Coordinator) SwitchStorageBackend(backend string, s3Cfg storage.S3Confi
 	if err != nil {
 		return err
 	}
-	cached, err := storage.NewCachedBlobStore(s3Store, filepath.Join(c.cfg.DataDir, "cache", "blobs"), c.cfg.ObjectCacheBytes)
+	cacheDir := filepath.Join(c.cfg.DataDir, "cache", "blobs", blobCacheNamespace(b, s3Cfg))
+	cached, err := storage.NewCachedBlobStore(s3Store, cacheDir, c.cfg.ObjectCacheBytes)
 	if err != nil {
 		return err
 	}
@@ -442,13 +447,23 @@ func (c *Coordinator) SwitchStorageBackend(backend string, s3Cfg storage.S3Confi
 	c.mu.Unlock()
 	return nil
 }
-func (c *Coordinator) SIQL() *siql.Engine                { return c.siql }
-func (c *Coordinator) SIEM() *siem.Engine                     { return c.siem }
-func (c *Coordinator) Anomalies() *siem.AnomalyDetector       { return c.anomalies }
-func (c *Coordinator) Stories() *siem.StoryCorrelator         { return c.stories }
+
+func blobCacheNamespace(backend string, s3Cfg storage.S3Config) string {
+	h := sha256.Sum256([]byte(strings.Join([]string{
+		strings.ToLower(strings.TrimSpace(backend)),
+		strings.TrimRight(strings.TrimSpace(s3Cfg.Endpoint), "/"),
+		strings.TrimSpace(s3Cfg.Bucket),
+		strings.Trim(strings.TrimSpace(s3Cfg.Prefix), "/"),
+	}, "|")))
+	return strings.ToLower(strings.TrimSpace(backend)) + "-" + hex.EncodeToString(h[:8])
+}
+func (c *Coordinator) SIQL() *siql.Engine                         { return c.siql }
+func (c *Coordinator) SIEM() *siem.Engine                         { return c.siem }
+func (c *Coordinator) Anomalies() *siem.AnomalyDetector           { return c.anomalies }
+func (c *Coordinator) Stories() *siem.StoryCorrelator             { return c.stories }
 func (c *Coordinator) WebhookDispatcher() *siem.WebhookDispatcher { return c.webhooks }
-func (c *Coordinator) Metrics() *metrics.Aggregator           { return c.metrics }
-func (c *Coordinator) BootstrapResult() *tenant.BootstrapResult { return c.bootstrap }
+func (c *Coordinator) Metrics() *metrics.Aggregator               { return c.metrics }
+func (c *Coordinator) BootstrapResult() *tenant.BootstrapResult   { return c.bootstrap }
 
 // CommandEpoch returns a monotonic per-tenant invalidation counter for Command Center fleet snapshots.
 func (c *Coordinator) CommandEpoch(tenantID string) uint64 {
@@ -1047,6 +1062,16 @@ func (c *Coordinator) ensureTopologyHydrated(ctx context.Context, tenantID strin
 	ts := c.topo.tenantState(tenantID)
 	ts.mu.RLock()
 	hydrated := ts.hydrated
+	ts.mu.RUnlock()
+	if hydrated {
+		return
+	}
+
+	ts.hydrateMu.Lock()
+	defer ts.hydrateMu.Unlock()
+
+	ts.mu.RLock()
+	hydrated = ts.hydrated
 	firstLiveSeq := ts.firstLiveSeq
 	ts.mu.RUnlock()
 	if hydrated {
@@ -1082,12 +1107,7 @@ func (c *Coordinator) ensureTopologyHydrated(ctx context.Context, tenantID strin
 		})
 	}
 
-	ts.mu.Lock()
-	already := ts.hydrated
-	ts.hydrated = true
-	ts.mu.Unlock()
-
-	if !already && len(coldSpans) > 0 {
+	if len(coldSpans) > 0 {
 		sort.Slice(coldSpans, func(i, j int) bool {
 			if coldSpans[i].Timestamp != coldSpans[j].Timestamp {
 				return coldSpans[i].Timestamp < coldSpans[j].Timestamp
@@ -1096,6 +1116,10 @@ func (c *Coordinator) ensureTopologyHydrated(ctx context.Context, tenantID strin
 		})
 		ts.observeSpans(coldSpans, false)
 	}
+
+	ts.mu.Lock()
+	ts.hydrated = true
+	ts.mu.Unlock()
 }
 
 // LookupTrace retrieves spans and correlated logs for (tenantID, traceID) across both cold Parquet and HotRing.

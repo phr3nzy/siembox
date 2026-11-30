@@ -33,7 +33,7 @@ const (
 )
 
 var (
-	sbidxCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	sbidxCRCTable    = crc32.MakeTable(crc32.Castagnoli)
 	sbidxZstdEncPool = sync.Pool{
 		New: func() any {
 			enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
@@ -430,9 +430,25 @@ func unmarshalSegmentIndexBody(body []byte) (*SegmentIndex, error) {
 	}, nil
 }
 
+// asciiLowerAlnum maps each ASCII byte to its lowercase alphanumeric value, or 0 for delimiters.
+var asciiLowerAlnum = func() [128]byte {
+	var t [128]byte
+	for c := byte('a'); c <= 'z'; c++ {
+		t[c] = c
+	}
+	for c := byte('A'); c <= 'Z'; c++ {
+		t[c] = c + ('a' - 'A')
+	}
+	for c := byte('0'); c <= '9'; c++ {
+		t[c] = c
+	}
+	return t
+}()
+
 // Tokenize splits text into lowercase alphanumeric tokens using a single contiguous backing slab.
 func Tokenize(s string) []string {
-	if s == "" {
+	n := len(s)
+	if n == 0 {
 		return nil
 	}
 	type span struct{ start, end int }
@@ -440,19 +456,76 @@ func Tokenize(s string) []string {
 	spans := stackSpans[:0]
 	var stackPacked [256]byte
 	var packed []byte
-	if len(s) <= len(stackPacked) {
-		packed = stackPacked[:0]
+	if n <= len(stackPacked) {
+		packed = stackPacked[:n]
 	} else {
-		packed = make([]byte, 0, len(s))
+		packed = make([]byte, n)
 	}
-	var buf [maxIndexedTokenLen]byte
 
-	forEachTokenBytes(s, &buf, func(tLen int) bool {
-		st := len(packed)
-		packed = append(packed, buf[:tLen]...)
-		spans = append(spans, span{st, len(packed)})
-		return true
-	})
+	pLen := 0
+	pos := 0
+	for pos < n {
+		// Skip ASCII delimiters.
+		for pos < n {
+			c := s[pos]
+			if c >= 0x80 {
+				packed = packed[:pLen]
+				goto unicodeFallback
+			}
+			if asciiLowerAlnum[c] != 0 {
+				break
+			}
+			pos++
+		}
+		if pos >= n {
+			break
+		}
+		tokStart := pos
+		st := pLen
+		tLen := 0
+		for pos < n {
+			c := s[pos]
+			if c >= 0x80 {
+				packed = packed[:st]
+				pos = tokStart
+				goto unicodeFallback
+			}
+			lc := asciiLowerAlnum[c]
+			if lc == 0 {
+				break
+			}
+			if tLen < maxIndexedTokenLen {
+				packed[pLen] = lc
+				pLen++
+			}
+			tLen++
+			pos++
+		}
+		if tLen > 0 && tLen <= maxIndexedTokenLen {
+			spans = append(spans, span{st, pLen})
+		} else {
+			pLen = st
+		}
+	}
+	packed = packed[:pLen]
+	goto buildOut
+
+unicodeFallback:
+	{
+		var buf [maxIndexedTokenLen]byte
+		for pos < n {
+			utLen, uNext := nextTokenUnicode(s, pos, &buf)
+			pos = uNext
+			if utLen == 0 {
+				break
+			}
+			st := len(packed)
+			packed = append(packed, buf[:utLen]...)
+			spans = append(spans, span{st, len(packed)})
+		}
+	}
+
+buildOut:
 	if len(spans) == 0 {
 		return nil
 	}
@@ -813,7 +886,13 @@ func (b *indexBuilder) addAttrs(rgIdx int, attrs map[string]string) {
 	if v, ok := attrs["service.name"]; ok && v != "" {
 		b.addBloom("service", v)
 	}
+	if v, ok := attrs["service"]; ok && v != "" {
+		b.addBloom("service", v)
+	}
 	if v, ok := attrs["host.name"]; ok && v != "" {
+		b.addBloom("host", v)
+	}
+	if v, ok := attrs["host"]; ok && v != "" {
 		b.addBloom("host", v)
 	}
 	for k, v := range attrs {

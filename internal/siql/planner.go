@@ -199,6 +199,9 @@ checkRefs:
 			}
 		}
 	}
+	if len(out) == 0 {
+		return true, []string{"seq"}
+	}
 	sort.Strings(out)
 	return true, out
 }

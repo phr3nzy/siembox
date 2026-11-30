@@ -189,9 +189,9 @@ type clauseMeta struct {
 }
 
 type selMeta struct {
-	clauses []clauseMeta // AND of clauses
-	orMeta  []selMeta    // OR of sub-selections (for list of maps)
-	isOr    bool
+	clauses    []clauseMeta // AND of clauses
+	orMeta     []selMeta    // OR of sub-selections (for list of maps)
+	isOr       bool
 	unprunable bool
 }
 
@@ -718,8 +718,7 @@ func (li *logRuleIndex) evalLog(
 	onStateful func(rule *CompiledRule),
 ) {
 	candLo := li.alwaysMask.lo
-	var extStack [8]int
-	candExt := extStack[:0]
+	var candExt []int
 	if len(li.alwaysMask.ext) > 0 {
 		candExt = append(candExt, li.alwaysMask.ext...)
 	}

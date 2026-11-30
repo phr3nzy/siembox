@@ -462,3 +462,146 @@ func TestCoordinatorVaultAndK2SupervisorLifecycle(t *testing.T) {
 		t.Fatalf("ActiveBackend = %q, want local", got)
 	}
 }
+
+func TestConcurrentColdTopologyHydrationNeverReturnsEmptyGraph(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+
+	cfg1 := config.Default()
+	cfg1.DataDir = dataDir
+	cfg1.FlushInterval = time.Hour
+	cfg1.FlushMaxBytes = 128 << 20
+	c1, err := engine.NewCoordinator(cfg1)
+	if err != nil {
+		t.Fatalf("NewCoordinator 1: %v", err)
+	}
+	if err := c1.Start(ctx); err != nil {
+		t.Fatalf("Start 1: %v", err)
+	}
+	ten, err := c1.Tenants().CreateTenant(ctx, "topo-race", "Topo Race")
+	if err != nil {
+		t.Fatalf("CreateTenant: %v", err)
+	}
+
+	nowNS := time.Now().UTC().UnixNano()
+	ms := int64(time.Millisecond)
+	spans := make([]model.SpanRecord, 0, 1000)
+	for i := 0; i < 500; i++ {
+		tid := fmt.Sprintf("tr-%04d", i)
+		pID := fmt.Sprintf("p-%04d", i)
+		cID := fmt.Sprintf("c-%04d", i)
+		ts := nowNS - int64(i)*ms
+		spans = append(spans,
+			model.SpanRecord{
+				Timestamp: ts, EndTimestamp: ts + 20*ms, DurationNS: 20 * ms,
+				TraceID: tid, SpanID: pID, Service: "storefront-web", Operation: "GET /", Kind: "SERVER", StatusCode: "OK",
+			},
+			model.SpanRecord{
+				Timestamp: ts + 2*ms, EndTimestamp: ts + 10*ms, DurationNS: 8 * ms,
+				TraceID: tid, SpanID: cID, ParentSpanID: pID, Service: "checkout-api", Operation: "POST /cart", Kind: "SERVER", StatusCode: "OK",
+			},
+		)
+	}
+	if err := c1.IngestSpans(ctx, ten.ID, spans); err != nil {
+		t.Fatalf("IngestSpans: %v", err)
+	}
+	if err := c1.FlushAll(ctx); err != nil {
+		t.Fatalf("FlushAll: %v", err)
+	}
+	if err := c1.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+
+	// Restart into cold state and hammer ServiceTopologyWithHints concurrently from 16 goroutines across 5 restarts.
+	for round := 0; round < 5; round++ {
+		cfg2 := config.Default()
+		cfg2.DataDir = dataDir
+		cfg2.FlushInterval = time.Hour
+		c2, err := engine.NewCoordinator(cfg2)
+		if err != nil {
+			t.Fatalf("NewCoordinator round %d: %v", round, err)
+		}
+		if err := c2.Start(ctx); err != nil {
+			t.Fatalf("Start round %d: %v", round, err)
+		}
+
+		startCh := make(chan struct{})
+		errCh := make(chan error, 16)
+		for g := 0; g < 16; g++ {
+			go func(gid int) {
+				<-startCh
+				graph, _, gErr := c2.ServiceTopologyWithHints(ctx, ten.ID, 0, 0)
+				if gErr != nil {
+					errCh <- gErr
+					return
+				}
+				if len(graph.Nodes) < 2 || len(graph.Edges) < 1 {
+					errCh <- fmt.Errorf("round %d goroutine %d got empty/partial hydrated graph: nodes=%d edges=%d",
+						round, gid, len(graph.Nodes), len(graph.Edges))
+					return
+				}
+				errCh <- nil
+			}(g)
+		}
+		close(startCh)
+		for g := 0; g < 16; g++ {
+			if e := <-errCh; e != nil {
+				_ = c2.Close()
+				t.Fatal(e)
+			}
+		}
+		_ = c2.Close()
+	}
+}
+
+func TestSwitchStorageBackendIsolatesBlobCacheDirectories(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	cfg.FlushInterval = time.Hour
+
+	coord, err := engine.NewCoordinator(cfg)
+	if err != nil {
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+	if err := coord.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = coord.Close() }()
+
+	usePath := true
+	if err := coord.SwitchStorageBackend("s3", storage.S3Config{
+		Endpoint:     "http://127.0.0.1:9000",
+		Bucket:       "bucket-alpha",
+		Region:       "us-east-1",
+		AccessKey:    "ak",
+		SecretKey:    "sk",
+		UsePathStyle: &usePath,
+	}); err != nil {
+		t.Fatalf("SwitchStorageBackend s3: %v", err)
+	}
+	if err := coord.SwitchStorageBackend("r2", storage.S3Config{
+		Endpoint:     "http://127.0.0.1:9000",
+		Bucket:       "bucket-beta",
+		Region:       "auto",
+		AccessKey:    "ak",
+		SecretKey:    "sk",
+		UsePathStyle: &usePath,
+	}); err != nil {
+		t.Fatalf("SwitchStorageBackend r2: %v", err)
+	}
+
+	entries, err := os.ReadDir(filepath.Join(cfg.DataDir, "cache", "blobs"))
+	if err != nil {
+		t.Fatalf("ReadDir cache/blobs: %v", err)
+	}
+	var dirs []string
+	for _, e := range entries {
+		if e.IsDir() {
+			dirs = append(dirs, e.Name())
+		}
+	}
+	if len(dirs) != 2 {
+		t.Fatalf("expected 2 isolated backend cache subdirectories, got %d: %v", len(dirs), dirs)
+	}
+}

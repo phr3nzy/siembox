@@ -40,8 +40,8 @@ const (
 	k2ProducerQueueCap        = 4096
 	k2ProducerFlushBatchSize  = 100
 	k2ProducerFlushInterval   = 250 * time.Millisecond
-	k2MaxRecordBytes          = 1 << 20        // 1 MiB per-record K2 limit
-	k2MaxProduceBatchBytes    = 4 << 20        // stay comfortably below 5 MiB K2 request limit
+	k2MaxRecordBytes          = 1 << 20   // 1 MiB per-record K2 limit
+	k2MaxProduceWireBytes     = 4_500_000 // stay comfortably below 5 MB K2 request limit after base64 + JSON overhead
 )
 
 // K2Config configures a Cloudflare K2 Streams client, consumer, or producer.
@@ -482,6 +482,9 @@ func (c *K2Client) Produce(ctx context.Context, records []K2ProduceRecord) error
 				}
 				return apiErr
 			}
+			if !resp.Success {
+				return &K2APIError{StatusCode: status, Message: "produce returned success=false"}
+			}
 		}
 		if status >= 200 && status < 300 {
 			return nil
@@ -587,6 +590,15 @@ func (c *K2Consumer) Run(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			var k2Err *K2APIError
+			if errors.As(err, &k2Err) && k2Err.Code == 10215 {
+				// Subscription was deleted or expired server-side; re-ensure it before continuing.
+				if newID, subErr := c.client.EnsureSubscription(ctx, c.cfg.SubscriptionName, c.cfg.StartAt); subErr == nil && newID != "" {
+					subID = newID
+					backoff = c.cfg.PollMinBackoff
+					continue
+				}
+			}
 			if !sleepContext(ctx, backoff) {
 				return ctx.Err()
 			}
@@ -663,6 +675,11 @@ func (c *K2Consumer) processBatch(ctx context.Context, subID string, batch *K2Ba
 				_ = sleepContext(ctx, c.cfg.QuotaBackoff)
 				return
 			}
+			if nErr := c.client.Nack(ctx, subID, batch.BatchID, c.cfg.WorkerID); nErr == nil {
+				c.nacked.Add(1)
+			}
+			_ = sleepContext(ctx, c.cfg.PollMinBackoff)
+			return
 		}
 	}
 
@@ -868,6 +885,16 @@ func (p *K2Producer) Enqueue(tenantID, kind string, payload any) {
 	}
 }
 
+func estimateK2WireRecordBytes(rec K2ProduceRecord) int {
+	// Account for standard base64 4/3 expansion plus JSON field names/delimiters.
+	b64Len := ((len(rec.Content) + 2) / 3) * 4
+	hdrLen := 0
+	for k, v := range rec.Headers {
+		hdrLen += len(k) + len(v) + 6
+	}
+	return b64Len + hdrLen + 48
+}
+
 // Run drains the bounded mirror queue in batches until ctx is cancelled.
 func (p *K2Producer) Run(ctx context.Context) {
 	if p == nil {
@@ -880,13 +907,15 @@ func (p *K2Producer) Run(ctx context.Context) {
 		batch      []K2ProduceRecord
 		batchBytes int
 	)
-	flush := func() {
+	flush := func(timeout time.Duration) {
 		if len(batch) == 0 {
 			return
 		}
-		fCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		fCtx, cancel := context.WithTimeout(context.Background(), timeout)
 		if err := p.client.Produce(fCtx, batch); err == nil {
 			p.sent.Add(uint64(len(batch)))
+		} else {
+			p.dropped.Add(uint64(len(batch)))
 		}
 		cancel()
 		batch = batch[:0]
@@ -896,19 +925,20 @@ func (p *K2Producer) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			flush()
+			flush(2 * time.Second)
 			return
 		case rec := <-p.ch:
-			if batchBytes+len(rec.Content) > k2MaxProduceBatchBytes && len(batch) > 0 {
-				flush()
+			recWireBytes := estimateK2WireRecordBytes(rec)
+			if batchBytes+recWireBytes > k2MaxProduceWireBytes && len(batch) > 0 {
+				flush(10 * time.Second)
 			}
 			batch = append(batch, rec)
-			batchBytes += len(rec.Content)
+			batchBytes += recWireBytes
 			if len(batch) >= k2ProducerFlushBatchSize {
-				flush()
+				flush(10 * time.Second)
 			}
 		case <-ticker.C:
-			flush()
+			flush(10 * time.Second)
 		}
 	}
 }

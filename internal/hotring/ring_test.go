@@ -374,3 +374,73 @@ func TestSnapshotTraceIsolationEvictionAndPurge(t *testing.T) {
 		t.Fatalf("expected tenant-b trace purged, got %d", len(bSpans))
 	}
 }
+
+func TestRingEvictionToEmptyRetainsNewEntryAndSubscriberSafety(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Cap fits exactly 1 entry (~130B) so pushing a 2nd entry evicts the tenant bucket to empty first.
+	ring := hotring.New(240, 240)
+	subCh, unsub := ring.Subscribe(ctx, "tenant-evict", model.SignalLogs, nil)
+	defer unsub()
+
+	ring.PushLogs("tenant-evict", []model.LogRecord{{
+		Seq: 1, Timestamp: 100, Service: "checkout-api", Body: "first-entry-0123456789012345678901234567890123456789",
+	}})
+	ring.PushLogs("tenant-evict", []model.LogRecord{{
+		Seq: 2, Timestamp: 200, Service: "checkout-api", Body: "second-entry-0123456789012345678901234567890123456789",
+	}})
+
+	snap := ring.SnapshotLogs("tenant-evict", 0, 1000, 0)
+	if len(snap) != 1 || snap[0].Seq != 2 {
+		t.Fatalf("expected second entry retained after emptying tenant bucket, got %+v", snap)
+	}
+	st := ring.Stats()
+	if st.TenantBytes["tenant-evict"] <= 0 || st.TenantBytes["tenant-evict"] != st.GlobalBytes {
+		t.Fatalf("byte accounting diverged after full tenant eviction: tenant=%d global=%d",
+			st.TenantBytes["tenant-evict"], st.GlobalBytes)
+	}
+
+	// Single batch larger than tenant cap must still deliver intact (non-zeroed) records to live subscribers.
+	batch := make([]model.LogRecord, 6)
+	for i := range batch {
+		batch[i] = model.LogRecord{
+			Seq:       uint64(10 + i),
+			Timestamp: int64(300 + i),
+			Service:   "checkout-api",
+			Body:      "batch-evict-payload-012345678901234567890123456789",
+		}
+	}
+	ring.PushLogs("tenant-evict", batch)
+
+	// Drain all 8 delivered events and verify none were zeroed by removeNodeLocked.
+	for i := 0; i < 8; i++ {
+		select {
+		case raw := <-subCh:
+			rec, ok := raw.(model.LogRecord)
+			if !ok || rec.Body == "" || rec.Service == "" {
+				t.Fatalf("subscriber received corrupted/zeroed record #%d: %+v", i, raw)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for subscriber event #%d", i)
+		}
+	}
+
+	// Concurrent push + eviction with active subscriber must be 100% race-free under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 40; j++ {
+				ring.PushLogs("tenant-evict", []model.LogRecord{{
+					Seq:       uint64(1000 + id*100 + j),
+					Timestamp: int64(1000 + j),
+					Service:   "checkout-api",
+					Body:      "concurrent-evict-race-test-payload-0123456789abcdef",
+				}})
+			}
+		}(g)
+	}
+	wg.Wait()
+}

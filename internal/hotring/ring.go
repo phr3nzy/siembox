@@ -167,10 +167,10 @@ func (r *Ring) PushLogs(tenantID string, rows []model.LogRecord) {
 
 	subs := r.insertSlabAndMatchingSubs(tenantID, model.SignalLogs, slab)
 	if len(subs) > 0 {
-		for i := range slab {
+		for i := range rows {
 			for _, sub := range subs {
 				if sub.tenantID == tenantID {
-					sub.deliver(cloneLog(tenantID, slab[i].log))
+					sub.deliver(cloneLog(tenantID, rows[i]))
 				}
 			}
 		}
@@ -199,10 +199,10 @@ func (r *Ring) PushSpans(tenantID string, rows []model.SpanRecord) {
 
 	subs := r.insertSlabAndMatchingSubs(tenantID, model.SignalSpans, slab)
 	if len(subs) > 0 {
-		for i := range slab {
+		for i := range rows {
 			for _, sub := range subs {
 				if sub.tenantID == tenantID {
-					sub.deliver(cloneSpan(tenantID, slab[i].span))
+					sub.deliver(cloneSpan(tenantID, rows[i]))
 				}
 			}
 		}
@@ -230,10 +230,10 @@ func (r *Ring) PushMetrics(tenantID string, rows []model.MetricPoint) {
 
 	subs := r.insertSlabAndMatchingSubs(tenantID, model.SignalMetrics, slab)
 	if len(subs) > 0 {
-		for i := range slab {
+		for i := range rows {
 			for _, sub := range subs {
 				if sub.tenantID == tenantID {
-					sub.deliver(cloneMetric(tenantID, slab[i].metric))
+					sub.deliver(cloneMetric(tenantID, rows[i]))
 				}
 			}
 		}
@@ -260,10 +260,10 @@ func (r *Ring) PushSignals(tenantID string, rows []model.SecuritySignal) {
 
 	subs := r.insertSlabAndMatchingSubs(tenantID, model.SignalSecurity, slab)
 	if len(subs) > 0 {
-		for i := range slab {
+		for i := range rows {
 			for _, sub := range subs {
 				if sub.tenantID == tenantID {
-					sub.deliver(cloneSignal(tenantID, slab[i].secSig))
+					sub.deliver(cloneSignal(tenantID, rows[i]))
 				}
 			}
 		}
@@ -294,10 +294,10 @@ func (r *Ring) PushFindings(tenantID string, rows []model.ScanFinding) {
 
 	subs := r.insertSlabAndMatchingSubs(tenantID, model.SignalFindings, slab)
 	if len(subs) > 0 {
-		for i := range slab {
+		for i := range rows {
 			for _, sub := range subs {
 				if sub.tenantID == tenantID {
-					sub.deliver(cloneFinding(tenantID, slab[i].finding))
+					sub.deliver(cloneFinding(tenantID, rows[i]))
 				}
 			}
 		}
@@ -640,6 +640,12 @@ func (r *Ring) insertSlabAndMatchingSubs(tenantID string, signal model.SignalTyp
 		}
 		for r.globalBytes+n.size > r.globalCapBytes && r.globalHead != nil {
 			r.removeNodeLocked(r.globalHead)
+		}
+
+		// Eviction loops above may have drained tb and removed tenantID from r.tenants;
+		// re-attach tb before appending so it never becomes a detached zombie bucket.
+		if r.tenants[tenantID] == nil {
+			r.tenants[tenantID] = tb
 		}
 
 		// Append to tenant list.

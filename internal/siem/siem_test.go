@@ -916,6 +916,47 @@ func TestBuiltin20RulesPositiveAndBenignFixtures(t *testing.T) {
 	}
 }
 
+func TestBuiltin40RulesLiveProcessPathMatchesReplay(t *testing.T) {
+	ctx := context.Background()
+	fixtures := siem.BuiltinRuleTestFixtures()
+	for idx, fx := range fixtures {
+		t.Run(fx.RuleID, func(t *testing.T) {
+			eng, _, _ := openTestEngine(t, false, 50000)
+			if err := eng.LoadBuiltinRules(); err != nil {
+				t.Fatalf("LoadBuiltinRules: %v", err)
+			}
+			tid := fmt.Sprintf("live-fx-%d", idx)
+			var got []model.SecuritySignal
+			// Feed spans first if present (e.g. cross-signal sequence step 0), then logs,
+			// matching single-batch ingestion on a fresh engine where hasActiveSequences starts false.
+			if len(fx.PositiveSpans) > 0 {
+				s, err := eng.ProcessSpans(ctx, tid, fx.PositiveSpans)
+				if err != nil {
+					t.Fatalf("ProcessSpans %s: %v", fx.RuleID, err)
+				}
+				got = append(got, s...)
+			}
+			if len(fx.PositiveLogs) > 0 {
+				s, err := eng.ProcessLogs(ctx, tid, fx.PositiveLogs)
+				if err != nil {
+					t.Fatalf("ProcessLogs %s: %v", fx.RuleID, err)
+				}
+				got = append(got, s...)
+			}
+			found := false
+			for _, sig := range got {
+				if sig.RuleID == fx.RuleID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("live ProcessLogs/ProcessSpans missed builtin rule %s (got %d signals: %+v)", fx.RuleID, len(got), got)
+			}
+		})
+	}
+}
+
 func TestConcurrentMultiTenantProcessingAndSignalDedup(t *testing.T) {
 	ctx := context.Background()
 	eng, _, _ := openTestEngine(t, true, 50000)
@@ -1064,4 +1105,3 @@ func TestBuiltinProtoPollutionSpanAndCryptominerVariants(t *testing.T) {
 		}
 	}
 }
-

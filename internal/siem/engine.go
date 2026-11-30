@@ -109,10 +109,10 @@ func NewEngine(metaStore *meta.Store, cfg *config.Config, webhook *WebhookDispat
 		webhook = NewSafeWebhookClient(cfg.AllowPrivateWebhooks, 5*time.Second)
 	}
 	return &Engine{
-		meta:              metaStore,
-		cfg:               cfg,
-		webhook:           webhook,
-		nowFn:             time.Now,
+		meta:          metaStore,
+		cfg:           cfg,
+		webhook:       webhook,
+		nowFn:         time.Now,
 		tenantLoaded:  make(map[string]bool),
 		tenantRules:   make(map[string]map[string]compiledTenantRule),
 		tenantBundles: make(map[string]*tenantRuleBundle),
@@ -469,23 +469,30 @@ func (e *Engine) ProcessLogs(ctx context.Context, tenantID string, rows []model.
 	var pending []pendingSignal
 	var stateful []statefulCandidate
 	var view logEventView
+	var curRec *model.LogRecord
+
+	onStateless := func(rule *CompiledRule, sig model.SecuritySignal) {
+		pending = append(pending, pendingSignal{rule: rule, sig: sig})
+	}
+	onStateful := func(rule *CompiledRule) {
+		if rule.Correlation.Type == CorrelationSequence {
+			hasActiveSeq = true
+		}
+		v := logEventView{rec: *curRec}
+		v.rec.TenantID = tenantID
+		stateful = append(stateful, statefulCandidate{ev: &v, rule: rule})
+	}
 
 	for i := range rows {
-		rec := &rows[i]
+		curRec = &rows[i]
 		bundle.logIdx.evalLog(
-			rec,
+			curRec,
 			&view,
 			tenantID,
 			hasActiveSeq,
 			nowNS,
-			func(rule *CompiledRule, sig model.SecuritySignal) {
-				pending = append(pending, pendingSignal{rule: rule, sig: sig})
-			},
-			func(rule *CompiledRule) {
-				v := logEventView{rec: *rec}
-				v.rec.TenantID = tenantID
-				stateful = append(stateful, statefulCandidate{ev: &v, rule: rule})
-			},
+			onStateless,
+			onStateful,
 		)
 	}
 
@@ -528,6 +535,7 @@ func (e *Engine) ProcessSpans(ctx context.Context, tenantID string, rows []model
 				}
 			case CorrelationSequence:
 				if hasActiveSeq || (len(rule.Correlation.Steps) > 0 && rule.Correlation.Steps[0].Match(&view)) {
+					hasActiveSeq = true
 					vCopy := view
 					stateful = append(stateful, statefulCandidate{ev: &vCopy, rule: rule})
 				}

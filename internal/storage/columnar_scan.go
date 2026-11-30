@@ -543,7 +543,12 @@ func readInt64ColumnAll(chunk parquet.ColumnChunk, numRows int, dst []int64) (bo
 				return false, nil
 			}
 			for i := 0; i < limit; i++ {
-				dst[rowBase+i] = dVals[idxs[i]]
+				di := int(idxs[i])
+				if di < 0 || di >= len(dVals) {
+					parquet.Release(page)
+					return false, nil
+				}
+				dst[rowBase+i] = dVals[di]
 			}
 		} else {
 			pv := page.Data()
@@ -592,7 +597,12 @@ func readUint64ColumnAll(chunk parquet.ColumnChunk, numRows int, dst []uint64) (
 				return false, nil
 			}
 			for i := 0; i < limit; i++ {
-				dst[rowBase+i] = dVals[idxs[i]]
+				di := int(idxs[i])
+				if di < 0 || di >= len(dVals) {
+					parquet.Release(page)
+					return false, nil
+				}
+				dst[rowBase+i] = dVals[di]
 			}
 		} else {
 			pv := page.Data()
@@ -641,7 +651,12 @@ func readInt32ColumnAll(chunk parquet.ColumnChunk, numRows int, dst []int32) (bo
 				return false, nil
 			}
 			for i := 0; i < limit; i++ {
-				dst[rowBase+i] = dVals[idxs[i]]
+				di := int(idxs[i])
+				if di < 0 || di >= len(dVals) {
+					parquet.Release(page)
+					return false, nil
+				}
+				dst[rowBase+i] = dVals[di]
 			}
 		} else {
 			pv := page.Data()
@@ -697,7 +712,12 @@ func readInt64ColumnSelected(chunk parquet.ColumnChunk, numRows int, targets []i
 				return false, nil
 			}
 			for tIdx < len(targets) && targets[tIdx] < pageEnd {
-				dst[tIdx] = dVals[idxs[targets[tIdx]-rowBase]]
+				di := int(idxs[targets[tIdx]-rowBase])
+				if di < 0 || di >= len(dVals) {
+					parquet.Release(page)
+					return false, nil
+				}
+				dst[tIdx] = dVals[di]
 				tIdx++
 			}
 		} else {
@@ -757,7 +777,12 @@ func readUint64ColumnSelected(chunk parquet.ColumnChunk, numRows int, targets []
 				return false, nil
 			}
 			for tIdx < len(targets) && targets[tIdx] < pageEnd {
-				dst[tIdx] = dVals[idxs[targets[tIdx]-rowBase]]
+				di := int(idxs[targets[tIdx]-rowBase])
+				if di < 0 || di >= len(dVals) {
+					parquet.Release(page)
+					return false, nil
+				}
+				dst[tIdx] = dVals[di]
 				tIdx++
 			}
 		} else {
@@ -817,7 +842,12 @@ func readInt32ColumnSelected(chunk parquet.ColumnChunk, numRows int, targets []i
 				return false, nil
 			}
 			for tIdx < len(targets) && targets[tIdx] < pageEnd {
-				dst[tIdx] = dVals[idxs[targets[tIdx]-rowBase]]
+				di := int(idxs[targets[tIdx]-rowBase])
+				if di < 0 || di >= len(dVals) {
+					parquet.Release(page)
+					return false, nil
+				}
+				dst[tIdx] = dVals[di]
 				tIdx++
 			}
 		} else {

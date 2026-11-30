@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sync/singleflight"
 )
@@ -49,11 +50,11 @@ type CachedBlobStore struct {
 	maxBytes  int64
 	blockSize int64
 
-	mu         sync.Mutex
-	ll         *list.List
-	entries    map[string]*list.Element // fileName -> *list.Element(*diskCacheEntry)
-	byObjHash  map[string]map[string]struct{}
-	usedBytes  int64
+	mu        sync.Mutex
+	ll        *list.List
+	entries   map[string]*list.Element // fileName -> *list.Element(*diskCacheEntry)
+	byObjHash map[string]map[string]struct{}
+	usedBytes int64
 
 	statMu    sync.RWMutex
 	statCache map[string]int64
@@ -453,12 +454,14 @@ func (c *CachedBlobStore) OpenReaderAt(ctx context.Context, key string, knownSiz
 
 	// Small segments (<= 256 KiB) are fetched once in a single GET and cached locally.
 	if size <= c.blockSize && size <= c.maxBytes {
-		v, err, _ := c.sf.Do("full:"+key, func() (any, error) {
+		resCh := c.sf.DoChan("full:"+key, func() (any, error) {
 			if raw, ok := c.tryReadCacheFile(fullName); ok {
 				return raw, nil
 			}
 			c.misses.Add(1)
-			rc, _, err := c.inner.Get(ctx, key)
+			fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			rc, _, err := c.inner.Get(fetchCtx, key)
 			if err != nil {
 				return nil, err
 			}
@@ -473,11 +476,16 @@ func (c *CachedBlobStore) OpenReaderAt(ctx context.Context, key string, knownSiz
 			c.statMu.Unlock()
 			return raw, nil
 		})
-		if err != nil {
-			return nil, 0, nil, err
+		select {
+		case <-ctx.Done():
+			return nil, 0, nil, ctx.Err()
+		case res := <-resCh:
+			if res.Err != nil {
+				return nil, 0, nil, res.Err
+			}
+			raw := res.Val.([]byte)
+			return bytes.NewReader(raw), int64(len(raw)), func() {}, nil
 		}
-		raw := v.([]byte)
-		return bytes.NewReader(raw), int64(len(raw)), func() {}, nil
 	}
 
 	ra := &cachedRangeReaderAt{
@@ -498,7 +506,7 @@ func (c *CachedBlobStore) fetchAlignedBlock(ctx context.Context, key string, obj
 	}
 
 	sfKey := fmt.Sprintf("blk:%s:%d", key, blockIdx)
-	v, err, _ := c.sf.Do(sfKey, func() (any, error) {
+	resCh := c.sf.DoChan(sfKey, func() (any, error) {
 		if raw, ok := c.tryReadCacheFile(fileName); ok {
 			return raw, nil
 		}
@@ -511,7 +519,9 @@ func (c *CachedBlobStore) fetchAlignedBlock(ctx context.Context, key string, obj
 		if length <= 0 {
 			return []byte{}, nil
 		}
-		rc, err := c.inner.GetRange(ctx, key, offset, length)
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		rc, err := c.inner.GetRange(fetchCtx, key, offset, length)
 		if err != nil {
 			return nil, err
 		}
@@ -523,10 +533,15 @@ func (c *CachedBlobStore) fetchAlignedBlock(ctx context.Context, key string, obj
 		_ = c.writeCacheFile(fileName, objHash, raw)
 		return raw, nil
 	})
-	if err != nil {
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-resCh:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.([]byte), nil
 	}
-	return v.([]byte), nil
 }
 
 // cachedRangeReaderAt serves io.ReaderAt calls by coalescing reads into 256 KiB aligned blocks

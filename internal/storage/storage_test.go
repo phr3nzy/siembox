@@ -822,3 +822,56 @@ func TestRawBytesCompressionMigrationAndLegacyBackfill(t *testing.T) {
 		t.Fatalf("expected fallback RawBytes >= SizeBytes on missing blob segment, got %+v", sumBackfilled.BySignal[model.SignalSpans])
 	}
 }
+
+func TestScanSpansSkipAttrsPreservesStatusMsgAndEventsUnlessNarrowlyProjected(t *testing.T) {
+	ctx := context.Background()
+	eng, _, _, _ := newTestEngine(t)
+	nowNS := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC).UnixNano()
+
+	seg, err := eng.WriteSpanSegment(ctx, "tenant-proj", 0, []model.SpanRecord{{
+		Seq:          1,
+		Timestamp:    nowNS,
+		EndTimestamp: nowNS + int64(5*time.Millisecond),
+		DurationNS:   int64(5 * time.Millisecond),
+		TraceID:      "tr-proj-1",
+		SpanID:       "sp-proj-1",
+		Service:      "checkout-api",
+		Operation:    "POST /checkout",
+		Kind:         "SERVER",
+		StatusCode:   "ERROR",
+		StatusMsg:    "upstream connection refused",
+		Host:         "prod-1",
+		Attrs:        map[string]string{"env": "prod"},
+		Events:       []model.SpanEvent{{Timestamp: nowNS + 100, Name: "exception", Attrs: map[string]string{"exception.type": "DialError"}}},
+	}})
+	if err != nil {
+		t.Fatalf("WriteSpanSegment: %v", err)
+	}
+
+	// SkipAttrs without narrow core-only ProjectedFields must NOT silently strip StatusMsg or Events.
+	var got []model.SpanRecord
+	if _, _, err := eng.ScanSpans(ctx, *seg, storage.ScanOptions{SkipAttrs: true}, func(r model.SpanRecord) bool {
+		got = append(got, r)
+		return true
+	}); err != nil {
+		t.Fatalf("ScanSpans(SkipAttrs): %v", err)
+	}
+	if len(got) != 1 || got[0].StatusMsg != "upstream connection refused" || len(got[0].Events) != 1 {
+		t.Fatalf("ScanSpans(SkipAttrs: true) silently dropped StatusMsg/Events: %+v", got)
+	}
+
+	// Explicit ProjectedFields mentioning status_msg must also preserve StatusMsg.
+	got = got[:0]
+	if _, _, err := eng.ScanSpans(ctx, *seg, storage.ScanOptions{
+		SkipAttrs:       true,
+		ProjectedFields: []string{"service", "status_msg"},
+	}, func(r model.SpanRecord) bool {
+		got = append(got, r)
+		return true
+	}); err != nil {
+		t.Fatalf("ScanSpans(ProjectedFields status_msg): %v", err)
+	}
+	if len(got) != 1 || got[0].StatusMsg != "upstream connection refused" {
+		t.Fatalf("ScanSpans(ProjectedFields=[service,status_msg]) dropped StatusMsg: %+v", got)
+	}
+}

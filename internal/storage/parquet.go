@@ -17,13 +17,13 @@ import (
 )
 
 const (
-	DefaultRowsPerRowGroup = 512
+	DefaultRowsPerRowGroup = 1024
 	attrsBinMagic          = byte(0x01)
-	parquetPageBufBytes    = 64 * 1024
+	parquetPageBufBytes    = 256 * 1024
 )
 
 var (
-	parquetZstdL0 = &pzstd.Codec{Level: pzstd.SpeedFastest}
+	parquetZstdL0 = &pzstd.Codec{Level: pzstd.SpeedDefault}
 	parquetZstdL1 = &parquet.Zstd
 
 	logWriterPoolL0    = newGenericWriterPool[parquetLogRow](0)

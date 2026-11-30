@@ -453,3 +453,90 @@ func TestS3StoreVirtualHostedAddressingAndRange(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type blockingRangeStore struct {
+	data        []byte
+	startedCh   chan struct{}
+	releaseCh   chan struct{}
+	startOnce   sync.Once
+	cancelCount atomic.Int32
+}
+
+func (b *blockingRangeStore) Put(context.Context, string, io.Reader, int64) error { return nil }
+func (b *blockingRangeStore) Get(ctx context.Context, _ string) (io.ReadCloser, int64, error) {
+	b.startOnce.Do(func() { close(b.startedCh) })
+	select {
+	case <-ctx.Done():
+		b.cancelCount.Add(1)
+		return nil, 0, ctx.Err()
+	case <-b.releaseCh:
+		return io.NopCloser(bytes.NewReader(b.data)), int64(len(b.data)), nil
+	}
+}
+func (b *blockingRangeStore) GetRange(ctx context.Context, _ string, offset, length int64) (io.ReadCloser, error) {
+	b.startOnce.Do(func() { close(b.startedCh) })
+	select {
+	case <-ctx.Done():
+		b.cancelCount.Add(1)
+		return nil, ctx.Err()
+	case <-b.releaseCh:
+		end := min(offset+length, int64(len(b.data)))
+		return io.NopCloser(bytes.NewReader(b.data[offset:end])), nil
+	}
+}
+func (b *blockingRangeStore) Stat(context.Context, string) (int64, error) {
+	return int64(len(b.data)), nil
+}
+func (b *blockingRangeStore) Delete(context.Context, string) error { return nil }
+func (b *blockingRangeStore) List(context.Context, string) ([]string, error) {
+	return nil, nil
+}
+
+func TestCachedBlobStoreSingleflightCancelDoesNotPoisonPeer(t *testing.T) {
+	payload := bytes.Repeat([]byte("Z"), 600<<10) // > 256 KiB so OpenReaderAt uses block singleflight
+	inner := &blockingRangeStore{
+		data:      payload,
+		startedCh: make(chan struct{}),
+		releaseCh: make(chan struct{}),
+	}
+	cached, err := storage.NewCachedBlobStore(inner, t.TempDir(), 4<<20)
+	if err != nil {
+		t.Fatalf("NewCachedBlobStore: %v", err)
+	}
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	ctxB := context.Background()
+
+	raA, _, closeA, err := cached.OpenReaderAt(ctxA, "segments/shared.parquet", int64(len(payload)))
+	if err != nil {
+		t.Fatalf("OpenReaderAt A: %v", err)
+	}
+	defer closeA()
+	raB, _, closeB, err := cached.OpenReaderAt(ctxB, "segments/shared.parquet", int64(len(payload)))
+	if err != nil {
+		t.Fatalf("OpenReaderAt B: %v", err)
+	}
+	defer closeB()
+
+	errA := make(chan error, 1)
+	errB := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 16)
+		_, e := raA.ReadAt(buf, 0)
+		errA <- e
+	}()
+	<-inner.startedCh
+	go func() {
+		buf := make([]byte, 16)
+		_, e := raB.ReadAt(buf, 0)
+		errB <- e
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancelA()
+	close(inner.releaseCh)
+
+	if eB := <-errB; eB != nil {
+		t.Fatalf("peer B poisoned by caller A context cancellation: %v", eB)
+	}
+	_ = <-errA
+}

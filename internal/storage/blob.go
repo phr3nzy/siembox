@@ -445,8 +445,14 @@ func isRetryableS3Status(code int) bool {
 }
 
 func (s *S3Store) sleepRetry(ctx context.Context, attempt int, retryAfter string) error {
-	delay := s.retryBaseDelay << attempt
-	if delay > 2*time.Second {
+	shift := attempt
+	if shift < 0 {
+		shift = 0
+	} else if shift > 10 {
+		shift = 10
+	}
+	delay := s.retryBaseDelay << shift
+	if delay <= 0 || delay > 2*time.Second {
 		delay = 2 * time.Second
 	}
 	// Add up to 25% jitter to prevent thundering herd retries.

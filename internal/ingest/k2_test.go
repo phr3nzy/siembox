@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -353,5 +355,162 @@ func TestK2ConsumerAckExtendNackQuotaBackoffAndEchoGuard(t *testing.T) {
 	hdrs, _ := recMap["headers"].(map[string]any)
 	if hdrs[ingest.K2OriginHeader] != ingest.K2OriginMirrorValue {
 		t.Fatalf("expected %s=%s header on produced record, got %v", ingest.K2OriginHeader, ingest.K2OriginMirrorValue, hdrs)
+	}
+}
+
+func TestK2ProducerBase64BatchCapSuccessFalseAndSubscription10215Recovery(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		mu              sync.Mutex
+		maxRequestBytes int
+		totalProduced   int
+		subCreates      int
+		consumeCalls    int
+		acked           int
+		failSuccess200  bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/produce":
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			if len(raw) > maxRequestBytes {
+				maxRequestBytes = len(raw)
+			}
+			f200 := failSuccess200
+			mu.Unlock()
+			if f200 {
+				_, _ = w.Write([]byte(`{"success":false}`))
+				return
+			}
+			if len(raw) > 5*1024*1024 {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				_, _ = w.Write([]byte(`{"success":false,"error":{"code":10206,"message":"The request exceeds 5 MB.","retryable":false}}`))
+				return
+			}
+			var req struct {
+				Records []json.RawMessage `json:"records"`
+			}
+			_ = json.Unmarshal(raw, &req)
+			mu.Lock()
+			totalProduced += len(req.Records)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"success":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/subscriptions":
+			mu.Lock()
+			subCreates++
+			id := fmt.Sprintf("sub-%d", subCreates)
+			mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"result":{"id":%q},"success":true,"errors":[],"messages":[]}`, id)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/consume"):
+			mu.Lock()
+			consumeCalls++
+			c := consumeCalls
+			mu.Unlock()
+			if c == 1 {
+				// Simulate deleted subscription (code 10215) -> consumer must re-create subscription.
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"result":null,"success":false,"errors":[{"code":10215,"message":"The subscription does not exist."}],"messages":[]}`))
+				return
+			}
+			if strings.Contains(r.URL.Path, "/sub-2/consume") && c == 2 {
+				b64 := base64.StdEncoding.EncodeToString([]byte(`{"service":"checkout-api","message":"recovered after 10215"}`))
+				_, _ = fmt.Fprintf(w, `{"result":{"batch_id":"b-rec","leased_until_ms":%d,"records":[{"timestamp_ms":%d,"content":%q}]},"success":true,"errors":[],"messages":[]}`,
+					time.Now().Add(5*time.Minute).UnixMilli(), time.Now().UnixMilli(), b64)
+				return
+			}
+			_, _ = w.Write([]byte(`{"result":{"batch_id":null,"leased_until_ms":null,"records":[]},"success":true,"errors":[],"messages":[]}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/ack"):
+			mu.Lock()
+			acked++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"result":{},"success":true,"errors":[],"messages":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Produce HTTP 200 with {"success":false} MUST return an error.
+	mu.Lock()
+	failSuccess200 = true
+	mu.Unlock()
+	cli, err := ingest.NewK2Client(ingest.K2Config{Endpoint: srv.URL, Token: "tok"})
+	if err != nil {
+		t.Fatalf("NewK2Client: %v", err)
+	}
+	if err := cli.Produce(ctx, []ingest.K2ProduceRecord{{Content: []byte("hi")}}); err == nil {
+		t.Fatal("expected Produce to return error on HTTP 200 {\"success\":false}")
+	}
+	mu.Lock()
+	failSuccess200 = false
+	mu.Unlock()
+
+	// 2. K2Producer with four ~950 KiB records (~3.8 MiB raw -> >5.06 MiB base64 JSON!) must split batches <= 5 MB.
+	prod, err := ingest.NewK2Producer(ingest.K2Config{
+		Endpoint:      srv.URL,
+		Token:         "tok",
+		MirrorSignals: []string{"logs"},
+	})
+	if err != nil {
+		t.Fatalf("NewK2Producer: %v", err)
+	}
+	pCtx, pCancel := context.WithCancel(ctx)
+	var pWG sync.WaitGroup
+	pWG.Add(1)
+	go func() {
+		defer pWG.Done()
+		prod.Run(pCtx)
+	}()
+	bigVal := strings.Repeat("x", 950*1024)
+	for i := 0; i < 4; i++ {
+		prod.Enqueue("tenant-big", "logs", map[string]string{"payload": bigVal})
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if prod.Sent() >= 4 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	pCancel()
+	pWG.Wait()
+
+	mu.Lock()
+	gotMaxBytes := maxRequestBytes
+	gotProduced := totalProduced
+	mu.Unlock()
+	if gotMaxBytes > 5*1024*1024 {
+		t.Fatalf("K2Producer exceeded 5 MB K2 HTTP limit: maxRequestBytes=%d", gotMaxBytes)
+	}
+	if prod.Sent() != 4 || gotProduced != 4 {
+		t.Fatalf("expected all 4 large records produced across split batches, sent=%d serverGot=%d", prod.Sent(), gotProduced)
+	}
+
+	// 3. K2Consumer receiving 10215 (subscription missing) must re-create subscription and consume.
+	sink := &mockK2Sink{}
+	cons, err := ingest.NewK2Consumer(ingest.K2Config{
+		Endpoint:       srv.URL,
+		StreamID:       "stream-10215",
+		Token:          "tok",
+		TenantID:       "tenant-10215",
+		PollMinBackoff: 5 * time.Millisecond,
+		PollMaxBackoff: 15 * time.Millisecond,
+	}, sink, nil, nil)
+	if err != nil {
+		t.Fatalf("NewK2Consumer: %v", err)
+	}
+	cCtx, cCancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	defer cCancel()
+	_ = cons.Run(cCtx)
+
+	mu.Lock()
+	gotCreates := subCreates
+	gotAcked := acked
+	mu.Unlock()
+	if gotCreates < 2 || gotAcked < 1 {
+		t.Fatalf("expected consumer to re-create subscription on 10215 and ack batch, creates=%d acked=%d", gotCreates, gotAcked)
 	}
 }

@@ -1263,8 +1263,17 @@ func canUseLogNoAttrsProjection(opts ScanOptions, reqTokens []string) bool {
 }
 
 func canUseSpanCoreProjection(opts ScanOptions, reqTokens []string) bool {
-	if !opts.SkipAttrs || len(reqTokens) > 0 {
+	if !opts.SkipAttrs || len(opts.ProjectedFields) == 0 || len(reqTokens) > 0 {
 		return false
+	}
+	for _, f := range opts.ProjectedFields {
+		switch strings.ToLower(strings.TrimSpace(f)) {
+		case "tenant_id", "seq", "timestamp", "ts", "end_timestamp", "duration_ns",
+			"trace_id", "span_id", "parent_span_id", "service", "operation", "kind", "status_code", "host":
+			continue
+		default:
+			return false
+		}
 	}
 	for field := range opts.BloomEquals {
 		switch normalizeBloomField(field) {

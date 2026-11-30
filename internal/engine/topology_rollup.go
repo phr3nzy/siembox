@@ -214,6 +214,7 @@ func (b *topoBucket) recordEdge(src, dst string, durNS int64, isErr bool) {
 }
 
 type tenantTopoState struct {
+	hydrateMu    sync.Mutex
 	mu           sync.RWMutex
 	hydrated     bool
 	firstLiveSeq uint64
@@ -410,7 +411,7 @@ func (ts *tenantTopoState) query(sinceNS, untilNS int64) (*traces.ServiceGraph, 
 	var hintSet map[SpanDatastoreHint]struct{}
 
 	for bTS, b := range ts.buckets {
-		if bTS+topoBucketDurNS < sinceNS || bTS > untilNS {
+		if bTS+topoBucketDurNS <= sinceNS || bTS > untilNS {
 			continue
 		}
 		for svc, st := range b.nodes {
