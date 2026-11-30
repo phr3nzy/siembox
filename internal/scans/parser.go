@@ -21,6 +21,11 @@ const (
 	FormatTrivy    = "trivy"
 	FormatSemgrep  = "semgrep"
 	FormatGitleaks = "gitleaks"
+	FormatNuclei   = "nuclei"
+	FormatZAP      = "zap"
+	FormatCheckov  = "checkov"
+	FormatProwler  = "prowler"
+	FormatASFF     = "asff"
 )
 
 // ParsedScan holds normalized metadata and deduplicatable findings extracted from a scanner report.
@@ -32,23 +37,25 @@ type ParsedScan struct {
 }
 
 type uploadEnvelope struct {
-	Format      string          `json:"format"`
-	Scanner     string          `json:"scanner"`
-	Repo        string          `json:"repo"`
-	Branch      string          `json:"branch"`
-	CommitSHA   string          `json:"commit_sha"`
-	PipelineID  string          `json:"pipeline_id"`
-	Service     string          `json:"service"`
-	Environment string          `json:"environment"`
-	Target      string          `json:"target"`
-	ImageDigest string          `json:"image_digest"`
-	Reconcile   *bool           `json:"reconcile"`
-	GateFailed  *bool           `json:"gate_failed"`
-	Report      json.RawMessage `json:"report"`
+	Format      string                       `json:"format"`
+	Scanner     string                       `json:"scanner"`
+	Repo        string                       `json:"repo"`
+	Branch      string                       `json:"branch"`
+	CommitSHA   string                       `json:"commit_sha"`
+	PipelineID  string                       `json:"pipeline_id"`
+	Service     string                       `json:"service"`
+	Environment string                       `json:"environment"`
+	Target      string                       `json:"target"`
+	ImageDigest string                       `json:"image_digest"`
+	Reconcile   *bool                        `json:"reconcile"`
+	GateFailed  *bool                        `json:"gate_failed"`
+	Snippets    map[string]SnippetAttachment `json:"snippets,omitempty"`
+	Report      json.RawMessage              `json:"report"`
 }
 
-// Parse decodes a SARIF 2.1.0, native Trivy JSON, Semgrep JSON, or Gitleaks JSON payload
-// (or a JSON upload envelope wrapping one) into a normalized ParsedScan.
+// Parse decodes a SARIF 2.1.0, Trivy, Semgrep, Gitleaks, Nuclei, OWASP ZAP, Checkov,
+// Prowler, or AWS Security Hub ASFF payload (or a JSON upload envelope wrapping one)
+// into a normalized ParsedScan.
 func Parse(meta model.ScanIngestMetadata, rawPayload []byte, now time.Time) (*ParsedScan, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -58,11 +65,14 @@ func Parse(meta model.ScanIngestMetadata, rawPayload []byte, now time.Time) (*Pa
 		return nil, errors.New("scans: empty scan report payload")
 	}
 
+	var envSnippets map[string]SnippetAttachment
+
 	// Unwrap optional JSON upload envelope if top-level object carries a non-empty "report" field.
 	if trimmed[0] == '{' {
 		var env uploadEnvelope
 		if err := json.Unmarshal(trimmed, &env); err == nil && len(bytes.TrimSpace(env.Report)) > 0 {
 			mergeMetaFromEnvelope(&meta, env)
+			envSnippets = env.Snippets
 			inner := bytes.TrimSpace(env.Report)
 			// Handle string-encoded JSON inside "report"
 			if len(inner) >= 2 && inner[0] == '"' {
@@ -93,7 +103,12 @@ func Parse(meta model.ScanIngestMetadata, rawPayload []byte, now time.Time) (*Pa
 		format = detected
 	}
 
+	// Non-repo DAST and cloud feeds default reconcile=false so incremental uploads do not clobber open findings.
 	reconcile := true
+	switch format {
+	case FormatNuclei, FormatZAP, FormatProwler, FormatASFF:
+		reconcile = false
+	}
 	if meta.Reconcile != nil {
 		reconcile = *meta.Reconcile
 	}
@@ -113,8 +128,18 @@ func Parse(meta model.ScanIngestMetadata, rawPayload []byte, now time.Time) (*Pa
 		run, findings, err = parseSemgrep(meta, trimmed, now)
 	case FormatGitleaks:
 		run, findings, err = parseGitleaks(meta, trimmed, now)
+	case FormatNuclei:
+		run, findings, err = parseNuclei(meta, trimmed, now)
+	case FormatZAP:
+		run, findings, err = parseZAP(meta, trimmed, now)
+	case FormatCheckov:
+		run, findings, err = parseCheckov(meta, trimmed, now)
+	case FormatProwler:
+		run, findings, err = parseProwler(meta, trimmed, now)
+	case FormatASFF:
+		run, findings, err = parseASFF(meta, trimmed, now)
 	default:
-		return nil, fmt.Errorf("scans: unsupported scan format %q (expected auto, sarif, trivy, semgrep, or gitleaks)", format)
+		return nil, fmt.Errorf("scans: unsupported scan format %q (expected auto, sarif, trivy, semgrep, gitleaks, nuclei, zap, checkov, prowler, or asff)", format)
 	}
 	if err != nil {
 		return nil, err
@@ -133,11 +158,18 @@ func Parse(meta model.ScanIngestMetadata, rawPayload []byte, now time.Time) (*Pa
 	run.Environment = firstNonEmpty(meta.Environment, run.Environment)
 	run.Target = firstNonEmpty(meta.Target, run.Target, "repo")
 	run.ImageDigest = firstNonEmpty(meta.ImageDigest, run.ImageDigest)
+	if run.ArtifactType == "" {
+		if run.ImageDigest != "" {
+			run.ArtifactType = "container"
+		} else {
+			run.ArtifactType = "repo"
+		}
+	}
 	if run.Timestamp <= 0 {
 		run.Timestamp = now.UnixNano()
 	}
 
-	// Finalize per-finding metadata & deterministic fingerprints
+	// Finalize per-finding metadata, merge envelope snippets, redact all snippets, & build fingerprints.
 	critOrSecret := false
 	for i := range findings {
 		f := &findings[i]
@@ -155,8 +187,28 @@ func Parse(meta model.ScanIngestMetadata, rawPayload []byte, now time.Time) (*Pa
 				f.FilePath, f.Package, f.CVE, strconv.Itoa(f.StartLine), strconv.Itoa(f.EndLine),
 			)
 		}
-		if f.Severity == "critical" || f.Category == model.FindingCategorySecret {
-			critOrSecret = true
+		if f.CodeSnippet == "" && len(envSnippets) > 0 {
+			if att, ok := envSnippets[f.Fingerprint]; ok && att.CodeSnippet != "" {
+				f.CodeSnippet = att.CodeSnippet
+				f.SnippetStartLine = att.SnippetStartLine
+			} else if f.FilePath != "" && f.StartLine > 0 {
+				locKey := strings.TrimPrefix(strings.ReplaceAll(f.FilePath, "\\", "/"), "./") + ":" + strconv.Itoa(f.StartLine)
+				if att, ok := envSnippets[locKey]; ok && att.CodeSnippet != "" {
+					f.CodeSnippet = att.CodeSnippet
+					f.SnippetStartLine = att.SnippetStartLine
+				}
+			}
+		}
+		if f.CodeSnippet != "" {
+			f.CodeSnippet = RedactCodeSnippet(f.CodeSnippet, 1024)
+			if f.SnippetStartLine <= 0 && f.StartLine > 0 {
+				f.SnippetStartLine = f.StartLine
+			}
+		}
+		if f.IncomingStatus != model.FindingStatusResolved && f.IncomingStatus != model.FindingStatusFalsePositive {
+			if f.Severity == "critical" || f.Category == model.FindingCategorySecret {
+				critOrSecret = true
+			}
 		}
 	}
 
@@ -214,18 +266,79 @@ func mergeMetaFromEnvelope(dst *model.ScanIngestMetadata, env uploadEnvelope) {
 }
 
 func detectFormat(trimmed []byte, scannerHint string) (string, error) {
+	hint := strings.ToLower(strings.TrimSpace(scannerHint))
 	if trimmed[0] == '[' {
-		return FormatGitleaks, nil
+		var arr []json.RawMessage
+		if err := json.Unmarshal(trimmed, &arr); err == nil && len(arr) > 0 {
+			var firstObj map[string]json.RawMessage
+			if err := json.Unmarshal(arr[0], &firstObj); err == nil {
+				if hasKeyFold(firstObj, "template-id") || hasKeyFold(firstObj, "matched-at") {
+					return FormatNuclei, nil
+				}
+				if hasKeyFold(firstObj, "check_type") && hasKeyFold(firstObj, "results") {
+					return FormatCheckov, nil
+				}
+				if hasKeyFold(firstObj, "AwsAccountId") && hasKeyFold(firstObj, "GeneratorId") {
+					return FormatASFF, nil
+				}
+				if hasKeyFold(firstObj, "CheckID") || hasKeyFold(firstObj, "finding_info") || hasKeyFold(firstObj, "status_code") {
+					return FormatProwler, nil
+				}
+			}
+		}
+		switch {
+		case strings.Contains(hint, "nuclei"):
+			return FormatNuclei, nil
+		case strings.Contains(hint, "checkov"):
+			return FormatCheckov, nil
+		case strings.Contains(hint, "prowler"):
+			return FormatProwler, nil
+		case strings.Contains(hint, "asff") || strings.Contains(hint, "securityhub"):
+			return FormatASFF, nil
+		default:
+			return FormatGitleaks, nil
+		}
 	}
 	if trimmed[0] != '{' {
-		return "", errors.New("scans: payload must be a JSON object or array")
+		return "", errors.New("scans: payload must be a JSON object, array, or JSONL stream")
 	}
 
 	var probe map[string]json.RawMessage
 	if err := json.Unmarshal(trimmed, &probe); err != nil {
-		return "", fmt.Errorf("scans: invalid JSON report: %w", err)
+		// Support newline-delimited JSONL (e.g., Nuclei JSONL, Prowler OCSF JSONL, ASFF JSONL).
+		firstLine := trimmed
+		if nl := bytes.IndexByte(trimmed, '\n'); nl > 0 {
+			firstLine = bytes.TrimSpace(trimmed[:nl])
+		}
+		if err2 := json.Unmarshal(firstLine, &probe); err2 != nil {
+			return "", fmt.Errorf("scans: invalid JSON report: %w", err)
+		}
 	}
 
+	if hasKeyFold(probe, "Findings") {
+		return FormatASFF, nil
+	}
+	if hasKeyFold(probe, "AwsAccountId") && hasKeyFold(probe, "GeneratorId") {
+		return FormatASFF, nil
+	}
+	if hasKeyFold(probe, "site") && (hasKeyFold(probe, "@version") || hasKeyFold(probe, "@programName")) {
+		return FormatZAP, nil
+	}
+	if hasKeyFold(probe, "template-id") || hasKeyFold(probe, "matched-at") {
+		return FormatNuclei, nil
+	}
+	if hasKeyFold(probe, "check_type") {
+		return FormatCheckov, nil
+	}
+	if rawRes, ok := probe["results"]; ok && len(bytes.TrimSpace(rawRes)) > 0 && bytes.TrimSpace(rawRes)[0] == '{' {
+		var resObj map[string]json.RawMessage
+		if json.Unmarshal(rawRes, &resObj) == nil && hasKeyFold(resObj, "failed_checks") {
+			return FormatCheckov, nil
+		}
+	}
+	if hasKeyFold(probe, "finding_info") || (hasKeyFold(probe, "CheckID") && hasKeyFold(probe, "Status")) {
+		return FormatProwler, nil
+	}
 	if hasKeyFold(probe, "$schema") || (hasKeyFold(probe, "runs") && hasKeyFold(probe, "version")) {
 		var ver string
 		if rawV, ok := getKeyFold(probe, "version"); ok {
@@ -244,7 +357,6 @@ func detectFormat(trimmed []byte, scannerHint string) (string, error) {
 		return FormatSemgrep, nil
 	}
 
-	hint := strings.ToLower(strings.TrimSpace(scannerHint))
 	switch {
 	case strings.Contains(hint, "trivy"):
 		return FormatTrivy, nil
@@ -254,9 +366,19 @@ func detectFormat(trimmed []byte, scannerHint string) (string, error) {
 		return FormatGitleaks, nil
 	case strings.Contains(hint, "sarif"):
 		return FormatSARIF, nil
+	case strings.Contains(hint, "nuclei"):
+		return FormatNuclei, nil
+	case strings.Contains(hint, "zap"):
+		return FormatZAP, nil
+	case strings.Contains(hint, "checkov"):
+		return FormatCheckov, nil
+	case strings.Contains(hint, "prowler"):
+		return FormatProwler, nil
+	case strings.Contains(hint, "asff") || strings.Contains(hint, "securityhub"):
+		return FormatASFF, nil
 	}
 
-	return "", errors.New("scans: unable to auto-detect report format (specify format=sarif|trivy|semgrep|gitleaks)")
+	return "", errors.New("scans: unable to auto-detect report format (specify format=sarif|trivy|semgrep|gitleaks|nuclei|zap|checkov|prowler|asff)")
 }
 
 func hasKeyFold(m map[string]json.RawMessage, target string) bool {
@@ -330,8 +452,15 @@ type trivyMisconfig struct {
 	Resolution    string `json:"Resolution"`
 	Severity      string `json:"Severity"`
 	CauseMetadata struct {
-		StartLine int `json:"StartLine"`
-		EndLine   int `json:"EndLine"`
+		Resource  string `json:"Resource"`
+		StartLine int    `json:"StartLine"`
+		EndLine   int    `json:"EndLine"`
+		Code      struct {
+			Lines []struct {
+				Number  int    `json:"Number"`
+				Content string `json:"Content"`
+			} `json:"Lines"`
+		} `json:"Code"`
 	} `json:"CauseMetadata"`
 }
 
@@ -389,15 +518,23 @@ func parseTrivy(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 		imgDigest = doc.ArtifactID
 	}
 
+	artifactType := "filesystem"
+	if isImage || imgDigest != "" {
+		artifactType = "container"
+	} else if strings.EqualFold(doc.ArtifactType, "repository") {
+		artifactType = "repo"
+	}
+
 	run := model.ScanRun{
-		Timestamp:   now.UnixNano(),
-		Scanner:     firstNonEmpty(meta.Scanner, "trivy"),
-		Format:      FormatTrivy,
-		Repo:        normalizeRepoSlug(doc.Metadata.RepoURL),
-		Branch:      strings.TrimSpace(doc.Metadata.Branch),
-		CommitSHA:   strings.TrimSpace(doc.Metadata.Commit),
-		Target:      target,
-		ImageDigest: imgDigest,
+		Timestamp:    now.UnixNano(),
+		Scanner:      firstNonEmpty(meta.Scanner, "trivy"),
+		Format:       FormatTrivy,
+		ArtifactType: artifactType,
+		Repo:         normalizeRepoSlug(doc.Metadata.RepoURL),
+		Branch:       strings.TrimSpace(doc.Metadata.Branch),
+		CommitSHA:    strings.TrimSpace(doc.Metadata.Commit),
+		Target:       target,
+		ImageDigest:  imgDigest,
 	}
 
 	effRepo := normalizeRepoSlug(firstNonEmpty(meta.Repo, run.Repo))
@@ -464,22 +601,35 @@ func parseTrivy(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 			if m.Resolution != "" {
 				desc = strings.TrimSpace(desc + " Remediation: " + m.Resolution)
 			}
+			var snippetLines []string
+			snipStart := m.CauseMetadata.StartLine
+			for idx, ln := range m.CauseMetadata.Code.Lines {
+				if idx == 0 && ln.Number > 0 {
+					snipStart = ln.Number
+				}
+				snippetLines = append(snippetLines, ln.Content)
+			}
+			snippet := RedactCodeSnippet(strings.Join(snippetLines, "\n"), 1024)
 			fp := buildFingerprint(
 				"trivy", model.FindingCategoryIaC, ruleID,
 				effRepo, effBranch, effTarget,
 				fileTarget, strconv.Itoa(m.CauseMetadata.StartLine), strconv.Itoa(m.CauseMetadata.EndLine),
 			)
 			out = append(out, model.ScanFinding{
-				Fingerprint: fp,
-				Scanner:     "trivy",
-				Category:    model.FindingCategoryIaC,
-				RuleID:      ruleID,
-				Title:       truncateText(title, 280),
-				Description: truncateText(desc, 1200),
-				Severity:    normalizeSeverity(m.Severity, 0),
-				FilePath:    fileTarget,
-				StartLine:   m.CauseMetadata.StartLine,
-				EndLine:     m.CauseMetadata.EndLine,
+				Fingerprint:      fp,
+				Scanner:          "trivy",
+				Category:         model.FindingCategoryIaC,
+				RuleID:           ruleID,
+				Title:            truncateText(title, 280),
+				Description:      truncateText(desc, 1200),
+				Severity:         normalizeSeverity(m.Severity, 0),
+				FilePath:         fileTarget,
+				StartLine:        m.CauseMetadata.StartLine,
+				EndLine:          m.CauseMetadata.EndLine,
+				CodeSnippet:      snippet,
+				SnippetStartLine: snipStart,
+				ResourceID:       strings.TrimSpace(m.CauseMetadata.Resource),
+				Remediation:      truncateText(strings.TrimSpace(m.Resolution), 1024),
 			})
 		}
 
@@ -492,16 +642,18 @@ func parseTrivy(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 				fileTarget, strconv.Itoa(s.StartLine), strconv.Itoa(s.EndLine), strconv.Itoa(s.Offset),
 			)
 			out = append(out, model.ScanFinding{
-				Fingerprint: fp,
-				Scanner:     "trivy",
-				Category:    model.FindingCategorySecret,
-				RuleID:      ruleID,
-				Title:       truncateText(title, 280),
-				Description: fmt.Sprintf("Secret detected by Trivy rule %s in %s:%d (match redacted)", ruleID, fileTarget, s.StartLine),
-				Severity:    normalizeSeverity(firstNonEmpty(s.Severity, "HIGH"), 0),
-				FilePath:    fileTarget,
-				StartLine:   s.StartLine,
-				EndLine:     s.EndLine,
+				Fingerprint:      fp,
+				Scanner:          "trivy",
+				Category:         model.FindingCategorySecret,
+				RuleID:           ruleID,
+				Title:            truncateText(title, 280),
+				Description:      fmt.Sprintf("Secret detected by Trivy rule %s in %s:%d (match redacted)", ruleID, fileTarget, s.StartLine),
+				Severity:         normalizeSeverity(firstNonEmpty(s.Severity, "HIGH"), 0),
+				FilePath:         fileTarget,
+				StartLine:        s.StartLine,
+				EndLine:          s.EndLine,
+				CodeSnippet:      RedactCodeSnippet(redactSecretFromText(s.Match, ""), 1024),
+				SnippetStartLine: s.StartLine,
 			})
 		}
 
@@ -551,6 +703,8 @@ type semgrepResult struct {
 		Message     string          `json:"message"`
 		Severity    string          `json:"severity"`
 		Fingerprint string          `json:"fingerprint"`
+		Lines       string          `json:"lines"`
+		Fix         string          `json:"fix"`
 		Metadata    semgrepMetadata `json:"metadata"`
 	} `json:"extra"`
 }
@@ -561,6 +715,7 @@ type semgrepMetadata struct {
 	Impact     string `json:"impact"`
 	Likelihood string `json:"likelihood"`
 	Category   string `json:"category"`
+	Fix        string `json:"fix"`
 }
 
 func parseSemgrep(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model.ScanRun, []model.ScanFinding, error) {
@@ -622,19 +777,31 @@ func parseSemgrep(meta model.ScanIngestMetadata, raw []byte, now time.Time) (mod
 			title = maskInlineSecretAssignments(title)
 		}
 
+		snippet := ""
+		snipStart := 0
+		rawLines := strings.TrimSpace(r.Extra.Lines)
+		if rawLines != "" && !strings.EqualFold(rawLines, "requires login") {
+			snippet = RedactCodeSnippet(r.Extra.Lines, 1024)
+			snipStart = r.Start.Line
+		}
+		remediation := truncateText(firstNonEmpty(r.Extra.Fix, r.Extra.Metadata.Fix), 1024)
+
 		out = append(out, model.ScanFinding{
-			Fingerprint: fp,
-			Scanner:     "semgrep",
-			Category:    cat,
-			RuleID:      r.CheckID,
-			Title:       truncateText(title, 280),
-			Description: truncateText(msg, 1200),
-			Severity:    sev,
-			CWE:         cwe,
-			OWASP:       owasp,
-			FilePath:    r.Path,
-			StartLine:   r.Start.Line,
-			EndLine:     r.End.Line,
+			Fingerprint:      fp,
+			Scanner:          "semgrep",
+			Category:         cat,
+			RuleID:           r.CheckID,
+			Title:            truncateText(title, 280),
+			Description:      truncateText(msg, 1200),
+			Severity:         sev,
+			CWE:              cwe,
+			OWASP:            owasp,
+			FilePath:         r.Path,
+			StartLine:        r.Start.Line,
+			EndLine:          r.End.Line,
+			CodeSnippet:      snippet,
+			SnippetStartLine: snipStart,
+			Remediation:      remediation,
 		})
 	}
 
@@ -737,19 +904,21 @@ func parseGitleaks(meta model.ScanIngestMetadata, raw []byte, now time.Time) (mo
 		}
 
 		out = append(out, model.ScanFinding{
-			Fingerprint: fp,
-			Scanner:     "gitleaks",
-			Category:    model.FindingCategorySecret,
-			RuleID:      ruleID,
-			Title:       truncateText(title, 280),
-			Description: truncateText(desc, 1200),
-			Severity:    sev,
-			CWE:         "CWE-798",
-			FilePath:    it.File,
-			StartLine:   it.StartLine,
-			EndLine:     it.EndLine,
-			CommitSHA:   it.Commit,
-			Attrs:       attrs,
+			Fingerprint:      fp,
+			Scanner:          "gitleaks",
+			Category:         model.FindingCategorySecret,
+			RuleID:           ruleID,
+			Title:            truncateText(title, 280),
+			Description:      truncateText(desc, 1200),
+			Severity:         sev,
+			CWE:              "CWE-798",
+			FilePath:         it.File,
+			StartLine:        it.StartLine,
+			EndLine:          it.EndLine,
+			CodeSnippet:      RedactCodeSnippet(safeMatch, 1024),
+			SnippetStartLine: it.StartLine,
+			CommitSHA:        it.Commit,
+			Attrs:            attrs,
 		})
 	}
 
@@ -812,11 +981,17 @@ type sarifResult struct {
 				URI string `json:"uri"`
 			} `json:"artifactLocation"`
 			Region struct {
-				StartLine   int `json:"startLine"`
-				EndLine     int `json:"endLine"`
-				StartColumn int `json:"startColumn"`
-				EndColumn   int `json:"endColumn"`
+				StartLine   int       `json:"startLine"`
+				EndLine     int       `json:"endLine"`
+				StartColumn int       `json:"startColumn"`
+				EndColumn   int       `json:"endColumn"`
+				Snippet     sarifText `json:"snippet"`
 			} `json:"region"`
+			ContextRegion struct {
+				StartLine int       `json:"startLine"`
+				EndLine   int       `json:"endLine"`
+				Snippet   sarifText `json:"snippet"`
+			} `json:"contextRegion"`
 		} `json:"physicalLocation"`
 	} `json:"locations"`
 }
@@ -915,6 +1090,8 @@ func parseSARIF(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 
 			var filePath string
 			var startLine, endLine, startCol, endCol int
+			var snippet string
+			var snipStart int
 			if len(res.Locations) > 0 {
 				loc := res.Locations[0].PhysicalLocation
 				filePath = strings.TrimPrefix(loc.ArtifactLocation.URI, "file://")
@@ -922,6 +1099,13 @@ func parseSARIF(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 				endLine = loc.Region.EndLine
 				startCol = loc.Region.StartColumn
 				endCol = loc.Region.EndColumn
+				if strings.TrimSpace(loc.ContextRegion.Snippet.Text) != "" {
+					snippet = RedactCodeSnippet(loc.ContextRegion.Snippet.Text, 1024)
+					snipStart = loc.ContextRegion.StartLine
+				} else if strings.TrimSpace(loc.Region.Snippet.Text) != "" {
+					snippet = RedactCodeSnippet(loc.Region.Snippet.Text, 1024)
+					snipStart = loc.Region.StartLine
+				}
 			}
 
 			msg := strings.TrimSpace(res.Message.Text)
@@ -957,19 +1141,22 @@ func parseSARIF(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 			}
 
 			out = append(out, model.ScanFinding{
-				Fingerprint: fp,
-				Scanner:     toolName,
-				Category:    cat,
-				RuleID:      ruleID,
-				Title:       truncateText(title, 280),
-				Description: truncateText(desc, 1200),
-				Severity:    sev,
-				CVE:         cve,
-				CWE:         cwe,
-				CVSSScore:   cvss,
-				FilePath:    filePath,
-				StartLine:   startLine,
-				EndLine:     endLine,
+				Fingerprint:      fp,
+				Scanner:          toolName,
+				Category:         cat,
+				RuleID:           ruleID,
+				Title:            truncateText(title, 280),
+				Description:      truncateText(desc, 1200),
+				Severity:         sev,
+				CVE:              cve,
+				CWE:              cwe,
+				CVSSScore:        cvss,
+				FilePath:         filePath,
+				StartLine:        startLine,
+				EndLine:          endLine,
+				CodeSnippet:      snippet,
+				SnippetStartLine: snipStart,
+				Remediation:      truncateText(strings.TrimSpace(ruleDef.Help.Text), 1024),
 			})
 		}
 	}
@@ -1043,6 +1230,14 @@ func normalizeScannerName(raw string) string {
 		return "grype"
 	case strings.Contains(s, "checkov"):
 		return "checkov"
+	case strings.Contains(s, "nuclei"):
+		return "nuclei"
+	case strings.Contains(s, "zap"):
+		return "zap"
+	case strings.Contains(s, "prowler"):
+		return "prowler"
+	case strings.Contains(s, "security-hub") || strings.Contains(s, "securityhub") || s == "asff":
+		return "aws-security-hub"
 	case s == "":
 		return "sarif"
 	default:

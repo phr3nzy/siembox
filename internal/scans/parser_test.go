@@ -360,3 +360,292 @@ func TestSARIFMultiKeyFingerprintsAreDeterministicAndTrivyImageDigestNormalizesT
 		t.Fatalf("container CVE fingerprint drifted across image digests: %s vs %s", p1.Findings[0].Fingerprint, p2.Findings[0].Fingerprint)
 	}
 }
+
+func TestParseNucleiZAPCheckovProwlerASFF(t *testing.T) {
+	now := time.Date(2026, 11, 30, 6, 0, 0, 0, time.UTC)
+
+	// 1. Nuclei JSONL (DAST, reconcile defaults false)
+	nucleiJSONL := []byte(
+		`{"template-id":"sqli-error-orders","info":{"name":"Orders SQL Injection","severity":"critical","description":"SQL error on order filter","remediation":"Use parameterized queries","classification":{"cve-id":["CVE-2025-9999"],"cwe-id":["CWE-89"],"cvss-score":9.4}},"host":"https://api.twig.internal","matched-at":"https://api.twig.internal/v1/orders?id=1'","curl-command":"curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdef0123456789' https://api.twig.internal/v1/orders"}` + "\n" +
+			`{"template-id":"exposed-actuator","info":{"name":"Spring Actuator Exposed","severity":"high","description":"Actuator heapdump accessible"},"host":"https://api.twig.internal","matched-at":"https://api.twig.internal/actuator/env"}`,
+	)
+	pNuc, err := scans.Parse(model.ScanIngestMetadata{Environment: "prod"}, nucleiJSONL, now)
+	if err != nil {
+		t.Fatalf("parse nuclei jsonl: %v", err)
+	}
+	if pNuc.Run.Format != scans.FormatNuclei || pNuc.Run.ArtifactType != "dast" || pNuc.Reconcile {
+		t.Fatalf("unexpected nuclei run metadata: run=%+v reconcile=%v", pNuc.Run, pNuc.Reconcile)
+	}
+	if len(pNuc.Findings) != 2 || pNuc.Findings[0].Category != model.FindingCategoryDAST || pNuc.Findings[0].Severity != "critical" {
+		t.Fatalf("unexpected nuclei findings: %+v", pNuc.Findings)
+	}
+	if pNuc.Findings[0].EndpointURL != "https://api.twig.internal/v1/orders?id=1'" || pNuc.Findings[0].Remediation != "Use parameterized queries" || pNuc.Findings[0].CWE != "CWE-89" {
+		t.Fatalf("unexpected nuclei detail fields: %+v", pNuc.Findings[0])
+	}
+	if strings.Contains(pNuc.Findings[0].Attrs["curl_hint"], "eyJhbGciOiJIUzI1NiJ9") {
+		t.Fatalf("JWT leaked in nuclei curl_hint: %s", pNuc.Findings[0].Attrs["curl_hint"])
+	}
+
+	// 2. OWASP ZAP JSON (DAST, reconcile defaults false)
+	zapRaw := []byte(`{
+		"@version": "2.15.0",
+		"site": [{
+			"@name": "https://app.twig.internal",
+			"@host": "app.twig.internal",
+			"alerts": [{
+				"pluginid": "40018",
+				"alert": "SQL Injection",
+				"riskcode": "3",
+				"riskdesc": "High (Medium)",
+				"cweid": "89",
+				"desc": "<p>SQL injection may be possible.</p>",
+				"solution": "<p>Use prepared statements.</p>",
+				"instances": [{"uri": "https://app.twig.internal/api/orders", "method": "POST"}]
+			}]
+		}]
+	}`)
+	pZAP, err := scans.Parse(model.ScanIngestMetadata{Environment: "prod"}, zapRaw, now)
+	if err != nil {
+		t.Fatalf("parse zap: %v", err)
+	}
+	if pZAP.Run.Format != scans.FormatZAP || pZAP.Run.ArtifactType != "dast" || pZAP.Reconcile {
+		t.Fatalf("unexpected zap run: %+v reconcile=%v", pZAP.Run, pZAP.Reconcile)
+	}
+	if len(pZAP.Findings) != 1 || pZAP.Findings[0].Category != model.FindingCategoryDAST || pZAP.Findings[0].EndpointURL != "POST https://app.twig.internal/api/orders" || pZAP.Findings[0].CWE != "CWE-89" || !strings.Contains(pZAP.Findings[0].Remediation, "prepared statements") {
+		t.Fatalf("unexpected zap finding: %+v", pZAP.Findings)
+	}
+
+	// 3. Checkov JSON array (IaC + code_block snippet + resource_id)
+	checkovRaw := []byte(`[{
+		"check_type": "terraform",
+		"results": {
+			"failed_checks": [{
+				"check_id": "CKV_AWS_24",
+				"check_name": "Ensure no security groups allow ingress from 0.0.0.0:0 to port 5432",
+				"severity": "CRITICAL",
+				"file_path": "/infra/terraform/rds.tf",
+				"file_line_range": [26, 32],
+				"resource": "aws_security_group.rds_public",
+				"guideline": "Restrict ingress CIDR blocks to VPC private subnets.",
+				"code_block": [
+					[26, "resource \"aws_security_group\" \"rds_public\" {\n"],
+					[27, "  ingress {\n"],
+					[28, "    cidr_blocks = [\"0.0.0.0/0\"]\n"],
+					[29, "    from_port   = 5432\n"]
+				]
+			}]
+		}
+	}]`)
+	pChk, err := scans.Parse(model.ScanIngestMetadata{Repo: "twig/mono", Branch: "main"}, checkovRaw, now)
+	if err != nil {
+		t.Fatalf("parse checkov: %v", err)
+	}
+	if pChk.Run.Format != scans.FormatCheckov || len(pChk.Findings) != 1 {
+		t.Fatalf("unexpected checkov result: run=%+v findings=%+v", pChk.Run, pChk.Findings)
+	}
+	cf := pChk.Findings[0]
+	if cf.Category != model.FindingCategoryIaC || cf.ResourceID != "aws_security_group.rds_public" || cf.SnippetStartLine != 26 || !strings.Contains(cf.CodeSnippet, "0.0.0.0/0") || cf.Remediation == "" {
+		t.Fatalf("unexpected checkov finding: %+v", cf)
+	}
+
+	// 4. Prowler JSON v3/v4 + OCSF (reconcile defaults false, PASS -> resolved)
+	prowlerRaw := []byte(`[
+		{
+			"CheckID": "rds_instance_no_public_access",
+			"CheckTitle": "RDS instance should not be publicly accessible",
+			"Severity": "critical",
+			"Status": "FAIL",
+			"StatusExtended": "RDS DB twig-prod is publicly accessible",
+			"Region": "eu-west-1",
+			"AccountId": "123456789012",
+			"ResourceArn": "arn:aws:rds:eu-west-1:123456789012:db:twig-prod",
+			"Remediation": {"Recommendation": {"Text": "Disable public accessibility on RDS instance"}},
+			"Compliance": {"CIS-2.0": ["2.3.2"], "SOC2": ["CC6.1"]}
+		},
+		{
+			"CheckID": "s3_account_level_public_access_blocks",
+			"CheckTitle": "S3 Block Public Access enabled",
+			"Severity": "high",
+			"Status": "PASS",
+			"StatusExtended": "Account block public access enabled",
+			"Region": "eu-west-1",
+			"AccountId": "123456789012",
+			"ResourceArn": "arn:aws:s3:::twig-prod-bucket"
+		}
+	]`)
+	pProw, err := scans.Parse(model.ScanIngestMetadata{Environment: "prod"}, prowlerRaw, now)
+	if err != nil {
+		t.Fatalf("parse prowler: %v", err)
+	}
+	if pProw.Run.Format != scans.FormatProwler || pProw.Run.ArtifactType != "cloud" || pProw.Reconcile {
+		t.Fatalf("unexpected prowler run: %+v reconcile=%v", pProw.Run, pProw.Reconcile)
+	}
+	if len(pProw.Findings) != 2 || pProw.Findings[0].Category != model.FindingCategoryMisconfig || pProw.Findings[0].ResourceID != "arn:aws:rds:eu-west-1:123456789012:db:twig-prod" || pProw.Findings[1].IncomingStatus != model.FindingStatusResolved {
+		t.Fatalf("unexpected prowler findings: %+v", pProw.Findings)
+	}
+
+	// 5. AWS Security Hub ASFF (ARCHIVED/PASSED -> resolved, SUPPRESSED -> false_positive, reconcile defaults false)
+	asffRaw := []byte(`{
+		"Findings": [
+			{
+				"SchemaVersion": "2018-10-08",
+				"Id": "arn:aws:securityhub:eu-west-1:123456789012:subscription/aws-foundational-security-best-practices/v/1.0.0/RDS.2/finding/1",
+				"GeneratorId": "aws-foundational-security-best-practices/v/1.0.0/RDS.2",
+				"AwsAccountId": "123456789012",
+				"Region": "eu-west-1",
+				"Title": "RDS.2 RDS DB instances should prohibit public access",
+				"Description": "Public access enabled on DB instance.",
+				"Severity": {"Label": "CRITICAL"},
+				"RecordState": "ACTIVE",
+				"Workflow": {"Status": "NEW"},
+				"Compliance": {"Status": "FAILED", "RelatedRequirements": ["CIS AWS 2.3.2"]},
+				"Resources": [{"Type": "AwsRdsDbInstance", "Id": "arn:aws:rds:eu-west-1:123456789012:db:twig-prod"}],
+				"Remediation": {"Recommendation": {"Text": "Modify DB instance to disable PubliclyAccessible."}}
+			},
+			{
+				"SchemaVersion": "2018-10-08",
+				"Id": "arn:aws:securityhub:eu-west-1:123456789012:subscription/aws-foundational-security-best-practices/v/1.0.0/RDS.2/finding/1",
+				"GeneratorId": "aws-foundational-security-best-practices/v/1.0.0/RDS.2",
+				"AwsAccountId": "123456789012",
+				"Region": "eu-west-1",
+				"Title": "RDS.2 RDS DB instances should prohibit public access",
+				"Severity": {"Label": "CRITICAL"},
+				"RecordState": "ARCHIVED",
+				"Workflow": {"Status": "RESOLVED"},
+				"Compliance": {"Status": "PASSED"},
+				"Resources": [{"Type": "AwsRdsDbInstance", "Id": "arn:aws:rds:eu-west-1:123456789012:db:twig-prod"}]
+			},
+			{
+				"SchemaVersion": "2018-10-08",
+				"Id": "arn:aws:securityhub:eu-west-1:123456789012:subscription/S3.1/finding/2",
+				"GeneratorId": "aws-foundational-security-best-practices/v/1.0.0/S3.1",
+				"AwsAccountId": "123456789012",
+				"Region": "eu-west-1",
+				"Title": "S3.1 Block Public Access",
+				"Severity": {"Label": "HIGH"},
+				"RecordState": "ACTIVE",
+				"Workflow": {"Status": "SUPPRESSED"},
+				"Resources": [{"Type": "AwsS3Bucket", "Id": "arn:aws:s3:::twig-assets"}]
+			}
+		]
+	}`)
+	pASFF, err := scans.Parse(model.ScanIngestMetadata{Environment: "prod"}, asffRaw, now)
+	if err != nil {
+		t.Fatalf("parse asff: %v", err)
+	}
+	if pASFF.Run.Format != scans.FormatASFF || pASFF.Run.ArtifactType != "cloud" || pASFF.Reconcile {
+		t.Fatalf("unexpected asff run: %+v reconcile=%v", pASFF.Run, pASFF.Reconcile)
+	}
+	if len(pASFF.Findings) != 3 {
+		t.Fatalf("expected 3 asff findings, got %d", len(pASFF.Findings))
+	}
+	if pASFF.Findings[0].Fingerprint != pASFF.Findings[1].Fingerprint {
+		t.Fatalf("ACTIVE and ARCHIVED/RESOLVED ASFF findings for same resource must share fingerprint: %s vs %s", pASFF.Findings[0].Fingerprint, pASFF.Findings[1].Fingerprint)
+	}
+	if pASFF.Findings[0].IncomingStatus != "" || pASFF.Findings[1].IncomingStatus != model.FindingStatusResolved || pASFF.Findings[2].IncomingStatus != model.FindingStatusFalsePositive {
+		t.Fatalf("unexpected ASFF native lifecycle statuses: %q %q %q", pASFF.Findings[0].IncomingStatus, pASFF.Findings[1].IncomingStatus, pASFF.Findings[2].IncomingStatus)
+	}
+}
+
+func TestCodeSnippetRedactionNeverLeaksSecrets(t *testing.T) {
+	now := time.Now().UTC()
+	awsKeyID := "AKIA" + "IOSFODNN7EXAMPLE"
+	awsSecret := "wJalrXUtnFEMI/" + "K7MDENG/bPxRfiCYEXAMPLEKEY"
+	stripeSecret := "sk_" + "live_" + "51H99887766554433221100AABBCCDD"
+	ghSecret := "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"
+	pemBody := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj"
+
+	rawSnippet := strings.Join([]string{
+		`const cfg = {`,
+		`  AWS_ACCESS_KEY_ID: "` + awsKeyID + `",`,
+		`  AWS_SECRET_ACCESS_KEY: "` + awsSecret + `",`,
+		`  STRIPE_KEY: "` + stripeSecret + `",`,
+		`  GH_TOKEN: "` + ghSecret + `",`,
+		`  PEM: "-----BEGIN PRIVATE KEY-----\n` + pemBody + `\n-----END PRIVATE KEY-----"`,
+		`};`,
+		strings.Repeat("// padding line for 1024-byte truncation verification\n", 30),
+	}, "\n")
+
+	redacted := scans.RedactCodeSnippet(rawSnippet, 1024)
+	if len(redacted) > 1024 {
+		t.Fatalf("expected redacted snippet <= 1024 bytes, got %d", len(redacted))
+	}
+	for _, secret := range []string{awsSecret, stripeSecret, ghSecret, pemBody, awsKeyID} {
+		if strings.Contains(redacted, secret) {
+			t.Fatalf("SECURITY BUG: secret %q survived RedactCodeSnippet:\n%s", secret, redacted)
+		}
+	}
+
+	// Verify Semgrep extra.lines passes through secret redaction automatically.
+	semgrepRaw := []byte(`{
+		"version": "1.104.0",
+		"results": [{
+			"check_id": "ts.security.raw-sql",
+			"path": "apps/b2b-platform-api/src/orders/orders.controller.ts",
+			"start": {"line": 142},
+			"end": {"line": 144},
+			"extra": {
+				"message": "Raw SQL interpolation",
+				"severity": "ERROR",
+				"lines": "const key = \"` + stripeSecret + `\";\ndb.query(\"SELECT * FROM orders WHERE id=\" + req.id);",
+				"fix": "Use parameterized $1 bindings",
+				"fingerprint": "requires login",
+				"metadata": {"impact": "HIGH", "likelihood": "HIGH"}
+			}
+		}]
+	}`)
+	parsed, err := scans.Parse(model.ScanIngestMetadata{Repo: "twig/mono", Branch: "main"}, semgrepRaw, now)
+	if err != nil {
+		t.Fatalf("parse semgrep with lines: %v", err)
+	}
+	if len(parsed.Findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d", len(parsed.Findings))
+	}
+	f := parsed.Findings[0]
+	if f.CodeSnippet == "" || f.SnippetStartLine != 142 || f.Remediation != "Use parameterized $1 bindings" {
+		t.Fatalf("expected snippet and remediation extracted, got %+v", f)
+	}
+	if strings.Contains(f.CodeSnippet, stripeSecret) {
+		t.Fatalf("SECURITY BUG: Stripe secret leaked in Semgrep CodeSnippet: %s", f.CodeSnippet)
+	}
+
+	// Verify server-side envelope snippet redaction & Prowler OCSF + SARIF contextRegion extraction.
+	envWithRawSecret := []byte(`{
+		"repo": "twig/mono",
+		"branch": "main",
+		"snippets": {
+			"src/auth.ts:12": {"code_snippet": "const aws = \"` + awsSecret + `\";\nconst ok = true;", "snippet_start_line": 11}
+		},
+		"report": {
+			"version": "1.104.0",
+			"results": [{
+				"check_id": "ts.security.auth-check",
+				"path": "src/auth.ts",
+				"start": {"line": 12},
+				"end": {"line": 12},
+				"extra": {"message": "Auth issue", "severity": "ERROR", "lines": "requires login", "fingerprint": "requires login"}
+			}]
+		}
+	}`)
+	pEnv, err := scans.Parse(model.ScanIngestMetadata{}, envWithRawSecret, now)
+	if err != nil {
+		t.Fatalf("parse envelope snippet: %v", err)
+	}
+	if len(pEnv.Findings) != 1 || pEnv.Findings[0].CodeSnippet == "" || strings.Contains(pEnv.Findings[0].CodeSnippet, awsSecret) {
+		t.Fatalf("expected server-side redacted envelope snippet, got %+v", pEnv.Findings)
+	}
+
+	prowlerOCSF := []byte(`[{
+		"status_code": "FAIL",
+		"status_detail": "Security group allows 0.0.0.0/0",
+		"severity": "Critical",
+		"finding_info": {"uid": "ec2_sg_open", "title": "Open SG"},
+		"resources": [{"uid": "arn:aws:ec2:eu-west-1:123456789012:security-group/sg-123", "region": "eu-west-1"}],
+		"cloud": {"account": {"uid": "123456789012"}, "region": "eu-west-1"},
+		"remediation": {"desc": "Restrict SG ingress"}
+	}]`)
+	pOCSF, err := scans.Parse(model.ScanIngestMetadata{}, prowlerOCSF, now)
+	if err != nil || pOCSF.Run.Format != scans.FormatProwler || len(pOCSF.Findings) != 1 || pOCSF.Findings[0].ResourceID != "arn:aws:ec2:eu-west-1:123456789012:security-group/sg-123" {
+		t.Fatalf("unexpected prowler OCSF parse: err=%v parsed=%+v", err, pOCSF)
+	}
+}
