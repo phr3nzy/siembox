@@ -1237,6 +1237,18 @@ func (s *Store) FindOpenDuplicateSignal(ctx context.Context, tenantID, dedupKey 
 	return sig, err
 }
 
+func (s *Store) GetSignal(ctx context.Context, tenantID, signalID string) (*model.SecuritySignal, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT id, tenant_id, timestamp, rule_id, rule_title, severity, dedup_key, status,
+		        mitre_tactics, mitre_techniques, entity_type, entity_id, summary,
+		        matched_log_seqs, matched_trace_ids, attrs
+		 FROM signals
+		 WHERE tenant_id = ? AND id = ?`,
+		tenantID, signalID,
+	)
+	return scanSignalRow(row)
+}
+
 func (s *Store) UpdateSignalStatus(ctx context.Context, tenantID, signalID, status string) error {
 	res, err := s.execWrite(ctx,
 		`UPDATE signals SET status = ? WHERE tenant_id = ? AND id = ?`,

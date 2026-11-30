@@ -31,6 +31,8 @@ type Config struct {
 	RuleMaxGroupKeys        int           `yaml:"rule_max_group_keys"`
 	RetentionLogsDays       int           `yaml:"retention_logs_days"`
 	RetentionMetricsDays    int           `yaml:"retention_metrics_days"`
+	AnomalyWarmupEvents     int           `yaml:"anomaly_warmup_events"`
+	AnomalyWarmupDuration   time.Duration `yaml:"anomaly_warmup_duration"`
 	AdminBootstrapToken     string        `yaml:"admin_bootstrap_token"`
 	AllowedOrigins          []string      `yaml:"allowed_origins"`
 }
@@ -66,6 +68,8 @@ func Default() *Config {
 		RuleMaxGroupKeys:        50000,
 		RetentionLogsDays:       30,
 		RetentionMetricsDays:    90,
+		AnomalyWarmupEvents:     50,
+		AnomalyWarmupDuration:   10 * time.Minute,
 		AdminBootstrapToken:     "",
 		AllowedOrigins:          DefaultAllowedOrigins(),
 	}
@@ -145,6 +149,9 @@ func (c *Config) Validate() error {
 	}
 	if c.RetentionLogsDays <= 0 || c.RetentionMetricsDays <= 0 {
 		return errors.New("config: retention days must be > 0")
+	}
+	if c.AnomalyWarmupEvents < 0 || c.AnomalyWarmupDuration < 0 {
+		return errors.New("config: anomaly warmup thresholds must be >= 0")
 	}
 	return nil
 }
@@ -270,6 +277,16 @@ func applyEnv(cfg *Config, env func(string) string) error {
 	if err := setInt("SIEMBOX_RETENTION_METRICS_DAYS", &cfg.RetentionMetricsDays); err != nil {
 		return err
 	}
+	if err := setInt("SIEMBOX_ANOMALY_WARMUP_EVENTS", &cfg.AnomalyWarmupEvents); err != nil {
+		return err
+	}
+	if v := strings.TrimSpace(env("SIEMBOX_ANOMALY_WARMUP_DURATION")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("config: invalid duration for SIEMBOX_ANOMALY_WARMUP_DURATION=%q: %w", v, err)
+		}
+		cfg.AnomalyWarmupDuration = d
+	}
 	return nil
 }
 
@@ -298,6 +315,8 @@ func applyFlags(cfg *Config, args []string) error {
 	fs.IntVar(&cfg.RuleMaxGroupKeys, "rule-max-group-keys", cfg.RuleMaxGroupKeys, "max active correlation group keys per SIEM rule")
 	fs.IntVar(&cfg.RetentionLogsDays, "retention-logs-days", cfg.RetentionLogsDays, "retention in days for logs and spans")
 	fs.IntVar(&cfg.RetentionMetricsDays, "retention-metrics-days", cfg.RetentionMetricsDays, "retention in days for metrics and security signals")
+	fs.IntVar(&cfg.AnomalyWarmupEvents, "anomaly-warmup-events", cfg.AnomalyWarmupEvents, "events per service baseline scope before firing behavioral anomalies")
+	fs.DurationVar(&cfg.AnomalyWarmupDuration, "anomaly-warmup-duration", cfg.AnomalyWarmupDuration, "elapsed warm-up duration per service baseline scope before firing behavioral anomalies")
 	fs.StringVar(&cfg.AdminBootstrapToken, "admin-bootstrap-token", cfg.AdminBootstrapToken, "deterministic admin bootstrap API key")
 
 	if err := fs.Parse(args); err != nil {

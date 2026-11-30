@@ -102,6 +102,7 @@ type Coordinator struct {
 	storage   *storage.Engine
 	siql      *siql.Engine
 	siem      *siem.Engine
+	anomalies *siem.AnomalyDetector
 	metrics   *metrics.Aggregator
 	demo      *demo.Generator
 	bootstrap *tenant.BootstrapResult
@@ -170,18 +171,20 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 		return nil, err
 	}
 	metricsAgg := metrics.NewAggregator(0)
+	anomalyDet := siem.NewAnomalyDetector(metaStore, cfg.AnomalyWarmupEvents, cfg.AnomalyWarmupDuration)
 
 	return &Coordinator{
-		cfg:         cfg,
-		meta:        metaStore,
-		tenants:     tenantSvc,
-		wal:         w,
-		ring:        ring,
-		blob:        blobStore,
-		storage:     storEngine,
-		siql:        siqlEngine,
-		siem:        siemEngine,
-		metrics:     metricsAgg,
+		cfg:           cfg,
+		meta:          metaStore,
+		tenants:       tenantSvc,
+		wal:           w,
+		ring:          ring,
+		blob:          blobStore,
+		storage:       storEngine,
+		siql:          siqlEngine,
+		siem:          siemEngine,
+		anomalies:     anomalyDet,
+		metrics:       metricsAgg,
 		l0:            make(map[tenantSignalKey]*l0Buffer),
 		rates:         make(map[string]*tenantRateRing),
 		pendingAssets: make(map[runtimeAssetKey]*model.RuntimeAsset),
@@ -323,8 +326,9 @@ func (c *Coordinator) WAL() *wal.WAL                     { return c.wal }
 func (c *Coordinator) Ring() *hotring.Ring               { return c.ring }
 func (c *Coordinator) Storage() *storage.Engine          { return c.storage }
 func (c *Coordinator) SIQL() *siql.Engine                { return c.siql }
-func (c *Coordinator) SIEM() *siem.Engine                { return c.siem }
-func (c *Coordinator) Metrics() *metrics.Aggregator      { return c.metrics }
+func (c *Coordinator) SIEM() *siem.Engine                     { return c.siem }
+func (c *Coordinator) Anomalies() *siem.AnomalyDetector       { return c.anomalies }
+func (c *Coordinator) Metrics() *metrics.Aggregator           { return c.metrics }
 func (c *Coordinator) BootstrapResult() *tenant.BootstrapResult { return c.bootstrap }
 
 // IngestScan parses a SARIF, Trivy, Semgrep, or Gitleaks report, reconciles open/resolved findings
@@ -515,6 +519,21 @@ func (c *Coordinator) IngestLogs(ctx context.Context, tenantID string, rows []mo
 	if sigs, err := c.siem.ProcessLogs(ctx, tenantID, batch); err == nil && len(sigs) > 0 {
 		c.ring.PushSignals(tenantID, sigs)
 	}
+	if c.anomalies != nil {
+		var anomSigs []model.SecuritySignal
+		for i := range batch {
+			if emitted := c.anomalies.ObserveLog(ctx, tenantID, batch[i]); len(emitted) > 0 {
+				for _, asig := range emitted {
+					if saved, err := c.siem.RecordExternalSignal(ctx, asig); err == nil {
+						anomSigs = append(anomSigs, saved)
+					}
+				}
+			}
+		}
+		if len(anomSigs) > 0 {
+			c.ring.PushSignals(tenantID, anomSigs)
+		}
+	}
 	if shouldFlush {
 		c.triggerFlush()
 	}
@@ -583,6 +602,21 @@ func (c *Coordinator) IngestSpans(ctx context.Context, tenantID string, rows []m
 	}
 	if sigs, err := c.siem.ProcessSpans(ctx, tenantID, batch); err == nil && len(sigs) > 0 {
 		c.ring.PushSignals(tenantID, sigs)
+	}
+	if c.anomalies != nil {
+		var anomSigs []model.SecuritySignal
+		for i := range batch {
+			if emitted := c.anomalies.ObserveSpan(ctx, tenantID, batch[i]); len(emitted) > 0 {
+				for _, asig := range emitted {
+					if saved, err := c.siem.RecordExternalSignal(ctx, asig); err == nil {
+						anomSigs = append(anomSigs, saved)
+					}
+				}
+			}
+		}
+		if len(anomSigs) > 0 {
+			c.ring.PushSignals(tenantID, anomSigs)
+		}
 	}
 	if shouldFlush {
 		c.triggerFlush()
