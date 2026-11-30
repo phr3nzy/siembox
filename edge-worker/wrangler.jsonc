@@ -1,0 +1,53 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "siembox-app",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-04-01",
+  "assets": {
+    "directory": "../web/dist",
+    "binding": "ASSETS",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/v1/*", "/mcp", "/healthz", "/readyz"]
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "WORKSPACE",
+        "class_name": "SiemboxWorkspace"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["SiemboxWorkspace"]
+    }
+  ],
+  "routes": [
+    {
+      "pattern": "app.siembox.com/*",
+      "zone_name": "siembox.com"
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "vars": {
+    "SIEMBOX_DEMO_MODE": "false",
+    "SIEMBOX_WORKSPACE_NAME": "Siembox Cloud",
+    "SIEMBOX_ALLOWED_ORIGINS": "https://app.siembox.com,http://localhost:5173,http://127.0.0.1:5173,http://localhost:18787,http://127.0.0.1:18787"
+  }
+  // Ready-to-uncomment R2 object storage binding:
+  // Once R2 is enabled on your Cloudflare account and bucket `siembox-storage` is created,
+  // uncomment the block below and redeploy — zero code changes required!
+  // ,"r2_buckets": [
+  //   {
+  //     "binding": "R2_BUCKET",
+  //     "bucket_name": "siembox-storage"
+  //   }
+  // ]
+}

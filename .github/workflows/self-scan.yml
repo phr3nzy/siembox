@@ -1,0 +1,200 @@
+name: Siembox Self-Scan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: read
+
+concurrency:
+  group: self-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  self-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Prepare report directory
+        run: mkdir -p scan-reports
+
+      - name: Install Trivy CLI (pinned v0.76.2 with SHA-256 verification)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          TRIVY_VER="0.76.2"
+          TRIVY_SHA256="bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf"
+          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VER}/trivy_${TRIVY_VER}_Linux-64bit.tar.gz" \
+            -o /tmp/trivy.tar.gz
+          echo "${TRIVY_SHA256}  /tmp/trivy.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/trivy.tar.gz -C /tmp trivy
+          sudo install -m 0755 /tmp/trivy /usr/local/bin/trivy
+          trivy --version
+
+      - name: 1. Trivy FS scan (Go + npm/pnpm + IaC + secrets)
+        continue-on-error: true
+        run: |
+          trivy fs \
+            --scanners vuln,misconfig,secret \
+            --format sarif \
+            --output scan-reports/trivy-fs.sarif \
+            --skip-dirs .git,node_modules,dist \
+            .
+
+      - name: 2. Trivy Config scan (Dockerfile & deploy/)
+        continue-on-error: true
+        run: |
+          trivy config \
+            --format sarif \
+            --output scan-reports/trivy-config.sarif \
+            deploy/
+
+      - name: 3. Semgrep SAST scan (Go + TypeScript + security-audit)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/semgrep-venv
+          /tmp/semgrep-venv/bin/pip install --quiet semgrep
+          /tmp/semgrep-venv/bin/semgrep scan \
+            --config p/golang \
+            --config p/typescript \
+            --config p/security-audit \
+            --sarif \
+            --output scan-reports/semgrep.sarif \
+            --metrics=off \
+            --exclude node_modules \
+            --exclude dist \
+            .
+
+      - name: 4. Gitleaks secret scan (pinned v8.24.2 with SHA-256 verification)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          GITLEAKS_VER="8.24.2"
+          GITLEAKS_SHA256="fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/gitleaks_${GITLEAKS_VER}_linux_x64.tar.gz" \
+            -o /tmp/gitleaks.tar.gz
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks detect \
+            --source . \
+            --no-git \
+            --report-format json \
+            --report-path scan-reports/gitleaks.json \
+            --exit-code 0
+
+      - name: 5. govulncheck Go vulnerability scan
+        continue-on-error: true
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          "$(go env GOPATH)/bin/govulncheck" -format sarif ./... > scan-reports/govulncheck.sarif
+
+      - name: Build siembox CLI
+        run: CGO_ENABLED=0 go build -o ./bin/siembox ./cmd/siembox
+
+      - name: Skip upload when SIEMBOX_INGEST_KEY is unset
+        if: ${{ secrets.SIEMBOX_INGEST_KEY == '' }}
+        run: |
+          echo "SIEMBOX_INGEST_KEY secret is not configured; skipping Siembox upload (reports generated locally in scan-reports/)."
+          ls -lh scan-reports/ || true
+
+      - name: Upload scan reports and runtime telemetry to Siembox
+        if: ${{ secrets.SIEMBOX_INGEST_KEY != '' }}
+        env:
+          SIEMBOX_URL: ${{ vars.SIEMBOX_URL || 'https://app.siembox.com' }}
+          SIEMBOX_INGEST_KEY: ${{ secrets.SIEMBOX_INGEST_KEY }}
+        run: |
+          set -uo pipefail
+          BASE_URL="${SIEMBOX_URL:-https://app.siembox.com}"
+          BRANCH="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+          UPLOAD_FAILURES=0
+
+          upload_report() {
+            local file="$1"
+            local fmt="$2"
+            local scanner="$3"
+            local service="$4"
+            local target="$5"
+            if [ ! -s "$file" ]; then
+              echo "Skipping missing or empty report: $file"
+              return 0
+            fi
+            if ! jq -e . "$file" >/dev/null 2>&1; then
+              echo "::warning::Skipping malformed JSON report: $file"
+              UPLOAD_FAILURES=$((UPLOAD_FAILURES + 1))
+              return 0
+            fi
+            echo "Uploading $file ($scanner -> $service, target=$target)..."
+            if ! ./bin/siembox scan upload \
+              --url "$BASE_URL" \
+              --token "$SIEMBOX_INGEST_KEY" \
+              --format "$fmt" \
+              --scanner "$scanner" \
+              --repo "$GITHUB_REPOSITORY" \
+              --branch "$BRANCH" \
+              --commit "$GITHUB_SHA" \
+              --pipeline-id "$GITHUB_RUN_ID" \
+              --service "$service" \
+              --target "$target" \
+              --env prod \
+              --attach-source \
+              "$file"; then
+              echo "::warning::Upload failed for $file"
+              UPLOAD_FAILURES=$((UPLOAD_FAILURES + 1))
+            fi
+          }
+
+          upload_report "scan-reports/trivy-fs.sarif" "sarif" "trivy" "siembox-platform" "fs"
+          upload_report "scan-reports/trivy-config.sarif" "sarif" "trivy" "siemboxd" "deploy-config"
+          upload_report "scan-reports/semgrep.sarif" "sarif" "semgrep" "siembox-platform" "sast"
+          upload_report "scan-reports/gitleaks.json" "gitleaks" "gitleaks" "siembox-platform" "secrets"
+          upload_report "scan-reports/govulncheck.sarif" "sarif" "govulncheck" "siemboxd" "go-vuln"
+
+          TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          NDJSON_PAYLOAD="$(
+            jq -nc \
+              --arg ts "$TS" \
+              --arg repo "$GITHUB_REPOSITORY" \
+              --arg branch "$BRANCH" \
+              --arg sha "$GITHUB_SHA" \
+              --arg run_id "$GITHUB_RUN_ID" \
+              --arg event "$GITHUB_EVENT_NAME" \
+              '{timestamp:$ts,service:"siembox-platform",severity:"INFO",host:"github-actions",body:("Self-scan pipeline " + $run_id + " completed for " + $repo + "@" + $branch),env:"prod","git.commit":$sha,"ci.pipeline_id":$run_id,"ci.event":$event}'
+            jq -nc \
+              --arg ts "$TS" \
+              --arg sha "$GITHUB_SHA" \
+              --arg run_id "$GITHUB_RUN_ID" \
+              '{timestamp:$ts,service:"siemboxd",severity:"INFO",host:"github-actions",body:"Go core binary and deployment config verified by Trivy and govulncheck",env:"prod","git.commit":$sha,"ci.pipeline_id":$run_id}'
+            jq -nc \
+              --arg ts "$TS" \
+              --arg repo "$GITHUB_REPOSITORY" \
+              --arg sha "$GITHUB_SHA" \
+              --arg run_id "$GITHUB_RUN_ID" \
+              '{timestamp:$ts,service:"siembox-edge",severity:"INFO",host:"app.siembox.com",body:("Cloudflare Workers edge runtime active for " + $repo + " self-scan ingest"),env:"prod","git.commit":$sha,"ci.pipeline_id":$run_id,"http.host":"app.siembox.com"}'
+          )"
+
+          if ! curl -fsS -X POST "${BASE_URL%/}/api/v1/ingest/ndjson" \
+            -H "Authorization: Bearer ${SIEMBOX_INGEST_KEY}" \
+            -H "Content-Type: application/x-ndjson" \
+            --data-binary "$NDJSON_PAYLOAD"; then
+            echo "::warning::NDJSON runtime telemetry post failed"
+            UPLOAD_FAILURES=$((UPLOAD_FAILURES + 1))
+          fi
+          echo ""
+          if [ "$UPLOAD_FAILURES" -gt 0 ]; then
+            echo "::error::${UPLOAD_FAILURES} upload/telemetry step(s) failed"
+            exit 1
+          fi

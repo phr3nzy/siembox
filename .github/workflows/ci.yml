@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        dir: [web, site, docs-site]
+        dir: [web, site, docs-site, edge-worker]
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v6
@@ -51,8 +51,8 @@ jobs:
           cache: pnpm
           cache-dependency-path: ${{ matrix.dir }}/pnpm-lock.yaml
       - run: pnpm --dir ${{ matrix.dir }} install --frozen-lockfile
-      - if: matrix.dir == 'web'
-        run: pnpm --dir web test --run
+      - if: matrix.dir == 'web' || matrix.dir == 'edge-worker'
+        run: pnpm --dir ${{ matrix.dir }} test --run
       - run: pnpm --dir ${{ matrix.dir }} build
 
   docker:
