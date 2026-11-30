@@ -58,7 +58,7 @@ export function AuthModal({
     >
       <div className="sbx-panel-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <SiemboxLogo size={20} />
+          <SiemboxLogo size={20} alt="" />
           <span className="sbx-panel-title">Sign in</span>
         </div>
         {!required && (
@@ -107,6 +107,7 @@ export function AuthModal({
                   id="sbx-auth-tenant"
                   className="sbx-input mono"
                   type="text"
+                  autoComplete="organization"
                   required
                   placeholder="acme-prod"
                   value={tenantSlug}
@@ -122,6 +123,7 @@ export function AuthModal({
                 id="sbx-auth-email"
                 className="sbx-input"
                 type="email"
+                autoComplete="email"
                 required
                 placeholder="soc@acme.io"
                 value={email}
@@ -136,6 +138,7 @@ export function AuthModal({
                 id="sbx-auth-password"
                 className="sbx-input"
                 type="password"
+                autoComplete="current-password"
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -151,6 +154,7 @@ export function AuthModal({
               id="sbx-auth-key"
               className="sbx-input mono"
               type="password"
+              autoComplete="off"
               required
               placeholder="sbx_adm_..."
               value={apiKey}

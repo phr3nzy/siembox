@@ -185,6 +185,7 @@ export function SiqlEditor({
     if (e.key === 'Escape' && visibleItems.length > 0) {
       e.preventDefault();
       e.stopPropagation();
+      e.nativeEvent?.stopImmediatePropagation?.();
       setPopupOpen(false);
       setForcedOpen(false);
       setNavigatedByArrow(false);
@@ -303,43 +304,53 @@ export function SiqlEditor({
       />
 
       <div
-        id={listboxId}
-        role="listbox"
-        aria-label="Autocomplete suggestions"
-        aria-hidden={!isMenuVisible}
         className="sbx-siql-popup"
+        aria-hidden={!isMenuVisible}
         data-open={isMenuVisible ? 'true' : 'false'}
         data-side={popupSide}
         data-instant={instantOpen ? 'true' : 'false'}
       >
-        {visibleItems.map((item, idx) => (
-          <div
-            key={`${item.kind}:${item.label}:${idx}`}
-            id={`${listboxId}-opt-${idx}`}
-            ref={(el) => {
-              optionRefs.current[idx] = el;
-            }}
-            role="option"
-            aria-selected={idx === activeIdx}
-            className={`sbx-siql-option ${idx === activeIdx ? 'active' : ''}`}
-            onMouseEnter={() => setActiveIdx(idx)}
-            onMouseDown={(e) => {
-              // Prevent input blur before selection applies
-              e.preventDefault();
-              applySuggestion(item);
-            }}
-          >
-            <div className="sbx-siql-option-main">
-              <span className={`sbx-siql-kind sbx-siql-kind-${item.kind}`}>
-                {KIND_BADGE_LABEL[item.kind]}
-              </span>
-              <span className="sbx-siql-option-label mono">{item.label}</span>
+        <div
+          id={listboxId}
+          role="listbox"
+          aria-label="Autocomplete suggestions"
+          aria-hidden={!isMenuVisible}
+          data-open={isMenuVisible ? 'true' : 'false'}
+          data-instant={instantOpen ? 'true' : 'false'}
+          className="sbx-siql-options"
+        >
+          {visibleItems.map((item, idx) => (
+            <div
+              key={`${item.kind}:${item.label}:${idx}`}
+              id={`${listboxId}-opt-${idx}`}
+              ref={(el) => {
+                optionRefs.current[idx] = el;
+              }}
+              role="option"
+              aria-selected={idx === activeIdx}
+              className={`sbx-siql-option ${idx === activeIdx ? 'active' : ''}`}
+              onMouseEnter={() => setActiveIdx(idx)}
+              onPointerDown={(e) => {
+                // Prevent input blur before selection applies on both mouse and touch
+                e.preventDefault();
+                applySuggestion(item);
+              }}
+              onMouseDown={(e) => {
+                e.preventDefault();
+              }}
+            >
+              <div className="sbx-siql-option-main">
+                <span className={`sbx-siql-kind sbx-siql-kind-${item.kind}`}>
+                  {KIND_BADGE_LABEL[item.kind]}
+                </span>
+                <span className="sbx-siql-option-label mono">{item.label}</span>
+              </div>
+              <span className="sbx-siql-option-detail">{item.detail}</span>
             </div>
-            <span className="sbx-siql-option-detail">{item.detail}</span>
-          </div>
-        ))}
+          ))}
+        </div>
         {isMenuVisible && (
-          <div className="sbx-siql-popup-footer">
+          <div className="sbx-siql-popup-footer" aria-hidden="true">
             <span>
               <span className="sbx-kbd">Tab</span> accept
             </span>

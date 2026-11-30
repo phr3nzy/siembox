@@ -213,7 +213,11 @@ export function App() {
     api
       .getSettings()
       .then((res) => {
-        if (!cancelled && res?.tenant_settings?.onboarding_completed === false) {
+        if (
+          !cancelled &&
+          res?.tenant_settings?.onboarding_completed === false &&
+          !window.location.pathname.toLowerCase().startsWith('/settings')
+        ) {
           setWizardOpen(true);
         }
       })
@@ -274,6 +278,7 @@ export function App() {
 
       if (e.key === 'Escape') {
         clearChord();
+        if (e.defaultPrevented) return;
         if (paletteOpen) {
           e.preventDefault();
           setPaletteOpen(false);
@@ -706,18 +711,19 @@ export function App() {
     <>
       <div className="sbx-brand">
         <div className="sbx-brand-logo">
-          <SiemboxLogo size={22} />
+          <SiemboxLogo size={22} alt="" />
           <span>Siembox</span>
         </div>
         <span className="sbx-version-tag">v2.0.0</span>
       </div>
 
-      <nav className="sbx-nav">
+      <nav className="sbx-nav" aria-label="Console views">
         {navItems.map((item) => (
           <button
             key={item.id}
             type="button"
             className={`sbx-nav-btn ${activeView === item.id ? 'active' : ''}`}
+            aria-current={activeView === item.id ? 'page' : undefined}
             onClick={() => {
               navigateView(item.id, false);
               onSelect?.();
@@ -766,6 +772,10 @@ export function App() {
 
   return (
     <div className="sbx-shell">
+      <a href="#sbx-main-content" className="sbx-skip-link">
+        Skip to main content
+      </a>
+
       <aside className="sbx-rail" aria-label="Primary Navigation">
         {renderNavBody()}
       </aside>
@@ -786,11 +796,12 @@ export function App() {
               type="button"
               className="sbx-btn sbx-btn-xs sbx-mobile-menu-btn"
               aria-label="Open navigation menu"
+              aria-expanded={mobileNavOpen}
               onClick={() => setMobileNavOpen(true)}
             >
-              <IconMenu size={14} />
+              <IconMenu size={15} />
             </button>
-            <span className="sbx-tenant-pill">
+            <span className="sbx-tenant-pill" title={principal?.tenant_id ?? 'demo'}>
               <strong>{principal?.tenant_id ?? 'demo'}</strong>
             </span>
             {isDemoMode && <span className="sbx-demo-banner">READ-ONLY DEMO</span>}
@@ -830,7 +841,9 @@ export function App() {
                 onClick={() => setPaletteOpen(true)}
                 aria-label="Open Command Palette"
               >
-                <IconSearch size={13} /> Commands <span className="sbx-kbd">Ctrl+K</span>
+                <IconSearch size={13} />
+                <span className="sbx-topbar-cmd-label">Commands</span>
+                <span className="sbx-kbd">Ctrl+K</span>
               </button>
             </Tooltip>
 
@@ -843,8 +856,11 @@ export function App() {
                 <IconLock size={12} /> Sign in
               </button>
             ) : (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+              <div className="sbx-topbar-user">
+                <span
+                  className="mono sbx-topbar-user-email"
+                  title={principal.email ?? principal.scope}
+                >
                   {principal.email ?? principal.scope}
                 </span>
                 <button
@@ -859,7 +875,7 @@ export function App() {
           </div>
         </header>
 
-        <main className="sbx-content">
+        <main id="sbx-main-content" tabIndex={-1} className="sbx-content">
           {booting || authRequiredGate ? (
             <WorkspaceSkeleton />
           ) : (

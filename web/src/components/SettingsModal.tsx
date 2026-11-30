@@ -132,6 +132,7 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const [section, setSection] = useState<SettingsSectionId>(initialSection);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const tabRefs = useRef<Partial<Record<SettingsSectionId, HTMLButtonElement | null>>>({});
 
   const canAdmin = isAdminPrincipal(principal, isDemo);
   const canManageOwners = isOwnerPrincipal(principal, isDemo);
@@ -146,6 +147,11 @@ export function SettingsModal({
       setSection(initialSection);
     }
   }, [open, initialSection]);
+
+  useEffect(() => {
+    if (!open) return;
+    tabRefs.current[section]?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+  }, [open, section]);
 
   const selectSection = (next: SettingsSectionId) => {
     setSection(next);
@@ -1044,15 +1050,16 @@ export function SettingsModal({
       onClose={onClose}
       ariaLabel="Workspace Settings"
       width="min(960px, 94vw)"
+      className="sbx-modal-fixed-lg"
     >
       <div className="sbx-panel-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
           <IconSettings size={15} />
           <span className="sbx-panel-title">Settings</span>
-          <span className="sbx-kbd">Ctrl+,</span>
+          <span className="sbx-kbd sbx-hide-mobile">Ctrl+,</span>
           {isDemo && <span className="sbx-demo-banner">READ-ONLY DEMO</span>}
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
           {onOpenWizard && (
             <button
               type="button"
@@ -1079,6 +1086,9 @@ export function SettingsModal({
           {SECTIONS.map((item) => (
             <button
               key={item.id}
+              ref={(el) => {
+                tabRefs.current[item.id] = el;
+              }}
               type="button"
               data-testid={`settings-tab-${item.id}`}
               className={`sbx-settings-nav-btn ${section === item.id ? 'active' : ''}`}
@@ -1107,7 +1117,7 @@ export function SettingsModal({
                 </div>
               ) : (
                 <>
-                  {whError && <div className="sbx-toast">{whError}</div>}
+                  {whError && <div className="sbx-toast" role="alert">{whError}</div>}
                   <div className="sbx-table-wrap">
                     <table className="sbx-table sbx-table-compact">
                       <thead>
@@ -1247,9 +1257,10 @@ export function SettingsModal({
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
                         {WEBHOOK_EVENTS.map((ev) => (
-                          <label key={ev.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5 }}>
+                          <label key={ev.id} className="sbx-checkbox-label">
                             <input
                               type="checkbox"
+                              className="sbx-checkbox"
                               checked={whEvents.includes(ev.id)}
                               onChange={() =>
                                 setWhEvents((prev) =>
@@ -1294,7 +1305,7 @@ export function SettingsModal({
                 </div>
               ) : (
                 <>
-                  {intError && <div className="sbx-toast">{intError}</div>}
+                  {intError && <div className="sbx-toast" role="alert">{intError}</div>}
 
               {repoIntegrations.length === 0 && !intLoading ? (
                 <div className="sbx-settings-card" style={{ color: 'var(--text-muted)', fontSize: 12 }}>
@@ -1356,11 +1367,11 @@ export function SettingsModal({
                                     </span>
                                   )}
                                 </div>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', maxWidth: '100%' }}>
                                   <input
                                     aria-label={`Target service for ${r.name}`}
-                                    className="sbx-input mono"
-                                    style={{ width: 136, height: 24, fontSize: 11 }}
+                                    className="sbx-input sbx-input-compact mono"
+                                    style={{ width: 'min(136px, 100%)' }}
                                     disabled={isDemo || !canAdmin}
                                     placeholder="checkout-api"
                                     value={targetByResKey[key] ?? ''}
@@ -1501,7 +1512,7 @@ export function SettingsModal({
                 </div>
               ) : (
                 <>
-                  {intError && <div className="sbx-toast">{intError}</div>}
+                  {intError && <div className="sbx-toast" role="alert">{intError}</div>}
 
               {cloudIntegrations.length === 0 && !intLoading ? (
                 <div className="sbx-settings-card" style={{ color: 'var(--text-muted)', fontSize: 12 }}>
@@ -1557,7 +1568,7 @@ export function SettingsModal({
                                     </span>
                                   )}
                                 </div>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', maxWidth: '100%' }}>
                                   {r.kind === 'cf_r2_bucket' && (
                                     <button
                                       type="button"
@@ -1593,8 +1604,8 @@ export function SettingsModal({
                                     <>
                                       <input
                                         aria-label={`Target asset for ${r.name}`}
-                                        className="sbx-input mono"
-                                        style={{ width: 120, height: 24, fontSize: 11 }}
+                                        className="sbx-input sbx-input-compact mono"
+                                        style={{ width: 'min(128px, 100%)' }}
                                         disabled={isDemo || !canAdmin}
                                         placeholder="orders-db"
                                         value={targetByResKey[key] ?? ''}
@@ -1774,7 +1785,7 @@ export function SettingsModal({
                   and cleanup require an authenticated workspace.
                 </div>
               )}
-              {settingsError && <div className="sbx-toast">{settingsError}</div>}
+              {settingsError && <div className="sbx-toast" role="alert">{settingsError}</div>}
 
               <form className="sbx-settings-card" onSubmit={(e) => void handleSaveStorageSettings(e)}>
                 <div className="sbx-settings-grid-2">
@@ -2044,8 +2055,8 @@ export function SettingsModal({
                       type="number"
                       min={1}
                       max={10000}
-                      className="sbx-input mono"
-                      style={{ width: 84, height: 26 }}
+                      className="sbx-input sbx-input-compact mono"
+                      style={{ width: 88 }}
                       value={estDailyGb}
                       onChange={(e) => setEstDailyGb(e.target.value)}
                     />
@@ -2170,7 +2181,7 @@ export function SettingsModal({
                 </div>
               ) : (
                 <>
-                  {usersError && <div className="sbx-toast">{usersError}</div>}
+                  {usersError && <div className="sbx-toast" role="alert">{usersError}</div>}
 
               <div className="sbx-table-wrap">
                 <table className="sbx-table sbx-table-compact">
@@ -2312,7 +2323,7 @@ export function SettingsModal({
             <>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                 <span className="sbx-panel-title">AI Agents (MCP) &amp; Immutable Audit Trail</span>
-                <div style={{ display: 'flex', gap: 6 }}>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   {onPivotExplorer && canQueryAudit && (
                     <button
                       type="button"
@@ -2342,7 +2353,7 @@ export function SettingsModal({
                     borderColor: auditVerify.valid
                       ? 'rgba(16, 185, 129, 0.45)'
                       : 'rgba(244, 63, 94, 0.5)',
-                    color: auditVerify.valid ? 'var(--sev-ok)' : 'var(--sev-critical)',
+                    color: auditVerify.valid ? 'var(--sev-ok)' : 'var(--sev-critical-text)',
                     fontSize: 11.5,
                   }}
                 >
@@ -2367,7 +2378,7 @@ export function SettingsModal({
                   </div>
                 ) : (
                   <>
-                    {keysError && <div className="sbx-toast">{keysError}</div>}
+                    {keysError && <div className="sbx-toast" role="alert">{keysError}</div>}
                     <form onSubmit={(e) => void handleCreateAgentKey(e)} className="sbx-settings-grid-2">
                       <label style={{ display: 'grid', gap: 4 }}>
                         <span className="sbx-kpi-label">Agent name</span>
@@ -2429,7 +2440,7 @@ export function SettingsModal({
                           fontSize: 11.5,
                         }}
                       >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                           <span className="sbx-wrap-anywhere">
                             <strong>Shown once:</strong> {mintedAgentKey}
                           </span>
@@ -2491,7 +2502,7 @@ export function SettingsModal({
 
                 {/* Copyable MCP Config Snippets */}
                 <div style={{ display: 'grid', gap: 6, paddingTop: 4 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <div className="sbx-tabs">
                       <button
                         type="button"
@@ -2557,7 +2568,7 @@ export function SettingsModal({
                   </div>
                 ) : (
                   <>
-                    {auditError && <div className="sbx-toast">{auditError}</div>}
+                    {auditError && <div className="sbx-toast" role="alert">{auditError}</div>}
                 <div className="sbx-table-wrap" style={{ maxHeight: 220, overflowY: 'auto' }}>
                   <table className="sbx-table sbx-table-compact">
                     <thead>
@@ -2643,13 +2654,13 @@ export function SettingsModal({
                 </div>
               ) : (
                 <>
-                  {keysError && <div className="sbx-toast">{keysError}</div>}
+                  {keysError && <div className="sbx-toast" role="alert">{keysError}</div>}
                   <form className="sbx-settings-card" onSubmit={(e) => void handleCreateApiKey(e)}>
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                       <input
                         aria-label="Settings API Key Name"
                         className="sbx-input mono"
-                        style={{ flex: 1, minWidth: 180 }}
+                        style={{ flex: '1 1 160px', minWidth: 0 }}
                         placeholder="prod-otel-collector"
                         value={apiKeyName}
                         onChange={(e) => setApiKeyName(e.target.value)}
@@ -2676,7 +2687,7 @@ export function SettingsModal({
                         fontSize: 11.5,
                       }}
                     >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                         <span className="sbx-wrap-anywhere">
                           <strong>Shown once:</strong> {mintedApiKey}
                         </span>

@@ -1,18 +1,44 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 const FOCUSABLE_SELECTOR =
   'input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"]):not([disabled])';
 
-function useDialogFocusTrap(
+// Track active dialog stack and original non-dialog focus so nested or chained modals
+// (e.g. CommandPalette -> SettingsModal -> Close) always restore focus cleanly.
+const openDialogStack: Array<React.RefObject<HTMLDivElement | null>> = [];
+let rootPreDialogFocus: HTMLElement | null = null;
+
+function isTopDialog(containerRef: React.RefObject<HTMLDivElement | null>): boolean {
+  return (
+    openDialogStack.length === 0 ||
+    openDialogStack[openDialogStack.length - 1] === containerRef
+  );
+}
+
+export function useDialogFocusTrap(
   open: boolean,
   containerRef: React.RefObject<HTMLDivElement | null>
 ): void {
   const prevFocusRef = useRef<HTMLElement | null>(null);
+  const fallbackFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+
+  // Capture trigger focus before React commits any autofocus child inside the dialog.
+  if (open && !wasOpenRef.current && typeof document !== 'undefined') {
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    prevFocusRef.current = active;
+    if (active && active !== document.body && !active.closest('[role="dialog"]')) {
+      rootPreDialogFocus = active;
+    }
+    fallbackFocusRef.current = rootPreDialogFocus;
+  }
+  wasOpenRef.current = open;
 
   useEffect(() => {
     if (!open) return;
-    prevFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    openDialogStack.push(containerRef);
 
     const raf = window.requestAnimationFrame(() => {
       const root = containerRef.current;
@@ -24,7 +50,7 @@ function useDialogFocusTrap(
     });
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Tab' || !containerRef.current) return;
+      if (e.key !== 'Tab' || !containerRef.current || !isTopDialog(containerRef)) return;
       const focusables = Array.from(
         containerRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
       ).filter((el) => {
@@ -55,9 +81,23 @@ function useDialogFocusTrap(
     return () => {
       window.cancelAnimationFrame(raf);
       window.removeEventListener('keydown', onKeyDown);
+      const stackIdx = openDialogStack.lastIndexOf(containerRef);
+      if (stackIdx >= 0) {
+        openDialogStack.splice(stackIdx, 1);
+      }
       const prev = prevFocusRef.current;
-      if (prev && document.contains(prev)) {
-        prev.focus({ preventScroll: true });
+      const fallback = fallbackFocusRef.current;
+      const target =
+        prev && document.contains(prev)
+          ? prev
+          : fallback && document.contains(fallback)
+          ? fallback
+          : null;
+      if (openDialogStack.length === 0) {
+        rootPreDialogFocus = null;
+        target?.focus({ preventScroll: true });
+      } else if (target && target.closest('[role="dialog"]')) {
+        target.focus({ preventScroll: true });
       }
     };
   }, [open, containerRef]);
@@ -69,12 +109,13 @@ interface ModalProps {
   ariaLabel: string;
   required?: boolean;
   width?: string;
+  className?: string;
   children: React.ReactNode;
 }
 
 /**
  * Centered dialog with interruptible CSS transition (`[data-open="true"]`, never `@keyframes`),
- * scale(0.95) -> scale(1) from 50% 50%, focus trap, and Escape dismissal.
+ * scale(0.95) -> scale(1) from 50% 50%, viewport portal, focus trap, and Escape dismissal.
  */
 export function Modal({
   open,
@@ -82,6 +123,7 @@ export function Modal({
   ariaLabel,
   required = false,
   width = 'min(520px, 94vw)',
+  className = '',
   children,
 }: ModalProps) {
   const [rendered, setRendered] = useState(open);
@@ -110,7 +152,7 @@ export function Modal({
   useEffect(() => {
     if (!open || required) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.defaultPrevented && isTopDialog(panelRef)) {
         e.preventDefault();
         onClose();
       }
@@ -121,29 +163,36 @@ export function Modal({
 
   if (!rendered) return null;
 
-  return (
+  const overlay = (
     <div
       className="sbx-backdrop sbx-modal-backdrop"
       data-open={visible ? 'true' : 'false'}
-      onClick={() => {
-        if (!required) onClose();
-      }}
     >
+      {!required && (
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label={`Close ${ariaLabel}`}
+          className="sbx-backdrop-scrim"
+          onClick={onClose}
+        />
+      )}
       <div
         ref={panelRef}
         tabIndex={-1}
-        className="sbx-modal sbx-modal-panel"
+        className={`sbx-modal sbx-modal-panel ${className}`.trim()}
         data-open={visible ? 'true' : 'false'}
         style={{ width }}
         role="dialog"
         aria-modal="true"
         aria-label={ariaLabel}
-        onClick={(e) => e.stopPropagation()}
       >
         {children}
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(overlay, document.body) : overlay;
 }
 
 interface DrawerProps {
@@ -218,7 +267,7 @@ export function Drawer({
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.defaultPrevented && isTopDialog(sheetRef)) {
         e.preventDefault();
         onClose();
       }
@@ -296,12 +345,18 @@ export function Drawer({
     }
   };
 
-  return (
+  const drawerOverlay = (
     <div
       className="sbx-backdrop sbx-drawer-backdrop"
       data-open={visible ? 'true' : 'false'}
-      onClick={onClose}
     >
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label={`Close ${ariaLabel}`}
+        className="sbx-backdrop-scrim"
+        onClick={onClose}
+      />
       <div
         ref={sheetRef}
         tabIndex={-1}
@@ -310,7 +365,6 @@ export function Drawer({
         aria-label={ariaLabel}
         className={`sbx-drawer sbx-drawer-${side}`}
         data-open={visible ? 'true' : 'false'}
-        onClick={(e) => e.stopPropagation()}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={finishDrag}
@@ -320,4 +374,6 @@ export function Drawer({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(drawerOverlay, document.body) : drawerOverlay;
 }

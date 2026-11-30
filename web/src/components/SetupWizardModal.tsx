@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SiemboxApiClient } from '../api/client';
 import type {
   AgentPermissions,
@@ -44,6 +44,12 @@ export function SetupWizardModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const stepRefs = useRef<Partial<Record<1 | 2 | 3 | 4, HTMLButtonElement | null>>>({});
+
+  useEffect(() => {
+    if (!open) return;
+    stepRefs.current[step]?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+  }, [open, step]);
 
   const isOwner =
     !isDemo &&
@@ -415,10 +421,11 @@ export function SetupWizardModal({
       onClose={onClose}
       ariaLabel="Guided Setup Wizard"
       width="min(780px, 94vw)"
+      className="sbx-modal-fixed-md"
     >
       <div className="sbx-panel-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <SiemboxLogo size={22} />
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+          <SiemboxLogo size={22} alt="" />
           <span className="sbx-panel-title">Guided Setup</span>
           {isDemo && <span className="sbx-demo-banner">READ-ONLY DEMO</span>}
         </div>
@@ -437,6 +444,9 @@ export function SetupWizardModal({
         {WIZARD_STEPS.map((st) => (
           <button
             key={st.id}
+            ref={(el) => {
+              stepRefs.current[st.id] = el;
+            }}
             type="button"
             role="tab"
             aria-selected={step === st.id}
@@ -453,7 +463,7 @@ export function SetupWizardModal({
       </div>
 
       <div className="sbx-wizard-body" data-testid={`wizard-step-${step}`}>
-        {error && <div className="sbx-toast">{error}</div>}
+        {error && <div className="sbx-toast" role="alert">{error}</div>}
 
         {/* STEP 1: Workspace & Storage */}
         {step === 1 && (
@@ -702,10 +712,10 @@ export function SetupWizardModal({
 
             {integrations.map((it) => (
               <div key={it.id} className="sbx-settings-card">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
                     <span className="sbx-badge sbx-badge-low mono">{it.provider.toUpperCase()}</span>
-                    <strong>{it.name}</strong>
+                    <strong className="sbx-wrap-anywhere">{it.name}</strong>
                     <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                       {(it.discovered ?? []).length} resources
                     </span>
@@ -732,7 +742,7 @@ export function SetupWizardModal({
                   return (
                     <div key={r.id} className="sbx-dossier-baseline-row">
                       <span className="mono sbx-wrap-anywhere" style={{ fontSize: 11.5 }}>{r.name}</span>
-                      <div style={{ display: 'flex', gap: 6, flexShrink: 0, alignItems: 'center' }}>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', maxWidth: '100%', alignItems: 'center' }}>
                         {kind === 'cf_k2_stream' ? (
                           <button
                             type="button"
@@ -748,8 +758,8 @@ export function SetupWizardModal({
                           <>
                             <input
                               aria-label={`Wizard link ${r.name}`}
-                              className="sbx-input mono"
-                              style={{ width: 120, height: 24, fontSize: 11 }}
+                              className="sbx-input sbx-input-compact mono"
+                              style={{ width: 'min(132px, 100%)' }}
                               disabled={isDemo || !canAdmin}
                               placeholder={
                                 kind === 'rds_instance' || kind === 'elasticache'
@@ -812,7 +822,7 @@ export function SetupWizardModal({
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
                 />
-                <div style={{ display: 'flex', gap: 6 }}>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   <Select
                     ariaLabel="Wizard User Role"
                     mono
@@ -835,11 +845,11 @@ export function SetupWizardModal({
             <div className="sbx-settings-card">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <span className="sbx-kpi-label">Optional AI Agent MCP Key (sbx_agt_)</span>
-                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', maxWidth: '100%' }}>
                   <input
                     aria-label="Wizard Agent Name"
                     className="sbx-input mono"
-                    style={{ width: 150, height: 26, fontSize: 11.5 }}
+                    style={{ flex: '1 1 140px', minWidth: 120, maxWidth: 180 }}
                     disabled={isDemo || !canAdmin}
                     value={agentName}
                     onChange={(e) => setAgentName(e.target.value)}
@@ -867,7 +877,7 @@ export function SetupWizardModal({
                 </div>
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                   .mcp.json (Claude / Cursor / Codex)
                 </span>
@@ -952,7 +962,7 @@ export function SetupWizardModal({
         >
           Back
         </button>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button type="button" className="sbx-btn" onClick={onClose}>
             Skip for now
           </button>

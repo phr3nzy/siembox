@@ -736,6 +736,23 @@ export function SiemView({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
+      <div className="sbx-view-header">
+        <div className="sbx-view-title-group">
+          <h1 className="sbx-view-title">SIEM</h1>
+          {anyLoading && <SectionSpinner label="Syncing" />}
+        </div>
+        <div className="sbx-view-actions">
+          <button
+            type="button"
+            className="sbx-btn"
+            onClick={syncAllSections}
+            disabled={anyLoading}
+          >
+            <IconRefresh size={13} /> Sync SIEM
+          </button>
+        </div>
+      </div>
+
       {/* Sub-navigation Header */}
       <div className="sbx-panel">
         <div className="sbx-panel-header">
@@ -783,19 +800,10 @@ export function SiemView({
               </button>
             ))}
           </div>
-
-          <button
-            type="button"
-            className="sbx-btn"
-            onClick={syncAllSections}
-            disabled={anyLoading}
-          >
-            <IconRefresh size={13} /> Sync SIEM
-          </button>
         </div>
       </div>
 
-      {error && <div className="sbx-toast">{error}</div>}
+      {error && <div className="sbx-toast" role="alert">{error}</div>}
       {statusNotice && (
         <div
           style={{
@@ -879,7 +887,17 @@ export function SiemView({
               )}
               {signalsLoading && signals !== null && <SectionSpinner label="Loading" />}
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, maxWidth: 460 }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                flex: '1 1 220px',
+                minWidth: 0,
+                maxWidth: 460,
+                width: '100%',
+              }}
+            >
               <SiqlEditor
                 ariaLabel="Filter Signals SiQL"
                 mode="filter"
@@ -918,7 +936,7 @@ export function SiemView({
             </div>
           </div>
 
-          <div className="sbx-table-wrap" style={{ minHeight: 200 }}>
+          <div className="sbx-table-wrap sbx-table-scroll" style={{ minHeight: 200 }}>
             <table className="sbx-table">
               <thead>
                 <tr>
@@ -1238,7 +1256,7 @@ export function SiemView({
             className="sbx-panel-body"
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fill, minmax(310px, 1fr))',
+              gridTemplateColumns: 'repeat(auto-fill, minmax(min(280px, 100%), 1fr))',
               gap: 12,
               minHeight: 160,
             }}
@@ -1275,6 +1293,8 @@ export function SiemView({
                       padding: 12,
                       display: 'grid',
                       gap: 8,
+                      minWidth: 0,
+                      overflow: 'hidden',
                     }}
                   >
                     <div
@@ -1282,12 +1302,14 @@ export function SiemView({
                         display: 'flex',
                         justifyContent: 'space-between',
                         alignItems: 'center',
+                        gap: 8,
+                        minWidth: 0,
                       }}
                     >
-                      <div>
+                      <div style={{ minWidth: 0 }}>
                         <span className="sbx-badge sbx-badge-low">{ent.entity_type}</span>
                         <div
-                          className="mono"
+                          className="mono sbx-wrap-anywhere"
                           style={{ fontWeight: 600, fontSize: 13.5, marginTop: 4 }}
                         >
                           {ent.entity_id}
@@ -1303,7 +1325,7 @@ export function SiemView({
                       </div>
 
                       {/* SVG 0-100 Semicircular Risk Gauge */}
-                      <svg viewBox="0 0 120 68" style={{ width: 112, height: 64 }}>
+                      <svg viewBox="0 0 120 68" style={{ width: 112, height: 64, flexShrink: 0 }}>
                         <path
                           d="M 16 58 A 44 44 0 0 1 104 58"
                           fill="none"
@@ -1336,7 +1358,17 @@ export function SiemView({
 
                     <div className="sbx-pill-row">
                       {(ent.recent_rules ?? []).map((r) => (
-                        <span key={r} className="sbx-badge sbx-badge-high">
+                        <span
+                          key={r}
+                          className="sbx-badge sbx-badge-high"
+                          title={r}
+                          style={{
+                            maxWidth: '100%',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            display: 'inline-block',
+                          }}
+                        >
                           {r}
                         </span>
                       ))}
@@ -1380,7 +1412,7 @@ export function SiemView({
           data-instant={tabInstant ? 'true' : 'false'}
         >
           <div
-            className="sbx-panel sbx-section-dim"
+            className="sbx-panel sbx-split-pane sbx-section-dim"
             data-refreshing={rulesLoading && rules !== null ? 'true' : 'false'}
           >
             <div className="sbx-panel-header">
@@ -1388,7 +1420,7 @@ export function SiemView({
                 Detection rules ({rules === null && rulesLoading ? '…' : ruleList.length})
               </span>
             </div>
-            <div style={{ maxHeight: 560, overflowY: 'auto', minHeight: 200 }}>
+            <div className="sbx-split-scroll" style={{ minHeight: 200 }}>
               {rules === null && rulesLoading ? (
                 <ListSkeleton rows={4} />
               ) : (
@@ -1437,37 +1469,39 @@ export function SiemView({
             </div>
           </div>
 
-          <div style={{ display: 'grid', gap: 12, minWidth: 0 }}>
-            <div className="sbx-panel">
-              <div className="sbx-panel-header">
-                <span className="sbx-panel-title">Sigma rule &amp; replay sandbox</span>
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    className="sbx-btn sbx-btn-xs"
-                    onClick={handleLoadSampleAttack}
-                  >
-                    Load Sample Attack Fixtures
-                  </button>
-                  <button
-                    type="button"
-                    className="sbx-btn sbx-btn-xs"
-                    onClick={() => void handleSaveRule()}
-                  >
-                    Save Rule
-                  </button>
-                  <button
-                    type="button"
-                    className="sbx-btn sbx-btn-primary sbx-btn-xs"
-                    onClick={() => void handleRunReplay()}
-                    disabled={replaying}
-                  >
-                    <IconPlay size={12} /> {replaying ? 'Replaying…' : 'Run Replay'}
-                  </button>
-                </div>
+          <div className="sbx-panel sbx-split-pane">
+            <div className="sbx-panel-header">
+              <span className="sbx-panel-title">Sigma rule &amp; replay sandbox</span>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="sbx-btn sbx-btn-xs"
+                  onClick={handleLoadSampleAttack}
+                >
+                  Load Sample Attack Fixtures
+                </button>
+                <button
+                  type="button"
+                  className="sbx-btn sbx-btn-xs"
+                  onClick={() => void handleSaveRule()}
+                >
+                  Save Rule
+                </button>
+                <button
+                  type="button"
+                  className="sbx-btn sbx-btn-primary sbx-btn-xs"
+                  onClick={() => void handleRunReplay()}
+                  disabled={replaying}
+                >
+                  <IconPlay size={12} /> {replaying ? 'Replaying…' : 'Run Replay'}
+                </button>
               </div>
+            </div>
 
-              <div className="sbx-panel-body" style={{ display: 'grid', gap: 10 }}>
+            <div
+              className="sbx-panel-body sbx-split-scroll"
+              style={{ display: 'grid', alignContent: 'start', gap: 10 }}
+            >
                 <label style={{ display: 'grid', gap: 4 }}>
                   <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)' }}>
                     Sigma rule YAML
@@ -1577,7 +1611,6 @@ export function SiemView({
                     ))}
                   </div>
                 )}
-              </div>
             </div>
           </div>
         </div>
@@ -1591,7 +1624,7 @@ export function SiemView({
           data-instant={tabInstant ? 'true' : 'false'}
         >
           <div
-            className="sbx-panel sbx-section-dim"
+            className="sbx-panel sbx-split-pane sbx-section-dim"
             data-refreshing={casesLoading && cases !== null ? 'true' : 'false'}
           >
             <div className="sbx-panel-header">
@@ -1599,7 +1632,7 @@ export function SiemView({
                 Incident cases ({cases === null && casesLoading ? '…' : caseList.length})
               </span>
             </div>
-            <div style={{ minHeight: 180 }}>
+            <div className="sbx-split-scroll" style={{ minHeight: 180 }}>
               {cases === null && casesLoading ? (
                 <ListSkeleton rows={4} />
               ) : caseList.length === 0 ? (
@@ -1646,24 +1679,30 @@ export function SiemView({
           </div>
 
           <div
-            className="sbx-panel sbx-section-dim"
+            className="sbx-panel sbx-split-pane sbx-section-dim"
             data-refreshing={caseDetailLoading && caseDetail !== null ? 'true' : 'false'}
           >
             {(caseDetailLoading || casesLoading) && !caseDetail ? (
-              <div className="sbx-panel-body" style={{ display: 'grid', gap: 12 }}>
+              <div
+                className="sbx-panel-body sbx-split-scroll"
+                style={{ display: 'grid', alignContent: 'start', gap: 12 }}
+              >
                 <SkeletonBar width="55%" height={18} />
                 <SkeletonBar width="80%" height={13} />
                 <SkeletonBar width="100%" height={72} radius={6} />
               </div>
             ) : !caseDetail ? (
-              <div style={{ padding: 26, color: 'var(--text-muted)', textAlign: 'center' }}>
+              <div
+                className="sbx-split-scroll"
+                style={{ padding: 26, color: 'var(--text-muted)', textAlign: 'center' }}
+              >
                 Select an investigation case to inspect linked signals, traces, IOCs, and analyst timeline.
               </div>
             ) : (
               <div
                 key={caseDetail.case.id}
-                className="sbx-panel-body sbx-fade-in"
-                style={{ display: 'grid', gap: 12 }}
+                className="sbx-panel-body sbx-split-scroll sbx-fade-in"
+                style={{ display: 'grid', alignContent: 'start', gap: 12 }}
               >
                 <div
                   style={{
@@ -1674,7 +1713,7 @@ export function SiemView({
                   }}
                 >
                   <div>
-                    <h3 style={{ margin: 0, fontSize: 15 }}>{caseDetail.case.title}</h3>
+                    <h2 style={{ margin: 0, fontSize: 15 }}>{caseDetail.case.title}</h2>
                     <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 3 }}>
                       {caseDetail.case.description}
                     </div>
@@ -1746,10 +1785,15 @@ export function SiemView({
                     </div>
                   ))}
 
-                  <form onSubmit={handleAddComment} style={{ display: 'flex', gap: 8 }}>
+                  <form onSubmit={handleAddComment} style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <label htmlFor="sbx-case-note-input" className="sr-only">
+                      Add case note
+                    </label>
                     <input
+                      id="sbx-case-note-input"
+                      aria-label="Add case note"
                       className="sbx-input"
-                      style={{ flex: 1 }}
+                      style={{ flex: '1 1 180px' }}
                       placeholder="Add case note..."
                       value={commentText}
                       onChange={(e) => setCommentText(e.target.value)}
@@ -1774,7 +1818,7 @@ export function SiemView({
         >
           <div className="sbx-panel-header">
             <span className="sbx-panel-title">Outbound Alert Webhooks</span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                 Slack · Discord · PagerDuty · Generic HMAC-SHA256
               </span>
@@ -1801,9 +1845,9 @@ export function SiemView({
               </div>
             ) : (
               <>
-                {whError && <div className="sbx-toast">{whError}</div>}
+                {whError && <div className="sbx-toast" role="alert">{whError}</div>}
 
-                <div className="sbx-table-wrap">
+                <div className="sbx-table-wrap sbx-table-scroll-sm">
                   <table className="sbx-table sbx-table-compact">
                     <thead>
                       <tr>
@@ -1854,7 +1898,7 @@ export function SiemView({
                                   style={{
                                     color: whTestResult[hook.id].ok
                                       ? 'var(--sev-ok)'
-                                      : 'var(--sev-critical)',
+                                      : 'var(--sev-critical-text)',
                                   }}
                                 >
                                   {whTestResult[hook.id].text}
@@ -1865,7 +1909,7 @@ export function SiemView({
                                     color:
                                       hook.last_status_code >= 200 && hook.last_status_code < 300
                                         ? 'var(--sev-ok)'
-                                        : 'var(--sev-critical)',
+                                        : 'var(--sev-critical-text)',
                                   }}
                                 >
                                   HTTP {hook.last_status_code}
@@ -1905,7 +1949,7 @@ export function SiemView({
                   onSubmit={(e) => void handleCreateWebhook(e)}
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(min(210px, 100%), 1fr))',
                     gap: 10,
                     borderTop: '1px solid var(--border-hairline)',
                     paddingTop: 12,
@@ -1991,12 +2035,10 @@ export function SiemView({
                           { id: 'signal', label: 'SIEM Signals' },
                         ] as const
                       ).map((ev) => (
-                        <label
-                          key={ev.id}
-                          style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, cursor: 'pointer' }}
-                        >
+                        <label key={ev.id} className="sbx-checkbox-label">
                           <input
                             type="checkbox"
+                            className="sbx-checkbox"
                             checked={whEvents.includes(ev.id)}
                             onChange={() => toggleWhEvent(ev.id)}
                           />

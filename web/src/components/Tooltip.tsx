@@ -30,6 +30,7 @@ export function Tooltip({ content, shortcut, side = 'top', align, children }: To
   const [resolvedAlign, setResolvedAlign] = useState<'center' | 'right' | 'left'>(align ?? 'center');
   const timerRef = useRef<number | null>(null);
   const wrapRef = useRef<HTMLSpanElement>(null);
+  const recentTouchRef = useRef(-Infinity);
   const id = useId();
 
   const clearTimer = () => {
@@ -45,12 +46,13 @@ export function Tooltip({ content, shortcut, side = 'top', align, children }: To
     if (!visible) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         clearTimer();
         setVisible(false);
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [visible]);
 
   const computeAlign = () => {
@@ -73,6 +75,7 @@ export function Tooltip({ content, shortcut, side = 'top', align, children }: To
   };
 
   const show = (viaFocus = false) => {
+    if (performance.now() - recentTouchRef.current < 800) return;
     clearTimer();
     computeAlign();
     const delay = viaFocus ? 0 : getTooltipOpenDelay();
@@ -107,6 +110,10 @@ export function Tooltip({ content, shortcut, side = 'top', align, children }: To
     <span
       ref={wrapRef}
       className="sbx-tooltip-wrap"
+      onTouchStart={() => {
+        recentTouchRef.current = performance.now();
+        hide();
+      }}
       onMouseEnter={() => show(false)}
       onMouseLeave={hide}
       onFocus={() => show(true)}
