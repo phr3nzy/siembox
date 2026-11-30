@@ -879,14 +879,52 @@ func (e *Engine) ListCases(ctx context.Context, tenantID string) ([]model.Case, 
 	return e.meta.ListCases(ctx, tenantID)
 }
 
+// RecordExternalSignal persists an externally generated signal (such as a behavioral anomaly)
+// into SQLite and updates Entity Risk scores.
+func (e *Engine) RecordExternalSignal(ctx context.Context, sig model.SecuritySignal) (model.SecuritySignal, error) {
+	if e == nil || e.meta == nil {
+		return sig, errors.New("siem: engine not initialized")
+	}
+	if sig.ID == "" {
+		sig.ID = uuid.NewString()
+	}
+	if sig.Timestamp <= 0 {
+		sig.Timestamp = e.now().UnixNano()
+	}
+	if sig.Status == "" {
+		sig.Status = model.SignalStatusOpen
+	}
+	if err := e.meta.InsertSignal(ctx, sig); err != nil {
+		return sig, err
+	}
+	_ = e.applySignalEntityRisk(ctx, sig, e.now().UnixNano())
+	return sig, nil
+}
+
 // UpdateSignalStatus transitions a SecuritySignal status (open, triaging, benign, escalated).
+// Marking a behavioral anomaly signal benign automatically trusts its baseline key.
 func (e *Engine) UpdateSignalStatus(ctx context.Context, tenantID, signalID, status string) error {
 	switch status {
 	case model.SignalStatusOpen, model.SignalStatusTriaging, model.SignalStatusBenign, model.SignalStatusEscalated:
 	default:
 		return fmt.Errorf("siem: invalid signal status %q", status)
 	}
-	return e.meta.UpdateSignalStatus(ctx, tenantID, signalID, status)
+	if err := e.meta.UpdateSignalStatus(ctx, tenantID, signalID, status); err != nil {
+		return err
+	}
+	if status == model.SignalStatusBenign {
+		if sig, err := e.meta.GetSignal(ctx, tenantID, signalID); err == nil && sig != nil && sig.Attrs != nil {
+			if sig.Attrs["signal_origin"] == "behavioral_anomaly" {
+				scope := sig.Attrs["baseline_scope"]
+				kind := sig.Attrs["baseline_kind"]
+				val := sig.Attrs["baseline_value"]
+				if scope != "" && kind != "" && val != "" {
+					_, _ = e.meta.TrustBaseline(ctx, tenantID, scope, kind, val, e.now().UnixNano())
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // ListSignals queries persisted SecuritySignals for tenantID.

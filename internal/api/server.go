@@ -122,18 +122,37 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 			authed.With(requireQuery).Get("/scans/runs", s.handleListScanRuns)
 			authed.With(requireQuery).Get("/scans/findings", s.handleListScanFindings)
 
-			// SIEM & Scan Mutating routes (403 for demo or non-admin)
+			// Virtual Commander: Code-to-Runtime Command Center read routes
+			authed.With(requireQuery).Get("/command/sitrep", s.handleCommandSitrep)
+			authed.With(requireQuery).Get("/command/graph", s.handleCommandGraph)
+			authed.With(requireQuery).Get("/command/assets/{assetType}/*", s.handleCommandAssetDossier)
+			authed.With(requireQuery).Get("/command/stories", s.handleListCommandStories)
+			authed.With(requireQuery).Get("/command/stories/{id}", s.handleGetCommandStory)
+			authed.With(requireQuery).Get("/command/mappings", s.handleListCommandMappings)
+
+			// SIEM, Scan & Command Mutating routes (403 for demo or non-admin)
 			authed.With(requireMutate).Patch("/siem/signals/{id}", s.handleUpdateSignalStatus)
 			authed.With(requireMutate).Patch("/scans/findings/{id}", s.handleUpdateScanFindingStatus)
 			authed.With(requireMutate).Post("/siem/rules", s.handleSaveRule)
 			authed.With(requireMutate).Post("/siem/cases", s.handleCreateCase)
 			authed.With(requireMutate).Patch("/siem/cases/{id}", s.handleUpdateCaseStatus)
 			authed.With(requireMutate).Post("/siem/cases/{id}/comments", s.handleAddCaseComment)
+			authed.With(requireMutate).Patch("/command/stories/{id}", s.handleUpdateCommandStoryStatus)
+			authed.With(requireMutate).Post("/command/stories/{id}/promote", s.handlePromoteCommandStory)
+			authed.With(requireMutate).Post("/command/baselines/trust", s.handleTrustCommandBaseline)
+			authed.With(requireMutate).Post("/command/mappings", s.handleUpsertCommandMapping)
+			authed.With(requireMutate).Delete("/command/mappings/{id}", s.handleDeleteCommandMapping)
 
 			// Admin routes
 			authed.With(requireMutate).Get("/admin/keys", s.handleListKeys)
 			authed.With(requireMutate).Post("/admin/keys", s.handleCreateKey)
 			authed.With(requireMutate).Delete("/admin/keys/{id}", s.handleRevokeKey)
+
+			// Admin-only Outbound Alert Webhooks
+			authed.With(requireMutate).Get("/admin/webhooks", s.handleListAlertWebhooks)
+			authed.With(requireMutate).Post("/admin/webhooks", s.handleCreateAlertWebhook)
+			authed.With(requireMutate).Delete("/admin/webhooks/{id}", s.handleDeleteAlertWebhook)
+			authed.With(requireMutate).Post("/admin/webhooks/{id}/test", s.handleTestAlertWebhook)
 		})
 
 		// Platform-admin multi-tenant management routes (requires AdminBootstrapToken)

@@ -1,0 +1,685 @@
+package siem
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/phr3nzy/siembox/internal/model"
+	"github.com/phr3nzy/siembox/internal/store/meta"
+)
+
+const (
+	RuleAnomalyEgressFirstSeen   = "siembox-anomaly-egress-first-seen"
+	RuleAnomalyTLSIssuerChange   = "siembox-anomaly-tls-issuer-change"
+	RuleAnomalyUnscannedDrift    = "siembox-anomaly-unscanned-image-drift"
+	RuleAnomalyWAFToOrigin       = "siembox-anomaly-waf-to-origin-penetration"
+	AnomalyCooldown              = 1 * time.Hour
+	WAFPenetrationWindow         = 10 * time.Minute
+	maxTrackedWAFBlockEntries    = 8192
+	maxTrackedWAFAlertCooldowns  = 4096
+)
+
+type wafBlockKey struct {
+	tenantID string
+	srcIP    string
+}
+
+type wafBlockEntry struct {
+	lastBlockTS int64
+	ruleID      string
+	targetHost  string
+}
+
+type wafPenAlertKey struct {
+	tenantID string
+	srcIP    string
+	service  string
+}
+
+// AnomalyDetector evaluates persistent behavioral baselines and emits early-warning SecuritySignals
+// for novel egress destinations, TLS CA issuer changes, strict image digest drift, and WAF-to-origin penetrations.
+type AnomalyDetector struct {
+	meta          *meta.Store
+	warmupEvents  int
+	warmupDur     time.Duration
+
+	mu          sync.Mutex
+	nowFn       func() time.Time
+	wafBlocks   map[wafBlockKey]wafBlockEntry
+	wafPenAlert map[wafPenAlertKey]int64
+}
+
+// NewAnomalyDetector constructs an AnomalyDetector backed by SQLite tenant_baselines.
+func NewAnomalyDetector(metaStore *meta.Store, warmupEvents int, warmupDur time.Duration) *AnomalyDetector {
+	if warmupEvents < 0 {
+		warmupEvents = 50
+	}
+	if warmupDur < 0 {
+		warmupDur = 10 * time.Minute
+	}
+	return &AnomalyDetector{
+		meta:         metaStore,
+		warmupEvents: warmupEvents,
+		warmupDur:    warmupDur,
+		nowFn:        func() time.Time { return time.Now().UTC() },
+		wafBlocks:    make(map[wafBlockKey]wafBlockEntry),
+		wafPenAlert:  make(map[wafPenAlertKey]int64),
+	}
+}
+
+// SetClock overrides wall-clock time for deterministic unit tests.
+func (d *AnomalyDetector) SetClock(fn func() time.Time) {
+	if d == nil || fn == nil {
+		return
+	}
+	d.mu.Lock()
+	d.nowFn = fn
+	d.mu.Unlock()
+}
+
+func (d *AnomalyDetector) nowNS(fallback int64) int64 {
+	if fallback > 0 {
+		return fallback
+	}
+	d.mu.Lock()
+	fn := d.nowFn
+	d.mu.Unlock()
+	return fn().UnixNano()
+}
+
+// ObserveLog evaluates a normalized LogRecord for WAF block tracking, novel egress, TLS CA anomalies, and image drift.
+func (d *AnomalyDetector) ObserveLog(ctx context.Context, tenantID string, rec model.LogRecord) []model.SecuritySignal {
+	if d == nil || d.meta == nil || tenantID == "" || len(rec.Attrs) == 0 {
+		return nil
+	}
+	if rec.Attrs["activity_name"] == "ci_security_scan" {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	ts := d.nowNS(rec.Timestamp)
+
+	// Track WAF blocks for WAF-to-origin penetration detection.
+	wafAction := strings.ToUpper(firstNonEmptyMap(rec.Attrs, "waf.action", "aws.waf.action", "cf.waf_action"))
+	if wafAction == "BLOCK" || wafAction == "CHALLENGE" || wafAction == "MANAGED_CHALLENGE" || wafAction == "CAPTCHA" {
+		if srcIP := strings.TrimSpace(rec.Attrs["src_ip"]); srcIP != "" {
+			d.recordWAFBlock(tenantID, srcIP, ts, firstNonEmptyMap(rec.Attrs, "aws.waf.rule_id", "cf.ray_id"), rec.Attrs["http.host"])
+		}
+		return nil
+	}
+
+	scope := resolveAnomalyScope(rec.Service, rec.Host)
+	if scope == "" {
+		return nil
+	}
+
+	var out []model.SecuritySignal
+
+	if egress := extractAnomalyEgress(rec.Attrs, false); egress != "" {
+		if sig := d.evalBaselineAnomaly(ctx, tenantID, scope, model.BaselineKindEgressDest, egress, ts, rec.TraceID, rec.SpanID, rec.Host, rec.Attrs); sig != nil {
+			out = append(out, *sig)
+		}
+	}
+
+	if tlsIssuer := firstNonEmptyMap(rec.Attrs, "tls.issuer", "tls.ca.issuer", "tls.cert.issuer", "tls.server.issuer"); tlsIssuer != "" {
+		upstream := normalizeAnomalyHost(firstNonEmptyMap(rec.Attrs, "net.peer.name", "server.address", "dst_host", "tls.server.name", "http.host"))
+		if upstream == "" {
+			upstream = scope
+		}
+		val := upstream + "|" + tlsIssuer
+		if sig := d.evalBaselineAnomaly(ctx, tenantID, scope, model.BaselineKindTLSIssuer, val, ts, rec.TraceID, rec.SpanID, rec.Host, rec.Attrs); sig != nil {
+			out = append(out, *sig)
+		}
+	}
+
+	if digest := firstNonEmptyMap(rec.Attrs, "container.image.digest", "image.digest", "image_digest"); digest != "" {
+		env := firstNonEmptyMap(rec.Attrs, "deployment.environment", "env", "environment")
+		if sig := d.evalImageDigestDrift(ctx, tenantID, scope, env, digest, ts, rec.TraceID, rec.SpanID, rec.Host, rec.Attrs); sig != nil {
+			out = append(out, *sig)
+		}
+	}
+
+	return out
+}
+
+// ObserveSpan evaluates a normalized SpanRecord for novel egress, TLS CA swap, image drift, and WAF-to-origin penetration.
+func (d *AnomalyDetector) ObserveSpan(ctx context.Context, tenantID string, sp model.SpanRecord) []model.SecuritySignal {
+	if d == nil || d.meta == nil || tenantID == "" {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	ts := d.nowNS(sp.Timestamp)
+	scope := resolveAnomalyScope(sp.Service, sp.Host)
+	if scope == "" {
+		return nil
+	}
+
+	var out []model.SecuritySignal
+	isClient := strings.EqualFold(sp.Kind, "CLIENT")
+
+	if egress := extractAnomalyEgress(sp.Attrs, isClient); egress != "" {
+		if sig := d.evalBaselineAnomaly(ctx, tenantID, scope, model.BaselineKindEgressDest, egress, ts, sp.TraceID, sp.SpanID, sp.Host, sp.Attrs); sig != nil {
+			out = append(out, *sig)
+		}
+	}
+
+	if tlsIssuer := firstNonEmptyMap(sp.Attrs, "tls.issuer", "tls.ca.issuer", "tls.cert.issuer", "tls.server.issuer"); tlsIssuer != "" {
+		upstream := normalizeAnomalyHost(firstNonEmptyMap(sp.Attrs, "net.peer.name", "server.address", "dst_host", "tls.server.name", "http.host"))
+		if upstream == "" {
+			upstream = scope
+		}
+		val := upstream + "|" + tlsIssuer
+		if sig := d.evalBaselineAnomaly(ctx, tenantID, scope, model.BaselineKindTLSIssuer, val, ts, sp.TraceID, sp.SpanID, sp.Host, sp.Attrs); sig != nil {
+			out = append(out, *sig)
+		}
+	}
+
+	if digest := firstNonEmptyMap(sp.Attrs, "container.image.digest", "image.digest", "image_digest"); digest != "" {
+		env := firstNonEmptyMap(sp.Attrs, "deployment.environment", "env", "environment")
+		if sig := d.evalImageDigestDrift(ctx, tenantID, scope, env, digest, ts, sp.TraceID, sp.SpanID, sp.Host, sp.Attrs); sig != nil {
+			out = append(out, *sig)
+		}
+	}
+
+	if sig := d.evalWAFToOriginPenetration(tenantID, scope, sp, ts); sig != nil {
+		out = append(out, *sig)
+	}
+
+	return out
+}
+
+func (d *AnomalyDetector) evalBaselineAnomaly(
+	ctx context.Context,
+	tenantID, scope, kind, value string,
+	ts int64,
+	traceID, spanID, host string,
+	evAttrs map[string]string,
+) *model.SecuritySignal {
+	existing, err := d.meta.GetBaseline(ctx, tenantID, scope, kind, value)
+	if err != nil && !errors.Is(err, meta.ErrNotFound) {
+		return nil
+	}
+
+	if existing != nil {
+		switch existing.State {
+		case model.BaselineStateBaseline, model.BaselineStateTrusted:
+			_, _ = d.meta.UpsertBaseline(ctx, model.TenantBaseline{
+				TenantID:    tenantID,
+				ScopeKey:    scope,
+				Kind:        kind,
+				Value:       value,
+				State:       existing.State,
+				FirstSeenTS: existing.FirstSeenTS,
+				LastSeenTS:  ts,
+				LastAlertTS: existing.LastAlertTS,
+				HitCount:    1,
+			})
+			return nil
+		case model.BaselineStateAnomalous:
+			// Unblessed post-warmup anomaly: increment hit_count; re-alert only after 1h cooldown.
+			shouldAlert := existing.LastAlertTS == 0 || (ts-existing.LastAlertTS) >= AnomalyCooldown.Nanoseconds()
+			nextAlertTS := existing.LastAlertTS
+			if shouldAlert {
+				nextAlertTS = ts
+			}
+			_, _ = d.meta.UpsertBaseline(ctx, model.TenantBaseline{
+				TenantID:    tenantID,
+				ScopeKey:    scope,
+				Kind:        kind,
+				Value:       value,
+				State:       model.BaselineStateAnomalous,
+				FirstSeenTS: existing.FirstSeenTS,
+				LastSeenTS:  ts,
+				LastAlertTS: nextAlertTS,
+				HitCount:    1,
+			})
+			if !shouldAlert {
+				return nil
+			}
+			return d.buildBaselineSignal(ctx, tenantID, scope, kind, value, ts, traceID, spanID, host, evAttrs)
+		}
+	}
+
+	// Never seen this exact value before in (tenantID, scope, kind). Check whether scope has warmed up.
+	totalHits, earliestFirst, err := d.meta.GetBaselineScopeStats(ctx, tenantID, scope, kind)
+	if err != nil {
+		return nil
+	}
+	warmed := false
+	if d.warmupEvents == 0 && d.warmupDur == 0 {
+		warmed = true
+	} else {
+		if d.warmupEvents > 0 && totalHits >= int64(d.warmupEvents) {
+			warmed = true
+		}
+		if !warmed && d.warmupDur > 0 && earliestFirst > 0 && (ts-earliestFirst) >= d.warmupDur.Nanoseconds() {
+			warmed = true
+		}
+	}
+
+	if !warmed {
+		_, _ = d.meta.UpsertBaseline(ctx, model.TenantBaseline{
+			TenantID:    tenantID,
+			ScopeKey:    scope,
+			Kind:        kind,
+			Value:       value,
+			State:       model.BaselineStateBaseline,
+			FirstSeenTS: ts,
+			LastSeenTS:  ts,
+			HitCount:    1,
+		})
+		return nil
+	}
+
+	// Post-warmup novel value -> persist unblessed as 'anomalous' and emit early-warning signal.
+	_, _ = d.meta.UpsertBaseline(ctx, model.TenantBaseline{
+		TenantID:    tenantID,
+		ScopeKey:    scope,
+		Kind:        kind,
+		Value:       value,
+		State:       model.BaselineStateAnomalous,
+		FirstSeenTS: ts,
+		LastSeenTS:  ts,
+		LastAlertTS: ts,
+		HitCount:    1,
+	})
+	return d.buildBaselineSignal(ctx, tenantID, scope, kind, value, ts, traceID, spanID, host, evAttrs)
+}
+
+func (d *AnomalyDetector) buildBaselineSignal(
+	ctx context.Context,
+	tenantID, scope, kind, value string,
+	ts int64,
+	traceID, spanID, host string,
+	evAttrs map[string]string,
+) *model.SecuritySignal {
+	var traceIDs []string
+	if traceID != "" {
+		traceIDs = []string{traceID}
+	}
+	attrs := map[string]string{
+		"signal_origin":  "behavioral_anomaly",
+		"service":        scope,
+		"baseline_scope": scope,
+		"baseline_kind":  kind,
+		"baseline_value": value,
+	}
+	if host != "" {
+		attrs["host"] = host
+	}
+	if spanID != "" {
+		attrs["span_id"] = spanID
+	}
+	if srcIP := strings.TrimSpace(evAttrs["src_ip"]); srcIP != "" {
+		attrs["src_ip"] = srcIP
+	}
+
+	switch kind {
+	case model.BaselineKindEgressDest:
+		sev := "high"
+		// Escalate to critical if service already has an open critical SAST/DAST finding.
+		if findings, err := d.meta.ListScanFindings(ctx, tenantID, model.FindingFilter{
+			Status:   model.FindingStatusOpen,
+			Severity: "critical",
+			Service:  scope,
+			Limit:    1,
+		}); err == nil && len(findings) > 0 {
+			sev = "critical"
+		}
+		attrs["dst_host"] = value
+		return &model.SecuritySignal{
+			ID:              uuid.NewString(),
+			TenantID:        tenantID,
+			Timestamp:       ts,
+			RuleID:          RuleAnomalyEgressFirstSeen,
+			RuleTitle:       fmt.Sprintf("First-Seen Outbound Egress Destination (%s -> %s)", scope, value),
+			Severity:        sev,
+			DedupKey:        RuleAnomalyEgressFirstSeen + ":" + scope + ":" + value,
+			Status:          model.SignalStatusOpen,
+			MITRETactics:    []string{"TA0011", "TA0010"},
+			MITRETechniques: []string{"T1071", "T1048"},
+			EntityType:      "service",
+			EntityID:        scope,
+			Summary:         fmt.Sprintf("Service %s initiated outbound connection to previously unseen destination %s", scope, value),
+			MatchedTraceIDs: traceIDs,
+			Attrs:           attrs,
+		}
+
+	case model.BaselineKindTLSIssuer:
+		upstream, issuer, _ := strings.Cut(value, "|")
+		attrs["upstream_host"] = upstream
+		attrs["tls.issuer"] = issuer
+		return &model.SecuritySignal{
+			ID:              uuid.NewString(),
+			TenantID:        tenantID,
+			Timestamp:       ts,
+			RuleID:          RuleAnomalyTLSIssuerChange,
+			RuleTitle:       fmt.Sprintf("Unexpected TLS Certificate Authority on %s (%s)", upstream, issuer),
+			Severity:        "critical",
+			DedupKey:        RuleAnomalyTLSIssuerChange + ":" + scope + ":" + value,
+			Status:          model.SignalStatusOpen,
+			MITRETactics:    []string{"TA0005", "TA0006"},
+			MITRETechniques: []string{"T1553", "T1557"},
+			EntityType:      "service",
+			EntityID:        scope,
+			Summary:         fmt.Sprintf("Service %s observed unexpected TLS certificate issuer %q for upstream %s", scope, issuer, upstream),
+			MatchedTraceIDs: traceIDs,
+			Attrs:           attrs,
+		}
+	}
+	return nil
+}
+
+func (d *AnomalyDetector) evalImageDigestDrift(
+	ctx context.Context,
+	tenantID, scope, env, digest string,
+	ts int64,
+	traceID, spanID, host string,
+	evAttrs map[string]string,
+) *model.SecuritySignal {
+	digest = strings.TrimSpace(digest)
+	if digest == "" {
+		return nil
+	}
+
+	// Strict authoritative container scan verification (bypasses warm-up!).
+	latestAuth, _ := d.meta.LatestAuthoritativeContainerScan(ctx, tenantID, scope, env)
+	if latestAuth == nil && env != "" {
+		latestAuth, _ = d.meta.LatestAuthoritativeContainerScan(ctx, tenantID, scope, "")
+	}
+	digestScan, _ := d.meta.HasContainerScanForDigest(ctx, tenantID, scope, env, digest)
+	if digestScan == nil && env != "" {
+		digestScan, _ = d.meta.HasContainerScanForDigest(ctx, tenantID, scope, "", digest)
+	}
+
+	driftKind := ""
+	reason := ""
+	switch {
+	case digestScan == nil:
+		driftKind = model.DriftStatusUnscanned
+		reason = fmt.Sprintf("active container for %s is running unscanned image digest %s", scope, digest)
+	case digestScan.GateFailed:
+		driftKind = model.DriftStatusDrifted
+		reason = fmt.Sprintf("active container for %s is running gate-failed image digest %s", scope, digest)
+	case latestAuth != nil && latestAuth.ImageDigest != "" && !strings.EqualFold(latestAuth.ImageDigest, digest):
+		driftKind = model.DriftStatusDrifted
+		reason = fmt.Sprintf("active container for %s is running stale/drifted image digest %s (expected %s)", scope, digest, latestAuth.ImageDigest)
+	case latestAuth != nil && latestAuth.GateFailed:
+		driftKind = model.DriftStatusDrifted
+		reason = fmt.Sprintf("latest authoritative scan for %s failed gate on digest %s", scope, digest)
+	default:
+		// Verified passing digest: record silently as baseline.
+		_, _ = d.meta.UpsertBaseline(ctx, model.TenantBaseline{
+			TenantID:    tenantID,
+			ScopeKey:    scope,
+			Kind:        model.BaselineKindImageDigest,
+			Value:       digest,
+			State:       model.BaselineStateBaseline,
+			FirstSeenTS: ts,
+			LastSeenTS:  ts,
+			HitCount:    1,
+		})
+		return nil
+	}
+
+	// Check if explicitly trusted or within 1h cooldown.
+	existing, err := d.meta.GetBaseline(ctx, tenantID, scope, model.BaselineKindImageDigest, digest)
+	if err == nil && existing != nil {
+		if existing.State == model.BaselineStateTrusted {
+			_, _ = d.meta.UpsertBaseline(ctx, model.TenantBaseline{
+				TenantID:    tenantID,
+				ScopeKey:    scope,
+				Kind:        model.BaselineKindImageDigest,
+				Value:       digest,
+				State:       model.BaselineStateTrusted,
+				FirstSeenTS: existing.FirstSeenTS,
+				LastSeenTS:  ts,
+				HitCount:    1,
+			})
+			return nil
+		}
+		if existing.LastAlertTS > 0 && (ts-existing.LastAlertTS) < AnomalyCooldown.Nanoseconds() {
+			_, _ = d.meta.UpsertBaseline(ctx, model.TenantBaseline{
+				TenantID:    tenantID,
+				ScopeKey:    scope,
+				Kind:        model.BaselineKindImageDigest,
+				Value:       digest,
+				State:       model.BaselineStateAnomalous,
+				FirstSeenTS: existing.FirstSeenTS,
+				LastSeenTS:  ts,
+				LastAlertTS: existing.LastAlertTS,
+				HitCount:    1,
+			})
+			return nil
+		}
+	}
+
+	_, _ = d.meta.UpsertBaseline(ctx, model.TenantBaseline{
+		TenantID:    tenantID,
+		ScopeKey:    scope,
+		Kind:        model.BaselineKindImageDigest,
+		Value:       digest,
+		State:       model.BaselineStateAnomalous,
+		FirstSeenTS: ts,
+		LastSeenTS:  ts,
+		LastAlertTS: ts,
+		HitCount:    1,
+	})
+
+	var traceIDs []string
+	if traceID != "" {
+		traceIDs = []string{traceID}
+	}
+	attrs := map[string]string{
+		"signal_origin":  "behavioral_anomaly",
+		"service":        scope,
+		"baseline_scope": scope,
+		"baseline_kind":  model.BaselineKindImageDigest,
+		"baseline_value": digest,
+		"image_digest":   digest,
+		"drift_status":   driftKind,
+	}
+	if latestAuth != nil && latestAuth.ImageDigest != "" {
+		attrs["expected_digest"] = latestAuth.ImageDigest
+	}
+	if host != "" {
+		attrs["host"] = host
+	}
+	if ctr := firstNonEmptyMap(evAttrs, "container.id", "aws.ecs.task.arn"); ctr != "" {
+		attrs["container_id"] = ctr
+	}
+	if spanID != "" {
+		attrs["span_id"] = spanID
+	}
+
+	return &model.SecuritySignal{
+		ID:              uuid.NewString(),
+		TenantID:        tenantID,
+		Timestamp:       ts,
+		RuleID:          RuleAnomalyUnscannedDrift,
+		RuleTitle:       fmt.Sprintf("Container Image Digest Drift (%s: %s)", scope, strings.ToUpper(driftKind)),
+		Severity:        "high",
+		DedupKey:        RuleAnomalyUnscannedDrift + ":" + scope + ":" + digest,
+		Status:          model.SignalStatusOpen,
+		MITRETactics:    []string{"TA0001"},
+		MITRETechniques: []string{"T1195.002"},
+		EntityType:      "service",
+		EntityID:        scope,
+		Summary:         reason,
+		MatchedTraceIDs: traceIDs,
+		Attrs:           attrs,
+	}
+}
+
+func (d *AnomalyDetector) recordWAFBlock(tenantID, srcIP string, ts int64, ruleID, targetHost string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.wafBlocks) >= maxTrackedWAFBlockEntries {
+		cutoff := ts - WAFPenetrationWindow.Nanoseconds()
+		for k, v := range d.wafBlocks {
+			if v.lastBlockTS < cutoff {
+				delete(d.wafBlocks, k)
+			}
+		}
+		if len(d.wafBlocks) >= maxTrackedWAFBlockEntries {
+			clear(d.wafBlocks)
+		}
+	}
+	d.wafBlocks[wafBlockKey{tenantID: tenantID, srcIP: srcIP}] = wafBlockEntry{
+		lastBlockTS: ts,
+		ruleID:      ruleID,
+		targetHost:  targetHost,
+	}
+}
+
+func (d *AnomalyDetector) evalWAFToOriginPenetration(tenantID, scope string, sp model.SpanRecord, ts int64) *model.SecuritySignal {
+	srcIP := firstNonEmptyMap(sp.Attrs, "src_ip", "client.address", "net.peer.ip")
+	if srcIP == "" {
+		return nil
+	}
+
+	isError := strings.EqualFold(sp.StatusCode, "ERROR")
+	httpStatus, _ := strconv.Atoi(strings.TrimSpace(sp.Attrs["http.status_code"]))
+	is5xx := httpStatus >= 500
+	target := strings.ToLower(firstNonEmptyMap(sp.Attrs, "http.target", "http.route", "url.path") + " " + sp.Operation)
+	isSensitivePath := strings.Contains(target, "/admin") || strings.Contains(target, "/auth") || strings.Contains(target, "/login") || strings.Contains(target, "/members") || strings.Contains(target, "/orders")
+	if !isError && !is5xx && !(httpStatus >= 200 && httpStatus < 300 && isSensitivePath) {
+		return nil
+	}
+
+	d.mu.Lock()
+	blk, ok := d.wafBlocks[wafBlockKey{tenantID: tenantID, srcIP: srcIP}]
+	if !ok || ts < blk.lastBlockTS || (ts-blk.lastBlockTS) > WAFPenetrationWindow.Nanoseconds() {
+		d.mu.Unlock()
+		return nil
+	}
+	ak := wafPenAlertKey{tenantID: tenantID, srcIP: srcIP, service: scope}
+	if prev, seen := d.wafPenAlert[ak]; seen && (ts-prev) < AnomalyCooldown.Nanoseconds() {
+		d.mu.Unlock()
+		return nil
+	}
+	if len(d.wafPenAlert) >= maxTrackedWAFAlertCooldowns {
+		clear(d.wafPenAlert)
+	}
+	d.wafPenAlert[ak] = ts
+	d.mu.Unlock()
+
+	var traceIDs []string
+	if sp.TraceID != "" {
+		traceIDs = []string{sp.TraceID}
+	}
+	attrs := map[string]string{
+		"signal_origin": "behavioral_anomaly",
+		"service":       scope,
+		"src_ip":        srcIP,
+		"waf_rule_id":   blk.ruleID,
+		"span_id":       sp.SpanID,
+		"operation":     sp.Operation,
+	}
+	if sp.Host != "" {
+		attrs["host"] = sp.Host
+	}
+
+	return &model.SecuritySignal{
+		ID:              uuid.NewString(),
+		TenantID:        tenantID,
+		Timestamp:       ts,
+		RuleID:          RuleAnomalyWAFToOrigin,
+		RuleTitle:       fmt.Sprintf("WAF-to-Origin Penetration Detected (%s -> %s)", srcIP, scope),
+		Severity:        "critical",
+		DedupKey:        RuleAnomalyWAFToOrigin + ":" + srcIP + ":" + scope,
+		Status:          model.SignalStatusOpen,
+		MITRETactics:    []string{"TA0001"},
+		MITRETechniques: []string{"T1190"},
+		EntityType:      "ip",
+		EntityID:        srcIP,
+		Summary:         fmt.Sprintf("Source IP %s previously blocked by WAF reached origin service %s (%s, status=%s)", srcIP, scope, sp.Operation, firstNonEmptyMap(sp.Attrs, "http.status_code", sp.StatusCode)),
+		MatchedTraceIDs: traceIDs,
+		Attrs:           attrs,
+	}
+}
+
+func resolveAnomalyScope(service, host string) string {
+	s := strings.TrimSpace(service)
+	if s != "" && s != "unknown" && s != "ndjson" && s != "ci-scanner" {
+		return s
+	}
+	return strings.TrimSpace(host)
+}
+
+func firstNonEmptyMap(m map[string]string, keys ...string) string {
+	if len(m) == 0 {
+		return ""
+	}
+	for _, k := range keys {
+		if v := strings.TrimSpace(m[k]); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func normalizeAnomalyHost(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		s = s[idx+3:]
+	}
+	if slash := strings.IndexByte(s, '/'); slash >= 0 {
+		s = s[:slash]
+	}
+	if strings.Count(s, ":") == 1 {
+		if colon := strings.IndexByte(s, ':'); colon > 0 {
+			s = s[:colon]
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
+func isPublicAnomalyIP(raw string) bool {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return !addr.IsPrivate() && !addr.IsLoopback() && !addr.IsLinkLocalUnicast() && !addr.IsLinkLocalMulticast() && !addr.IsUnspecified()
+}
+
+func extractAnomalyEgress(attrs map[string]string, isClientSpan bool) string {
+	if len(attrs) == 0 {
+		return ""
+	}
+	if h := normalizeAnomalyHost(firstNonEmptyMap(attrs, "dst_host", "egress.host")); h != "" {
+		return h
+	}
+	if ip := strings.TrimSpace(attrs["dst_ip"]); isPublicAnomalyIP(ip) {
+		return ip
+	}
+	if isClientSpan {
+		peer := normalizeAnomalyHost(firstNonEmptyMap(attrs, "net.peer.name", "server.address"))
+		if peer != "" && peer != "localhost" && !strings.HasSuffix(peer, ".local") && !strings.HasSuffix(peer, ".internal") {
+			if addr, err := netip.ParseAddr(peer); err == nil {
+				if isPublicAnomalyIP(addr.String()) {
+					return addr.String()
+				}
+			} else if strings.Contains(peer, ".") {
+				return peer
+			}
+		}
+	}
+	return ""
+}

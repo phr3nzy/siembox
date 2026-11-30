@@ -261,3 +261,276 @@ func (w *WebhookDispatcher) Send(ctx context.Context, targetURL string, secret s
 func (w *WebhookDispatcher) SendSignal(ctx context.Context, targetURL, secret string, sig model.SecuritySignal) error {
 	return w.Send(ctx, targetURL, secret, sig)
 }
+
+// ValidateWebhookURL validates webhook scheme, host, and SSRF IP/hostname policy at configuration time.
+func ValidateWebhookURL(rawURL string, allowPrivate bool) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("siem: invalid webhook url: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("siem: unsupported webhook scheme %q (expected http or https)", u.Scheme)
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return errors.New("siem: webhook url missing hostname")
+	}
+	if !allowPrivate {
+		if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || host == "metadata.google.internal" || host == "metadata" {
+			return fmt.Errorf("%w: %s", ErrBlockedWebhookIP, host)
+		}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			if isBlockedWebhookIP(ip) {
+				return fmt.Errorf("%w: %s", ErrBlockedWebhookIP, host)
+			}
+		}
+	}
+	return nil
+}
+
+// MaskWebhookURL redacts bearer path tokens (Slack/Discord), userinfo, and query values for safe API display.
+func MaskWebhookURL(provider, rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "***"
+	}
+	u.User = nil
+	if u.RawQuery != "" {
+		q := u.Query()
+		for k := range q {
+			q.Set(k, "***")
+		}
+		u.RawQuery = q.Encode()
+	}
+	hostLower := strings.ToLower(u.Hostname())
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	segs := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	switch {
+	case prov == model.WebhookProviderSlack || strings.Contains(hostLower, "slack.com"):
+		if len(segs) >= 4 && segs[0] == "services" {
+			segs[len(segs)-1] = "***"
+			u.Path = "/" + strings.Join(segs, "/")
+		} else if len(segs) >= 2 && segs[len(segs)-1] != "" {
+			segs[len(segs)-1] = "***"
+			u.Path = "/" + strings.Join(segs, "/")
+		}
+	case prov == model.WebhookProviderDiscord || strings.Contains(hostLower, "discord.com") || strings.Contains(hostLower, "discordapp.com"):
+		if len(segs) >= 4 && segs[0] == "api" && segs[1] == "webhooks" {
+			segs[len(segs)-1] = "***"
+			u.Path = "/" + strings.Join(segs, "/")
+		} else if len(segs) >= 2 && segs[len(segs)-1] != "" {
+			segs[len(segs)-1] = "***"
+			u.Path = "/" + strings.Join(segs, "/")
+		}
+	}
+	out := u.Scheme + "://" + u.Host + u.Path
+	if u.RawQuery != "" {
+		out += "?" + u.RawQuery
+	}
+	return out
+}
+
+type webhookSummary struct {
+	Title    string
+	Severity string
+	Detail   string
+	DedupKey string
+	Fields   []struct{ Name, Value string }
+}
+
+func summarizeWebhookPayload(eventType string, payload any) webhookSummary {
+	sum := webhookSummary{
+		Title:    fmt.Sprintf("Siembox Alert (%s)", eventType),
+		Severity: "high",
+		DedupKey: "siembox-" + eventType,
+	}
+	switch v := payload.(type) {
+	case model.AttackStory:
+		sum.Title = v.Title
+		sum.Severity = firstNonEmptyStr(v.Severity, "high")
+		sum.DedupKey = "story:" + v.ID
+		sum.Detail = fmt.Sprintf("Actor: %s | Services: %s | Signals: %d | MITRE: %s",
+			firstNonEmptyStr(v.PrimaryActor, "n/a"),
+			strings.Join(v.AffectedServices, ", "),
+			v.SignalCount,
+			strings.Join(v.MITRETactics, " -> "),
+		)
+		sum.Fields = []struct{ Name, Value string }{
+			{"Severity", strings.ToUpper(sum.Severity)},
+			{"Primary Actor", firstNonEmptyStr(v.PrimaryActor, "—")},
+			{"Affected Services", firstNonEmptyStr(strings.Join(v.AffectedServices, ", "), "—")},
+			{"MITRE Kill Chain", firstNonEmptyStr(strings.Join(v.MITRETactics, " -> "), "—")},
+		}
+	case *model.AttackStory:
+		if v != nil {
+			return summarizeWebhookPayload(eventType, *v)
+		}
+	case model.SecuritySignal:
+		sum.Title = firstNonEmptyStr(v.RuleTitle, v.RuleID)
+		sum.Severity = firstNonEmptyStr(v.Severity, "high")
+		sum.DedupKey = firstNonEmptyStr(v.DedupKey, "signal:"+v.ID)
+		sum.Detail = firstNonEmptyStr(v.Summary, v.RuleTitle)
+		sum.Fields = []struct{ Name, Value string }{
+			{"Severity", strings.ToUpper(sum.Severity)},
+			{"Rule", v.RuleID},
+			{"Entity", strings.Trim(v.EntityType+":"+v.EntityID, ":")},
+		}
+	case model.ScanRun:
+		sum.Title = fmt.Sprintf("CI Security Gate Failed (%s on %s)", v.Scanner, firstNonEmptyStr(v.Repo, v.Target))
+		sum.Severity = "critical"
+		sum.DedupKey = "scan:" + v.ID
+		sum.Detail = fmt.Sprintf("%d critical, %d high, %d secrets (%d total findings)", v.CriticalCount, v.HighCount, v.SecretCount, v.TotalFindings)
+		sum.Fields = []struct{ Name, Value string }{
+			{"Scanner", v.Scanner},
+			{"Target", firstNonEmptyStr(v.Repo, v.Target)},
+			{"Service", firstNonEmptyStr(v.Service, "—")},
+			{"Critical / Secrets", fmt.Sprintf("%d / %d", v.CriticalCount, v.SecretCount)},
+		}
+	case map[string]any:
+		if t, ok := v["title"].(string); ok && t != "" {
+			sum.Title = t
+		}
+		if s, ok := v["severity"].(string); ok && s != "" {
+			sum.Severity = s
+		}
+		if d, ok := v["detail"].(string); ok && d != "" {
+			sum.Detail = d
+		}
+	}
+	return sum
+}
+
+// DispatchEvent formats payload for target.Provider (slack, discord, pagerduty, generic) and delivers
+// over the DNS-pinning SSRF-safe HTTP client, returning the HTTP status code and any error.
+func (w *WebhookDispatcher) DispatchEvent(ctx context.Context, target model.AlertWebhook, eventType string, payload any) (int, error) {
+	if w == nil || w.client == nil {
+		return 0, errors.New("siem: nil webhook dispatcher")
+	}
+	if err := ValidateWebhookURL(target.URL, w.allowPrivate); err != nil {
+		return 0, err
+	}
+
+	sum := summarizeWebhookPayload(eventType, payload)
+	var (
+		body      []byte
+		err       error
+		signHMAC  bool
+	)
+
+	switch strings.ToLower(strings.TrimSpace(target.Provider)) {
+	case model.WebhookProviderSlack:
+		fieldBlocks := make([]map[string]any, 0, len(sum.Fields))
+		for _, f := range sum.Fields {
+			fieldBlocks = append(fieldBlocks, map[string]any{
+				"type": "mrkdwn",
+				"text": fmt.Sprintf("*%s:*\n%s", f.Name, f.Value),
+			})
+		}
+		blocks := []map[string]any{
+			{
+				"type": "header",
+				"text": map[string]any{"type": "plain_text", "text": fmt.Sprintf("[%s] %s", strings.ToUpper(sum.Severity), sum.Title)},
+			},
+			{
+				"type": "section",
+				"text": map[string]any{"type": "mrkdwn", "text": firstNonEmptyStr(sum.Detail, sum.Title)},
+			},
+		}
+		if len(fieldBlocks) > 0 {
+			blocks = append(blocks, map[string]any{"type": "section", "fields": fieldBlocks})
+		}
+		body, err = json.Marshal(map[string]any{
+			"text":   fmt.Sprintf("[Siembox %s] %s — %s", strings.ToUpper(sum.Severity), sum.Title, sum.Detail),
+			"blocks": blocks,
+		})
+
+	case model.WebhookProviderDiscord:
+		color := 0xf59e0b
+		switch strings.ToLower(sum.Severity) {
+		case "critical":
+			color = 0xef4444
+		case "high":
+			color = 0xf97316
+		case "low":
+			color = 0x3b82f6
+		}
+		embedFields := make([]map[string]any, 0, len(sum.Fields))
+		for _, f := range sum.Fields {
+			embedFields = append(embedFields, map[string]any{
+				"name":   f.Name,
+				"value":  firstNonEmptyStr(f.Value, "—"),
+				"inline": true,
+			})
+		}
+		body, err = json.Marshal(map[string]any{
+			"username": "Siembox Virtual Commander",
+			"embeds": []map[string]any{{
+				"title":       fmt.Sprintf("[%s] %s", strings.ToUpper(sum.Severity), sum.Title),
+				"description": sum.Detail,
+				"color":       color,
+				"fields":      embedFields,
+				"timestamp":   time.Now().UTC().Format(time.RFC3339),
+			}},
+		})
+
+	case model.WebhookProviderPagerDuty:
+		pdSev := "warning"
+		switch strings.ToLower(sum.Severity) {
+		case "critical":
+			pdSev = "critical"
+		case "high":
+			pdSev = "error"
+		case "low":
+			pdSev = "info"
+		}
+		body, err = json.Marshal(map[string]any{
+			"routing_key":  target.Secret,
+			"event_action": "trigger",
+			"dedup_key":    sum.DedupKey,
+			"payload": map[string]any{
+				"summary":        fmt.Sprintf("[Siembox] %s", sum.Title),
+				"source":         "siembox",
+				"severity":       pdSev,
+				"timestamp":      time.Now().UTC().Format(time.RFC3339),
+				"custom_details": payload,
+			},
+		})
+
+	default:
+		signHMAC = target.Secret != ""
+		body, err = json.Marshal(map[string]any{
+			"event_type": eventType,
+			"severity":   sum.Severity,
+			"sent_at":    time.Now().UTC().Format(time.RFC3339),
+			"data":       payload,
+		})
+	}
+	if err != nil {
+		return 0, fmt.Errorf("siem: marshal %s webhook payload: %w", target.Provider, err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSpace(target.URL), bytes.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "Siembox-Webhook/1.6")
+	req.Header.Set("X-Siembox-Event", eventType)
+	if signHMAC {
+		req.Header.Set("X-Siembox-Signature", ComputeWebhookSignature(target.Secret, body))
+	}
+
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp.StatusCode, fmt.Errorf("siem: webhook returned HTTP %d", resp.StatusCode)
+	}
+	return resp.StatusCode, nil
+}
