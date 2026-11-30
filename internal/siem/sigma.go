@@ -79,6 +79,8 @@ type CompiledRule struct {
 	targetSignal string // "logs", "spans", or "any"
 	selections   map[string]selectionMatcher
 	condAST      condNode
+	logGate      ruleGate
+	step0LogGate ruleGate
 }
 
 // MatchLog evaluates the base Sigma detection AST against a single LogRecord.
@@ -199,6 +201,7 @@ func CompileRule(yamlBytes []byte) (*CompiledRule, error) {
 	}
 
 	selections := make(map[string]selectionMatcher)
+	selMetas := make(map[string]selMeta)
 	var conditionRaw string
 	for k, v := range raw.Detection {
 		if k == "condition" {
@@ -212,14 +215,15 @@ func CompileRule(yamlBytes []byte) (*CompiledRule, error) {
 		if k == "timeframe" {
 			continue
 		}
-		m, err := compileSelection(k, v)
+		m, sm, err := compileSelectionWithMeta(k, v)
 		if err != nil {
 			return nil, fmt.Errorf("siem: rule %q selection %q: %w", raw.ID, k, err)
 		}
 		selections[k] = m
+		selMetas[k] = sm
 	}
 
-	corr, err := compileCorrelation(raw.ID, raw.Correlation, selections)
+	corr, step0LogGate, err := compileCorrelation(raw.ID, raw.Correlation, selections, selMetas)
 	if err != nil {
 		return nil, err
 	}
@@ -263,6 +267,10 @@ func CompileRule(yamlBytes []byte) (*CompiledRule, error) {
 	}
 
 	tactics, techniques := parseMITRETags(raw.Tags)
+	var logGate ruleGate
+	if targetSig != "spans" && corr.Type != CorrelationSequence {
+		logGate = condGateForLog(condAST, selMetas)
+	}
 
 	return &CompiledRule{
 		ID:              raw.ID,
@@ -281,6 +289,8 @@ func CompileRule(yamlBytes []byte) (*CompiledRule, error) {
 		targetSignal:    targetSig,
 		selections:      selections,
 		condAST:         condAST,
+		logGate:         logGate,
+		step0LogGate:    step0LogGate,
 	}, nil
 }
 
@@ -351,10 +361,10 @@ func resolveTargetSignal(ls LogSourceSpec, corrType string) (string, error) {
 	}
 }
 
-func compileCorrelation(ruleID string, raw rawCorrelation, topSelections map[string]selectionMatcher) (CorrelationSpec, error) {
+func compileCorrelation(ruleID string, raw rawCorrelation, topSelections map[string]selectionMatcher, topSelMetas map[string]selMeta) (CorrelationSpec, ruleGate, error) {
 	typStr := strings.ToLower(strings.TrimSpace(raw.Type))
 	if typStr == "" || typStr == string(CorrelationStateless) {
-		return CorrelationSpec{Type: CorrelationStateless}, nil
+		return CorrelationSpec{Type: CorrelationStateless}, ruleGate{}, nil
 	}
 
 	cleanList := func(in []string) []string {
@@ -371,10 +381,10 @@ func compileCorrelation(ruleID string, raw rawCorrelation, topSelections map[str
 	case CorrelationThreshold:
 		win, err := time.ParseDuration(strings.TrimSpace(raw.Window))
 		if err != nil || win <= 0 {
-			return CorrelationSpec{}, fmt.Errorf("siem: rule %q threshold requires positive window", ruleID)
+			return CorrelationSpec{}, ruleGate{}, fmt.Errorf("siem: rule %q threshold requires positive window", ruleID)
 		}
 		if raw.Count < 1 {
-			return CorrelationSpec{}, fmt.Errorf("siem: rule %q threshold requires count >= 1", ruleID)
+			return CorrelationSpec{}, ruleGate{}, fmt.Errorf("siem: rule %q threshold requires count >= 1", ruleID)
 		}
 		return CorrelationSpec{
 			Type:          CorrelationThreshold,
@@ -383,21 +393,22 @@ func compileCorrelation(ruleID string, raw rawCorrelation, topSelections map[str
 			Window:        win,
 			Count:         raw.Count,
 			DistinctField: strings.TrimSpace(raw.DistinctField),
-		}, nil
+		}, ruleGate{}, nil
 
 	case CorrelationSequence:
 		win, err := time.ParseDuration(strings.TrimSpace(raw.Window))
 		if err != nil || win <= 0 {
-			return CorrelationSpec{}, fmt.Errorf("siem: rule %q sequence requires positive window", ruleID)
+			return CorrelationSpec{}, ruleGate{}, fmt.Errorf("siem: rule %q sequence requires positive window", ruleID)
 		}
 		gb := cleanList(raw.GroupBy)
 		gbAny := cleanList(raw.GroupByAny)
 		if len(gb) == 0 && len(gbAny) == 0 {
-			return CorrelationSpec{}, fmt.Errorf("siem: rule %q sequence requires group_by or group_by_any", ruleID)
+			return CorrelationSpec{}, ruleGate{}, fmt.Errorf("siem: rule %q sequence requires group_by or group_by_any", ruleID)
 		}
 		if len(raw.Steps) < 2 {
-			return CorrelationSpec{}, fmt.Errorf("siem: rule %q sequence requires at least 2 steps", ruleID)
+			return CorrelationSpec{}, ruleGate{}, fmt.Errorf("siem: rule %q sequence requires at least 2 steps", ruleID)
 		}
+		var step0Gate ruleGate
 		steps := make([]CompiledStep, 0, len(raw.Steps))
 		for idx, st := range raw.Steps {
 			stepSig := strings.ToLower(strings.TrimSpace(st.Signal))
@@ -409,34 +420,43 @@ func compileCorrelation(ruleID string, raw rawCorrelation, topSelections map[str
 			case "spans", "span", "traces", "trace":
 				stepSig = "spans"
 			default:
-				return CorrelationSpec{}, fmt.Errorf("siem: rule %q step %d invalid signal %q", ruleID, idx, st.Signal)
+				return CorrelationSpec{}, ruleGate{}, fmt.Errorf("siem: rule %q step %d invalid signal %q", ruleID, idx, st.Signal)
 			}
 
 			var stepFn func(ev eventAccessor) bool
+			var g ruleGate
 			switch {
 			case strings.TrimSpace(st.Selection) != "":
 				selName := strings.TrimSpace(st.Selection)
 				sel, ok := topSelections[selName]
 				if !ok {
-					return CorrelationSpec{}, fmt.Errorf("siem: rule %q step %d references unknown selection %q", ruleID, idx, selName)
+					return CorrelationSpec{}, ruleGate{}, fmt.Errorf("siem: rule %q step %d references unknown selection %q", ruleID, idx, selName)
 				}
 				stepFn = sel
+				if sm, ok := topSelMetas[selName]; ok {
+					g = selectionGateForLog(sm)
+				}
 			case strings.TrimSpace(st.Condition) != "":
 				ast, err := parseConditionAST(strings.TrimSpace(st.Condition), topSelections)
 				if err != nil {
-					return CorrelationSpec{}, fmt.Errorf("siem: rule %q step %d invalid condition: %w", ruleID, idx, err)
+					return CorrelationSpec{}, ruleGate{}, fmt.Errorf("siem: rule %q step %d invalid condition: %w", ruleID, idx, err)
 				}
 				stepFn = func(ev eventAccessor) bool {
 					return ast.eval(ev, topSelections)
 				}
+				g = condGateForLog(ast, topSelMetas)
 			case len(st.Detection) > 0:
-				sel, err := compileSelection(fmt.Sprintf("step_%d", idx), st.Detection)
+				sel, sm, err := compileSelectionWithMeta(fmt.Sprintf("step_%d", idx), st.Detection)
 				if err != nil {
-					return CorrelationSpec{}, fmt.Errorf("siem: rule %q step %d inline detection: %w", ruleID, idx, err)
+					return CorrelationSpec{}, ruleGate{}, fmt.Errorf("siem: rule %q step %d inline detection: %w", ruleID, idx, err)
 				}
 				stepFn = sel
+				g = selectionGateForLog(sm)
 			default:
-				return CorrelationSpec{}, fmt.Errorf("siem: rule %q step %d must specify selection, condition, or detection", ruleID, idx)
+				return CorrelationSpec{}, ruleGate{}, fmt.Errorf("siem: rule %q step %d must specify selection, condition, or detection", ruleID, idx)
+			}
+			if idx == 0 && stepSig != "spans" {
+				step0Gate = g
 			}
 
 			capturedSig := stepSig
@@ -465,13 +485,13 @@ func compileCorrelation(ruleID string, raw rawCorrelation, topSelections map[str
 			GroupByAny: gbAny,
 			Window:     win,
 			Steps:      steps,
-		}, nil
+		}, step0Gate, nil
 
 	case CorrelationFirstSeen:
 		ef := strings.TrimSpace(raw.EntityField)
 		vf := strings.TrimSpace(raw.ValueField)
 		if ef == "" || vf == "" {
-			return CorrelationSpec{}, fmt.Errorf("siem: rule %q first_seen requires entity_field and value_field", ruleID)
+			return CorrelationSpec{}, ruleGate{}, fmt.Errorf("siem: rule %q first_seen requires entity_field and value_field", ruleID)
 		}
 		warmup := raw.WarmupEvents
 		if warmup <= 0 {
@@ -482,15 +502,15 @@ func compileCorrelation(ruleID string, raw rawCorrelation, topSelections map[str
 			EntityField:  ef,
 			ValueField:   vf,
 			WarmupEvents: warmup,
-		}, nil
+		}, ruleGate{}, nil
 
 	case CorrelationAnomaly:
 		mf := strings.TrimSpace(raw.MetricField)
 		if mf == "" {
-			return CorrelationSpec{}, fmt.Errorf("siem: rule %q anomaly requires metric_field", ruleID)
+			return CorrelationSpec{}, ruleGate{}, fmt.Errorf("siem: rule %q anomaly requires metric_field", ruleID)
 		}
 		if raw.ZScore <= 0 {
-			return CorrelationSpec{}, fmt.Errorf("siem: rule %q anomaly requires z_score > 0", ruleID)
+			return CorrelationSpec{}, ruleGate{}, fmt.Errorf("siem: rule %q anomaly requires z_score > 0", ruleID)
 		}
 		minSamples := raw.MinSamples
 		if minSamples < 2 {
@@ -503,10 +523,10 @@ func compileCorrelation(ruleID string, raw rawCorrelation, topSelections map[str
 			MetricField: mf,
 			ZScore:      raw.ZScore,
 			MinSamples:  minSamples,
-		}, nil
+		}, ruleGate{}, nil
 
 	default:
-		return CorrelationSpec{}, fmt.Errorf("siem: rule %q unsupported correlation type %q", ruleID, raw.Type)
+		return CorrelationSpec{}, ruleGate{}, fmt.Errorf("siem: rule %q unsupported correlation type %q", ruleID, raw.Type)
 	}
 }
 
@@ -514,24 +534,38 @@ func compileCorrelation(ruleID string, raw rawCorrelation, topSelections map[str
 
 type selectionMatcher func(ev eventAccessor) bool
 
-func compileSelection(name string, raw any) (selectionMatcher, error) {
+func compileSelectionWithMeta(name string, raw any) (selectionMatcher, selMeta, error) {
 	switch v := raw.(type) {
 	case map[string]any:
 		if len(v) == 0 {
-			return nil, fmt.Errorf("empty selection %q", name)
+			return nil, selMeta{}, fmt.Errorf("empty selection %q", name)
 		}
 		keys := make([]string, 0, len(v))
 		for k := range v {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		var fieldMatchers []selectionMatcher
+		type compiledClause struct {
+			fn   selectionMatcher
+			meta clauseMeta
+		}
+		clauses := make([]compiledClause, 0, len(keys))
 		for _, spec := range keys {
-			fm, err := compileFieldClause(spec, v[spec])
+			fm, cm, err := compileFieldClauseWithMeta(spec, v[spec])
 			if err != nil {
-				return nil, err
+				return nil, selMeta{}, err
 			}
-			fieldMatchers = append(fieldMatchers, fm)
+			clauses = append(clauses, compiledClause{fn: fm, meta: cm})
+		}
+		// Evaluate cheapest clauses first (missing attr lookups & exact matches before contains/regex).
+		sort.SliceStable(clauses, func(i, j int) bool {
+			return clauses[i].meta.cost < clauses[j].meta.cost
+		})
+		fieldMatchers := make([]selectionMatcher, len(clauses))
+		metas := make([]clauseMeta, len(clauses))
+		for i, c := range clauses {
+			fieldMatchers[i] = c.fn
+			metas[i] = c.meta
 		}
 		return func(ev eventAccessor) bool {
 			for _, fm := range fieldMatchers {
@@ -540,25 +574,27 @@ func compileSelection(name string, raw any) (selectionMatcher, error) {
 				}
 			}
 			return true
-		}, nil
+		}, selMeta{clauses: metas}, nil
 
 	case []any:
 		if len(v) == 0 {
-			return nil, fmt.Errorf("empty list selection %q", name)
+			return nil, selMeta{}, fmt.Errorf("empty list selection %q", name)
 		}
 		// Sigma list of maps (OR of maps) or keyword list of strings (OR of case-insensitive contains over all strings)
 		if _, isMap := v[0].(map[string]any); isMap {
 			var sub []selectionMatcher
+			subMetas := make([]selMeta, 0, len(v))
 			for i, item := range v {
 				mp, ok := item.(map[string]any)
 				if !ok {
-					return nil, fmt.Errorf("mixed types in list selection %q at index %d", name, i)
+					return nil, selMeta{}, fmt.Errorf("mixed types in list selection %q at index %d", name, i)
 				}
-				m, err := compileSelection(fmt.Sprintf("%s[%d]", name, i), mp)
+				m, sm, err := compileSelectionWithMeta(fmt.Sprintf("%s[%d]", name, i), mp)
 				if err != nil {
-					return nil, err
+					return nil, selMeta{}, err
 				}
 				sub = append(sub, m)
+				subMetas = append(subMetas, sm)
 			}
 			return func(ev eventAccessor) bool {
 				for _, m := range sub {
@@ -567,7 +603,7 @@ func compileSelection(name string, raw any) (selectionMatcher, error) {
 					}
 				}
 				return false
-			}, nil
+			}, selMeta{isOr: true, orMeta: subMetas}, nil
 		}
 		keywords := make([]string, 0, len(v))
 		keywordsASCII := make([]bool, 0, len(v))
@@ -587,10 +623,10 @@ func compileSelection(name string, raw any) (selectionMatcher, error) {
 				}
 			}
 			return false
-		}, nil
+		}, selMeta{unprunable: true}, nil
 
 	default:
-		return nil, fmt.Errorf("unsupported selection %q type %T", name, raw)
+		return nil, selMeta{}, fmt.Errorf("unsupported selection %q type %T", name, raw)
 	}
 }
 
@@ -609,11 +645,11 @@ const (
 	modeLTE
 )
 
-func compileFieldClause(spec string, rawVal any) (selectionMatcher, error) {
+func compileFieldClauseWithMeta(spec string, rawVal any) (selectionMatcher, clauseMeta, error) {
 	parts := strings.Split(spec, "|")
 	field := strings.TrimSpace(parts[0])
 	if field == "" {
-		return nil, fmt.Errorf("missing field name in %q", spec)
+		return nil, clauseMeta{}, fmt.Errorf("missing field name in %q", spec)
 	}
 
 	mode := modeExact
@@ -630,73 +666,130 @@ func compileFieldClause(spec string, rawVal any) (selectionMatcher, error) {
 			caseSensitive = true
 		case "contains":
 			if modeSet {
-				return nil, fmt.Errorf("conflicting modifiers in %q", spec)
+				return nil, clauseMeta{}, fmt.Errorf("conflicting modifiers in %q", spec)
 			}
 			mode, modeSet = modeContains, true
 		case "startswith":
 			if modeSet {
-				return nil, fmt.Errorf("conflicting modifiers in %q", spec)
+				return nil, clauseMeta{}, fmt.Errorf("conflicting modifiers in %q", spec)
 			}
 			mode, modeSet = modeStartsWith, true
 		case "endswith":
 			if modeSet {
-				return nil, fmt.Errorf("conflicting modifiers in %q", spec)
+				return nil, clauseMeta{}, fmt.Errorf("conflicting modifiers in %q", spec)
 			}
 			mode, modeSet = modeEndsWith, true
 		case "re", "regex":
 			if modeSet {
-				return nil, fmt.Errorf("conflicting modifiers in %q", spec)
+				return nil, clauseMeta{}, fmt.Errorf("conflicting modifiers in %q", spec)
 			}
 			mode, modeSet = modeRegex, true
 		case "cidr":
 			if modeSet {
-				return nil, fmt.Errorf("conflicting modifiers in %q", spec)
+				return nil, clauseMeta{}, fmt.Errorf("conflicting modifiers in %q", spec)
 			}
 			mode, modeSet = modeCIDR, true
 		case "gt":
 			if modeSet {
-				return nil, fmt.Errorf("conflicting modifiers in %q", spec)
+				return nil, clauseMeta{}, fmt.Errorf("conflicting modifiers in %q", spec)
 			}
 			mode, modeSet = modeGT, true
 		case "gte":
 			if modeSet {
-				return nil, fmt.Errorf("conflicting modifiers in %q", spec)
+				return nil, clauseMeta{}, fmt.Errorf("conflicting modifiers in %q", spec)
 			}
 			mode, modeSet = modeGTE, true
 		case "lt":
 			if modeSet {
-				return nil, fmt.Errorf("conflicting modifiers in %q", spec)
+				return nil, clauseMeta{}, fmt.Errorf("conflicting modifiers in %q", spec)
 			}
 			mode, modeSet = modeLT, true
 		case "lte":
 			if modeSet {
-				return nil, fmt.Errorf("conflicting modifiers in %q", spec)
+				return nil, clauseMeta{}, fmt.Errorf("conflicting modifiers in %q", spec)
 			}
 			mode, modeSet = modeLTE, true
 		default:
-			return nil, fmt.Errorf("unknown field modifier %q in %q", mod, spec)
+			return nil, clauseMeta{}, fmt.Errorf("unknown field modifier %q in %q", mod, spec)
 		}
 	}
 
 	rawItems := expandValueList(rawVal)
 	if len(rawItems) == 0 {
-		return nil, fmt.Errorf("empty value list for %q", spec)
+		return nil, clauseMeta{}, fmt.Errorf("empty value list for %q", spec)
 	}
 
 	preds := make([]func(string) bool, 0, len(rawItems))
+	var extractedLits []string
+	allItemsHaveLits := true
+	bestAllLit := ""
 	for _, item := range rawItems {
-		p, err := compileSingleValuePredicate(mode, caseSensitive, item)
+		p, itemLits, err := compileSingleValuePredicateWithLits(mode, caseSensitive, item)
 		if err != nil {
-			return nil, fmt.Errorf("field %q: %w", spec, err)
+			return nil, clauseMeta{}, fmt.Errorf("field %q: %w", spec, err)
 		}
 		preds = append(preds, p)
+		if requireAll {
+			// For |all, EVERY item must match, so pick the single longest literal from any item with 1 literal.
+			if len(itemLits) == 1 && len(itemLits[0]) > len(bestAllLit) {
+				bestAllLit = itemLits[0]
+			} else if len(itemLits) > 0 && len(extractedLits) == 0 {
+				extractedLits = itemLits
+			}
+		} else {
+			if len(itemLits) == 0 {
+				allItemsHaveLits = false
+			} else if allItemsHaveLits {
+				extractedLits = append(extractedLits, itemLits...)
+			}
+		}
+	}
+	var clauseLits []string
+	if requireAll {
+		if bestAllLit != "" {
+			clauseLits = []string{bestAllLit}
+		} else if len(extractedLits) > 0 && len(extractedLits) <= 24 {
+			clauseLits = dedupStrings(extractedLits)
+		}
+	} else if allItemsHaveLits && len(extractedLits) > 0 && len(extractedLits) <= 32 {
+		clauseLits = dedupStrings(extractedLits)
 	}
 
 	normField := normalizeFieldKey(field)
+	cost := 2
+	switch mode {
+	case modeExact, modeCIDR, modeGT, modeGTE, modeLT, modeLTE:
+		if normField == "body" || normField == "message" || normField == "msg" {
+			cost = 2
+		} else {
+			cost = 0
+		}
+	case modeStartsWith, modeEndsWith:
+		if normField == "body" || normField == "message" || normField == "msg" {
+			cost = 3
+		} else {
+			cost = 1
+		}
+	case modeContains:
+		if normField == "body" || normField == "message" || normField == "msg" {
+			cost = 4
+		} else {
+			cost = 2
+		}
+	case modeRegex:
+		cost = 6
+	}
+	cm := clauseMeta{
+		normField: normField,
+		mode:      mode,
+		cost:      cost,
+		lits:      clauseLits,
+	}
+
 	if !requireAll {
 		return func(ev eventAccessor) bool {
 			return ev.matchAnyFieldValue(normField, preds)
-		}, nil
+		}, cm, nil
 	}
 
 	return func(ev eventAccessor) bool {
@@ -728,10 +821,10 @@ func compileFieldClause(spec string, rawVal any) (selectionMatcher, error) {
 			}
 		}
 		return true
-	}, nil
+	}, cm, nil
 }
 
-func compileSingleValuePredicate(mode matchMode, caseSensitive bool, raw any) (func(string) bool, error) {
+func compileSingleValuePredicateWithLits(mode matchMode, caseSensitive bool, raw any) (func(string) bool, []string, error) {
 	strVal := scalarToString(raw)
 
 	switch mode {
@@ -746,56 +839,81 @@ func compileSingleValuePredicate(mode matchMode, caseSensitive bool, raw any) (f
 					return f == numTarget
 				}
 				return false
-			}, nil
+			}, nil, nil
+		}
+		var lits []string
+		if strVal != "" && isASCII(strVal) {
+			lits = []string{strings.ToLower(strVal)}
 		}
 		if caseSensitive {
 			target := strVal
-			return func(actual string) bool { return actual == target }, nil
+			return func(actual string) bool { return actual == target }, lits, nil
 		}
 		targetFold := strVal
-		return func(actual string) bool { return strings.EqualFold(actual, targetFold) }, nil
+		return func(actual string) bool { return strings.EqualFold(actual, targetFold) }, lits, nil
 
 	case modeContains:
+		var lits []string
+		if strVal != "" && isASCII(strVal) {
+			lits = []string{strings.ToLower(strVal)}
+		}
 		if caseSensitive {
 			needle := strVal
-			return func(actual string) bool { return strings.Contains(actual, needle) }, nil
+			return func(actual string) bool { return strings.Contains(actual, needle) }, lits, nil
 		}
 		needle := strings.ToLower(strVal)
 		needleASCII := isASCII(needle)
-		return func(actual string) bool { return containsFold(actual, needle, needleASCII) }, nil
+		return func(actual string) bool { return containsFold(actual, needle, needleASCII) }, lits, nil
 
 	case modeStartsWith:
+		var lits []string
+		if strVal != "" && isASCII(strVal) {
+			lits = []string{strings.ToLower(strVal)}
+		}
 		if caseSensitive {
 			prefix := strVal
-			return func(actual string) bool { return strings.HasPrefix(actual, prefix) }, nil
+			return func(actual string) bool { return strings.HasPrefix(actual, prefix) }, lits, nil
 		}
 		prefix := strings.ToLower(strVal)
 		prefixASCII := isASCII(prefix)
-		return func(actual string) bool { return hasPrefixFold(actual, prefix, prefixASCII) }, nil
+		return func(actual string) bool { return hasPrefixFold(actual, prefix, prefixASCII) }, lits, nil
 
 	case modeEndsWith:
+		var lits []string
+		if strVal != "" && isASCII(strVal) {
+			lits = []string{strings.ToLower(strVal)}
+		}
 		if caseSensitive {
 			suffix := strVal
-			return func(actual string) bool { return strings.HasSuffix(actual, suffix) }, nil
+			return func(actual string) bool { return strings.HasSuffix(actual, suffix) }, lits, nil
 		}
 		suffix := strings.ToLower(strVal)
 		suffixASCII := isASCII(suffix)
-		return func(actual string) bool { return hasSuffixFold(actual, suffix, suffixASCII) }, nil
+		return func(actual string) bool { return hasSuffixFold(actual, suffix, suffixASCII) }, lits, nil
 
 	case modeRegex:
 		if len(strVal) > maxRegexPatternLen {
-			return nil, fmt.Errorf("regex pattern length %d exceeds limit %d", len(strVal), maxRegexPatternLen)
+			return nil, nil, fmt.Errorf("regex pattern length %d exceeds limit %d", len(strVal), maxRegexPatternLen)
 		}
 		re, err := regexp.Compile(strVal)
 		if err != nil {
-			return nil, fmt.Errorf("invalid regex %q: %w", strVal, err)
+			return nil, nil, fmt.Errorf("invalid regex %q: %w", strVal, err)
 		}
-		return func(actual string) bool { return re.MatchString(actual) }, nil
+		lits, ok := extractRegexLiterals(strVal)
+		if ok && len(lits) > 0 && len(lits) <= 12 {
+			return func(actual string) bool {
+				if !containsAnyFoldASCII(actual, lits) {
+					return false
+				}
+				return re.MatchString(actual)
+			}, lits, nil
+		}
+		return func(actual string) bool { return re.MatchString(actual) }, lits, nil
 
 	case modeCIDR:
 		pfx, err := netip.ParsePrefix(strings.TrimSpace(strVal))
 		if err != nil {
-			return nil, fmt.Errorf("invalid CIDR %q: %w", strVal, err)
+			return nil, nil, fmt.Errorf("invalid CIDR %q: %w", strVal, err)
 		}
 		pfx = pfx.Masked()
 		return func(actual string) bool {
@@ -804,14 +922,14 @@ func compileSingleValuePredicate(mode matchMode, caseSensitive bool, raw any) (f
 				return false
 			}
 			return pfx.Contains(ip.Unmap())
-		}, nil
+		}, nil, nil
 
 	case modeGT, modeGTE, modeLT, modeLTE:
 		thresh, ok := scalarToFloat(raw)
 		if !ok {
 			f, err := strconv.ParseFloat(strings.TrimSpace(strVal), 64)
 			if err != nil {
-				return nil, fmt.Errorf("numeric modifier requires number, got %q", strVal)
+				return nil, nil, fmt.Errorf("numeric modifier requires number, got %q", strVal)
 			}
 			thresh = f
 		}
@@ -832,10 +950,10 @@ func compileSingleValuePredicate(mode matchMode, caseSensitive bool, raw any) (f
 			default:
 				return false
 			}
-		}, nil
+		}, nil, nil
 
 	default:
-		return nil, errors.New("unsupported match mode")
+		return nil, nil, errors.New("unsupported match mode")
 	}
 }
 

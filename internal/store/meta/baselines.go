@@ -13,7 +13,7 @@ import (
 // GetBaseline retrieves a single behavioral baseline entry by (tenantID, scopeKey, kind, value).
 func (s *Store) GetBaseline(ctx context.Context, tenantID, scopeKey, kind, value string) (*model.TenantBaseline, error) {
 	var b model.TenantBaseline
-	err := s.db.QueryRowContext(ctx, `
+	err := s.queryRowRead(ctx, `
 		SELECT tenant_id, scope_key, kind, value, state, first_seen_ts, last_seen_ts, last_alert_ts, hit_count
 		FROM tenant_baselines
 		WHERE tenant_id = ? AND scope_key = ? AND kind = ? AND value = ?
@@ -184,7 +184,7 @@ func (s *Store) ListBaselinesForScope(ctx context.Context, tenantID, scopeKey, k
 		WHERE ` + strings.Join(clauses, " AND ") + `
 		ORDER BY last_seen_ts DESC, value ASC
 	`
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.queryRead(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -208,7 +208,7 @@ func (s *Store) ListBaselinesForScope(ctx context.Context, tenantID, scopeKey, k
 func (s *Store) GetBaselineScopeStats(ctx context.Context, tenantID, scopeKey, kind string) (totalHits int64, earliestFirstSeen int64, err error) {
 	var hits sql.NullInt64
 	var first sql.NullInt64
-	err = s.db.QueryRowContext(ctx, `
+	err = s.queryRowRead(ctx, `
 		SELECT COALESCE(SUM(hit_count), 0), COALESCE(MIN(first_seen_ts), 0)
 		FROM tenant_baselines
 		WHERE tenant_id = ? AND scope_key = ? AND kind = ?

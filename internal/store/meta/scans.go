@@ -92,7 +92,7 @@ func (s *Store) RecordScanRunWithGate(
 
 	var result model.ScanIngestResult
 
-	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+	err := s.withWriteTxPost(ctx, func(tx *sql.Tx) error {
 		stmtSelect, err := tx.PrepareContext(ctx, `
 			SELECT id, status, occurrences, first_seen_ts, service, fixed_version,
 			       code_snippet, snippet_start_line, endpoint_url, resource_id, remediation
@@ -412,6 +412,8 @@ func (s *Store) RecordScanRunWithGate(
 			Findings: persisted,
 		}
 		return nil
+	}, func() {
+		s.cache.invalidateScans(tenantID)
 	})
 	if err != nil {
 		return nil, err
@@ -465,7 +467,7 @@ func (s *Store) ListScanRuns(ctx context.Context, tenantID, repo, scanner string
 		ORDER BY timestamp DESC
 		LIMIT ?
 	`
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.queryRead(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -525,12 +527,12 @@ func (s *Store) LatestAuthoritativeContainerScan(ctx context.Context, tenantID, 
 
 	clauses := []string{
 		"tenant_id = ?",
-		"LOWER(service) = LOWER(?)",
-		"(artifact_type = 'container' OR image_digest != '')",
+		"service = ? COLLATE NOCASE",
+		"(image_digest != '' OR artifact_type = 'container')",
 	}
 	args := []any{tenantID, service}
 	if env != "" {
-		clauses = append(clauses, "LOWER(environment) = LOWER(?)")
+		clauses = append(clauses, "environment = ? COLLATE NOCASE")
 		args = append(args, env)
 	}
 
@@ -545,7 +547,7 @@ func (s *Store) LatestAuthoritativeContainerScan(ctx context.Context, tenantID, 
 		ORDER BY timestamp DESC, id DESC
 		LIMIT 64
 	`
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.queryRead(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -592,13 +594,13 @@ func (s *Store) HasContainerScanForDigest(ctx context.Context, tenantID, service
 
 	clauses := []string{
 		"tenant_id = ?",
-		"LOWER(service) = LOWER(?)",
-		"(artifact_type = 'container' OR image_digest != '')",
-		"LOWER(image_digest) = LOWER(?)",
+		"service = ? COLLATE NOCASE",
+		"(image_digest != '' OR artifact_type = 'container')",
+		"image_digest = ? COLLATE NOCASE",
 	}
 	args := []any{tenantID, service, digest}
 	if env != "" {
-		clauses = append(clauses, "LOWER(environment) = LOWER(?)")
+		clauses = append(clauses, "environment = ? COLLATE NOCASE")
 		args = append(args, env)
 	}
 
@@ -613,7 +615,7 @@ func (s *Store) HasContainerScanForDigest(ctx context.Context, tenantID, service
 		ORDER BY timestamp DESC, id DESC
 		LIMIT 32
 	`
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.queryRead(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -662,9 +664,13 @@ func (s *Store) ListScanFindings(ctx context.Context, tenantID string, f model.F
 		clauses = []string{"tenant_id = ?"}
 		args    = []any{tenantID}
 	)
-	if st := strings.TrimSpace(f.Status); st != "" && st != "all" {
-		clauses = append(clauses, "status = ?")
-		args = append(args, strings.ToLower(st))
+	if st := strings.ToLower(strings.TrimSpace(f.Status)); st != "" && st != "all" {
+		if st == "active" {
+			clauses = append(clauses, "status IN ('open', 'triaging')")
+		} else {
+			clauses = append(clauses, "status = ?")
+			args = append(args, st)
+		}
 	}
 	if sev := strings.TrimSpace(f.Severity); sev != "" && sev != "all" {
 		clauses = append(clauses, "severity = ?")
@@ -730,7 +736,7 @@ func (s *Store) ListScanFindings(ctx context.Context, tenantID string, f model.F
 			last_seen_ts DESC
 		LIMIT ?
 	`
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.readDB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -766,7 +772,7 @@ func (s *Store) GetScanFinding(ctx context.Context, tenantID, id string) (*model
 		rec       model.ScanFinding
 		attrsJSON string
 	)
-	err := s.db.QueryRowContext(ctx, `
+	err := s.queryRowRead(ctx, `
 		SELECT id, tenant_id, fingerprint, last_scan_id, scanner, category, rule_id,
 		       title, description, severity, status, cve, cwe, owasp, cvss_score,
 		       package, installed_version, fixed_version, purl, file_path, start_line, end_line,
@@ -819,11 +825,21 @@ func (s *Store) UpdateFindingStatus(ctx context.Context, tenantID, id, status st
 	if n == 0 {
 		return ErrNotFound
 	}
+	s.cache.invalidateScans(tenantID)
 	return nil
 }
 
-// GetScanSummary computes aggregated posture KPIs and recent scan runs for tenantID.
+// GetScanSummary computes aggregated posture KPIs and recent scan runs for tenantID
+// using a generation-guarded read-through cache backed by cached SQL aggregate queries.
 func (s *Store) GetScanSummary(ctx context.Context, tenantID string) (*model.ScanSummary, error) {
+	gen := s.cache.scanGen.Load()
+	s.cache.scanMu.RLock()
+	if ent, ok := s.cache.summaries[tenantID]; ok && ent.gen == gen {
+		s.cache.scanMu.RUnlock()
+		return cloneScanSummary(ent.val), nil
+	}
+	s.cache.scanMu.RUnlock()
+
 	sum := &model.ScanSummary{
 		TenantID:      tenantID,
 		ByScanner:     make(map[string]int),
@@ -831,59 +847,62 @@ func (s *Store) GetScanSummary(ctx context.Context, tenantID string) (*model.Sca
 		OpenByService: make(map[string]int),
 	}
 
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT status, severity, scanner, category, fixed_version, repo, service
+	err := s.queryRowRead(ctx, `
+		SELECT
+			COUNT(DISTINCT CASE WHEN repo != '' THEN repo END),
+			COALESCE(SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status NOT IN ('resolved', 'accepted_risk', 'false_positive') THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status NOT IN ('resolved', 'accepted_risk', 'false_positive') AND category = 'secret' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status NOT IN ('resolved', 'accepted_risk', 'false_positive') AND fixed_version != '' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status NOT IN ('resolved', 'accepted_risk', 'false_positive') AND severity = 'critical' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status NOT IN ('resolved', 'accepted_risk', 'false_positive') AND severity = 'high' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status NOT IN ('resolved', 'accepted_risk', 'false_positive') AND severity = 'medium' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status NOT IN ('resolved', 'accepted_risk', 'false_positive') AND severity NOT IN ('critical', 'high', 'medium') THEN 1 ELSE 0 END), 0)
 		FROM scan_findings
 		WHERE tenant_id = ?
+	`, tenantID).Scan(
+		&sum.ReposMonitored,
+		&sum.ResolvedTotal,
+		&sum.OpenFindings,
+		&sum.SecretsOpen,
+		&sum.FixableOpen,
+		&sum.CriticalOpen,
+		&sum.HighOpen,
+		&sum.MediumOpen,
+		&sum.LowOpen,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := s.queryRead(ctx, `
+		SELECT scanner, category, service, COUNT(*)
+		FROM scan_findings
+		WHERE tenant_id = ? AND status NOT IN ('resolved', 'accepted_risk', 'false_positive')
+		GROUP BY scanner, category, service
 	`, tenantID)
 	if err != nil {
 		return nil, err
 	}
-	repos := make(map[string]bool)
 	for rows.Next() {
-		var status, sev, scanner, cat, fixed, repo, svc string
-		if err := rows.Scan(&status, &sev, &scanner, &cat, &fixed, &repo, &svc); err != nil {
+		var (
+			scanner, cat, svc string
+			cnt               int
+		)
+		if err := rows.Scan(&scanner, &cat, &svc, &cnt); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
-		if repo != "" {
-			repos[repo] = true
-		}
-		if status == model.FindingStatusResolved {
-			sum.ResolvedTotal++
-			continue
-		}
-		if status == model.FindingStatusAcceptedRisk || status == model.FindingStatusFalsePositive {
-			continue
-		}
-		sum.OpenFindings++
-		sum.ByScanner[scanner]++
-		sum.ByCategory[cat]++
+		sum.ByScanner[scanner] += cnt
+		sum.ByCategory[cat] += cnt
 		if cleanSvc := strings.ToLower(strings.TrimSpace(svc)); cleanSvc != "" {
-			sum.OpenByService[cleanSvc]++
-		}
-		if cat == model.FindingCategorySecret {
-			sum.SecretsOpen++
-		}
-		if fixed != "" {
-			sum.FixableOpen++
-		}
-		switch sev {
-		case "critical":
-			sum.CriticalOpen++
-		case "high":
-			sum.HighOpen++
-		case "medium":
-			sum.MediumOpen++
-		default:
-			sum.LowOpen++
+			sum.OpenByService[cleanSvc] += cnt
 		}
 	}
 	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	sum.ReposMonitored = len(repos)
 
 	runs, err := s.ListScanRuns(ctx, tenantID, "", "", 10)
 	if err != nil {
@@ -893,5 +912,14 @@ func (s *Store) GetScanSummary(ctx context.Context, tenantID string) (*model.Sca
 		runs = []model.ScanRun{}
 	}
 	sum.RecentRuns = runs
+
+	s.cache.scanMu.Lock()
+	if s.cache.scanGen.Load() == gen {
+		s.cache.summaries[tenantID] = cachedScanSummary{
+			gen: gen,
+			val: cloneScanSummary(sum),
+		}
+	}
+	s.cache.scanMu.Unlock()
 	return sum, nil
 }

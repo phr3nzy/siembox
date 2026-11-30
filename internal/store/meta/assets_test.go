@@ -291,3 +291,64 @@ func TestQueryWAFStatsWindowIncludesContainingHourFor1hRange(t *testing.T) {
 		t.Fatalf("expected 09:00 hour bucket to be included in 1h window starting 09:05, got %+v (err=%v)", got, err)
 	}
 }
+
+func TestComputeAllServiceDriftsParityAndCacheInvalidation(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	nowNS := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC).UnixNano()
+	digOK := "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	digOld := "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	digUnscanned := "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+
+	if err := st.UpsertRuntimeAssetsBatch(ctx, []model.RuntimeAsset{
+		{TenantID: "t1", AssetType: model.AssetTypeContainer, AssetID: "c-ver", Service: "checkout-api", Environment: "prod", ImageDigest: digOK, LastSeenTS: nowNS},
+		{TenantID: "t1", AssetType: model.AssetTypeContainer, AssetID: "c-drf", Service: "billing-worker", Environment: "prod", ImageDigest: digOld, LastSeenTS: nowNS},
+		{TenantID: "t1", AssetType: model.AssetTypeService, AssetID: "storefront-web", Service: "storefront-web", Environment: "prod", ImageDigest: digUnscanned, LastSeenTS: nowNS},
+	}); err != nil {
+		t.Fatalf("UpsertRuntimeAssetsBatch: %v", err)
+	}
+
+	gatePass := false
+	for _, r := range []model.ScanRun{
+		{ID: "r1", Scanner: "trivy", Branch: "main", Service: "checkout-api", Environment: "prod", ImageDigest: digOK, ArtifactType: "container", Timestamp: nowNS - 1000},
+		{ID: "r2", Scanner: "trivy", Branch: "main", Service: "billing-worker", Environment: "prod", ImageDigest: digOld, ArtifactType: "container", Timestamp: nowNS - 2000},
+		{ID: "r3", Scanner: "trivy", Branch: "main", Service: "billing-worker", Environment: "prod", ImageDigest: digOK, ArtifactType: "container", Timestamp: nowNS - 1000},
+	} {
+		if _, err := st.RecordScanRunWithGate(ctx, "t1", r, nil, false, &gatePass); err != nil {
+			t.Fatalf("RecordScanRun %s: %v", r.ID, err)
+		}
+	}
+
+	svcs := []string{"checkout-api", "billing-worker", "storefront-web", "unknown-svc"}
+	batched, err := st.ComputeAllServiceDrifts(ctx, "t1", svcs, nowNS)
+	if err != nil {
+		t.Fatalf("ComputeAllServiceDrifts: %v", err)
+	}
+	for _, svc := range svcs {
+		single, err := st.ComputeServiceDrift(ctx, "t1", svc, nowNS)
+		if err != nil {
+			t.Fatalf("ComputeServiceDrift(%s): %v", svc, err)
+		}
+		if batched[svc] != single {
+			t.Fatalf("parity mismatch for %s: batched=%+v single=%+v", svc, batched[svc], single)
+		}
+	}
+	if batched["checkout-api"].Status != model.DriftStatusVerified ||
+		batched["billing-worker"].Status != model.DriftStatusDrifted ||
+		batched["storefront-web"].Status != model.DriftStatusUnscanned ||
+		batched["unknown-svc"].Status != model.DriftStatusUnknown {
+		t.Fatalf("unexpected drift statuses: %+v", batched)
+	}
+
+	// Verify synchronous cache invalidation after new scan run fixes unscanned service.
+	if _, err := st.RecordScanRunWithGate(ctx, "t1", model.ScanRun{
+		ID: "r4", Scanner: "trivy", Branch: "main", Service: "storefront-web", Environment: "prod", ImageDigest: digUnscanned, ArtifactType: "container", Timestamp: nowNS,
+	}, nil, false, &gatePass); err != nil {
+		t.Fatalf("RecordScanRun r4: %v", err)
+	}
+	after, err := st.ComputeServiceDrift(ctx, "t1", "storefront-web", nowNS)
+	if err != nil || after.Status != model.DriftStatusVerified {
+		t.Fatalf("expected cache invalidation to yield verified, got %+v (err=%v)", after, err)
+	}
+}

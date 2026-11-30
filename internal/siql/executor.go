@@ -3,15 +3,18 @@ package siql
 import (
 	"container/heap"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/netip"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/phr3nzy/siembox/internal/hotring"
@@ -112,48 +115,55 @@ func (e *Engine) Execute(ctx context.Context, tenantID string, req model.QueryRe
 		rawHeap = newRowTopKHeap(effectiveLimit, sortKeys)
 	}
 
-	var streamErr error
-	consumeRow := func(row *evalRow) bool {
-		if err := ctx.Err(); err != nil {
-			streamErr = err
-			return false
+	// Fast parallel segment scan path for leading stats queries over columnar signals.
+	if hasLeadingStats && (ast.Source == model.SignalLogs || ast.Source == model.SignalSpans || ast.Source == model.SignalMetrics) {
+		if err := e.scanStatsParallel(ctx, tenantID, ast.Source, plan, streamStages, start.UnixNano(), &stats, agg); err != nil {
+			return nil, err
 		}
-		ok, err := applyStreamStages(row, streamStages, start.UnixNano())
-		if err != nil {
-			streamErr = err
-			return false
-		}
-		if !ok {
-			return true
-		}
-		for k := range row.extracted {
-			extraCol[k] = struct{}{}
-		}
-		if hasLeadingStats {
-			if err := agg.add(row); err != nil {
+	} else {
+		var streamErr error
+		consumeRow := func(row *evalRow) bool {
+			if err := ctx.Err(); err != nil {
 				streamErr = err
 				return false
 			}
+			ok, err := applyStreamStages(row, streamStages, start.UnixNano())
+			if err != nil {
+				streamErr = err
+				return false
+			}
+			if !ok {
+				return true
+			}
+			for k := range row.extracted {
+				extraCol[k] = struct{}{}
+			}
+			if hasLeadingStats {
+				if err := agg.add(row); err != nil {
+					streamErr = err
+					return false
+				}
+				return true
+			}
+			if pureRawTail {
+				rawHeap.push(row)
+				return true
+			}
+			// General fallback (e.g., `limit` before `where` before `stats`): cap buffered rows safely.
+			if len(rawRows) >= MaxGroups {
+				streamErr = fmt.Errorf("siql: query exceeded max buffered rows (%d)", MaxGroups)
+				return false
+			}
+			rawRows = append(rawRows, row)
 			return true
 		}
-		if pureRawTail {
-			rawHeap.push(row)
-			return true
-		}
-		// General fallback (e.g., `limit` before `where` before `stats`): cap buffered rows safely.
-		if len(rawRows) >= MaxGroups {
-			streamErr = fmt.Errorf("siql: query exceeded max buffered rows (%d)", MaxGroups)
-			return false
-		}
-		rawRows = append(rawRows, row)
-		return true
-	}
 
-	if err := e.scanSource(ctx, tenantID, ast.Source, plan, &stats, consumeRow); err != nil {
-		return nil, err
-	}
-	if streamErr != nil {
-		return nil, streamErr
+		if err := e.scanSource(ctx, tenantID, ast.Source, plan, &stats, consumeRow); err != nil {
+			return nil, err
+		}
+		if streamErr != nil {
+			return nil, streamErr
+		}
 	}
 
 	var (
@@ -242,7 +252,11 @@ func (e *Engine) scanSource(
 		return nil
 	}
 
-	seenSeq := make(map[uint64]bool)
+	needSeqDedup := segmentsOverlapSeq(candidateSegs)
+	var seenSeq map[uint64]bool
+	if needSeqDedup {
+		seenSeq = make(map[uint64]bool)
+	}
 
 	for _, seg := range candidateSegs {
 		if err := ctx.Err(); err != nil {
@@ -260,7 +274,7 @@ func (e *Engine) scanSource(
 				if rec.TenantID != tenantID {
 					return true
 				}
-				if rec.Seq > 0 {
+				if needSeqDedup && rec.Seq > 0 {
 					if seenSeq[rec.Seq] {
 						return true
 					}
@@ -273,7 +287,7 @@ func (e *Engine) scanSource(
 				if rec.TenantID != tenantID {
 					return true
 				}
-				if rec.Seq > 0 {
+				if needSeqDedup && rec.Seq > 0 {
 					if seenSeq[rec.Seq] {
 						return true
 					}
@@ -286,7 +300,7 @@ func (e *Engine) scanSource(
 				if rec.TenantID != tenantID {
 					return true
 				}
-				if rec.Seq > 0 {
+				if needSeqDedup && rec.Seq > 0 {
 					if seenSeq[rec.Seq] {
 						return true
 					}
@@ -315,7 +329,7 @@ func (e *Engine) scanSource(
 				if rec.TenantID != tenantID {
 					continue
 				}
-				if rec.Seq > 0 {
+				if needSeqDedup && rec.Seq > 0 {
 					if seenSeq[rec.Seq] {
 						continue
 					}
@@ -334,7 +348,7 @@ func (e *Engine) scanSource(
 				if rec.TenantID != tenantID {
 					continue
 				}
-				if rec.Seq > 0 {
+				if needSeqDedup && rec.Seq > 0 {
 					if seenSeq[rec.Seq] {
 						continue
 					}
@@ -353,7 +367,7 @@ func (e *Engine) scanSource(
 				if rec.TenantID != tenantID {
 					continue
 				}
-				if rec.Seq > 0 {
+				if needSeqDedup && rec.Seq > 0 {
 					if seenSeq[rec.Seq] {
 						continue
 					}
@@ -366,6 +380,406 @@ func (e *Engine) scanSource(
 		}
 	}
 
+	return nil
+}
+
+// segmentsOverlapSeq reports whether any candidate segments have overlapping or zero sequence ranges.
+// When false, cold segments are strictly disjoint and HotRing's afterSeq=maxFlushedSeq boundary
+// guarantees deduplication without allocating a per-row seenSeq map.
+func segmentsOverlapSeq(segs []model.SegmentMeta) bool {
+	if len(segs) <= 1 {
+		for _, s := range segs {
+			if s.MinSeq == 0 || s.MaxSeq == 0 {
+				return true
+			}
+		}
+		return false
+	}
+	sorted := make([]model.SegmentMeta, len(segs))
+	copy(sorted, segs)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].MinSeq != sorted[j].MinSeq {
+			return sorted[i].MinSeq < sorted[j].MinSeq
+		}
+		return sorted[i].MaxSeq < sorted[j].MaxSeq
+	})
+	for i := range sorted {
+		if sorted[i].MinSeq == 0 || sorted[i].MaxSeq == 0 {
+			return true
+		}
+		if i > 0 && sorted[i].MinSeq <= sorted[i-1].MaxSeq {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) scanStatsParallel(
+	ctx context.Context,
+	tenantID string,
+	source model.SignalType,
+	plan *Plan,
+	streamStages []Stage,
+	nowNS int64,
+	stats *model.QueryStats,
+	agg *statsAggregator,
+) error {
+	var (
+		maxFlushedSeq uint64
+		candidateSegs []model.SegmentMeta
+	)
+	if e.meta != nil && e.storage != nil {
+		allSegs, err := e.meta.ListSegments(ctx, tenantID, source, 0, math.MaxInt64)
+		if err != nil {
+			return err
+		}
+		for _, seg := range allSegs {
+			if seg.TenantID != tenantID {
+				continue
+			}
+			if seg.MaxSeq > maxFlushedSeq {
+				maxFlushedSeq = seg.MaxSeq
+			}
+			if seg.MaxTS >= plan.ReqMinTS && seg.MinTS <= plan.ReqMaxTS {
+				candidateSegs = append(candidateSegs, seg)
+			}
+		}
+	}
+	if plan.Impossible {
+		stats.SegmentsEvaluated = len(candidateSegs)
+		stats.SegmentsPruned = len(candidateSegs)
+		return nil
+	}
+
+	hasMutatingStage := false
+	for _, st := range streamStages {
+		switch st.(type) {
+		case ParseStage, JSONStage:
+			hasMutatingStage = true
+		}
+	}
+
+	needSeqDedup := segmentsOverlapSeq(candidateSegs)
+	workers := min(len(candidateSegs), min(runtime.NumCPU(), 8))
+	if needSeqDedup || workers <= 1 {
+		var seenSeq map[uint64]bool
+		if needSeqDedup {
+			seenSeq = make(map[uint64]bool)
+		}
+		var row evalRow
+		var streamErr error
+		evalAndAdd := func(r *evalRow) bool {
+			if err := ctx.Err(); err != nil {
+				streamErr = err
+				return false
+			}
+			ok, err := applyStreamStages(r, streamStages, nowNS)
+			if err != nil {
+				streamErr = err
+				return false
+			}
+			if !ok {
+				return true
+			}
+			if err := agg.add(r); err != nil {
+				streamErr = err
+				return false
+			}
+			return true
+		}
+		for _, seg := range candidateSegs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			stats.SegmentsEvaluated++
+			var (
+				scanned int64
+				pruned  bool
+				err     error
+			)
+			switch source {
+			case model.SignalLogs:
+				scanned, pruned, err = e.storage.ScanLogs(ctx, seg, plan.ScanOpts, func(rec model.LogRecord) bool {
+					if rec.TenantID != tenantID {
+						return true
+					}
+					if needSeqDedup && rec.Seq > 0 {
+						if seenSeq[rec.Seq] {
+							return true
+						}
+						seenSeq[rec.Seq] = true
+					}
+					resetLogEvalRow(&row, &rec, hasMutatingStage)
+					return evalAndAdd(&row)
+				})
+			case model.SignalSpans:
+				scanned, pruned, err = e.storage.ScanSpans(ctx, seg, plan.ScanOpts, func(rec model.SpanRecord) bool {
+					if rec.TenantID != tenantID {
+						return true
+					}
+					if needSeqDedup && rec.Seq > 0 {
+						if seenSeq[rec.Seq] {
+							return true
+						}
+						seenSeq[rec.Seq] = true
+					}
+					resetSpanEvalRow(&row, &rec, hasMutatingStage)
+					return evalAndAdd(&row)
+				})
+			case model.SignalMetrics:
+				scanned, pruned, err = e.storage.ScanMetrics(ctx, seg, plan.ScanOpts, func(rec model.MetricPoint) bool {
+					if rec.TenantID != tenantID {
+						return true
+					}
+					if needSeqDedup && rec.Seq > 0 {
+						if seenSeq[rec.Seq] {
+							return true
+						}
+						seenSeq[rec.Seq] = true
+					}
+					resetMetricEvalRow(&row, &rec, hasMutatingStage)
+					return evalAndAdd(&row)
+				})
+			}
+			if err != nil {
+				return err
+			}
+			if streamErr != nil {
+				return streamErr
+			}
+			if pruned {
+				stats.SegmentsPruned++
+			}
+			stats.RowsScanned += scanned
+		}
+		return e.scanHotIntoStats(ctx, tenantID, source, plan, streamStages, nowNS, maxFlushedSeq, hasMutatingStage, seenSeq, stats, agg)
+	}
+
+	// Disjoint segments with >= 2 candidates: execute parallel worker pool with per-worker local aggregators.
+	type workerResult struct {
+		agg       *statsAggregator
+		evaluated int
+		pruned    int
+		scanned   int64
+		err       error
+	}
+	results := make([]workerResult, workers)
+	var wg sync.WaitGroup
+	segIdxCh := make(chan int, len(candidateSegs))
+	for i := range candidateSegs {
+		segIdxCh <- i
+	}
+	close(segIdxCh)
+
+	scanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			localAgg := newStatsAggregator(agg.spec, plan)
+			var row evalRow
+			var wr workerResult
+			wr.agg = localAgg
+
+			for idx := range segIdxCh {
+				if err := scanCtx.Err(); err != nil {
+					wr.err = err
+					break
+				}
+				seg := candidateSegs[idx]
+				wr.evaluated++
+				var streamErr error
+				evalAndAdd := func(r *evalRow) bool {
+					ok, err := applyStreamStages(r, streamStages, nowNS)
+					if err != nil {
+						streamErr = err
+						return false
+					}
+					if !ok {
+						return true
+					}
+					if err := localAgg.add(r); err != nil {
+						streamErr = err
+						return false
+					}
+					return true
+				}
+				var (
+					scanned int64
+					pruned  bool
+					err     error
+				)
+				switch source {
+				case model.SignalLogs:
+					scanned, pruned, err = e.storage.ScanLogs(scanCtx, seg, plan.ScanOpts, func(rec model.LogRecord) bool {
+						if rec.TenantID != tenantID {
+							return true
+						}
+						resetLogEvalRow(&row, &rec, hasMutatingStage)
+						return evalAndAdd(&row)
+					})
+				case model.SignalSpans:
+					scanned, pruned, err = e.storage.ScanSpans(scanCtx, seg, plan.ScanOpts, func(rec model.SpanRecord) bool {
+						if rec.TenantID != tenantID {
+							return true
+						}
+						resetSpanEvalRow(&row, &rec, hasMutatingStage)
+						return evalAndAdd(&row)
+					})
+				case model.SignalMetrics:
+					scanned, pruned, err = e.storage.ScanMetrics(scanCtx, seg, plan.ScanOpts, func(rec model.MetricPoint) bool {
+						if rec.TenantID != tenantID {
+							return true
+						}
+						resetMetricEvalRow(&row, &rec, hasMutatingStage)
+						return evalAndAdd(&row)
+					})
+				}
+				if err != nil {
+					wr.err = err
+					cancel()
+					break
+				}
+				if streamErr != nil {
+					wr.err = streamErr
+					cancel()
+					break
+				}
+				if pruned {
+					wr.pruned++
+				}
+				wr.scanned += scanned
+			}
+			results[workerID] = wr
+		}(w)
+	}
+	wg.Wait()
+
+	for _, wr := range results {
+		stats.SegmentsEvaluated += wr.evaluated
+		stats.SegmentsPruned += wr.pruned
+		stats.RowsScanned += wr.scanned
+		if wr.err != nil {
+			return wr.err
+		}
+		if wr.agg != nil {
+			if err := agg.merge(wr.agg); err != nil {
+				return err
+			}
+		}
+	}
+
+	return e.scanHotIntoStats(ctx, tenantID, source, plan, streamStages, nowNS, maxFlushedSeq, hasMutatingStage, nil, stats, agg)
+}
+
+func (e *Engine) scanHotIntoStats(
+	ctx context.Context,
+	tenantID string,
+	source model.SignalType,
+	plan *Plan,
+	streamStages []Stage,
+	nowNS int64,
+	maxFlushedSeq uint64,
+	hasMutatingStage bool,
+	seenSeq map[uint64]bool,
+	stats *model.QueryStats,
+	agg *statsAggregator,
+) error {
+	if e.ring == nil {
+		return nil
+	}
+	var row evalRow
+	switch source {
+	case model.SignalLogs:
+		hot := e.ring.SnapshotLogs(tenantID, plan.MinTS, plan.MaxTS, maxFlushedSeq)
+		stats.HotRowsScanned += int64(len(hot))
+		stats.RowsScanned += int64(len(hot))
+		for i := range hot {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			rec := &hot[i]
+			if rec.TenantID != tenantID {
+				continue
+			}
+			if seenSeq != nil && rec.Seq > 0 {
+				if seenSeq[rec.Seq] {
+					continue
+				}
+				seenSeq[rec.Seq] = true
+			}
+			resetLogEvalRow(&row, rec, hasMutatingStage)
+			ok, err := applyStreamStages(&row, streamStages, nowNS)
+			if err != nil {
+				return err
+			}
+			if ok {
+				if err := agg.add(&row); err != nil {
+					return err
+				}
+			}
+		}
+	case model.SignalSpans:
+		hot := e.ring.SnapshotSpans(tenantID, plan.MinTS, plan.MaxTS, maxFlushedSeq)
+		stats.HotRowsScanned += int64(len(hot))
+		stats.RowsScanned += int64(len(hot))
+		for i := range hot {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			rec := &hot[i]
+			if rec.TenantID != tenantID {
+				continue
+			}
+			if seenSeq != nil && rec.Seq > 0 {
+				if seenSeq[rec.Seq] {
+					continue
+				}
+				seenSeq[rec.Seq] = true
+			}
+			resetSpanEvalRow(&row, rec, hasMutatingStage)
+			ok, err := applyStreamStages(&row, streamStages, nowNS)
+			if err != nil {
+				return err
+			}
+			if ok {
+				if err := agg.add(&row); err != nil {
+					return err
+				}
+			}
+		}
+	case model.SignalMetrics:
+		hot := e.ring.SnapshotMetrics(tenantID, plan.MinTS, plan.MaxTS, maxFlushedSeq)
+		stats.HotRowsScanned += int64(len(hot))
+		stats.RowsScanned += int64(len(hot))
+		for i := range hot {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			rec := &hot[i]
+			if rec.TenantID != tenantID {
+				continue
+			}
+			if seenSeq != nil && rec.Seq > 0 {
+				if seenSeq[rec.Seq] {
+					continue
+				}
+				seenSeq[rec.Seq] = true
+			}
+			resetMetricEvalRow(&row, rec, hasMutatingStage)
+			ok, err := applyStreamStages(&row, streamStages, nowNS)
+			if err != nil {
+				return err
+			}
+			if ok {
+				if err := agg.add(&row); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	return nil
 }
 
@@ -570,11 +984,272 @@ func (e *Engine) runtimeExposureForTenant(ctx context.Context, tenantID string) 
 
 // --- Row Representation & Lookup ---
 
+type rowKind uint8
+
+const (
+	rowKindMap rowKind = iota
+	rowKindLog
+	rowKindSpan
+	rowKindMetric
+)
+
 type evalRow struct {
+	kind        rowKind
+	log         model.LogRecord
+	span        model.SpanRecord
+	metric      model.MetricPoint
 	fields      map[string]any
 	attrs       map[string]string
 	primaryText string
 	extracted   map[string]struct{}
+}
+
+func resetLogEvalRow(dst *evalRow, r *model.LogRecord, clearExtracted bool) {
+	dst.kind = rowKindLog
+	dst.log = *r
+	dst.attrs = r.Attrs
+	dst.primaryText = r.Body
+	if clearExtracted {
+		dst.fields = nil
+		dst.extracted = nil
+	}
+}
+
+func resetSpanEvalRow(dst *evalRow, r *model.SpanRecord, clearExtracted bool) {
+	dst.kind = rowKindSpan
+	dst.span = *r
+	dst.attrs = r.Attrs
+	dst.primaryText = r.Operation
+	if clearExtracted {
+		dst.fields = nil
+		dst.extracted = nil
+	}
+}
+
+func resetMetricEvalRow(dst *evalRow, r *model.MetricPoint, clearExtracted bool) {
+	dst.kind = rowKindMetric
+	dst.metric = *r
+	dst.attrs = r.Attrs
+	dst.primaryText = r.Name
+	if clearExtracted {
+		dst.fields = nil
+		dst.extracted = nil
+	}
+}
+
+func (r *evalRow) lookupString(path string) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	if r.fields != nil {
+		if v, ok := r.fields[path]; ok {
+			if s, isStr := v.(string); isStr {
+				if s == "" && r.attrs != nil {
+					if av, aok := r.attrs[path]; aok && av != "" {
+						return av, true
+					}
+				}
+				return s, true
+			}
+			return "", false
+		}
+	}
+	if strings.HasPrefix(path, "attrs.") {
+		if r.attrs != nil {
+			if v, ok := r.attrs[path[6:]]; ok {
+				return v, true
+			}
+		}
+		return "", false
+	}
+	switch r.kind {
+	case rowKindLog:
+		switch path {
+		case "tenant_id":
+			return r.log.TenantID, true
+		case "trace_id":
+			if r.log.TraceID != "" {
+				return r.log.TraceID, true
+			}
+			if r.attrs != nil {
+				if av, ok := r.attrs["trace_id"]; ok && av != "" {
+					return av, true
+				}
+			}
+			return "", true
+		case "span_id":
+			if r.log.SpanID != "" {
+				return r.log.SpanID, true
+			}
+			if r.attrs != nil {
+				if av, ok := r.attrs["span_id"]; ok && av != "" {
+					return av, true
+				}
+			}
+			return "", true
+		case "severity":
+			if r.log.Severity != "" {
+				return r.log.Severity, true
+			}
+			if r.attrs != nil {
+				if av, ok := r.attrs["severity"]; ok && av != "" {
+					return av, true
+				}
+			}
+			return "", true
+		case "service":
+			if r.log.Service != "" {
+				return r.log.Service, true
+			}
+			if r.attrs != nil {
+				if av, ok := r.attrs["service"]; ok && av != "" {
+					return av, true
+				}
+			}
+			return "", true
+		case "host":
+			if r.log.Host != "" {
+				return r.log.Host, true
+			}
+			if r.attrs != nil {
+				if av, ok := r.attrs["host"]; ok && av != "" {
+					return av, true
+				}
+			}
+			return "", true
+		case "body":
+			if r.log.Body != "" {
+				return r.log.Body, true
+			}
+			if r.attrs != nil {
+				if av, ok := r.attrs["body"]; ok && av != "" {
+					return av, true
+				}
+			}
+			return "", true
+		case "seq", "timestamp", "ts", "ingest_ts", "severity_num", "attrs":
+			return "", false
+		}
+	case rowKindSpan:
+		switch path {
+		case "tenant_id":
+			return r.span.TenantID, true
+		case "trace_id":
+			return r.span.TraceID, true
+		case "span_id":
+			return r.span.SpanID, true
+		case "parent_span_id":
+			return r.span.ParentSpanID, true
+		case "service":
+			if r.span.Service != "" {
+				return r.span.Service, true
+			}
+			if r.attrs != nil {
+				if av, ok := r.attrs["service"]; ok && av != "" {
+					return av, true
+				}
+			}
+			return "", true
+		case "operation":
+			return r.span.Operation, true
+		case "kind":
+			return r.span.Kind, true
+		case "status_code":
+			return r.span.StatusCode, true
+		case "status_msg":
+			return r.span.StatusMsg, true
+		case "host":
+			if r.span.Host != "" {
+				return r.span.Host, true
+			}
+			if r.attrs != nil {
+				if av, ok := r.attrs["host"]; ok && av != "" {
+					return av, true
+				}
+			}
+			return "", true
+		case "seq", "timestamp", "ts", "end_timestamp", "duration_ns", "attrs":
+			return "", false
+		}
+	case rowKindMetric:
+		switch path {
+		case "tenant_id":
+			return r.metric.TenantID, true
+		case "name":
+			return r.metric.Name, true
+		case "kind":
+			return r.metric.Kind, true
+		case "service":
+			if r.metric.Service != "" {
+				return r.metric.Service, true
+			}
+			if r.attrs != nil {
+				if av, ok := r.attrs["service"]; ok && av != "" {
+					return av, true
+				}
+			}
+			return "", true
+		case "host":
+			if r.metric.Host != "" {
+				return r.metric.Host, true
+			}
+			if r.attrs != nil {
+				if av, ok := r.attrs["host"]; ok && av != "" {
+					return av, true
+				}
+			}
+			return "", true
+		case "exemplar_trace_id":
+			return r.metric.ExemplarTraceID, true
+		case "exemplar_span_id":
+			return r.metric.ExemplarSpanID, true
+		case "seq", "timestamp", "ts", "value", "count", "sum", "attrs":
+			return "", false
+		}
+	}
+	if r.attrs != nil {
+		if v, ok := r.attrs[path]; ok {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+func (r *evalRow) lookupInt64(path string) (int64, bool) {
+	if r == nil {
+		return 0, false
+	}
+	if r.fields != nil {
+		if v, ok := r.fields[path]; ok {
+			return toInt64Strict(v)
+		}
+	}
+	switch r.kind {
+	case rowKindLog:
+		switch path {
+		case "timestamp", "ts":
+			return r.log.Timestamp, true
+		case "ingest_ts":
+			return r.log.IngestTS, true
+		case "severity_num":
+			return int64(r.log.SeverityNum), true
+		}
+	case rowKindSpan:
+		switch path {
+		case "timestamp", "ts":
+			return r.span.Timestamp, true
+		case "end_timestamp":
+			return r.span.EndTimestamp, true
+		case "duration_ns":
+			return r.span.DurationNS, true
+		}
+	case rowKindMetric:
+		switch path {
+		case "timestamp", "ts":
+			return r.metric.Timestamp, true
+		}
+	}
+	return 0, false
 }
 
 func (r *evalRow) lookup(path string) (any, bool) {
@@ -583,8 +1258,10 @@ func (r *evalRow) lookup(path string) (any, bool) {
 	}
 	if strings.HasPrefix(path, "attrs.") {
 		key := path[6:]
-		if v, ok := r.fields[path]; ok {
-			return v, true
+		if r.fields != nil {
+			if v, ok := r.fields[path]; ok {
+				return v, true
+			}
 		}
 		if r.attrs != nil {
 			if v, ok := r.attrs[key]; ok {
@@ -593,22 +1270,164 @@ func (r *evalRow) lookup(path string) (any, bool) {
 		}
 		return nil, false
 	}
-	if path == "ts" || path == "timestamp" {
-		if v, ok := r.fields["timestamp"]; ok {
-			return v, true
+	if r.fields != nil {
+		if path == "ts" || path == "timestamp" {
+			if v, ok := r.fields["timestamp"]; ok {
+				return v, true
+			}
+			if v, ok := r.fields["ts"]; ok {
+				return v, true
+			}
 		}
-		if v, ok := r.fields["ts"]; ok {
+		if v, ok := r.fields[path]; ok {
+			if s, isStr := v.(string); isStr && s == "" && r.attrs != nil {
+				if av, aok := r.attrs[path]; aok && av != "" {
+					return av, true
+				}
+			}
 			return v, true
 		}
 	}
-	if v, ok := r.fields[path]; ok {
-		// Fall back to Attrs if canonical string field (like host/service) is empty.
-		if s, isStr := v.(string); isStr && s == "" && r.attrs != nil {
-			if av, aok := r.attrs[path]; aok && av != "" {
-				return av, true
+	switch r.kind {
+	case rowKindLog:
+		switch path {
+		case "tenant_id":
+			return r.log.TenantID, true
+		case "seq":
+			return r.log.Seq, true
+		case "timestamp", "ts":
+			return r.log.Timestamp, true
+		case "ingest_ts":
+			return r.log.IngestTS, true
+		case "trace_id":
+			if r.log.TraceID == "" && r.attrs != nil {
+				if av, ok := r.attrs["trace_id"]; ok && av != "" {
+					return av, true
+				}
 			}
+			return r.log.TraceID, true
+		case "span_id":
+			if r.log.SpanID == "" && r.attrs != nil {
+				if av, ok := r.attrs["span_id"]; ok && av != "" {
+					return av, true
+				}
+			}
+			return r.log.SpanID, true
+		case "severity":
+			if r.log.Severity == "" && r.attrs != nil {
+				if av, ok := r.attrs["severity"]; ok && av != "" {
+					return av, true
+				}
+			}
+			return r.log.Severity, true
+		case "severity_num":
+			return r.log.SeverityNum, true
+		case "service":
+			if r.log.Service == "" && r.attrs != nil {
+				if av, ok := r.attrs["service"]; ok && av != "" {
+					return av, true
+				}
+			}
+			return r.log.Service, true
+		case "host":
+			if r.log.Host == "" && r.attrs != nil {
+				if av, ok := r.attrs["host"]; ok && av != "" {
+					return av, true
+				}
+			}
+			return r.log.Host, true
+		case "body":
+			if r.log.Body == "" && r.attrs != nil {
+				if av, ok := r.attrs["body"]; ok && av != "" {
+					return av, true
+				}
+			}
+			return r.log.Body, true
+		case "attrs":
+			return r.attrs, true
 		}
-		return v, true
+	case rowKindSpan:
+		switch path {
+		case "tenant_id":
+			return r.span.TenantID, true
+		case "seq":
+			return r.span.Seq, true
+		case "timestamp", "ts":
+			return r.span.Timestamp, true
+		case "end_timestamp":
+			return r.span.EndTimestamp, true
+		case "duration_ns":
+			return r.span.DurationNS, true
+		case "trace_id":
+			return r.span.TraceID, true
+		case "span_id":
+			return r.span.SpanID, true
+		case "parent_span_id":
+			return r.span.ParentSpanID, true
+		case "service":
+			if r.span.Service == "" && r.attrs != nil {
+				if av, ok := r.attrs["service"]; ok && av != "" {
+					return av, true
+				}
+			}
+			return r.span.Service, true
+		case "operation":
+			return r.span.Operation, true
+		case "kind":
+			return r.span.Kind, true
+		case "status_code":
+			return r.span.StatusCode, true
+		case "status_msg":
+			return r.span.StatusMsg, true
+		case "host":
+			if r.span.Host == "" && r.attrs != nil {
+				if av, ok := r.attrs["host"]; ok && av != "" {
+					return av, true
+				}
+			}
+			return r.span.Host, true
+		case "attrs":
+			return r.attrs, true
+		}
+	case rowKindMetric:
+		switch path {
+		case "tenant_id":
+			return r.metric.TenantID, true
+		case "seq":
+			return r.metric.Seq, true
+		case "timestamp", "ts":
+			return r.metric.Timestamp, true
+		case "name":
+			return r.metric.Name, true
+		case "kind":
+			return r.metric.Kind, true
+		case "value":
+			return r.metric.Value, true
+		case "count":
+			return r.metric.Count, true
+		case "sum":
+			return r.metric.Sum, true
+		case "service":
+			if r.metric.Service == "" && r.attrs != nil {
+				if av, ok := r.attrs["service"]; ok && av != "" {
+					return av, true
+				}
+			}
+			return r.metric.Service, true
+		case "host":
+			if r.metric.Host == "" && r.attrs != nil {
+				if av, ok := r.attrs["host"]; ok && av != "" {
+					return av, true
+				}
+			}
+			return r.metric.Host, true
+		case "exemplar_trace_id":
+			return r.metric.ExemplarTraceID, true
+		case "exemplar_span_id":
+			return r.metric.ExemplarSpanID, true
+		case "attrs":
+			return r.attrs, true
+		}
 	}
 	if r.attrs != nil {
 		if v, ok := r.attrs[path]; ok {
@@ -620,21 +1439,88 @@ func (r *evalRow) lookup(path string) (any, bool) {
 
 func (r *evalRow) setExtracted(key string, val any) {
 	if r.fields == nil {
-		r.fields = make(map[string]any)
+		r.fields = make(map[string]any, 4)
 	}
 	if r.extracted == nil {
-		r.extracted = make(map[string]struct{})
+		r.extracted = make(map[string]struct{}, 4)
 	}
 	r.fields[key] = val
 	r.extracted[key] = struct{}{}
 }
 
 func (r *evalRow) toMap() map[string]any {
-	out := make(map[string]any, len(r.fields))
-	for k, v := range r.fields {
-		out[k] = v
+	switch r.kind {
+	case rowKindLog:
+		attrs := cloneStringMap(r.attrs)
+		out := map[string]any{
+			"tenant_id":    r.log.TenantID,
+			"seq":          r.log.Seq,
+			"timestamp":    r.log.Timestamp,
+			"ingest_ts":    r.log.IngestTS,
+			"trace_id":     r.log.TraceID,
+			"span_id":      r.log.SpanID,
+			"severity":     r.log.Severity,
+			"severity_num": r.log.SeverityNum,
+			"service":      r.log.Service,
+			"host":         r.log.Host,
+			"body":         r.log.Body,
+			"attrs":        attrs,
+		}
+		for k, v := range r.fields {
+			out[k] = v
+		}
+		return out
+	case rowKindSpan:
+		attrs := cloneStringMap(r.attrs)
+		out := map[string]any{
+			"tenant_id":      r.span.TenantID,
+			"seq":            r.span.Seq,
+			"timestamp":      r.span.Timestamp,
+			"end_timestamp":  r.span.EndTimestamp,
+			"duration_ns":    r.span.DurationNS,
+			"trace_id":       r.span.TraceID,
+			"span_id":        r.span.SpanID,
+			"parent_span_id": r.span.ParentSpanID,
+			"service":        r.span.Service,
+			"operation":      r.span.Operation,
+			"kind":           r.span.Kind,
+			"status_code":    r.span.StatusCode,
+			"status_msg":     r.span.StatusMsg,
+			"host":           r.span.Host,
+			"attrs":          attrs,
+		}
+		for k, v := range r.fields {
+			out[k] = v
+		}
+		return out
+	case rowKindMetric:
+		attrs := cloneStringMap(r.attrs)
+		out := map[string]any{
+			"tenant_id":         r.metric.TenantID,
+			"seq":               r.metric.Seq,
+			"timestamp":         r.metric.Timestamp,
+			"name":              r.metric.Name,
+			"kind":              r.metric.Kind,
+			"value":             r.metric.Value,
+			"count":             r.metric.Count,
+			"sum":               r.metric.Sum,
+			"service":           r.metric.Service,
+			"host":              r.metric.Host,
+			"exemplar_trace_id": r.metric.ExemplarTraceID,
+			"exemplar_span_id":  r.metric.ExemplarSpanID,
+			"attrs":             attrs,
+		}
+		for k, v := range r.fields {
+			out[k] = v
+		}
+		return out
+	default:
+		out := make(map[string]any, len(r.fields))
+		for k, v := range r.fields {
+			out[k] = v
+		}
+		return out
 	}
-	return out
 }
 
 func cloneStringMap(src map[string]string) map[string]string {
@@ -649,72 +1535,29 @@ func cloneStringMap(src map[string]string) map[string]string {
 }
 
 func logToEvalRow(r *model.LogRecord) *evalRow {
-	attrs := cloneStringMap(r.Attrs)
 	return &evalRow{
+		kind:        rowKindLog,
+		log:         *r,
+		attrs:       r.Attrs,
 		primaryText: r.Body,
-		attrs:       attrs,
-		fields: map[string]any{
-			"tenant_id":    r.TenantID,
-			"seq":          r.Seq,
-			"timestamp":    r.Timestamp,
-			"ingest_ts":    r.IngestTS,
-			"trace_id":     r.TraceID,
-			"span_id":      r.SpanID,
-			"severity":     r.Severity,
-			"severity_num": r.SeverityNum,
-			"service":      r.Service,
-			"host":         r.Host,
-			"body":         r.Body,
-			"attrs":        attrs,
-		},
 	}
 }
 
 func spanToEvalRow(r *model.SpanRecord) *evalRow {
-	attrs := cloneStringMap(r.Attrs)
 	return &evalRow{
+		kind:        rowKindSpan,
+		span:        *r,
+		attrs:       r.Attrs,
 		primaryText: r.Operation,
-		attrs:       attrs,
-		fields: map[string]any{
-			"tenant_id":      r.TenantID,
-			"seq":            r.Seq,
-			"timestamp":      r.Timestamp,
-			"end_timestamp":  r.EndTimestamp,
-			"duration_ns":    r.DurationNS,
-			"trace_id":       r.TraceID,
-			"span_id":        r.SpanID,
-			"parent_span_id": r.ParentSpanID,
-			"service":        r.Service,
-			"operation":      r.Operation,
-			"kind":           r.Kind,
-			"status_code":    r.StatusCode,
-			"status_msg":     r.StatusMsg,
-			"host":           r.Host,
-			"attrs":          attrs,
-		},
 	}
 }
 
 func metricToEvalRow(r *model.MetricPoint) *evalRow {
-	attrs := cloneStringMap(r.Attrs)
 	return &evalRow{
+		kind:        rowKindMetric,
+		metric:      *r,
+		attrs:       r.Attrs,
 		primaryText: r.Name,
-		attrs:       attrs,
-		fields: map[string]any{
-			"tenant_id":         r.TenantID,
-			"seq":               r.Seq,
-			"timestamp":         r.Timestamp,
-			"name":              r.Name,
-			"kind":              r.Kind,
-			"value":             r.Value,
-			"count":             r.Count,
-			"sum":               r.Sum,
-			"service":           r.Service,
-			"host":              r.Host,
-			"exemplar_trace_id": r.ExemplarTraceID,
-			"exemplar_span_id":  r.ExemplarSpanID,
-			"attrs":             attrs,
-		},
 	}
 }
 
@@ -1010,6 +1853,29 @@ func evalBoolExpr(expr Expr, row *evalRow, nowNS int64) bool {
 	case NotExpr:
 		return !evalBoolExpr(e.Expr, row, nowNS)
 	case CompareExpr:
+		// Zero-alloc fast path for string field vs string literal comparisons.
+		if fe, ok := e.Left.(FieldExpr); ok {
+			if lit, lok := e.Right.(LiteralExpr); lok {
+				if rs, sok := lit.Value.(string); sok {
+					if ls, found := row.lookupString(fe.Path); found {
+						switch e.Op {
+						case "==":
+							return ls == rs
+						case "!=":
+							return ls != rs
+						case "contains":
+							return strings.Contains(ls, rs)
+						case "startswith":
+							return strings.HasPrefix(ls, rs)
+						case "endswith":
+							return strings.HasSuffix(ls, rs)
+						case "matches":
+							return e.Regex != nil && e.Regex.MatchString(ls)
+						}
+					}
+				}
+			}
+		}
 		lv, _ := evalScalarExpr(e.Left, row, nowNS)
 		rv, _ := evalScalarExpr(e.Right, row, nowNS)
 		return evalCompare(e.Op, lv, rv, e.Regex)
@@ -1303,12 +2169,20 @@ func asStringStrict(v any) (string, bool) {
 // --- Stats Aggregation ---
 
 type statsAggregator struct {
-	spec      StatsStage
-	plan      *Plan
-	groups    map[string]*aggGroup
-	order     []string
-	hasBin    bool
-	binDurSec float64
+	spec            StatsStage
+	plan            *Plan
+	groups          map[string]*aggGroup
+	order           []string
+	keyBuf          []byte
+	hasBin          bool
+	binDurSec       float64
+	needFieldCounts bool
+	needSums        bool
+	needMins        bool
+	needMaxs        bool
+	needDistincts   bool
+	needSamples     bool
+	needTS          bool
 }
 
 type aggGroup struct {
@@ -1329,7 +2203,8 @@ func newStatsAggregator(spec StatsStage, plan *Plan) *statsAggregator {
 	sa := &statsAggregator{
 		spec:   spec,
 		plan:   plan,
-		groups: make(map[string]*aggGroup),
+		groups: make(map[string]*aggGroup, 32),
+		keyBuf: make([]byte, 0, 64),
 	}
 	for _, gb := range spec.GroupBy {
 		if gb.IsBin {
@@ -1338,70 +2213,173 @@ func newStatsAggregator(spec StatsStage, plan *Plan) *statsAggregator {
 			break
 		}
 	}
+	for _, agg := range spec.Aggs {
+		switch agg.Func {
+		case "count":
+			if agg.Field != "" {
+				sa.needFieldCounts = true
+			}
+		case "sum":
+			sa.needSums = true
+			sa.needFieldCounts = true
+		case "avg":
+			sa.needSums = true
+			sa.needFieldCounts = true
+		case "rate":
+			sa.needSums = true
+			sa.needFieldCounts = true
+			sa.needTS = true
+		case "min":
+			sa.needMins = true
+		case "max":
+			sa.needMaxs = true
+		case "dc":
+			sa.needDistincts = true
+		case "p50", "p95", "p99":
+			sa.needSamples = true
+		}
+	}
 	return sa
 }
 
 func (sa *statsAggregator) newGroup(vals []any) *aggGroup {
 	n := len(sa.spec.Aggs)
 	g := &aggGroup{
-		groupVals:   vals,
-		fieldCounts: make([]int64, n),
-		sums:        make([]float64, n),
-		mins:        make([]any, n),
-		maxs:        make([]any, n),
-		distincts:   make([]map[string]struct{}, n),
-		samples:     make([][]float64, n),
+		groupVals: vals,
 	}
-	for i, agg := range sa.spec.Aggs {
-		if agg.Func == "dc" {
-			g.distincts[i] = make(map[string]struct{})
+	if sa.needFieldCounts {
+		g.fieldCounts = make([]int64, n)
+	}
+	if sa.needSums {
+		g.sums = make([]float64, n)
+	}
+	if sa.needMins {
+		g.mins = make([]any, n)
+	}
+	if sa.needMaxs {
+		g.maxs = make([]any, n)
+	}
+	if sa.needDistincts {
+		g.distincts = make([]map[string]struct{}, n)
+		for i, agg := range sa.spec.Aggs {
+			if agg.Func == "dc" {
+				g.distincts[i] = make(map[string]struct{}, 16)
+			}
 		}
+	}
+	if sa.needSamples {
+		g.samples = make([][]float64, n)
 	}
 	return g
 }
 
-func (sa *statsAggregator) add(row *evalRow) error {
-	groupVals := make([]any, len(sa.spec.GroupBy))
-	var keyBuf strings.Builder
-	for i, gb := range sa.spec.GroupBy {
-		var val any
-		if gb.IsBin {
-			rawTS, ok := row.lookup("timestamp")
-			if ok {
-				if ts, ok := toInt64Strict(rawTS); ok {
-					durNS := int64(gb.BinDur)
-					if durNS > 0 {
-						bucket := (ts / durNS) * durNS
-						if ts < 0 && ts%durNS != 0 {
-							bucket -= durNS
-						}
-						val = bucket
-					}
-				}
-			}
-		} else {
-			if v, ok := row.lookup(gb.Field); ok {
-				val = v
-			}
+func appendGroupKeyString(buf []byte, s string) []byte {
+	buf = append(buf, 'S')
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(s)))
+	buf = append(buf, s...)
+	return buf
+}
+
+func appendGroupKeyInt64(buf []byte, v int64) []byte {
+	buf = append(buf, 'I')
+	return binary.LittleEndian.AppendUint64(buf, uint64(v))
+}
+
+func appendGroupKeyAny(buf []byte, v any) []byte {
+	if v == nil {
+		return append(buf, 'N')
+	}
+	switch x := v.(type) {
+	case string:
+		return appendGroupKeyString(buf, x)
+	case int64:
+		return appendGroupKeyInt64(buf, x)
+	case int:
+		return appendGroupKeyInt64(buf, int64(x))
+	case int32:
+		return appendGroupKeyInt64(buf, int64(x))
+	case uint64:
+		buf = append(buf, 'U')
+		return binary.LittleEndian.AppendUint64(buf, x)
+	case float64:
+		buf = append(buf, 'F')
+		return binary.LittleEndian.AppendUint64(buf, math.Float64bits(x))
+	case bool:
+		if x {
+			return append(buf, 'T')
 		}
-		groupVals[i] = val
-		encodeGroupKeyPart(&keyBuf, val)
+		return append(buf, 'B')
+	default:
+		s := fmt.Sprintf("%T:%v", v, v)
+		buf = append(buf, 'O')
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(s)))
+		return append(buf, s...)
+	}
+}
+
+func (sa *statsAggregator) add(row *evalRow) error {
+	sa.keyBuf = sa.keyBuf[:0]
+	for _, gb := range sa.spec.GroupBy {
+		if gb.IsBin {
+			if ts, ok := row.lookupInt64("timestamp"); ok {
+				durNS := int64(gb.BinDur)
+				if durNS > 0 {
+					bucket := (ts / durNS) * durNS
+					if ts < 0 && ts%durNS != 0 {
+						bucket -= durNS
+					}
+					sa.keyBuf = appendGroupKeyInt64(sa.keyBuf, bucket)
+				} else {
+					sa.keyBuf = append(sa.keyBuf, 'N')
+				}
+			} else {
+				sa.keyBuf = append(sa.keyBuf, 'N')
+			}
+		} else if s, ok := row.lookupString(gb.Field); ok {
+			sa.keyBuf = appendGroupKeyString(sa.keyBuf, s)
+		} else if iv, ok := row.lookupInt64(gb.Field); ok {
+			sa.keyBuf = appendGroupKeyInt64(sa.keyBuf, iv)
+		} else if v, ok := row.lookup(gb.Field); ok {
+			sa.keyBuf = appendGroupKeyAny(sa.keyBuf, v)
+		} else {
+			sa.keyBuf = append(sa.keyBuf, 'N')
+		}
 	}
 
-	key := keyBuf.String()
-	grp, exists := sa.groups[key]
+	grp, exists := sa.groups[string(sa.keyBuf)]
 	if !exists {
 		if len(sa.groups) >= MaxGroups {
 			return fmt.Errorf("siql: aggregation exceeded max groups (%d)", MaxGroups)
 		}
+		var groupVals []any
+		if len(sa.spec.GroupBy) > 0 {
+			groupVals = make([]any, len(sa.spec.GroupBy))
+			for i, gb := range sa.spec.GroupBy {
+				if gb.IsBin {
+					if ts, ok := row.lookupInt64("timestamp"); ok {
+						durNS := int64(gb.BinDur)
+						if durNS > 0 {
+							bucket := (ts / durNS) * durNS
+							if ts < 0 && ts%durNS != 0 {
+								bucket -= durNS
+							}
+							groupVals[i] = bucket
+						}
+					}
+				} else if v, ok := row.lookup(gb.Field); ok {
+					groupVals[i] = v
+				}
+			}
+		}
+		key := string(sa.keyBuf)
 		grp = sa.newGroup(groupVals)
 		sa.groups[key] = grp
 		sa.order = append(sa.order, key)
 	}
 
 	grp.count++
-	if rawTS, ok := row.lookup("timestamp"); ok {
-		if ts, ok := toInt64Strict(rawTS); ok {
+	if sa.needTS {
+		if ts, ok := row.lookupInt64("timestamp"); ok {
 			if !grp.hasTS {
 				grp.minTS, grp.maxTS, grp.hasTS = ts, ts, true
 			} else {
@@ -1419,36 +2397,127 @@ func (sa *statsAggregator) add(row *evalRow) error {
 		if agg.Field == "" {
 			continue
 		}
-		v, ok := row.lookup(agg.Field)
-		if !ok || v == nil {
-			continue
-		}
-
 		switch agg.Func {
+		case "dc":
+			if s, ok := row.lookupString(agg.Field); ok {
+				grp.distincts[i][s] = struct{}{}
+				continue
+			}
+			v, ok := row.lookup(agg.Field)
+			if ok && v != nil {
+				grp.distincts[i][fmt.Sprint(v)] = struct{}{}
+			}
 		case "count":
-			grp.fieldCounts[i]++
-		case "sum", "avg", "rate":
-			if fv, ok := toFloat64WithStringCoercion(v); ok {
-				grp.sums[i] += fv
+			if _, ok := row.lookupString(agg.Field); ok {
+				grp.fieldCounts[i]++
+				continue
+			}
+			if v, ok := row.lookup(agg.Field); ok && v != nil {
 				grp.fieldCounts[i]++
 			}
+		case "sum", "avg", "rate":
+			v, ok := row.lookup(agg.Field)
+			if ok && v != nil {
+				if fv, ok := toFloat64WithStringCoercion(v); ok {
+					grp.sums[i] += fv
+					grp.fieldCounts[i]++
+				}
+			}
 		case "min":
-			if grp.mins[i] == nil {
-				grp.mins[i] = v
-			} else if cmp, ok := compareScalars(v, grp.mins[i]); ok && cmp < 0 {
-				grp.mins[i] = v
+			v, ok := row.lookup(agg.Field)
+			if ok && v != nil {
+				if grp.mins[i] == nil {
+					grp.mins[i] = v
+				} else if cmp, ok := compareScalars(v, grp.mins[i]); ok && cmp < 0 {
+					grp.mins[i] = v
+				}
 			}
 		case "max":
-			if grp.maxs[i] == nil {
-				grp.maxs[i] = v
-			} else if cmp, ok := compareScalars(v, grp.maxs[i]); ok && cmp > 0 {
-				grp.maxs[i] = v
+			v, ok := row.lookup(agg.Field)
+			if ok && v != nil {
+				if grp.maxs[i] == nil {
+					grp.maxs[i] = v
+				} else if cmp, ok := compareScalars(v, grp.maxs[i]); ok && cmp > 0 {
+					grp.maxs[i] = v
+				}
 			}
-		case "dc":
-			grp.distincts[i][fmt.Sprint(v)] = struct{}{}
 		case "p50", "p95", "p99":
-			if fv, ok := toFloat64WithStringCoercion(v); ok {
-				grp.samples[i] = append(grp.samples[i], fv)
+			v, ok := row.lookup(agg.Field)
+			if ok && v != nil {
+				if fv, ok := toFloat64WithStringCoercion(v); ok {
+					grp.samples[i] = append(grp.samples[i], fv)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (sa *statsAggregator) merge(other *statsAggregator) error {
+	if other == nil || len(other.groups) == 0 {
+		return nil
+	}
+	for _, key := range other.order {
+		og := other.groups[key]
+		grp, exists := sa.groups[key]
+		if !exists {
+			if len(sa.groups) >= MaxGroups {
+				return fmt.Errorf("siql: aggregation exceeded max groups (%d)", MaxGroups)
+			}
+			sa.groups[key] = og
+			sa.order = append(sa.order, key)
+			continue
+		}
+		grp.count += og.count
+		if sa.needTS && og.hasTS {
+			if !grp.hasTS {
+				grp.minTS, grp.maxTS, grp.hasTS = og.minTS, og.maxTS, true
+			} else {
+				if og.minTS < grp.minTS {
+					grp.minTS = og.minTS
+				}
+				if og.maxTS > grp.maxTS {
+					grp.maxTS = og.maxTS
+				}
+			}
+		}
+		for i, agg := range sa.spec.Aggs {
+			switch agg.Func {
+			case "count":
+				if sa.needFieldCounts && agg.Field != "" {
+					grp.fieldCounts[i] += og.fieldCounts[i]
+				}
+			case "sum", "avg", "rate":
+				if sa.needSums {
+					grp.sums[i] += og.sums[i]
+				}
+				if sa.needFieldCounts {
+					grp.fieldCounts[i] += og.fieldCounts[i]
+				}
+			case "min":
+				if og.mins[i] != nil {
+					if grp.mins[i] == nil {
+						grp.mins[i] = og.mins[i]
+					} else if cmp, ok := compareScalars(og.mins[i], grp.mins[i]); ok && cmp < 0 {
+						grp.mins[i] = og.mins[i]
+					}
+				}
+			case "max":
+				if og.maxs[i] != nil {
+					if grp.maxs[i] == nil {
+						grp.maxs[i] = og.maxs[i]
+					} else if cmp, ok := compareScalars(og.maxs[i], grp.maxs[i]); ok && cmp > 0 {
+						grp.maxs[i] = og.maxs[i]
+					}
+				}
+			case "dc":
+				for k := range og.distincts[i] {
+					grp.distincts[i][k] = struct{}{}
+				}
+			case "p50", "p95", "p99":
+				if len(og.samples[i]) > 0 {
+					grp.samples[i] = append(grp.samples[i], og.samples[i]...)
+				}
 			}
 		}
 	}

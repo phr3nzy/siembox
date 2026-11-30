@@ -28,13 +28,15 @@ func isMissingBlobErr(err error) bool {
 	return errors.Is(err, ErrBlobNotFound) || errors.Is(err, ErrSegmentNotFound) || errors.Is(err, os.ErrNotExist)
 }
 
-// ScanOptions specifies pushdown predicates for pruning segments, row groups, and rows.
+// ScanOptions specifies pushdown predicates and column projection hints for pruning segments, row groups, and rows.
 type ScanOptions struct {
-	MinTS        int64
-	MaxTS        int64
-	BloomEquals  map[string][]string // OR within values slice, AND across keys
-	SearchTokens []string            // lowercase tokens
-	Limit        int
+	MinTS           int64
+	MaxTS           int64
+	BloomEquals     map[string][]string // OR within values slice, AND across keys
+	SearchTokens    []string            // lowercase tokens
+	Limit           int
+	SkipAttrs       bool     // skip decoding/reading Attrs when query never accesses attrs
+	ProjectedFields []string // optional minimal field list enabling Parquet column projection
 }
 
 // Engine manages Zstandard Parquet segments, .sbidx Bloom/posting sidecars, compaction, and retention.
@@ -42,6 +44,7 @@ type Engine struct {
 	blob            BlobStore
 	meta            *meta.Store
 	cfg             *config.Config
+	sbidxCache      *sbidxLRU
 	rowsPerRowGroup atomic.Int64
 	compactMu       sync.Mutex
 }
@@ -52,9 +55,10 @@ func NewEngine(blob BlobStore, metaStore *meta.Store, cfg *config.Config) *Engin
 		cfg = config.Default()
 	}
 	e := &Engine{
-		blob: blob,
-		meta: metaStore,
-		cfg:  cfg,
+		blob:       blob,
+		meta:       metaStore,
+		cfg:        cfg,
+		sbidxCache: newSBIDXLRU(defaultSBIDXCacheBytes),
 	}
 	e.rowsPerRowGroup.Store(DefaultRowsPerRowGroup)
 	return e
@@ -428,7 +432,7 @@ func (e *Engine) ScanLogs(ctx context.Context, seg model.SegmentMeta, opts ScanO
 	}
 	defer closeFn()
 
-	pf, err := parquet.OpenFile(ra, raSize)
+	pf, err := parquet.OpenFile(ra, raSize, parquet.SkipPageIndex(true))
 	if err != nil {
 		return 0, false, fmt.Errorf("storage: open log parquet %s: %w", seg.ObjectKey, err)
 	}
@@ -436,53 +440,225 @@ func (e *Engine) ScanLogs(ctx context.Context, seg model.SegmentMeta, opts ScanO
 	rgs := pf.RowGroups()
 	rgIndices := selectRowGroupIndices(len(rgs), targetRGs)
 	reqTokens := normalizeSearchTokens(opts.SearchTokens)
+	reqASCII := tokensASCIIFlags(reqTokens)
 
-	const batchSize = 256
-	batch := make([]parquetLogRow, batchSize)
-	var emitted int
-
-	for _, rgIdx := range rgIndices {
-		if err := ctx.Err(); err != nil {
-			return scanned, false, err
-		}
-		reader := parquet.NewGenericRowGroupReader[parquetLogRow](rgs[rgIdx])
-		for {
-			n, rErr := reader.Read(batch)
-			for i := 0; i < n; i++ {
-				scanned++
-				rec, convErr := fromParquetLogRow(&batch[i])
-				if convErr != nil {
-					_ = reader.Close()
-					return scanned, false, convErr
-				}
-				if rec.TenantID != seg.TenantID {
-					continue
-				}
-				if !matchesLogPredicates(&rec, opts, reqTokens) {
-					continue
-				}
-				if emit != nil && !emit(rec) {
-					_ = reader.Close()
+	// Fast zero-reflection columnar path when only core log columns are required.
+	if canUseLogCoreProjection(opts, reqTokens) {
+		var emitted int
+		for _, rgIdx := range rgIndices {
+			if err := ctx.Err(); err != nil {
+				return scanned, false, err
+			}
+			remLimit := 0
+			if opts.Limit > 0 {
+				remLimit = opts.Limit - emitted
+			}
+			rgScanned, rgEmitted, stop, supported, rgErr := scanLogRowGroupCoreDirect(rgs[rgIdx], seg.TenantID, opts, remLimit, emit)
+			if rgErr != nil {
+				return scanned + rgScanned, false, rgErr
+			}
+			if supported {
+				scanned += rgScanned
+				emitted += rgEmitted
+				if stop || (opts.Limit > 0 && emitted >= opts.Limit) {
 					return scanned, false, nil
 				}
-				emitted++
-				if opts.Limit > 0 && emitted >= opts.Limit {
+				continue
+			}
+			// Fallback to GenericRowGroupReader if row group uses nullable/non-standard pages.
+			batchPtr := logCoreReadBatchPool.Get().(*[]parquetLogCoreRow)
+			batch := *batchPtr
+			reader := parquet.NewGenericRowGroupReader[parquetLogCoreRow](rgs[rgIdx])
+			for {
+				n, rErr := reader.Read(batch)
+				for i := 0; i < n; i++ {
+					scanned++
+					pr := &batch[i]
+					if pr.TenantID != seg.TenantID {
+						continue
+					}
+					if !matchesCoreLogPredicates(pr, opts) {
+						continue
+					}
+					rec := model.LogRecord{
+						TenantID:    pr.TenantID,
+						Seq:         pr.Seq,
+						Timestamp:   pr.Timestamp,
+						Severity:    pr.Severity,
+						SeverityNum: pr.SeverityNum,
+						Service:     pr.Service,
+						Host:        pr.Host,
+					}
+					if emit != nil && !emit(rec) {
+						_ = reader.Close()
+						logCoreReadBatchPool.Put(batchPtr)
+						return scanned, false, nil
+					}
+					emitted++
+					if opts.Limit > 0 && emitted >= opts.Limit {
+						_ = reader.Close()
+						logCoreReadBatchPool.Put(batchPtr)
+						return scanned, false, nil
+					}
+				}
+				if errors.Is(rErr, io.EOF) {
+					break
+				}
+				if rErr != nil {
 					_ = reader.Close()
-					return scanned, false, nil
+					logCoreReadBatchPool.Put(batchPtr)
+					return scanned, false, rErr
 				}
 			}
-			if errors.Is(rErr, io.EOF) {
-				break
-			}
-			if rErr != nil {
-				_ = reader.Close()
-				return scanned, false, rErr
-			}
+			_ = reader.Close()
+			logCoreReadBatchPool.Put(batchPtr)
 		}
-		_ = reader.Close()
+		return scanned, false, nil
 	}
 
-	return scanned, false, nil
+	// Selective two-phase columnar late-materialization path for token/bloom-filtered log scans.
+	if len(reqTokens) > 0 || len(opts.BloomEquals) > 0 {
+		var emitted int
+		allSupported := true
+		for _, rgIdx := range rgIndices {
+			if err := ctx.Err(); err != nil {
+				return scanned, false, err
+			}
+			remLimit := 0
+			if opts.Limit > 0 {
+				remLimit = opts.Limit - emitted
+			}
+			rgScanned, rgEmitted, stop, supported, rgErr := scanLogRowGroupSelective(ctx, rgs[rgIdx], seg.TenantID, opts, reqTokens, reqASCII, remLimit, emit)
+			if rgErr != nil {
+				return scanned + rgScanned, false, rgErr
+			}
+			if supported {
+				scanned += rgScanned
+				emitted += rgEmitted
+				if stop || (opts.Limit > 0 && emitted >= opts.Limit) {
+					return scanned, false, nil
+				}
+				continue
+			}
+			allSupported = false
+			// Fallback to full row reader for this row group.
+			batchPtr := logReadBatchPool.Get().(*[]parquetLogRow)
+			batch := *batchPtr
+			reader := parquet.NewGenericRowGroupReader[parquetLogRow](rgs[rgIdx])
+			for {
+				n, rErr := reader.Read(batch)
+				for i := 0; i < n; i++ {
+					scanned++
+					pr := &batch[i]
+					if pr.TenantID != seg.TenantID {
+						continue
+					}
+					if !matchesParquetLogPredicates(pr, opts, reqTokens, reqASCII) {
+						continue
+					}
+					rec, convErr := fromParquetLogRow(pr)
+					if convErr != nil {
+						_ = reader.Close()
+						logReadBatchPool.Put(batchPtr)
+						return scanned, false, convErr
+					}
+					if emit != nil && !emit(rec) {
+						_ = reader.Close()
+						logReadBatchPool.Put(batchPtr)
+						return scanned, false, nil
+					}
+					emitted++
+					if opts.Limit > 0 && emitted >= opts.Limit {
+						_ = reader.Close()
+						logReadBatchPool.Put(batchPtr)
+						return scanned, false, nil
+					}
+				}
+				if errors.Is(rErr, io.EOF) {
+					break
+				}
+				if rErr != nil {
+					_ = reader.Close()
+					logReadBatchPool.Put(batchPtr)
+					return scanned, false, rErr
+				}
+			}
+			_ = reader.Close()
+			logReadBatchPool.Put(batchPtr)
+		}
+		_ = allSupported
+		return scanned, false, nil
+	}
+
+	// Unfiltered / time-filtered direct columnar full-row scan (bypasses parquet-go reflection).
+	{
+		var emitted int
+		for _, rgIdx := range rgIndices {
+			if err := ctx.Err(); err != nil {
+				return scanned, false, err
+			}
+			remLimit := 0
+			if opts.Limit > 0 {
+				remLimit = opts.Limit - emitted
+			}
+			rgScanned, rgEmitted, stop, supported, rgErr := scanLogRowGroupFullDirect(rgs[rgIdx], seg.TenantID, opts, remLimit, emit)
+			if rgErr != nil {
+				return scanned + rgScanned, false, rgErr
+			}
+			if supported {
+				scanned += rgScanned
+				emitted += rgEmitted
+				if stop || (opts.Limit > 0 && emitted >= opts.Limit) {
+					return scanned, false, nil
+				}
+				continue
+			}
+			batchPtr := logReadBatchPool.Get().(*[]parquetLogRow)
+			batch := *batchPtr
+			reader := parquet.NewGenericRowGroupReader[parquetLogRow](rgs[rgIdx])
+			for {
+				n, rErr := reader.Read(batch)
+				for i := 0; i < n; i++ {
+					scanned++
+					pr := &batch[i]
+					if pr.TenantID != seg.TenantID {
+						continue
+					}
+					if !matchesParquetLogPredicates(pr, opts, reqTokens, reqASCII) {
+						continue
+					}
+					rec, convErr := fromParquetLogRow(pr)
+					if convErr != nil {
+						_ = reader.Close()
+						logReadBatchPool.Put(batchPtr)
+						return scanned, false, convErr
+					}
+					if emit != nil && !emit(rec) {
+						_ = reader.Close()
+						logReadBatchPool.Put(batchPtr)
+						return scanned, false, nil
+					}
+					emitted++
+					if opts.Limit > 0 && emitted >= opts.Limit {
+						_ = reader.Close()
+						logReadBatchPool.Put(batchPtr)
+						return scanned, false, nil
+					}
+				}
+				if errors.Is(rErr, io.EOF) {
+					break
+				}
+				if rErr != nil {
+					_ = reader.Close()
+					logReadBatchPool.Put(batchPtr)
+					return scanned, false, rErr
+				}
+			}
+			_ = reader.Close()
+			logReadBatchPool.Put(batchPtr)
+		}
+		return scanned, false, nil
+	}
 }
 
 // ScanSpans evaluates .sbidx first to prune the segment or non-matching row groups,
@@ -506,7 +682,7 @@ func (e *Engine) ScanSpans(ctx context.Context, seg model.SegmentMeta, opts Scan
 	}
 	defer closeFn()
 
-	pf, err := parquet.OpenFile(ra, raSize)
+	pf, err := parquet.OpenFile(ra, raSize, parquet.SkipPageIndex(true))
 	if err != nil {
 		return 0, false, fmt.Errorf("storage: open span parquet %s: %w", seg.ObjectKey, err)
 	}
@@ -514,9 +690,70 @@ func (e *Engine) ScanSpans(ctx context.Context, seg model.SegmentMeta, opts Scan
 	rgs := pf.RowGroups()
 	rgIndices := selectRowGroupIndices(len(rgs), targetRGs)
 	reqTokens := normalizeSearchTokens(opts.SearchTokens)
+	reqASCII := tokensASCIIFlags(reqTokens)
 
-	const batchSize = 256
-	batch := make([]parquetSpanRow, batchSize)
+	if canUseSpanCoreProjection(opts, reqTokens) {
+		batchPtr := spanCoreBatchPool.Get().(*[]parquetSpanCoreRow)
+		batch := *batchPtr
+		defer spanCoreBatchPool.Put(batchPtr)
+		var emitted int
+		for _, rgIdx := range rgIndices {
+			if err := ctx.Err(); err != nil {
+				return scanned, false, err
+			}
+			reader := parquet.NewGenericRowGroupReader[parquetSpanCoreRow](rgs[rgIdx])
+			for {
+				n, rErr := reader.Read(batch)
+				for i := 0; i < n; i++ {
+					scanned++
+					pr := &batch[i]
+					if pr.TenantID != seg.TenantID {
+						continue
+					}
+					if !matchesCoreSpanPredicates(pr, opts) {
+						continue
+					}
+					rec := model.SpanRecord{
+						TenantID:     pr.TenantID,
+						Seq:          pr.Seq,
+						Timestamp:    pr.Timestamp,
+						EndTimestamp: pr.EndTimestamp,
+						DurationNS:   pr.DurationNS,
+						TraceID:      pr.TraceID,
+						SpanID:       pr.SpanID,
+						ParentSpanID: pr.ParentSpanID,
+						Service:      pr.Service,
+						Operation:    pr.Operation,
+						Kind:         pr.Kind,
+						StatusCode:   pr.StatusCode,
+						Host:         pr.Host,
+					}
+					if emit != nil && !emit(rec) {
+						_ = reader.Close()
+						return scanned, false, nil
+					}
+					emitted++
+					if opts.Limit > 0 && emitted >= opts.Limit {
+						_ = reader.Close()
+						return scanned, false, nil
+					}
+				}
+				if errors.Is(rErr, io.EOF) {
+					break
+				}
+				if rErr != nil {
+					_ = reader.Close()
+					return scanned, false, rErr
+				}
+			}
+			_ = reader.Close()
+		}
+		return scanned, false, nil
+	}
+
+	batchPtr := spanReadBatchPool.Get().(*[]parquetSpanRow)
+	batch := *batchPtr
+	defer spanReadBatchPool.Put(batchPtr)
 	var emitted int
 
 	for _, rgIdx := range rgIndices {
@@ -528,16 +765,17 @@ func (e *Engine) ScanSpans(ctx context.Context, seg model.SegmentMeta, opts Scan
 			n, rErr := reader.Read(batch)
 			for i := 0; i < n; i++ {
 				scanned++
-				rec, convErr := fromParquetSpanRow(&batch[i])
+				pr := &batch[i]
+				if pr.TenantID != seg.TenantID {
+					continue
+				}
+				if !matchesParquetSpanPredicates(pr, opts, reqTokens, reqASCII) {
+					continue
+				}
+				rec, convErr := fromParquetSpanRow(pr)
 				if convErr != nil {
 					_ = reader.Close()
 					return scanned, false, convErr
-				}
-				if rec.TenantID != seg.TenantID {
-					continue
-				}
-				if !matchesSpanPredicates(&rec, opts, reqTokens) {
-					continue
 				}
 				if emit != nil && !emit(rec) {
 					_ = reader.Close()
@@ -584,7 +822,7 @@ func (e *Engine) ScanMetrics(ctx context.Context, seg model.SegmentMeta, opts Sc
 	}
 	defer closeFn()
 
-	pf, err := parquet.OpenFile(ra, raSize)
+	pf, err := parquet.OpenFile(ra, raSize, parquet.SkipPageIndex(true))
 	if err != nil {
 		return 0, false, fmt.Errorf("storage: open metric parquet %s: %w", seg.ObjectKey, err)
 	}
@@ -592,9 +830,11 @@ func (e *Engine) ScanMetrics(ctx context.Context, seg model.SegmentMeta, opts Sc
 	rgs := pf.RowGroups()
 	rgIndices := selectRowGroupIndices(len(rgs), targetRGs)
 	reqTokens := normalizeSearchTokens(opts.SearchTokens)
+	reqASCII := tokensASCIIFlags(reqTokens)
 
-	const batchSize = 256
-	batch := make([]parquetMetricRow, batchSize)
+	batchPtr := metricReadBatchPool.Get().(*[]parquetMetricRow)
+	batch := *batchPtr
+	defer metricReadBatchPool.Put(batchPtr)
 	var emitted int
 
 	for _, rgIdx := range rgIndices {
@@ -606,16 +846,17 @@ func (e *Engine) ScanMetrics(ctx context.Context, seg model.SegmentMeta, opts Sc
 			n, rErr := reader.Read(batch)
 			for i := 0; i < n; i++ {
 				scanned++
-				rec, convErr := fromParquetMetricRow(&batch[i])
+				pr := &batch[i]
+				if pr.TenantID != seg.TenantID {
+					continue
+				}
+				if !matchesParquetMetricPredicates(pr, opts, reqTokens, reqASCII) {
+					continue
+				}
+				rec, convErr := fromParquetMetricRow(pr)
 				if convErr != nil {
 					_ = reader.Close()
 					return scanned, false, convErr
-				}
-				if rec.TenantID != seg.TenantID {
-					continue
-				}
-				if !matchesMetricPredicates(&rec, opts, reqTokens) {
-					continue
 				}
 				if emit != nil && !emit(rec) {
 					_ = reader.Close()
@@ -771,9 +1012,23 @@ func (e *Engine) loadSegmentIndex(ctx context.Context, indexKey string) (*Segmen
 	if indexKey == "" {
 		return nil, false
 	}
+	if e.sbidxCache != nil {
+		if idx, ok := e.sbidxCache.Get(indexKey); ok {
+			return idx, true
+		}
+	}
 	rc, _, err := e.blob.Get(ctx, indexKey)
 	if err != nil {
 		return nil, false
+	}
+	var localPath string
+	var fileSize, modTimeNS int64
+	if f, ok := rc.(*os.File); ok {
+		if fi, statErr := f.Stat(); statErr == nil {
+			localPath = f.Name()
+			fileSize = fi.Size()
+			modTimeNS = fi.ModTime().UnixNano()
+		}
 	}
 	raw, err := io.ReadAll(rc)
 	_ = rc.Close()
@@ -784,7 +1039,16 @@ func (e *Engine) loadSegmentIndex(ctx context.Context, indexKey string) (*Segmen
 	if err != nil {
 		return nil, false
 	}
+	if e.sbidxCache != nil {
+		e.sbidxCache.Put(indexKey, idx, estimateSegmentIndexBytes(idx), localPath, fileSize, modTimeNS)
+	}
 	return idx, true
+}
+
+func (e *Engine) InvalidateIndexCache(indexKey string) {
+	if e != nil && e.sbidxCache != nil && indexKey != "" {
+		e.sbidxCache.Delete(indexKey)
+	}
 }
 
 func selectRowGroupIndices(totalRGs int, subset []int) []int {
@@ -823,6 +1087,364 @@ func validateTenantSegmentWrite(tenantID string, rowCount int) error {
 		return errors.New("storage: segment rows must not be empty")
 	}
 	return nil
+}
+
+func tokensASCIIFlags(tokens []string) []bool {
+	if len(tokens) == 0 {
+		return nil
+	}
+	flags := make([]bool, len(tokens))
+	for i, t := range tokens {
+		flags[i] = isASCIIString(t)
+	}
+	return flags
+}
+
+func canUseLogCoreProjection(opts ScanOptions, reqTokens []string) bool {
+	if !opts.SkipAttrs || len(opts.ProjectedFields) == 0 || len(reqTokens) > 0 {
+		return false
+	}
+	for _, f := range opts.ProjectedFields {
+		switch strings.ToLower(strings.TrimSpace(f)) {
+		case "tenant_id", "seq", "timestamp", "ts", "severity", "severity_num", "service", "host":
+			continue
+		default:
+			return false
+		}
+	}
+	for field := range opts.BloomEquals {
+		switch normalizeBloomField(field) {
+		case "service", "host":
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func canUseLogNoAttrsProjection(opts ScanOptions, reqTokens []string) bool {
+	if !opts.SkipAttrs || len(reqTokens) > 0 {
+		return false
+	}
+	for field := range opts.BloomEquals {
+		switch normalizeBloomField(field) {
+		case "trace_id", "span_id", "service", "host", "user", "src_ip":
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func canUseSpanCoreProjection(opts ScanOptions, reqTokens []string) bool {
+	if !opts.SkipAttrs || len(reqTokens) > 0 {
+		return false
+	}
+	for field := range opts.BloomEquals {
+		switch normalizeBloomField(field) {
+		case "trace_id", "span_id", "service", "host":
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func matchesCoreLogPredicates(pr *parquetLogCoreRow, opts ScanOptions) bool {
+	if !matchesTS(pr.Timestamp, opts) {
+		return false
+	}
+	for field, vals := range opts.BloomEquals {
+		norm := normalizeBloomField(field)
+		matched := false
+		for _, v := range vals {
+			switch norm {
+			case "service":
+				matched = pr.Service == v
+			case "host":
+				matched = pr.Host == v
+			}
+			if matched {
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesNoAttrsLogPredicates(pr *parquetLogNoAttrsRow, opts ScanOptions) bool {
+	if !matchesTS(pr.Timestamp, opts) {
+		return false
+	}
+	for field, vals := range opts.BloomEquals {
+		norm := normalizeBloomField(field)
+		matched := false
+		for _, v := range vals {
+			switch norm {
+			case "trace_id":
+				matched = pr.TraceID == v
+			case "span_id":
+				matched = pr.SpanID == v
+			case "service":
+				matched = pr.Service == v
+			case "host":
+				matched = pr.Host == v
+			case "user":
+				matched = pr.User == v
+			case "src_ip":
+				matched = pr.SrcIP == v
+			}
+			if matched {
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesCoreSpanPredicates(pr *parquetSpanCoreRow, opts ScanOptions) bool {
+	if !matchesTS(pr.Timestamp, opts) {
+		return false
+	}
+	for field, vals := range opts.BloomEquals {
+		norm := normalizeBloomField(field)
+		matched := false
+		for _, v := range vals {
+			switch norm {
+			case "trace_id":
+				matched = pr.TraceID == v
+			case "span_id":
+				matched = pr.SpanID == v
+			case "service":
+				matched = pr.Service == v
+			case "host":
+				matched = pr.Host == v
+			}
+			if matched {
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesParquetLogPredicates(pr *parquetLogRow, opts ScanOptions, reqTokens []string, reqASCII []bool) bool {
+	if !matchesTS(pr.Timestamp, opts) {
+		return false
+	}
+	for field, vals := range opts.BloomEquals {
+		norm := normalizeBloomField(field)
+		matched := false
+		for _, v := range vals {
+			switch norm {
+			case "trace_id":
+				matched = pr.TraceID == v
+			case "span_id":
+				matched = pr.SpanID == v
+			case "service":
+				if pr.Service == v {
+					matched = true
+				} else if pr.AttrsJSON != "" {
+					if av, ok := attrsRawLookupKey(pr.AttrsJSON, "service.name"); ok && av == v {
+						matched = true
+					} else if av, ok := attrsRawLookupKey(pr.AttrsJSON, "service"); ok && av == v {
+						matched = true
+					}
+				}
+			case "host":
+				if pr.Host == v {
+					matched = true
+				} else if pr.AttrsJSON != "" {
+					if av, ok := attrsRawLookupKey(pr.AttrsJSON, "host.name"); ok && av == v {
+						matched = true
+					} else if av, ok := attrsRawLookupKey(pr.AttrsJSON, "host"); ok && av == v {
+						matched = true
+					}
+				}
+			case "user":
+				if pr.User == v && v != "" {
+					matched = true
+				} else {
+					matched = attrsRawMatchValues(pr.AttrsJSON, userAttrKeys, v)
+				}
+			case "src_ip":
+				if pr.SrcIP == v && v != "" {
+					matched = true
+				} else {
+					matched = attrsRawMatchValues(pr.AttrsJSON, srcIPAttrKeys, v)
+				}
+			default:
+				av, ok := attrsRawLookupKey(pr.AttrsJSON, field)
+				matched = (ok && av == v) || (!ok && v == "")
+			}
+			if matched {
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	for i, rt := range reqTokens {
+		ascii := reqASCII[i]
+		if textHasToken(pr.Body, rt, ascii) ||
+			textHasToken(pr.Service, rt, ascii) ||
+			textHasToken(pr.Host, rt, ascii) ||
+			textHasToken(pr.Severity, rt, ascii) ||
+			textHasToken(pr.TraceID, rt, ascii) ||
+			textHasToken(pr.SpanID, rt, ascii) ||
+			attrsRawHasToken(pr.AttrsJSON, rt, ascii) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func matchesParquetSpanPredicates(pr *parquetSpanRow, opts ScanOptions, reqTokens []string, reqASCII []bool) bool {
+	if !matchesTS(pr.Timestamp, opts) {
+		return false
+	}
+	for field, vals := range opts.BloomEquals {
+		norm := normalizeBloomField(field)
+		matched := false
+		for _, v := range vals {
+			switch norm {
+			case "trace_id":
+				matched = pr.TraceID == v
+			case "span_id":
+				matched = pr.SpanID == v
+			case "service":
+				if pr.Service == v {
+					matched = true
+				} else if pr.AttrsJSON != "" {
+					if av, ok := attrsRawLookupKey(pr.AttrsJSON, "service.name"); ok && av == v {
+						matched = true
+					} else if av, ok := attrsRawLookupKey(pr.AttrsJSON, "service"); ok && av == v {
+						matched = true
+					}
+				}
+			case "host":
+				if pr.Host == v {
+					matched = true
+				} else if pr.AttrsJSON != "" {
+					if av, ok := attrsRawLookupKey(pr.AttrsJSON, "host.name"); ok && av == v {
+						matched = true
+					} else if av, ok := attrsRawLookupKey(pr.AttrsJSON, "host"); ok && av == v {
+						matched = true
+					}
+				}
+			case "user":
+				matched = attrsRawMatchValues(pr.AttrsJSON, userAttrKeys, v)
+			case "src_ip":
+				matched = attrsRawMatchValues(pr.AttrsJSON, srcIPAttrKeys, v)
+			default:
+				av, ok := attrsRawLookupKey(pr.AttrsJSON, field)
+				matched = (ok && av == v) || (!ok && v == "")
+			}
+			if matched {
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	for i, rt := range reqTokens {
+		ascii := reqASCII[i]
+		if textHasToken(pr.Operation, rt, ascii) ||
+			textHasToken(pr.Service, rt, ascii) ||
+			textHasToken(pr.StatusMsg, rt, ascii) ||
+			textHasToken(pr.StatusCode, rt, ascii) ||
+			textHasToken(pr.Kind, rt, ascii) ||
+			textHasToken(pr.Host, rt, ascii) ||
+			textHasToken(pr.TraceID, rt, ascii) ||
+			textHasToken(pr.SpanID, rt, ascii) ||
+			textHasToken(pr.ParentSpanID, rt, ascii) ||
+			attrsRawHasToken(pr.AttrsJSON, rt, ascii) ||
+			(pr.EventsJSON != "" && textHasToken(pr.EventsJSON, rt, ascii)) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func matchesParquetMetricPredicates(pr *parquetMetricRow, opts ScanOptions, reqTokens []string, reqASCII []bool) bool {
+	if !matchesTS(pr.Timestamp, opts) {
+		return false
+	}
+	for field, vals := range opts.BloomEquals {
+		norm := normalizeBloomField(field)
+		matched := false
+		for _, v := range vals {
+			switch norm {
+			case "trace_id":
+				matched = pr.ExemplarTraceID == v
+			case "span_id":
+				matched = pr.ExemplarSpanID == v
+			case "service":
+				if pr.Service == v {
+					matched = true
+				} else if pr.AttrsJSON != "" {
+					if av, ok := attrsRawLookupKey(pr.AttrsJSON, "service.name"); ok && av == v {
+						matched = true
+					} else if av, ok := attrsRawLookupKey(pr.AttrsJSON, "service"); ok && av == v {
+						matched = true
+					}
+				}
+			case "host":
+				if pr.Host == v {
+					matched = true
+				} else if pr.AttrsJSON != "" {
+					if av, ok := attrsRawLookupKey(pr.AttrsJSON, "host.name"); ok && av == v {
+						matched = true
+					} else if av, ok := attrsRawLookupKey(pr.AttrsJSON, "host"); ok && av == v {
+						matched = true
+					}
+				}
+			case "user":
+				matched = attrsRawMatchValues(pr.AttrsJSON, userAttrKeys, v)
+			case "src_ip":
+				matched = attrsRawMatchValues(pr.AttrsJSON, srcIPAttrKeys, v)
+			default:
+				av, ok := attrsRawLookupKey(pr.AttrsJSON, field)
+				matched = (ok && av == v) || (!ok && v == "")
+			}
+			if matched {
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	for i, rt := range reqTokens {
+		ascii := reqASCII[i]
+		if textHasToken(pr.Name, rt, ascii) ||
+			textHasToken(pr.Kind, rt, ascii) ||
+			textHasToken(pr.Service, rt, ascii) ||
+			textHasToken(pr.Host, rt, ascii) ||
+			textHasToken(pr.ExemplarTraceID, rt, ascii) ||
+			textHasToken(pr.ExemplarSpanID, rt, ascii) ||
+			attrsRawHasToken(pr.AttrsJSON, rt, ascii) {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func matchesTS(ts int64, opts ScanOptions) bool {
@@ -973,42 +1595,24 @@ func matchesMetricPredicates(r *model.MetricPoint, opts ScanOptions, reqTokens [
 }
 
 func logHasAllTokens(r *model.LogRecord, reqTokens []string) bool {
-	if len(reqTokens) <= 64 {
-		var mask uint64
-		want := ^uint64(0)
-		if len(reqTokens) < 64 {
-			want = (uint64(1) << len(reqTokens)) - 1
+	for _, rt := range reqTokens {
+		ascii := isASCIIString(rt)
+		if textHasToken(r.Body, rt, ascii) ||
+			textHasToken(r.Service, rt, ascii) ||
+			textHasToken(r.Host, rt, ascii) ||
+			textHasToken(r.Severity, rt, ascii) ||
+			textHasToken(r.TraceID, rt, ascii) ||
+			textHasToken(r.SpanID, rt, ascii) {
+			continue
 		}
-		check := func(s string) bool {
-			if s == "" {
-				return mask == want
-			}
-			forEachTokenBytes(s, func(tok []byte) {
-				if mask == want {
-					return
-				}
-				for i, rt := range reqTokens {
-					if (mask&(uint64(1)<<i)) == 0 && string(tok) == rt {
-						mask |= uint64(1) << i
-					}
-				}
-			})
-			return mask == want
-		}
-		if check(r.Body) || check(r.Service) || check(r.Host) || check(r.Severity) || check(r.TraceID) || check(r.SpanID) {
-			return true
-		}
+		found := false
 		for k, v := range r.Attrs {
-			if check(k) || check(v) {
-				return true
+			if textHasToken(k, rt, ascii) || textHasToken(v, rt, ascii) {
+				found = true
+				break
 			}
 		}
-		return mask == want
-	}
-	tokSet := collectTokens(r.TraceID, r.SpanID, r.Severity, r.Service, r.Host, r.Body)
-	addMapTokens(tokSet, r.Attrs)
-	for _, t := range reqTokens {
-		if _, ok := tokSet[t]; !ok {
+		if !found {
 			return false
 		}
 	}
@@ -1016,59 +1620,44 @@ func logHasAllTokens(r *model.LogRecord, reqTokens []string) bool {
 }
 
 func spanHasAllTokens(r *model.SpanRecord, reqTokens []string) bool {
-	if len(reqTokens) <= 64 {
-		var mask uint64
-		want := ^uint64(0)
-		if len(reqTokens) < 64 {
-			want = (uint64(1) << len(reqTokens)) - 1
+	for _, rt := range reqTokens {
+		ascii := isASCIIString(rt)
+		if textHasToken(r.Operation, rt, ascii) ||
+			textHasToken(r.Service, rt, ascii) ||
+			textHasToken(r.StatusMsg, rt, ascii) ||
+			textHasToken(r.StatusCode, rt, ascii) ||
+			textHasToken(r.Kind, rt, ascii) ||
+			textHasToken(r.Host, rt, ascii) ||
+			textHasToken(r.TraceID, rt, ascii) ||
+			textHasToken(r.SpanID, rt, ascii) ||
+			textHasToken(r.ParentSpanID, rt, ascii) {
+			continue
 		}
-		check := func(s string) bool {
-			if s == "" {
-				return mask == want
+		found := false
+		for k, v := range r.Attrs {
+			if textHasToken(k, rt, ascii) || textHasToken(v, rt, ascii) {
+				found = true
+				break
 			}
-			forEachTokenBytes(s, func(tok []byte) {
-				if mask == want {
-					return
+		}
+		if !found {
+			for i := range r.Events {
+				if textHasToken(r.Events[i].Name, rt, ascii) {
+					found = true
+					break
 				}
-				for i, rt := range reqTokens {
-					if (mask&(uint64(1)<<i)) == 0 && string(tok) == rt {
-						mask |= uint64(1) << i
+				for k, v := range r.Events[i].Attrs {
+					if textHasToken(k, rt, ascii) || textHasToken(v, rt, ascii) {
+						found = true
+						break
 					}
 				}
-			})
-			return mask == want
-		}
-		if check(r.Operation) || check(r.Service) || check(r.StatusMsg) || check(r.StatusCode) ||
-			check(r.Kind) || check(r.Host) || check(r.TraceID) || check(r.SpanID) || check(r.ParentSpanID) {
-			return true
-		}
-		for k, v := range r.Attrs {
-			if check(k) || check(v) {
-				return true
-			}
-		}
-		for i := range r.Events {
-			if check(r.Events[i].Name) {
-				return true
-			}
-			for k, v := range r.Events[i].Attrs {
-				if check(k) || check(v) {
-					return true
+				if found {
+					break
 				}
 			}
 		}
-		return mask == want
-	}
-	tokSet := collectTokens(r.TraceID, r.SpanID, r.ParentSpanID, r.Service, r.Operation, r.Kind, r.StatusCode, r.StatusMsg, r.Host)
-	addMapTokens(tokSet, r.Attrs)
-	for i := range r.Events {
-		for _, t := range Tokenize(r.Events[i].Name) {
-			tokSet[t] = struct{}{}
-		}
-		addMapTokens(tokSet, r.Events[i].Attrs)
-	}
-	for _, t := range reqTokens {
-		if _, ok := tokSet[t]; !ok {
+		if !found {
 			return false
 		}
 	}
@@ -1076,42 +1665,24 @@ func spanHasAllTokens(r *model.SpanRecord, reqTokens []string) bool {
 }
 
 func metricHasAllTokens(r *model.MetricPoint, reqTokens []string) bool {
-	if len(reqTokens) <= 64 {
-		var mask uint64
-		want := ^uint64(0)
-		if len(reqTokens) < 64 {
-			want = (uint64(1) << len(reqTokens)) - 1
+	for _, rt := range reqTokens {
+		ascii := isASCIIString(rt)
+		if textHasToken(r.Name, rt, ascii) ||
+			textHasToken(r.Kind, rt, ascii) ||
+			textHasToken(r.Service, rt, ascii) ||
+			textHasToken(r.Host, rt, ascii) ||
+			textHasToken(r.ExemplarTraceID, rt, ascii) ||
+			textHasToken(r.ExemplarSpanID, rt, ascii) {
+			continue
 		}
-		check := func(s string) bool {
-			if s == "" {
-				return mask == want
-			}
-			forEachTokenBytes(s, func(tok []byte) {
-				if mask == want {
-					return
-				}
-				for i, rt := range reqTokens {
-					if (mask&(uint64(1)<<i)) == 0 && string(tok) == rt {
-						mask |= uint64(1) << i
-					}
-				}
-			})
-			return mask == want
-		}
-		if check(r.Name) || check(r.Kind) || check(r.Service) || check(r.Host) || check(r.ExemplarTraceID) || check(r.ExemplarSpanID) {
-			return true
-		}
+		found := false
 		for k, v := range r.Attrs {
-			if check(k) || check(v) {
-				return true
+			if textHasToken(k, rt, ascii) || textHasToken(v, rt, ascii) {
+				found = true
+				break
 			}
 		}
-		return mask == want
-	}
-	tokSet := collectTokens(r.Name, r.Kind, r.Service, r.Host, r.ExemplarTraceID, r.ExemplarSpanID)
-	addMapTokens(tokSet, r.Attrs)
-	for _, t := range reqTokens {
-		if _, ok := tokSet[t]; !ok {
+		if !found {
 			return false
 		}
 	}

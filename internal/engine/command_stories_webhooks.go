@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/phr3nzy/siembox/internal/model"
-	"github.com/phr3nzy/siembox/internal/traces"
 )
 
 type webhookDispatchJob struct {
@@ -172,22 +171,13 @@ func (c *Coordinator) correlateSignalsAndDispatch(ctx context.Context, tenantID 
 }
 
 func (c *Coordinator) inferDownstreamDatastores(tenantID, svc string, traceIDs []string, refTS int64) []string {
-	if c == nil || c.ring == nil || (svc == "" && len(traceIDs) == 0) {
+	if c == nil || (svc == "" && len(traceIDs) == 0) {
 		return nil
 	}
 	if refTS <= 0 {
 		refTS = time.Now().UTC().UnixNano()
 	}
-	spans := c.ring.SnapshotSpans(tenantID, refTS-int64(15*time.Minute), refTS+int64(time.Minute), 0)
-	if len(spans) == 0 {
-		return nil
-	}
-	traceSet := make(map[string]bool, len(traceIDs))
-	for _, tid := range traceIDs {
-		if tid != "" {
-			traceSet[tid] = true
-		}
-	}
+
 	seen := make(map[string]bool)
 	var out []string
 	addDS := func(name string) {
@@ -202,22 +192,40 @@ func (c *Coordinator) inferDownstreamDatastores(tenantID, svc string, traceIDs [
 		seen[low] = true
 		out = append(out, name)
 	}
-	for _, sp := range spans {
-		if len(sp.Attrs) == 0 {
-			continue
-		}
-		inScope := (svc != "" && strings.EqualFold(sp.Service, svc)) || (sp.TraceID != "" && traceSet[sp.TraceID])
-		if !inScope {
-			continue
-		}
-		if ds := strings.TrimSpace(sp.Attrs["db.name"]); ds != "" {
-			addDS(ds)
-		} else if ds := strings.TrimSpace(sp.Attrs["db.system"]); ds != "" && !strings.EqualFold(ds, sp.Service) {
-			addDS(ds)
+
+	// Fast O(1)-per-trace lookup in HotRing trace index for matched traces.
+	if c.ring != nil && len(traceIDs) > 0 {
+		for _, tid := range traceIDs {
+			if tid == "" {
+				continue
+			}
+			spans, _ := c.ring.SnapshotTrace(tenantID, tid)
+			for _, sp := range spans {
+				if len(sp.Attrs) == 0 {
+					continue
+				}
+				if ds := strings.TrimSpace(sp.Attrs["db.name"]); ds != "" {
+					addDS(ds)
+				} else if ds := strings.TrimSpace(sp.Attrs["db.system"]); ds != "" && !strings.EqualFold(ds, sp.Service) {
+					addDS(ds)
+				}
+			}
 		}
 	}
-	if svc != "" {
-		topo := traces.BuildServiceTopology(spans)
+
+	// Query incremental streaming topology & datastore hints for svc over the trailing 15m window.
+	if svc != "" && c.topo != nil {
+		topo, hints := c.topo.tenantState(tenantID).query(refTS-int64(15*time.Minute), refTS+int64(time.Minute))
+		for _, h := range hints {
+			if !strings.EqualFold(h.Service, svc) {
+				continue
+			}
+			if h.DBName != "" {
+				addDS(h.DBName)
+			} else if h.DBSystem != "" && !strings.EqualFold(h.DBSystem, h.Service) {
+				addDS(h.DBSystem)
+			}
+		}
 		for _, e := range topo.Edges {
 			if !strings.EqualFold(e.Source, svc) {
 				continue
@@ -278,6 +286,10 @@ func (c *Coordinator) EnsureDemoCommandBootstrap(
 		if c.ring != nil {
 			c.ring.PurgeTenant(tenantID)
 		}
+		if c.topo != nil {
+			c.topo.PurgeTenant(tenantID)
+		}
+		c.BumpCommandEpoch(tenantID)
 		c.l0Mu.Lock()
 		for k := range c.l0 {
 			if k.tenantID == tenantID {

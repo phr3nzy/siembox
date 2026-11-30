@@ -40,6 +40,7 @@ type TenantRingStats struct {
 type entryNode struct {
 	tenantID string
 	signal   model.SignalType
+	traceID  string
 	seq      uint64
 	ts       int64
 	size     int64
@@ -54,6 +55,13 @@ type entryNode struct {
 	globalNext *entryNode
 	tenantPrev *entryNode
 	tenantNext *entryNode
+	tracePrev  *entryNode
+	traceNext  *entryNode
+}
+
+type traceBucket struct {
+	head *entryNode
+	tail *entryNode
 }
 
 type tenantBucket struct {
@@ -62,6 +70,7 @@ type tenantBucket struct {
 	signalBytes  [6]int64
 	head         *entryNode
 	tail         *entryNode
+	byTrace      map[string]*traceBucket
 }
 
 type subscriber struct {
@@ -148,6 +157,7 @@ func (r *Ring) PushLogs(tenantID string, rows []model.LogRecord) {
 		slab[i] = entryNode{
 			tenantID: tenantID,
 			signal:   model.SignalLogs,
+			traceID:  cp.TraceID,
 			seq:      cp.Seq,
 			ts:       cp.Timestamp,
 			size:     estimateLogBytes(&cp),
@@ -179,6 +189,7 @@ func (r *Ring) PushSpans(tenantID string, rows []model.SpanRecord) {
 		slab[i] = entryNode{
 			tenantID: tenantID,
 			signal:   model.SignalSpans,
+			traceID:  cp.TraceID,
 			seq:      cp.Seq,
 			ts:       cp.Timestamp,
 			size:     estimateSpanBytes(&cp),
@@ -345,6 +356,73 @@ func (r *Ring) SnapshotSpans(tenantID string, minTS, maxTS int64, afterSeq uint6
 		}
 	}
 	return out
+}
+
+// SnapshotSpansNewest returns deep copies of up to limit most recent buffered spans matching
+// tenantID, row.Seq > afterSeq, and minTS <= row.Timestamp <= maxTS, ordered newest-first.
+func (r *Ring) SnapshotSpansNewest(tenantID string, minTS, maxTS int64, afterSeq uint64, limit int) []model.SpanRecord {
+	if tenantID == "" || maxTS < minTS {
+		return nil
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	tb := r.tenants[tenantID]
+	if tb == nil {
+		return nil
+	}
+
+	var out []model.SpanRecord
+	for cur := tb.tail; cur != nil; cur = cur.tenantPrev {
+		if cur.signal != model.SignalSpans || cur.tenantID != tenantID {
+			continue
+		}
+		if cur.seq > afterSeq && cur.ts >= minTS && cur.ts <= maxTS {
+			out = append(out, cloneSpan(tenantID, cur.span))
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out
+}
+
+// SnapshotTrace returns deep copies of buffered spans and logs matching (tenantID, traceID)
+// via the O(1) per-tenant trace index without scanning unrelated entries in the ring.
+func (r *Ring) SnapshotTrace(tenantID, traceID string) ([]model.SpanRecord, []model.LogRecord) {
+	if tenantID == "" || traceID == "" {
+		return nil, nil
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	tb := r.tenants[tenantID]
+	if tb == nil || tb.byTrace == nil {
+		return nil, nil
+	}
+	tl := tb.byTrace[traceID]
+	if tl == nil {
+		return nil, nil
+	}
+
+	var (
+		spans []model.SpanRecord
+		logs  []model.LogRecord
+	)
+	for cur := tl.head; cur != nil; cur = cur.traceNext {
+		if cur.tenantID != tenantID {
+			continue
+		}
+		switch cur.signal {
+		case model.SignalSpans:
+			spans = append(spans, cloneSpan(tenantID, cur.span))
+		case model.SignalLogs:
+			logs = append(logs, cloneLog(tenantID, cur.log))
+		}
+	}
+	return spans, logs
 }
 
 // SnapshotMetrics returns deep copies of buffered metrics strictly matching tenantID,
@@ -579,6 +657,26 @@ func (r *Ring) insertSlabAndMatchingSubs(tenantID string, signal model.SignalTyp
 			tb.signalBytes[idx] += n.size
 		}
 
+		// Append to per-tenant trace index for O(1) trace lookup and eviction.
+		if n.traceID != "" {
+			if tb.byTrace == nil {
+				tb.byTrace = make(map[string]*traceBucket, 64)
+			}
+			tl := tb.byTrace[n.traceID]
+			if tl == nil {
+				tl = &traceBucket{}
+				tb.byTrace[n.traceID] = tl
+			}
+			n.tracePrev = tl.tail
+			n.traceNext = nil
+			if tl.tail != nil {
+				tl.tail.traceNext = n
+			} else {
+				tl.head = n
+			}
+			tl.tail = n
+		}
+
 		// Append to global list.
 		n.globalPrev = r.globalTail
 		n.globalNext = nil
@@ -644,6 +742,23 @@ func (r *Ring) removeNodeLocked(n *entryNode) {
 			}
 			tb.signalBytes[idx] = max(0, tb.signalBytes[idx]-n.size)
 		}
+		if n.traceID != "" && tb.byTrace != nil {
+			if tl := tb.byTrace[n.traceID]; tl != nil {
+				if n.tracePrev != nil {
+					n.tracePrev.traceNext = n.traceNext
+				} else {
+					tl.head = n.traceNext
+				}
+				if n.traceNext != nil {
+					n.traceNext.tracePrev = n.tracePrev
+				} else {
+					tl.tail = n.tracePrev
+				}
+				if tl.head == nil {
+					delete(tb.byTrace, n.traceID)
+				}
+			}
+		}
 		if tb.bytes <= 0 || tb.head == nil {
 			tb.bytes = 0
 			if tb.head == nil {
@@ -671,6 +786,9 @@ func (r *Ring) removeNodeLocked(n *entryNode) {
 	n.tenantNext = nil
 	n.globalPrev = nil
 	n.globalNext = nil
+	n.tracePrev = nil
+	n.traceNext = nil
+	n.traceID = ""
 	n.log = model.LogRecord{}
 	n.span = model.SpanRecord{}
 	n.metric = model.MetricPoint{}

@@ -60,7 +60,7 @@ func (s *Store) CreateAlertWebhook(ctx context.Context, w model.AlertWebhook) (*
 
 // GetAlertWebhook returns a single AlertWebhook for (tenantID, id).
 func (s *Store) GetAlertWebhook(ctx context.Context, tenantID, id string) (*model.AlertWebhook, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRowRead(ctx, `
 		SELECT id, tenant_id, name, provider, url, secret_enc, min_severity, events,
 		       enabled, last_status_code, last_error, last_sent_ts, created_at
 		FROM alert_webhooks
@@ -74,7 +74,7 @@ func (s *Store) ListAlertWebhooks(ctx context.Context, tenantID string) ([]model
 	if strings.TrimSpace(tenantID) == "" {
 		return nil, errors.New("meta: tenant_id is required")
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.queryRead(ctx, `
 		SELECT id, tenant_id, name, provider, url, secret_enc, min_severity, events,
 		       enabled, last_status_code, last_error, last_sent_ts, created_at
 		FROM alert_webhooks

@@ -106,12 +106,14 @@ type Coordinator struct {
 	stories   *siem.StoryCorrelator
 	webhooks  *siem.WebhookDispatcher
 	metrics   *metrics.Aggregator
+	topo      *topologyRollup
 	demo      *demo.Generator
 	bootstrap *tenant.BootstrapResult
 
-	nextSeq      atomic.Uint64
-	webhookDrops atomic.Uint64
-	tenantLocks  sync.Map // map[string]*sync.Mutex
+	nextSeq       atomic.Uint64
+	webhookDrops  atomic.Uint64
+	tenantLocks   sync.Map // map[string]*sync.Mutex
+	commandEpochs sync.Map // map[string]*atomic.Uint64
 
 	l0Mu    sync.Mutex
 	l0      map[tenantSignalKey]*l0Buffer
@@ -193,6 +195,7 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 		stories:       storyCorr,
 		webhooks:      webhookDisp,
 		metrics:       metricsAgg,
+		topo:          newTopologyRollup(),
 		l0:            make(map[tenantSignalKey]*l0Buffer),
 		rates:         make(map[string]*tenantRateRing),
 		pendingAssets: make(map[runtimeAssetKey]*model.RuntimeAsset),
@@ -344,6 +347,31 @@ func (c *Coordinator) Stories() *siem.StoryCorrelator         { return c.stories
 func (c *Coordinator) WebhookDispatcher() *siem.WebhookDispatcher { return c.webhooks }
 func (c *Coordinator) Metrics() *metrics.Aggregator           { return c.metrics }
 func (c *Coordinator) BootstrapResult() *tenant.BootstrapResult { return c.bootstrap }
+
+// CommandEpoch returns a monotonic per-tenant invalidation counter for Command Center fleet snapshots.
+func (c *Coordinator) CommandEpoch(tenantID string) uint64 {
+	if c == nil || tenantID == "" {
+		return 0
+	}
+	if v, ok := c.commandEpochs.Load(tenantID); ok {
+		return v.(*atomic.Uint64).Load()
+	}
+	return 0
+}
+
+// BumpCommandEpoch increments the per-tenant invalidation counter for Command Center fleet snapshots.
+func (c *Coordinator) BumpCommandEpoch(tenantID string) {
+	if c == nil || tenantID == "" {
+		return
+	}
+	if v, ok := c.commandEpochs.Load(tenantID); ok {
+		v.(*atomic.Uint64).Add(1)
+		return
+	}
+	ctr := &atomic.Uint64{}
+	actual, _ := c.commandEpochs.LoadOrStore(tenantID, ctr)
+	actual.(*atomic.Uint64).Add(1)
+}
 
 // IngestScan parses a SARIF, Trivy, Semgrep, or Gitleaks report, reconciles open/resolved findings
 // in SQLite, fans out findings to HotRing live-tail subscribers, and emits a structured
@@ -532,6 +560,7 @@ func (c *Coordinator) IngestLogs(ctx context.Context, tenantID string, rows []mo
 
 	c.observeIngestSignal(tenantID, model.SignalLogs, int64(len(batch)), payloadLen)
 	c.observeLogsForCommand(tenantID, batch)
+	c.BumpCommandEpoch(tenantID)
 
 	if sigs, err := c.siem.ProcessLogs(ctx, tenantID, batch); err == nil && len(sigs) > 0 {
 		c.ring.PushSignals(tenantID, sigs)
@@ -615,6 +644,8 @@ func (c *Coordinator) IngestSpans(ctx context.Context, tenantID string, rows []m
 
 	c.observeIngestSignal(tenantID, model.SignalSpans, int64(len(batch)), payloadLen)
 	c.observeSpansForCommand(tenantID, batch)
+	c.topo.ObserveSpans(tenantID, batch)
+	c.BumpCommandEpoch(tenantID)
 
 	if redPts := traces.DeriveREDMetrics(batch); len(redPts) > 0 {
 		c.metrics.Record(tenantID, redPts)
@@ -790,7 +821,8 @@ func (c *Coordinator) FlushAll(ctx context.Context) error {
 	return nil
 }
 
-// FetchTenantSpans returns deduplicated spans for tenantID in [minTS, maxTS] across cold Parquet and HotRing.
+// FetchTenantSpans returns deduplicated spans for tenantID in [minTS, maxTS] across HotRing and cold Parquet,
+// scanning newest spans and newest segments first so the maxSpans cap never drops recent traces.
 // When both minTS <= 0 and maxTS <= 0, it defaults to [now - 1h, now + 1m] and caps total scanned spans at 10000.
 func (c *Coordinator) FetchTenantSpans(ctx context.Context, tenantID string, minTS, maxTS int64) ([]model.SpanRecord, error) {
 	const maxSpans = 10000
@@ -811,14 +843,33 @@ func (c *Coordinator) FetchTenantSpans(ctx context.Context, tenantID string, min
 		return nil, nil
 	}
 
-	segs, err := c.meta.ListSegments(ctx, tenantID, model.SignalSpans, minTS, maxTS)
+	seenSeq := make(map[uint64]bool)
+	var out []model.SpanRecord
+
+	// Prioritize newest HotRing spans first so the cap never drops latest traces.
+	if c.ring != nil {
+		hot := c.ring.SnapshotSpansNewest(tenantID, minTS, maxTS, 0, maxSpans)
+		for _, sp := range hot {
+			if sp.TenantID != tenantID {
+				continue
+			}
+			if sp.Seq > 0 {
+				if seenSeq[sp.Seq] {
+					continue
+				}
+				seenSeq[sp.Seq] = true
+			}
+			out = append(out, sp)
+			if len(out) >= maxSpans {
+				return out, nil
+			}
+		}
+	}
+
+	segs, err := c.meta.ListSegmentsDesc(ctx, tenantID, model.SignalSpans, minTS, maxTS)
 	if err != nil {
 		return nil, err
 	}
-
-	var maxFlushedSeq uint64
-	seenSeq := make(map[uint64]bool)
-	var out []model.SpanRecord
 
 	for _, seg := range segs {
 		if len(out) >= maxSpans {
@@ -826,9 +877,6 @@ func (c *Coordinator) FetchTenantSpans(ctx context.Context, tenantID string, min
 		}
 		if seg.TenantID != tenantID {
 			continue
-		}
-		if seg.MaxSeq > maxFlushedSeq {
-			maxFlushedSeq = seg.MaxSeq
 		}
 		opts := storage.ScanOptions{MinTS: minTS, MaxTS: maxTS, Limit: maxSpans - len(out)}
 		if _, _, err := c.storage.ScanSpans(ctx, seg, opts, func(sp model.SpanRecord) bool {
@@ -851,25 +899,96 @@ func (c *Coordinator) FetchTenantSpans(ctx context.Context, tenantID string, min
 		}
 	}
 
-	if len(out) < maxSpans {
-		hot := c.ring.SnapshotSpans(tenantID, minTS, maxTS, maxFlushedSeq)
-		for _, sp := range hot {
-			if sp.TenantID != tenantID {
-				continue
-			}
-			if sp.Seq > 0 {
-				if seenSeq[sp.Seq] {
-					continue
-				}
-				seenSeq[sp.Seq] = true
-			}
-			out = append(out, sp)
-			if len(out) >= maxSpans {
-				break
-			}
+	return out, nil
+}
+
+// ServiceTopology returns the directed service graph and RED percentiles for tenantID in [sinceNS, untilNS]
+// from the incremental streaming topology rollup (with lazy one-time cold hydration on restart).
+func (c *Coordinator) ServiceTopology(ctx context.Context, tenantID string, sinceNS, untilNS int64) (*traces.ServiceGraph, error) {
+	graph, _, err := c.ServiceTopologyWithHints(ctx, tenantID, sinceNS, untilNS)
+	return graph, err
+}
+
+// ServiceTopologyWithHints returns both the streaming service graph and observed span datastore hints
+// for tenantID in [sinceNS, untilNS] without scanning cold Parquet files on the hot read path.
+func (c *Coordinator) ServiceTopologyWithHints(ctx context.Context, tenantID string, sinceNS, untilNS int64) (*traces.ServiceGraph, []SpanDatastoreHint, error) {
+	if sinceNS <= 0 && untilNS <= 0 {
+		now := time.Now().UTC()
+		sinceNS = now.Add(-1 * time.Hour).UnixNano()
+		untilNS = now.Add(1 * time.Minute).UnixNano()
+	} else {
+		if sinceNS < 0 {
+			sinceNS = 0
+		}
+		if untilNS <= 0 {
+			untilNS = math.MaxInt64
 		}
 	}
-	return out, nil
+	if untilNS < sinceNS || tenantID == "" {
+		return &traces.ServiceGraph{Nodes: []traces.ServiceNode{}, Edges: []traces.ServiceEdge{}}, nil, nil
+	}
+
+	c.ensureTopologyHydrated(ctx, tenantID)
+	graph, hints := c.topo.tenantState(tenantID).query(sinceNS, untilNS)
+	return graph, hints, nil
+}
+
+func (c *Coordinator) ensureTopologyHydrated(ctx context.Context, tenantID string) {
+	if c == nil || c.topo == nil || c.meta == nil || tenantID == "" {
+		return
+	}
+	ts := c.topo.tenantState(tenantID)
+	ts.mu.RLock()
+	hydrated := ts.hydrated
+	firstLiveSeq := ts.firstLiveSeq
+	ts.mu.RUnlock()
+	if hydrated {
+		return
+	}
+
+	segs, err := c.meta.ListSegmentsDesc(ctx, tenantID, model.SignalSpans, 0, math.MaxInt64)
+	if err != nil {
+		return
+	}
+
+	const maxHydrate = 25000
+	var coldSpans []model.SpanRecord
+	for _, seg := range segs {
+		if len(coldSpans) >= maxHydrate {
+			break
+		}
+		if seg.TenantID != tenantID {
+			continue
+		}
+		if firstLiveSeq > 0 && seg.MinSeq >= firstLiveSeq {
+			continue
+		}
+		_, _, _ = c.storage.ScanSpans(ctx, seg, storage.ScanOptions{Limit: maxHydrate - len(coldSpans)}, func(sp model.SpanRecord) bool {
+			if sp.TenantID != tenantID {
+				return true
+			}
+			if firstLiveSeq > 0 && sp.Seq >= firstLiveSeq {
+				return true
+			}
+			coldSpans = append(coldSpans, sp)
+			return len(coldSpans) < maxHydrate
+		})
+	}
+
+	ts.mu.Lock()
+	already := ts.hydrated
+	ts.hydrated = true
+	ts.mu.Unlock()
+
+	if !already && len(coldSpans) > 0 {
+		sort.Slice(coldSpans, func(i, j int) bool {
+			if coldSpans[i].Timestamp != coldSpans[j].Timestamp {
+				return coldSpans[i].Timestamp < coldSpans[j].Timestamp
+			}
+			return coldSpans[i].Seq < coldSpans[j].Seq
+		})
+		ts.observeSpans(coldSpans, false)
+	}
 }
 
 // LookupTrace retrieves spans and correlated logs for (tenantID, traceID) across both cold Parquet and HotRing.
@@ -877,6 +996,12 @@ func (c *Coordinator) LookupTrace(ctx context.Context, tenantID, traceID string)
 	coldSpans, coldLogs, err := c.storage.LookupTrace(ctx, tenantID, traceID)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	hotSpans, hotLogs := c.ring.SnapshotTrace(tenantID, traceID)
+
+	if len(coldSpans) == 0 && len(coldLogs) == 0 {
+		return hotSpans, hotLogs, nil
 	}
 
 	seenSpan := make(map[uint64]bool, len(coldSpans))
@@ -893,7 +1018,7 @@ func (c *Coordinator) LookupTrace(ctx context.Context, tenantID, traceID string)
 	}
 
 	spans := append([]model.SpanRecord(nil), coldSpans...)
-	for _, sp := range c.ring.SnapshotSpans(tenantID, 0, math.MaxInt64, 0) {
+	for _, sp := range hotSpans {
 		if sp.TenantID != tenantID || sp.TraceID != traceID {
 			continue
 		}
@@ -904,7 +1029,7 @@ func (c *Coordinator) LookupTrace(ctx context.Context, tenantID, traceID string)
 	}
 
 	logs := append([]model.LogRecord(nil), coldLogs...)
-	for _, lg := range c.ring.SnapshotLogs(tenantID, 0, math.MaxInt64, 0) {
+	for _, lg := range hotLogs {
 		if lg.TenantID != tenantID || lg.TraceID != traceID {
 			continue
 		}
@@ -1109,6 +1234,7 @@ func (c *Coordinator) replayWAL(ctx context.Context) error {
 			if len(kept) > 0 {
 				c.ring.PushSpans(tenantID, kept)
 				c.appendSpansL0(tenantID, kept, approx, payloadLen, walSeq)
+				c.topo.ObserveSpans(tenantID, kept)
 				if redPts := traces.DeriveREDMetrics(kept); len(redPts) > 0 {
 					c.metrics.Record(tenantID, redPts)
 				}

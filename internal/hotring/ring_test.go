@@ -329,3 +329,48 @@ func TestTenantStatsEvictionInvariantsAndIsolation(t *testing.T) {
 		t.Fatalf("expected SignalBytes sum (%d) == TenantStats.Bytes (%d)", sumBytesA, stA.Bytes)
 	}
 }
+
+func TestSnapshotTraceIsolationEvictionAndPurge(t *testing.T) {
+	ring := hotring.New(4096, 2048)
+
+	ring.PushSpans("tenant-a", []model.SpanRecord{
+		{Seq: 1, Timestamp: 100, TraceID: "trace-shared", SpanID: "sp-1", Service: "checkout-api"},
+		{Seq: 2, Timestamp: 101, TraceID: "trace-other", SpanID: "sp-2", Service: "billing-worker"},
+	})
+	ring.PushLogs("tenant-a", []model.LogRecord{
+		{Seq: 3, Timestamp: 102, TraceID: "trace-shared", SpanID: "sp-1", Body: "log for shared trace"},
+	})
+	ring.PushSpans("tenant-b", []model.SpanRecord{
+		{Seq: 4, Timestamp: 103, TraceID: "trace-shared", SpanID: "sp-b", Service: "secret-b"},
+	})
+
+	spans, logs := ring.SnapshotTrace("tenant-a", "trace-shared")
+	if len(spans) != 1 || spans[0].SpanID != "sp-1" || len(logs) != 1 || logs[0].Body != "log for shared trace" {
+		t.Fatalf("unexpected SnapshotTrace for tenant-a: spans=%+v logs=%+v", spans, logs)
+	}
+
+	// Evict trace-shared from tenant-a by pushing newer entries exceeding 2048B cap.
+	for i := 0; i < 40; i++ {
+		ring.PushLogs("tenant-a", []model.LogRecord{{
+			Seq:       uint64(100 + i),
+			Timestamp: int64(200 + i),
+			TraceID:   "trace-new",
+			Body:      "padding-payload-0123456789abcdefghijklmnopqrstuvwxyz-0123456789",
+		}})
+	}
+	evSpans, evLogs := ring.SnapshotTrace("tenant-a", "trace-shared")
+	if len(evSpans) != 0 || len(evLogs) != 0 {
+		t.Fatalf("expected trace-shared evicted from trace index, got spans=%d logs=%d", len(evSpans), len(evLogs))
+	}
+
+	// Tenant-b must remain isolated and intact until purged.
+	bSpans, _ := ring.SnapshotTrace("tenant-b", "trace-shared")
+	if len(bSpans) != 1 || bSpans[0].SpanID != "sp-b" {
+		t.Fatalf("expected tenant-b trace intact, got %+v", bSpans)
+	}
+	ring.PurgeTenant("tenant-b")
+	bSpans, _ = ring.SnapshotTrace("tenant-b", "trace-shared")
+	if len(bSpans) != 0 {
+		t.Fatalf("expected tenant-b trace purged, got %d", len(bSpans))
+	}
+}

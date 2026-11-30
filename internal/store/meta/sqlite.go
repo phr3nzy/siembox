@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,17 +24,25 @@ var ErrNotFound = errors.New("meta: record not found")
 // SignalFilter aliases model.SignalFilter for ergonomic callers in either package.
 type SignalFilter = model.SignalFilter
 
-// Store manages Siembox control-plane and SIEM state in pure-Go SQLite (WAL mode).
+// Store manages Siembox control-plane and SIEM state in pure-Go SQLite (WAL mode)
+// with a dedicated 1-connection serialized writer pool, a concurrent read-only pool,
+// and prepared-statement caching.
 type Store struct {
-	db             *sql.DB
+	db             *sql.DB // dedicated serialized writer pool (MaxOpenConns=1, _txlock=immediate)
+	readDB         *sql.DB // concurrent read-only pool (mode=ro / query_only=ON)
+	readStmts      *stmtCache
+	writeStmts     *stmtCache
+	cache          *metaReadCache
 	writeMu        sync.Mutex
 	storageBytesMu sync.RWMutex
 	storageBytes   map[string]int64
 	apiKeyEpoch    atomic.Uint64
+	sessionEpoch   atomic.Uint64
+	writeEpoch     atomic.Uint64
 }
 
 // Open opens or initializes the SQLite metadata database at dbPath with WAL,
-// foreign keys, busy_timeout, and serialized writer discipline.
+// foreign keys, busy_timeout, split RO/RW pools, and prepared-statement caches.
 func Open(dbPath string) (*Store, error) {
 	if strings.TrimSpace(dbPath) == "" {
 		return nil, errors.New("meta: dbPath must not be empty")
@@ -46,24 +55,24 @@ func Open(dbPath string) (*Store, error) {
 		}
 	}
 
-	dsn := buildDSN(dbPath)
+	dsn := buildWriteDSN(dbPath, inMemory)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("meta: open sqlite: %w", err)
 	}
 
-	if inMemory {
-		db.SetMaxOpenConns(1)
-	} else {
-		db.SetMaxOpenConns(4)
-		db.SetMaxIdleConns(4)
-	}
+	// Dedicated single writer connection eliminates writer/writer lock contention.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
 
 	pragmas := []string{
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA synchronous=NORMAL;",
 		"PRAGMA busy_timeout=5000;",
 		"PRAGMA foreign_keys=ON;",
+		"PRAGMA cache_size=-32000;",
+		"PRAGMA temp_store=MEMORY;",
+		"PRAGMA mmap_size=134217728;",
 	}
 	for _, p := range pragmas {
 		if _, err := db.Exec(p); err != nil {
@@ -77,8 +86,42 @@ func Open(dbPath string) (*Store, error) {
 		return nil, err
 	}
 
+	readDB := db
+	if !inMemory {
+		readDSN := buildReadDSN(dbPath)
+		rdb, rErr := sql.Open("sqlite", readDSN)
+		if rErr != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("meta: open sqlite read pool: %w", rErr)
+		}
+		readConns := min(max(runtime.NumCPU(), 8), 32)
+		rdb.SetMaxOpenConns(readConns)
+		rdb.SetMaxIdleConns(readConns)
+		if err := rdb.Ping(); err != nil {
+			_ = rdb.Close()
+			// Fallback to non-URI DSN with query_only=ON pragma if dbPath contains special characters.
+			rdb, rErr = sql.Open("sqlite", buildFallbackReadDSN(dbPath))
+			if rErr != nil {
+				_ = db.Close()
+				return nil, fmt.Errorf("meta: open sqlite fallback read pool: %w", rErr)
+			}
+			rdb.SetMaxOpenConns(readConns)
+			rdb.SetMaxIdleConns(readConns)
+			if err := rdb.Ping(); err != nil {
+				_ = rdb.Close()
+				_ = db.Close()
+				return nil, fmt.Errorf("meta: ping sqlite read pool: %w", err)
+			}
+		}
+		readDB = rdb
+	}
+
 	return &Store{
 		db:           db,
+		readDB:       readDB,
+		readStmts:    newStmtCache(readDB),
+		writeStmts:   newStmtCache(db),
+		cache:        newMetaReadCache(),
 		storageBytes: make(map[string]int64),
 	}, nil
 }
@@ -91,20 +134,75 @@ func (s *Store) APIKeyEpoch() uint64 {
 	return s.apiKeyEpoch.Load()
 }
 
-// Close closes the underlying SQLite connection pool.
+// SessionEpoch returns a monotonic counter incremented whenever sessions or user auth state changes.
+func (s *Store) SessionEpoch() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.sessionEpoch.Load()
+}
+
+// BumpSessionEpoch increments the session cache invalidation epoch.
+func (s *Store) BumpSessionEpoch() {
+	if s != nil {
+		s.sessionEpoch.Add(1)
+	}
+}
+
+// WriteEpoch returns a monotonic counter incremented on every SQLite write commit.
+func (s *Store) WriteEpoch() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.writeEpoch.Load()
+}
+
+// Close closes prepared statements and both SQLite connection pools.
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	return s.db.Close()
+	s.readStmts.closeAll()
+	s.writeStmts.closeAll()
+	var err error
+	if s.readDB != nil && s.readDB != s.db {
+		err = s.readDB.Close()
+	}
+	if wErr := s.db.Close(); wErr != nil && err == nil {
+		err = wErr
+	}
+	return err
 }
 
-func buildDSN(dbPath string) string {
-	const pragmaParams = "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
-	if strings.Contains(dbPath, "?") {
-		return dbPath + "&" + pragmaParams
+func buildWriteDSN(dbPath string, inMemory bool) string {
+	params := "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=cache_size(-32000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(134217728)"
+	if !inMemory {
+		params = "_txlock=immediate&" + params
 	}
-	return dbPath + "?" + pragmaParams
+	if strings.Contains(dbPath, "?") {
+		return dbPath + "&" + params
+	}
+	return dbPath + "?" + params
+}
+
+func buildReadDSN(dbPath string) string {
+	const params = "mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=cache_size(-32000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(134217728)"
+	uri := dbPath
+	if !strings.HasPrefix(uri, "file:") {
+		uri = "file:" + filepath.ToSlash(uri)
+	}
+	if strings.Contains(uri, "?") {
+		return uri + "&" + params
+	}
+	return uri + "?" + params
+}
+
+func buildFallbackReadDSN(dbPath string) string {
+	const params = "_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=cache_size(-32000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(134217728)"
+	if strings.Contains(dbPath, "?") {
+		return dbPath + "&" + params
+	}
+	return dbPath + "?" + params
 }
 
 func migrate(db *sql.DB) error {
@@ -456,6 +554,17 @@ CREATE INDEX IF NOT EXISTS idx_alert_webhooks_tenant ON alert_webhooks(tenant_id
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_scan_runs_container_lookup ON scan_runs(tenant_id, service, environment, artifact_type, timestamp DESC);`); err != nil {
 		return fmt.Errorf("meta: create idx_scan_runs_container_lookup: %w", err)
 	}
+	// Sargable COLLATE NOCASE & covering indexes for high-concurrency posture & drift reads.
+	for _, idxSQL := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_runtime_assets_tenant_type_svc_nc ON runtime_assets(tenant_id, asset_type, service COLLATE NOCASE, last_seen_ts DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_scan_runs_container_nc ON scan_runs(tenant_id, service COLLATE NOCASE, environment COLLATE NOCASE, timestamp DESC) WHERE image_digest != '' OR artifact_type = 'container';`,
+		`CREATE INDEX IF NOT EXISTS idx_scan_runs_digest_nc ON scan_runs(tenant_id, service COLLATE NOCASE, image_digest COLLATE NOCASE, timestamp DESC) WHERE image_digest != '' OR artifact_type = 'container';`,
+		`CREATE INDEX IF NOT EXISTS idx_scan_findings_summary ON scan_findings(tenant_id, status, severity, category, scanner, service);`,
+	} {
+		if _, err := db.Exec(idxSQL); err != nil {
+			return fmt.Errorf("meta: create index: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -510,6 +619,7 @@ func (s *Store) withWriteTxPost(ctx context.Context, fn func(tx *sql.Tx) error, 
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.writeEpoch.Add(1)
 	if onCommit != nil {
 		onCommit()
 	}
@@ -519,7 +629,11 @@ func (s *Store) withWriteTxPost(ctx context.Context, fn func(tx *sql.Tx) error, 
 func (s *Store) execWrite(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return s.db.ExecContext(ctx, query, args...)
+	res, err := s.db.ExecContext(ctx, query, args...)
+	if err == nil {
+		s.writeEpoch.Add(1)
+	}
+	return res, err
 }
 
 // --- Tenants ---
@@ -539,21 +653,21 @@ func (s *Store) CreateTenant(ctx context.Context, t model.Tenant) error {
 }
 
 func (s *Store) GetTenant(ctx context.Context, id string) (*model.Tenant, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.queryRowRead(ctx,
 		`SELECT id, slug, name, quota_bytes, is_demo, created_at FROM tenants WHERE id = ?`, id,
 	)
 	return scanTenant(row)
 }
 
 func (s *Store) GetTenantBySlug(ctx context.Context, slug string) (*model.Tenant, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.queryRowRead(ctx,
 		`SELECT id, slug, name, quota_bytes, is_demo, created_at FROM tenants WHERE slug = ?`, slug,
 	)
 	return scanTenant(row)
 }
 
 func (s *Store) ListTenants(ctx context.Context) ([]model.Tenant, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.queryRead(ctx,
 		`SELECT id, slug, name, quota_bytes, is_demo, created_at FROM tenants ORDER BY created_at ASC, id ASC`,
 	)
 	if err != nil {
@@ -605,7 +719,7 @@ func (s *Store) CreateUser(ctx context.Context, u model.User) error {
 }
 
 func (s *Store) GetUser(ctx context.Context, id string) (*model.User, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.queryRowRead(ctx,
 		`SELECT id, tenant_id, email, password_hash, role, created_at FROM users WHERE id = ?`, id,
 	)
 	return scanUser(row)
@@ -613,7 +727,7 @@ func (s *Store) GetUser(ctx context.Context, id string) (*model.User, error) {
 
 func (s *Store) GetUserByEmail(ctx context.Context, email string) (*model.User, error) {
 	norm := strings.ToLower(strings.TrimSpace(email))
-	row := s.db.QueryRowContext(ctx,
+	row := s.queryRowRead(ctx,
 		`SELECT id, tenant_id, email, password_hash, role, created_at FROM users WHERE email = ?`, norm,
 	)
 	return scanUser(row)
@@ -637,7 +751,7 @@ func (s *Store) CreateSession(ctx context.Context, sess model.Session) error {
 	if sess.CreatedAt == 0 {
 		sess.CreatedAt = time.Now().UnixNano()
 	}
-	_, err := s.execWrite(ctx,
+	_, err := s.execWriteCached(ctx,
 		`INSERT INTO sessions (token_hash, user_id, tenant_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`,
 		sess.TokenHash, sess.UserID, sess.TenantID, sess.ExpiresAt, sess.CreatedAt,
 	)
@@ -646,7 +760,7 @@ func (s *Store) CreateSession(ctx context.Context, sess model.Session) error {
 
 func (s *Store) GetSession(ctx context.Context, tokenHash string) (*model.Session, error) {
 	var sess model.Session
-	err := s.db.QueryRowContext(ctx,
+	err := s.queryRowRead(ctx,
 		`SELECT token_hash, user_id, tenant_id, expires_at, created_at FROM sessions WHERE token_hash = ?`,
 		tokenHash,
 	).Scan(&sess.TokenHash, &sess.UserID, &sess.TenantID, &sess.ExpiresAt, &sess.CreatedAt)
@@ -659,8 +773,42 @@ func (s *Store) GetSession(ctx context.Context, tokenHash string) (*model.Sessio
 	return &sess, nil
 }
 
+// GetSessionWithUserAndTenant resolves session + user + tenant in a single prepared JOIN query.
+func (s *Store) GetSessionWithUserAndTenant(ctx context.Context, tokenHash string) (*model.Session, *model.User, *model.Tenant, error) {
+	var (
+		sess   model.Session
+		u      model.User
+		t      model.Tenant
+		isDemo int
+	)
+	err := s.queryRowRead(ctx, `
+		SELECT s.token_hash, s.user_id, s.tenant_id, s.expires_at, s.created_at,
+		       u.id, u.tenant_id, u.email, u.password_hash, u.role, u.created_at,
+		       t.id, t.slug, t.name, t.quota_bytes, t.is_demo, t.created_at
+		FROM sessions s
+		JOIN users u ON u.id = s.user_id
+		JOIN tenants t ON t.id = s.tenant_id
+		WHERE s.token_hash = ?
+	`, tokenHash).Scan(
+		&sess.TokenHash, &sess.UserID, &sess.TenantID, &sess.ExpiresAt, &sess.CreatedAt,
+		&u.ID, &u.TenantID, &u.Email, &u.PasswordHash, &u.Role, &u.CreatedAt,
+		&t.ID, &t.Slug, &t.Name, &t.QuotaBytes, &isDemo, &t.CreatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, nil, ErrNotFound
+		}
+		return nil, nil, nil, err
+	}
+	t.IsDemo = isDemo != 0
+	return &sess, &u, &t, nil
+}
+
 func (s *Store) DeleteSession(ctx context.Context, tokenHash string) error {
-	_, err := s.execWrite(ctx, `DELETE FROM sessions WHERE token_hash = ?`, tokenHash)
+	_, err := s.execWriteCached(ctx, `DELETE FROM sessions WHERE token_hash = ?`, tokenHash)
+	if err == nil {
+		s.sessionEpoch.Add(1)
+	}
 	return err
 }
 
@@ -682,7 +830,7 @@ func (s *Store) CreateAPIKeyRecord(ctx context.Context, rec model.APIKey) error 
 }
 
 func (s *Store) ListAPIKeyRecordsByPrefix(ctx context.Context, prefix string) ([]model.APIKey, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.queryRead(ctx,
 		`SELECT id, tenant_id, name, prefix, key_hash, scope, created_at, revoked_at, last_used_at
 		 FROM api_keys WHERE prefix = ?`,
 		prefix,
@@ -714,7 +862,7 @@ func (s *Store) RevokeAPIKey(ctx context.Context, tenantID, keyID string) error 
 }
 
 func (s *Store) ListAPIKeysForTenant(ctx context.Context, tenantID string) ([]model.APIKey, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.queryRead(ctx,
 		`SELECT id, tenant_id, name, prefix, key_hash, scope, created_at, revoked_at, last_used_at
 		 FROM api_keys WHERE tenant_id = ? ORDER BY created_at DESC, id ASC`,
 		tenantID,
@@ -772,24 +920,70 @@ func (s *Store) RegisterSegment(ctx context.Context, seg model.SegmentMeta) erro
 	if seg.ID == "" || seg.TenantID == "" || seg.Signal == "" {
 		return errors.New("meta: segment id, tenant_id, and signal are required")
 	}
+	const q = `INSERT INTO segments (id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO segments (id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		seg.ID, seg.TenantID, string(seg.Signal), seg.Level, seg.MinTS, seg.MaxTS,
-		int64(seg.MinSeq), int64(seg.MaxSeq), seg.RowCount, seg.SizeBytes, seg.RawBytes, seg.ObjectKey, seg.IndexKey, time.Now().UnixNano(),
-	)
+	var err error
+	if st, pErr := s.writeStmts.get(q); pErr == nil {
+		_, err = st.ExecContext(ctx,
+			seg.ID, seg.TenantID, string(seg.Signal), seg.Level, seg.MinTS, seg.MaxTS,
+			int64(seg.MinSeq), int64(seg.MaxSeq), seg.RowCount, seg.SizeBytes, seg.RawBytes, seg.ObjectKey, seg.IndexKey, time.Now().UnixNano(),
+		)
+	} else {
+		_, err = s.db.ExecContext(ctx, q,
+			seg.ID, seg.TenantID, string(seg.Signal), seg.Level, seg.MinTS, seg.MaxTS,
+			int64(seg.MinSeq), int64(seg.MaxSeq), seg.RowCount, seg.SizeBytes, seg.RawBytes, seg.ObjectKey, seg.IndexKey, time.Now().UnixNano(),
+		)
+	}
 	if err != nil {
 		return err
 	}
+	s.writeEpoch.Add(1)
 	s.storageBytesMu.Lock()
 	if cur, ok := s.storageBytes[seg.TenantID]; ok {
 		s.storageBytes[seg.TenantID] = cur + seg.SizeBytes
 	}
 	s.storageBytesMu.Unlock()
 	return nil
+}
+
+// ListSegmentsDesc lists segments overlapping [minTS, maxTS] ordered newest-first (max_ts DESC, max_seq DESC).
+func (s *Store) ListSegmentsDesc(ctx context.Context, tenantID string, signal model.SignalType, minTS, maxTS int64) ([]model.SegmentMeta, error) {
+	if tenantID == "" {
+		return nil, errors.New("meta: tenant_id is required")
+	}
+	if maxTS < minTS {
+		return nil, nil
+	}
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if signal == "" {
+		rows, err = s.queryRead(ctx,
+			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
+			 FROM segments
+			 WHERE tenant_id = ? AND max_ts >= ? AND min_ts <= ?
+			 ORDER BY max_ts DESC, max_seq DESC, id DESC`,
+			tenantID, minTS, maxTS,
+		)
+	} else {
+		rows, err = s.queryRead(ctx,
+			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
+			 FROM segments
+			 WHERE tenant_id = ? AND signal = ? AND max_ts >= ? AND min_ts <= ?
+			 ORDER BY max_ts DESC, max_seq DESC, id DESC`,
+			tenantID, string(signal), minTS, maxTS,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSegments(rows)
 }
 
 func (s *Store) ListSegments(ctx context.Context, tenantID string, signal model.SignalType, minTS, maxTS int64) ([]model.SegmentMeta, error) {
@@ -805,7 +999,7 @@ func (s *Store) ListSegments(ctx context.Context, tenantID string, signal model.
 		err  error
 	)
 	if signal == "" {
-		rows, err = s.db.QueryContext(ctx,
+		rows, err = s.queryRead(ctx,
 			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
 			 FROM segments
 			 WHERE tenant_id = ? AND max_ts >= ? AND min_ts <= ?
@@ -813,7 +1007,7 @@ func (s *Store) ListSegments(ctx context.Context, tenantID string, signal model.
 			tenantID, minTS, maxTS,
 		)
 	} else {
-		rows, err = s.db.QueryContext(ctx,
+		rows, err = s.queryRead(ctx,
 			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
 			 FROM segments
 			 WHERE tenant_id = ? AND signal = ? AND max_ts >= ? AND min_ts <= ?
@@ -893,7 +1087,7 @@ func (s *Store) ListExpiredSegments(ctx context.Context, tenantID string, signal
 		err  error
 	)
 	if signal == "" {
-		rows, err = s.db.QueryContext(ctx,
+		rows, err = s.queryRead(ctx,
 			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
 			 FROM segments
 			 WHERE tenant_id = ? AND max_ts < ?
@@ -901,7 +1095,7 @@ func (s *Store) ListExpiredSegments(ctx context.Context, tenantID string, signal
 			tenantID, beforeTS,
 		)
 	} else {
-		rows, err = s.db.QueryContext(ctx,
+		rows, err = s.queryRead(ctx,
 			`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
 			 FROM segments
 			 WHERE tenant_id = ? AND signal = ? AND max_ts < ?
@@ -921,7 +1115,7 @@ func (s *Store) ListSegmentsMissingRawBytes(ctx context.Context, limit int) ([]m
 	if limit <= 0 {
 		limit = 5000
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.queryRead(ctx,
 		`SELECT id, tenant_id, signal, level, min_ts, max_ts, min_seq, max_seq, row_count, size_bytes, raw_bytes, object_key, index_key
 		 FROM segments
 		 WHERE raw_bytes <= 0
@@ -941,7 +1135,7 @@ func (s *Store) UpdateSegmentRawBytes(ctx context.Context, segID string, rawByte
 	if segID == "" || rawBytes <= 0 {
 		return false, nil
 	}
-	res, err := s.execWrite(ctx,
+	res, err := s.execWriteCached(ctx,
 		`UPDATE segments SET raw_bytes = ? WHERE id = ? AND raw_bytes <= 0`,
 		rawBytes, segID,
 	)
@@ -961,7 +1155,7 @@ func (s *Store) GetTenantStorageSummary(ctx context.Context, tenantID string) (*
 	sum := &TenantStorageSummary{
 		BySignal: make(map[model.SignalType]SignalStorageStats),
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.queryRead(ctx,
 		`SELECT signal, level, COUNT(*), COALESCE(SUM(row_count), 0), COALESCE(SUM(size_bytes), 0), COALESCE(SUM(CASE WHEN raw_bytes > 0 THEN raw_bytes ELSE size_bytes END), 0), COALESCE(MIN(min_ts), 0), COALESCE(MAX(max_ts), 0)
 		 FROM segments
 		 WHERE tenant_id = ?
@@ -1063,7 +1257,7 @@ func (s *Store) CountTenantSegments(ctx context.Context, tenantID string) (int, 
 		return 0, errors.New("meta: tenant_id is required")
 	}
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM segments WHERE tenant_id = ?`, tenantID).Scan(&count); err != nil {
+	if err := s.queryRowRead(ctx, `SELECT COUNT(*) FROM segments WHERE tenant_id = ?`, tenantID).Scan(&count); err != nil {
 		return 0, err
 	}
 	return count, nil
@@ -1118,7 +1312,7 @@ func (s *Store) UpsertRule(ctx context.Context, r model.RuleRecord) error {
 func (s *Store) GetRule(ctx context.Context, tenantID, ruleID string) (*model.RuleRecord, error) {
 	var r model.RuleRecord
 	var enabled int
-	err := s.db.QueryRowContext(ctx,
+	err := s.queryRowRead(ctx,
 		`SELECT id, tenant_id, name, yaml_body, enabled, created_at, updated_at
 		 FROM rules WHERE tenant_id = ? AND id = ?`,
 		tenantID, ruleID,
@@ -1134,7 +1328,7 @@ func (s *Store) GetRule(ctx context.Context, tenantID, ruleID string) (*model.Ru
 }
 
 func (s *Store) ListRules(ctx context.Context, tenantID string) ([]model.RuleRecord, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.queryRead(ctx,
 		`SELECT id, tenant_id, name, yaml_body, enabled, created_at, updated_at
 		 FROM rules WHERE tenant_id = ? ORDER BY created_at ASC, id ASC`,
 		tenantID,
@@ -1221,7 +1415,7 @@ func (s *Store) FindOpenDuplicateSignal(ctx context.Context, tenantID, dedupKey 
 	if tenantID == "" || dedupKey == "" {
 		return nil, nil
 	}
-	row := s.db.QueryRowContext(ctx,
+	row := s.queryRowRead(ctx,
 		`SELECT id, tenant_id, timestamp, rule_id, rule_title, severity, dedup_key, status,
 		        mitre_tactics, mitre_techniques, entity_type, entity_id, summary,
 		        matched_log_seqs, matched_trace_ids, attrs
@@ -1238,7 +1432,7 @@ func (s *Store) FindOpenDuplicateSignal(ctx context.Context, tenantID, dedupKey 
 }
 
 func (s *Store) GetSignal(ctx context.Context, tenantID, signalID string) (*model.SecuritySignal, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.queryRowRead(ctx,
 		`SELECT id, tenant_id, timestamp, rule_id, rule_title, severity, dedup_key, status,
 		        mitre_tactics, mitre_techniques, entity_type, entity_id, summary,
 		        matched_log_seqs, matched_trace_ids, attrs
@@ -1315,7 +1509,7 @@ func (s *Store) ListSignals(ctx context.Context, tenantID string, filter SignalF
 	sb.WriteString(` LIMIT ?`)
 	args = append(args, limit)
 
-	rows, err := s.db.QueryContext(ctx, sb.String(), args...)
+	rows, err := s.readDB.QueryContext(ctx, sb.String(), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1344,7 +1538,7 @@ func (s *Store) CountActiveSignalsBySeverity(ctx context.Context, tenantID strin
 	if tenantID == "" {
 		return counts, errors.New("meta: tenant_id is required")
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.queryRead(ctx,
 		`SELECT LOWER(TRIM(severity)), COUNT(*)
 		 FROM signals
 		 WHERE tenant_id = ? AND status != ?
@@ -1381,7 +1575,7 @@ func (s *Store) CountSignalsByStatus(ctx context.Context, tenantID string) (map[
 	if tenantID == "" {
 		return counts, errors.New("meta: tenant_id is required")
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.queryRead(ctx,
 		`SELECT LOWER(TRIM(status)), COUNT(*)
 		 FROM signals
 		 WHERE tenant_id = ?
@@ -1500,7 +1694,7 @@ func (s *Store) CreateCase(ctx context.Context, c model.Case) error {
 }
 
 func (s *Store) GetCase(ctx context.Context, tenantID, caseID string) (*model.Case, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.queryRowRead(ctx,
 		`SELECT id, tenant_id, title, description, severity, status, assignee,
 		        signal_ids, log_seqs, trace_ids, ioc_tags, created_at, updated_at
 		 FROM cases WHERE tenant_id = ? AND id = ?`,
@@ -1517,7 +1711,7 @@ func (s *Store) ListCases(ctx context.Context, tenantID string) ([]model.Case, e
 	if tenantID == "" {
 		return nil, errors.New("meta: tenant_id is required")
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.queryRead(ctx,
 		`SELECT id, tenant_id, title, description, severity, status, assignee,
 		        signal_ids, log_seqs, trace_ids, ioc_tags, created_at, updated_at
 		 FROM cases WHERE tenant_id = ? ORDER BY updated_at DESC, id DESC`,
@@ -1545,7 +1739,7 @@ func (s *Store) CountOpenCases(ctx context.Context, tenantID string) (int, error
 		return 0, errors.New("meta: tenant_id is required")
 	}
 	var count int
-	err := s.db.QueryRowContext(ctx,
+	err := s.queryRowRead(ctx,
 		`SELECT COUNT(*) FROM cases WHERE tenant_id = ? AND status IN (?, ?)`,
 		tenantID, model.CaseStatusOpen, model.CaseStatusInvestigating,
 	).Scan(&count)
@@ -1566,7 +1760,7 @@ func (s *Store) CountCasesByStatus(ctx context.Context, tenantID string) (map[st
 	if tenantID == "" {
 		return counts, errors.New("meta: tenant_id is required")
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.queryRead(ctx,
 		`SELECT LOWER(TRIM(status)), COUNT(*)
 		 FROM cases
 		 WHERE tenant_id = ?
@@ -1696,7 +1890,7 @@ func (s *Store) AddCaseComment(ctx context.Context, comment model.CaseComment) e
 }
 
 func (s *Store) ListCaseComments(ctx context.Context, tenantID, caseID string) ([]model.CaseComment, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.queryRead(ctx,
 		`SELECT id, case_id, tenant_id, author, body, kind, created_at
 		 FROM case_comments WHERE tenant_id = ? AND case_id = ? ORDER BY created_at ASC, id ASC`,
 		tenantID, caseID,
@@ -1747,7 +1941,7 @@ func (s *Store) UpsertEntityRisk(ctx context.Context, er model.EntityRisk) error
 func (s *Store) GetEntityRisk(ctx context.Context, tenantID, entityType, entityID string) (*model.EntityRisk, error) {
 	var er model.EntityRisk
 	var rulesRaw string
-	err := s.db.QueryRowContext(ctx,
+	err := s.queryRowRead(ctx,
 		`SELECT tenant_id, entity_type, entity_id, score, signal_count, last_seen_ts, recent_rules, updated_at
 		 FROM entity_risk WHERE tenant_id = ? AND entity_type = ? AND entity_id = ?`,
 		tenantID, entityType, entityID,
@@ -1771,7 +1965,7 @@ func (s *Store) ListTopEntityRisks(ctx context.Context, tenantID string, limit i
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.queryRead(ctx,
 		`SELECT tenant_id, entity_type, entity_id, score, signal_count, last_seen_ts, recent_rules, updated_at
 		 FROM entity_risk WHERE tenant_id = ?
 		 ORDER BY score DESC, last_seen_ts DESC, entity_id ASC
@@ -1804,7 +1998,7 @@ func (s *Store) CountTrackedEntities(ctx context.Context, tenantID string) (int,
 		return 0, errors.New("meta: tenant_id is required")
 	}
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM entity_risk WHERE tenant_id = ?`, tenantID).Scan(&count); err != nil {
+	if err := s.queryRowRead(ctx, `SELECT COUNT(*) FROM entity_risk WHERE tenant_id = ?`, tenantID).Scan(&count); err != nil {
 		return 0, err
 	}
 	return count, nil
@@ -1834,7 +2028,7 @@ func (s *Store) LoadRuleCheckpoints(ctx context.Context, tenantID string) (map[s
 	if tenantID == "" {
 		return nil, errors.New("meta: tenant_id is required")
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.queryRead(ctx,
 		`SELECT rule_id, state_json FROM rule_checkpoints WHERE tenant_id = ?`,
 		tenantID,
 	)
@@ -1912,10 +2106,13 @@ func (s *Store) DeleteTenantDemoState(ctx context.Context, tenantID string) ([]m
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	s.writeEpoch.Add(1)
 
 	s.storageBytesMu.Lock()
 	s.storageBytes[tenantID] = 0
 	s.storageBytesMu.Unlock()
+	s.cache.invalidateScans(tenantID)
+	s.cache.invalidateAssets(tenantID)
 	return segs, nil
 }
 

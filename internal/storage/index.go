@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/klauspost/compress/zstd"
@@ -32,8 +33,24 @@ const (
 
 var (
 	sbidxCRCTable = crc32.MakeTable(crc32.Castagnoli)
-	sbidxZstdEnc  *zstd.Encoder
-	sbidxZstdDec  *zstd.Decoder
+	sbidxZstdEncPool = sync.Pool{
+		New: func() any {
+			enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+			if err != nil {
+				panic(fmt.Sprintf("storage: init sbidx zstd encoder: %v", err))
+			}
+			return enc
+		},
+	}
+	sbidxZstdDecPool = sync.Pool{
+		New: func() any {
+			dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
+			if err != nil {
+				panic(fmt.Sprintf("storage: init sbidx zstd decoder: %v", err))
+			}
+			return dec
+		},
+	}
 
 	indexedBloomFields = []string{
 		"trace_id",
@@ -44,18 +61,6 @@ var (
 		"src_ip",
 	}
 )
-
-func init() {
-	var err error
-	sbidxZstdEnc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
-	if err != nil {
-		panic(fmt.Sprintf("storage: init sbidx zstd encoder: %v", err))
-	}
-	sbidxZstdDec, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
-	if err != nil {
-		panic(fmt.Sprintf("storage: init sbidx zstd decoder: %v", err))
-	}
-}
 
 type bloomFilter struct {
 	k     uint8
@@ -156,16 +161,41 @@ func (idx *SegmentIndex) MatchingRowGroups(tokens []string) []int {
 
 	tokCount := 0
 	empty := false
+	var tokBuf [maxIndexedTokenLen]byte
 	for _, raw := range tokens {
-		forEachTokenBytes(raw, func(tok []byte) {
-			if empty {
-				return
+		pos := 0
+		for pos < len(raw) && !empty {
+			tLen, nextPos, uniStart := nextTokenASCII(raw, pos, &tokBuf)
+			if uniStart >= 0 {
+				forEachTokenUnicodeBuf(raw[uniStart:], &tokBuf, func(tok []byte) {
+					if empty {
+						return
+					}
+					tokCount++
+					bs, ok := idx.postings[string(tok)]
+					if !ok {
+						empty = true
+						return
+					}
+					for w := 0; w < wordsPerRG; w++ {
+						var word uint64
+						if w < len(bs) {
+							word = bs[w]
+						}
+						combined[w] &= word
+					}
+				})
+				break
+			}
+			pos = nextPos
+			if tLen == 0 {
+				break
 			}
 			tokCount++
-			bs, ok := idx.postings[string(tok)]
+			bs, ok := idx.postings[string(tokBuf[:tLen])]
 			if !ok {
 				empty = true
-				return
+				break
 			}
 			for w := 0; w < wordsPerRG; w++ {
 				var word uint64
@@ -174,7 +204,7 @@ func (idx *SegmentIndex) MatchingRowGroups(tokens []string) []int {
 				}
 				combined[w] &= word
 			}
-		})
+		}
 		if empty {
 			return nil
 		}
@@ -274,7 +304,9 @@ func (idx *SegmentIndex) MarshalBinary() ([]byte, error) {
 
 	rawBody := v1Buf[prefixV1:]
 	zstdOut := make([]byte, sbidxZstdHeaderSize, sbidxZstdHeaderSize+len(rawBody)/2+64)
-	zstdOut = sbidxZstdEnc.EncodeAll(rawBody, zstdOut)
+	enc := sbidxZstdEncPool.Get().(*zstd.Encoder)
+	zstdOut = enc.EncodeAll(rawBody, zstdOut)
+	sbidxZstdEncPool.Put(enc)
 	if len(zstdOut) < len(v1Buf) {
 		copy(zstdOut[0:4], sbidxMagic)
 		binary.BigEndian.PutUint16(zstdOut[8:10], sbidxVersionZstd)
@@ -316,7 +348,9 @@ func UnmarshalSegmentIndex(data []byte) (*SegmentIndex, error) {
 		if uncompLen < sbidxBodyHeaderSize+10 || uncompLen > maxSBIDXUncompressedBytes {
 			return nil, fmt.Errorf("storage: invalid sbidx uncompressed length %d", uncompLen)
 		}
-		body, err := sbidxZstdDec.DecodeAll(data[14:], make([]byte, 0, uncompLen))
+		dec := sbidxZstdDecPool.Get().(*zstd.Decoder)
+		body, err := dec.DecodeAll(data[14:], make([]byte, 0, uncompLen))
+		sbidxZstdDecPool.Put(dec)
 		if err != nil {
 			return nil, fmt.Errorf("storage: decompress sbidx: %w", err)
 		}
@@ -421,65 +455,188 @@ func unmarshalSegmentIndexBody(body []byte) (*SegmentIndex, error) {
 	}, nil
 }
 
-// Tokenize splits text into lowercase alphanumeric tokens.
+// Tokenize splits text into lowercase alphanumeric tokens using a single contiguous backing slab.
 func Tokenize(s string) []string {
 	if s == "" {
 		return nil
 	}
-	var out []string
-	if len(s) >= 16 {
-		out = make([]string, 0, min(len(s)/6+2, 32))
+	type span struct{ start, end int }
+	var stackSpans [32]span
+	spans := stackSpans[:0]
+	packed := make([]byte, 0, len(s))
+	var buf [maxIndexedTokenLen]byte
+
+	pos := 0
+	for pos < len(s) {
+		tLen, nextPos, uniStart := nextTokenASCII(s, pos, &buf)
+		if uniStart >= 0 {
+			forEachTokenUnicodeBuf(s[uniStart:], &buf, func(tok []byte) {
+				st := len(packed)
+				packed = append(packed, tok...)
+				spans = append(spans, span{st, len(packed)})
+			})
+			break
+		}
+		pos = nextPos
+		if tLen == 0 {
+			break
+		}
+		st := len(packed)
+		packed = append(packed, buf[:tLen]...)
+		spans = append(spans, span{st, len(packed)})
 	}
-	forEachTokenBytes(s, func(tok []byte) {
-		out = append(out, string(tok))
-	})
+	if len(spans) == 0 {
+		return nil
+	}
+	packedStr := string(packed)
+	out := make([]string, len(spans))
+	for i, sp := range spans {
+		out[i] = packedStr[sp.start:sp.end]
+	}
 	return out
 }
 
-func forEachTokenBytes(s string, fn func(tok []byte)) {
+func isASCIIAlnum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// nextTokenASCII extracts the next lowercase ASCII alphanumeric token (len <= maxIndexedTokenLen)
+// from s[pos:] into caller-owned buf without heap escapes. If any non-ASCII byte is encountered,
+// unicodeStart >= 0 points to the start of the current token so the caller can fall back to Unicode.
+func nextTokenASCII(s string, pos int, buf *[maxIndexedTokenLen]byte) (tokLen int, nextPos int, unicodeStart int) {
+	n := len(s)
+	for pos < n {
+		// Skip ASCII delimiters.
+		for pos < n {
+			c := s[pos]
+			if c >= 0x80 {
+				return 0, pos, pos
+			}
+			if isASCIIAlnum(c) {
+				break
+			}
+			pos++
+		}
+		if pos >= n {
+			return 0, n, -1
+		}
+		tokStart := pos
+		tLen := 0
+		for pos < n {
+			c := s[pos]
+			if c >= 0x80 {
+				return 0, pos, tokStart
+			}
+			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+				if tLen < maxIndexedTokenLen {
+					buf[tLen] = c
+				}
+				tLen++
+				pos++
+			} else if c >= 'A' && c <= 'Z' {
+				if tLen < maxIndexedTokenLen {
+					buf[tLen] = c + ('a' - 'A')
+				}
+				tLen++
+				pos++
+			} else {
+				break
+			}
+		}
+		if tLen > 0 && tLen <= maxIndexedTokenLen {
+			return tLen, pos, -1
+		}
+		// Oversized token: skip and look for next token.
+	}
+	return 0, n, -1
+}
+
+// forEachTokenBytes iterates lowercase alphanumeric tokens using a caller-owned scratch buffer.
+func forEachTokenBytes(s string, buf *[maxIndexedTokenLen]byte, fn func(tok []byte)) {
 	if s == "" {
 		return
 	}
-	var buf [maxIndexedTokenLen]byte
-	tokLen := 0
-	tokStart := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 0x80 {
-			forEachTokenUnicode(s[tokStart:], fn)
+	pos := 0
+	for pos < len(s) {
+		tLen, nextPos, uniStart := nextTokenASCII(s, pos, buf)
+		if uniStart >= 0 {
+			forEachTokenUnicodeBuf(s[uniStart:], buf, fn)
 			return
 		}
-		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
-			if tokLen == 0 {
-				tokStart = i
-			}
-			if tokLen < maxIndexedTokenLen {
-				buf[tokLen] = c
-			}
-			tokLen++
-		} else if c >= 'A' && c <= 'Z' {
-			if tokLen == 0 {
-				tokStart = i
-			}
-			if tokLen < maxIndexedTokenLen {
-				buf[tokLen] = c + ('a' - 'A')
-			}
-			tokLen++
-		} else {
-			if tokLen > 0 && tokLen <= maxIndexedTokenLen {
-				fn(buf[:tokLen])
-			}
-			tokLen = 0
-			tokStart = i + 1
+		pos = nextPos
+		if tLen == 0 {
+			return
 		}
-	}
-	if tokLen > 0 && tokLen <= maxIndexedTokenLen {
-		fn(buf[:tokLen])
+		fn(buf[:tLen])
 	}
 }
 
-func forEachTokenUnicode(s string, fn func(tok []byte)) {
+// textHasToken reports whether s contains the normalized lowercase token tok with exact token boundaries.
+// On ASCII inputs it executes in O(len(s)) with zero allocations and zero scratch buffers.
+func textHasToken(s, lowerTok string, tokASCII bool) bool {
+	if s == "" || lowerTok == "" {
+		return false
+	}
+	if tokASCII && isASCIIString(s) {
+		n := len(lowerTok)
+		if len(s) < n {
+			return false
+		}
+		c0 := lowerTok[0]
+		limit := len(s) - n
+		for i := 0; i <= limit; i++ {
+			c := s[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != c0 {
+				continue
+			}
+			// Must start on a non-alphanumeric boundary.
+			if i > 0 && isASCIIAlnum(s[i-1]) {
+				continue
+			}
+			// Must end on a non-alphanumeric boundary.
+			if i+n < len(s) && isASCIIAlnum(s[i+n]) {
+				continue
+			}
+			matched := true
+			for j := 1; j < n; j++ {
+				cj := s[i+j]
+				if cj >= 'A' && cj <= 'Z' {
+					cj += 'a' - 'A'
+				}
+				if cj != lowerTok[j] {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return true
+			}
+		}
+		return false
+	}
 	var buf [maxIndexedTokenLen]byte
+	found := false
+	forEachTokenUnicodeBuf(s, &buf, func(tok []byte) {
+		if !found && string(tok) == lowerTok {
+			found = true
+		}
+	})
+	return found
+}
+
+func forEachTokenUnicodeBuf(s string, buf *[maxIndexedTokenLen]byte, fn func(tok []byte)) {
 	var tmp [4]byte
 	n := 0
 	overflow := false
@@ -569,6 +726,8 @@ type indexBuilder struct {
 	rowCount     int64
 	bloomValues  map[string]map[string]struct{}
 	postings     map[string][]uint64
+	tokBuf       [maxIndexedTokenLen]byte
+	bitSlab      []uint64
 }
 
 func newIndexBuilder(numRowGroups int) *indexBuilder {
@@ -578,14 +737,24 @@ func newIndexBuilder(numRowGroups int) *indexBuilder {
 	wordsPerRG := (numRowGroups + 63) / 64
 	bv := make(map[string]map[string]struct{}, len(indexedBloomFields))
 	for _, f := range indexedBloomFields {
-		bv[f] = make(map[string]struct{})
+		bv[f] = make(map[string]struct{}, 64)
 	}
 	return &indexBuilder{
 		numRowGroups: numRowGroups,
 		wordsPerRG:   wordsPerRG,
 		bloomValues:  bv,
-		postings:     make(map[string][]uint64),
+		postings:     make(map[string][]uint64, 512),
 	}
+}
+
+func (b *indexBuilder) allocBitset() []uint64 {
+	if len(b.bitSlab) < b.wordsPerRG {
+		chunk := max(b.wordsPerRG*256, 256)
+		b.bitSlab = make([]uint64, chunk)
+	}
+	bs := b.bitSlab[:b.wordsPerRG:b.wordsPerRG]
+	b.bitSlab = b.bitSlab[b.wordsPerRG:]
+	return bs
 }
 
 func (b *indexBuilder) observeTS(ts int64) {
@@ -602,20 +771,36 @@ func (b *indexBuilder) addBloom(field, val string) {
 	b.bloomValues[field][val] = struct{}{}
 }
 
+func (b *indexBuilder) addTokenBytes(wordIdx int, bitMask uint64, tok []byte) {
+	bs := b.postings[string(tok)]
+	if bs == nil {
+		bs = b.allocBitset()
+		b.postings[string(tok)] = bs
+	}
+	bs[wordIdx] |= bitMask
+}
+
 func (b *indexBuilder) addTokensFromText(rgIdx int, text string) {
 	if text == "" {
 		return
 	}
 	wordIdx := rgIdx / 64
 	bitMask := uint64(1) << (uint(rgIdx) % 64)
-	forEachTokenBytes(text, func(tok []byte) {
-		bs := b.postings[string(tok)]
-		if bs == nil {
-			bs = make([]uint64, b.wordsPerRG)
-			b.postings[string(tok)] = bs
+	pos := 0
+	for pos < len(text) {
+		tLen, nextPos, uniStart := nextTokenASCII(text, pos, &b.tokBuf)
+		if uniStart >= 0 {
+			forEachTokenUnicodeBuf(text[uniStart:], &b.tokBuf, func(tok []byte) {
+				b.addTokenBytes(wordIdx, bitMask, tok)
+			})
+			return
 		}
-		bs[wordIdx] |= bitMask
-	})
+		pos = nextPos
+		if tLen == 0 {
+			return
+		}
+		b.addTokenBytes(wordIdx, bitMask, b.tokBuf[:tLen])
+	}
 }
 
 func (b *indexBuilder) addAttrs(rgIdx int, attrs map[string]string) {

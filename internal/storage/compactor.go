@@ -145,6 +145,7 @@ func (e *Engine) mergeSegmentBatch(ctx context.Context, tenantID string, sig mod
 		_ = e.blob.Delete(ctx, old.ObjectKey)
 		if old.IndexKey != "" {
 			_ = e.blob.Delete(ctx, old.IndexKey)
+			e.InvalidateIndexCache(old.IndexKey)
 		}
 	}
 	return nil
@@ -215,6 +216,7 @@ func (e *Engine) EnforceRetention(ctx context.Context, tenantID string, now time
 				_ = e.blob.Delete(ctx, seg.ObjectKey)
 				if seg.IndexKey != "" {
 					_ = e.blob.Delete(ctx, seg.IndexKey)
+					e.InvalidateIndexCache(seg.IndexKey)
 				}
 			}
 			deletedTotal += len(ids)
