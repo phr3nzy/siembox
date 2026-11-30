@@ -282,21 +282,21 @@ export function OverviewView({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16, minWidth: 0 }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <h1 style={{ margin: 0, fontSize: 16, fontWeight: 600, letterSpacing: '-0.015em' }}>
-            Overview
-          </h1>
+      <div className="sbx-view-header">
+        <div className="sbx-view-title-group">
+          <h1 className="sbx-view-title">Overview</h1>
           {anyLoading && posture !== null && <SectionSpinner label="Refreshing" />}
         </div>
-        <button
-          type="button"
-          className="sbx-btn"
-          onClick={loadSections}
-          disabled={anyLoading}
-        >
-          <IconRefresh size={12} /> Refresh
-        </button>
+        <div className="sbx-view-actions">
+          <button
+            type="button"
+            className="sbx-btn"
+            onClick={loadSections}
+            disabled={anyLoading}
+          >
+            <IconRefresh size={12} /> Refresh
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -605,7 +605,7 @@ export function OverviewView({
               </span>
             )}
           </div>
-          <div className="sbx-table-wrap" style={{ minHeight: 220 }}>
+          <div className="sbx-table-wrap sbx-table-scroll-sm" style={{ minHeight: 220 }}>
             <table className="sbx-table sbx-table-compact">
               <thead>
                 <tr>
@@ -923,7 +923,7 @@ export function OverviewView({
               </div>
 
               {scanRecentRuns.length > 0 ? (
-                <div className="sbx-table-wrap">
+                <div className="sbx-table-wrap sbx-table-scroll-sm">
                   <table className="sbx-table sbx-table-compact">
                     <thead>
                       <tr>
@@ -1055,7 +1055,7 @@ export function OverviewView({
           className="sbx-panel-body"
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(172px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(min(156px, 100%), 1fr))',
             gap: 8,
             minHeight: 96,
           }}
@@ -1177,7 +1177,7 @@ export function OverviewView({
               Entity risk
             </button>
           </div>
-          <div className="sbx-table-wrap" style={{ minHeight: 248 }}>
+          <div className="sbx-table-wrap sbx-table-scroll-sm" style={{ minHeight: 248 }}>
             <table className="sbx-table sbx-table-compact">
               <thead>
                 <tr>
@@ -1354,7 +1354,7 @@ export function OverviewView({
               Service map
             </button>
           </div>
-          <div className="sbx-table-wrap" style={{ minHeight: 248 }}>
+          <div className="sbx-table-wrap sbx-table-scroll-sm" style={{ minHeight: 248 }}>
             <table className="sbx-table sbx-table-compact">
               <thead>
                 <tr>

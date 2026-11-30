@@ -138,17 +138,18 @@ export function ChartSkeleton({
         aria-label="Loading service topology"
         style={{
           height,
-          minHeight: 320,
+          minHeight: 280,
           display: 'grid',
-          gridTemplateColumns: 'repeat(3, minmax(180px, 216px))',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(min(150px, 100%), 1fr))',
           justifyContent: 'space-around',
           alignItems: 'center',
-          gap: 32,
-          padding: 28,
+          gap: 20,
+          padding: 20,
+          overflow: 'hidden',
         }}
       >
         <SkeletonBar width="100%" height={84} radius={7} />
-        <div style={{ display: 'grid', gap: 28 }}>
+        <div style={{ display: 'grid', gap: 20 }}>
           <SkeletonBar width="100%" height={84} radius={7} />
           <SkeletonBar width="100%" height={84} radius={7} />
         </div>

@@ -33,6 +33,7 @@ export function Select<T extends string | number = string>({
   const [open, setOpen] = useState(false);
   const [instant, setInstant] = useState(false);
   const [menuSide, setMenuSide] = useState<'bottom' | 'top'>('bottom');
+  const [menuAlign, setMenuAlign] = useState<'left' | 'right'>(align);
   const [activeIndex, setActiveIndex] = useState(() =>
     Math.max(
       0,
@@ -91,8 +92,17 @@ export function Select<T extends string | number = string>({
       const spaceBelow = window.innerHeight - rect.bottom;
       const spaceAbove = rect.top;
       setMenuSide(spaceBelow < 220 && spaceAbove > spaceBelow ? 'top' : 'bottom');
+      const estW = Math.max(minMenuWidth, rect.width);
+      if (align === 'left' && rect.left + estW > window.innerWidth - 12 && rect.right - estW >= 12) {
+        setMenuAlign('right');
+      } else if (align === 'right' && rect.right - estW < 12 && rect.left + estW <= window.innerWidth - 12) {
+        setMenuAlign('left');
+      } else {
+        setMenuAlign(align);
+      }
     } else {
       setMenuSide('bottom');
+      setMenuAlign(align);
     }
     setInstant(viaKeyboard);
     const currentIdx = Math.max(
@@ -206,11 +216,11 @@ export function Select<T extends string | number = string>({
         aria-label={ariaLabel}
         aria-hidden={!open}
         data-open={open ? 'true' : 'false'}
-        data-align={align}
+        data-align={menuAlign}
         data-side={menuSide}
         data-instant={instant ? 'true' : 'false'}
         className={`sbx-select-menu ${mono ? 'mono' : ''}`}
-        style={{ minWidth: minMenuWidth }}
+        style={{ minWidth: `min(${minMenuWidth}px, calc(100vw - 24px))` }}
       >
         {options.map((opt, idx) => {
           const selected = opt.value === value;

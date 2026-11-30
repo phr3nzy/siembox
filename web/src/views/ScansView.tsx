@@ -474,21 +474,21 @@ siembox --url https://ingest.siembox.com scan upload \\
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <h1 style={{ margin: 0, fontSize: 16, fontWeight: 600, letterSpacing: '-0.015em' }}>
-            Scans
-          </h1>
+      <div className="sbx-view-header">
+        <div className="sbx-view-title-group">
+          <h1 className="sbx-view-title">Scans</h1>
           {anyLoading && summary !== null && <SectionSpinner label="Refreshing" />}
         </div>
-        <button
-          type="button"
-          className="sbx-btn"
-          onClick={refreshAll}
-          disabled={anyLoading}
-        >
-          <IconRefresh size={12} /> Refresh
-        </button>
+        <div className="sbx-view-actions">
+          <button
+            type="button"
+            className="sbx-btn"
+            onClick={refreshAll}
+            disabled={anyLoading}
+          >
+            <IconRefresh size={12} /> Refresh
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -753,7 +753,7 @@ siembox --url https://ingest.siembox.com scan upload \\
           >
             <div
               className="sbx-panel-header"
-              style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}
+              style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-start', gap: 8, flexWrap: 'wrap' }}
             >
               <Select
                 ariaLabel="Filter Finding Status"
@@ -836,7 +836,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                 observedValues={observedSchema.values}
                 invalid={!findingFilterState.valid}
                 placeholder='Filter findings via SiQL, e.g. scanner == "trivy" and fixed_version != ""'
-                style={{ minWidth: 260, flex: 1 }}
+                style={{ minWidth: 'min(220px, 100%)', flex: '1 1 220px' }}
               />
 
               {(runtimeOnly ||
@@ -868,7 +868,7 @@ siembox --url https://ingest.siembox.com scan upload \\
               )}
             </div>
 
-            <div className="sbx-table-wrap" style={{ minHeight: 200 }}>
+            <div className="sbx-table-wrap sbx-table-scroll" style={{ minHeight: 200 }}>
               <table className="sbx-table">
                 <thead>
                   <tr>
@@ -882,7 +882,18 @@ siembox --url https://ingest.siembox.com scan upload \\
                     <th>Actions</th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody
+                  onClick={(e) => {
+                    const target = e.target as HTMLElement | null;
+                    if (!target || target.closest('button, a, input, select')) return;
+                    const rowEl = target.closest('tr[data-finding-id]') as HTMLElement | null;
+                    const fid = rowEl?.dataset.findingId;
+                    if (!fid) return;
+                    const nextId = selectedFindingId === fid ? null : fid;
+                    setSelectedFindingId(nextId);
+                    onSyncRoute?.({ findingId: nextId, replace: false });
+                  }}
+                >
                   {findings === null && findingsLoading ? (
                     <TableSkeleton columns={8} rows={5} />
                   ) : visibleFindings.length === 0 ? (
@@ -914,28 +925,8 @@ siembox --url https://ingest.siembox.com scan upload \\
                       return (
                         <tr
                           key={f.id}
-                          tabIndex={0}
+                          data-finding-id={f.id}
                           className={`clickable ${isSelected ? 'selected' : ''}`}
-                          onClick={toggleSelect}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              toggleSelect();
-                            } else if (e.key === 'ArrowDown') {
-                              const next = e.currentTarget.nextElementSibling as HTMLElement | null;
-                              if (next) {
-                                e.preventDefault();
-                                next.focus();
-                              }
-                            } else if (e.key === 'ArrowUp') {
-                              const prev =
-                                e.currentTarget.previousElementSibling as HTMLElement | null;
-                              if (prev) {
-                                e.preventDefault();
-                                prev.focus();
-                              }
-                            }
-                          }}
                         >
                           <td>
                             <span className={`sbx-badge sbx-badge-${severityRank(f.severity)}`}>
@@ -951,16 +942,32 @@ siembox --url https://ingest.siembox.com scan upload \\
                             </div>
                           </td>
                           <td style={{ maxWidth: 300 }}>
-                            <div
-                              style={{
-                                fontWeight: 500,
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
+                            <button
+                              type="button"
+                              className="sbx-row-trigger-btn"
+                              aria-expanded={isSelected}
+                              title={f.title}
+                              onClick={toggleSelect}
+                              onKeyDown={(e) => {
+                                if (e.key === 'ArrowDown') {
+                                  const nextTr = e.currentTarget.closest('tr')?.nextElementSibling;
+                                  const nextBtn = nextTr?.querySelector('.sbx-row-trigger-btn') as HTMLElement | null;
+                                  if (nextBtn) {
+                                    e.preventDefault();
+                                    nextBtn.focus();
+                                  }
+                                } else if (e.key === 'ArrowUp') {
+                                  const prevTr = e.currentTarget.closest('tr')?.previousElementSibling;
+                                  const prevBtn = prevTr?.querySelector('.sbx-row-trigger-btn') as HTMLElement | null;
+                                  if (prevBtn) {
+                                    e.preventDefault();
+                                    prevBtn.focus();
+                                  }
+                                }
                               }}
                             >
                               {f.title}
-                            </div>
+                            </button>
                             <div
                               className="mono"
                               style={{
@@ -1003,7 +1010,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                               '—'
                             )}
                           </td>
-                          <td onClick={(e) => e.stopPropagation()}>
+                          <td>
                             {f.runtime_exposed && f.service ? (
                               <Tooltip content={`Inspect live traces for ${f.service}`}>
                                 <button
@@ -1038,7 +1045,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                               {f.status}
                             </span>
                           </td>
-                          <td onClick={(e) => e.stopPropagation()}>
+                          <td>
                             <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                               {f.status !== 'triaging' && f.status !== 'resolved' && (
                                 <button
@@ -1157,7 +1164,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                 <div
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(min(190px, 100%), 1fr))',
                     gap: 10,
                   }}
                 >
@@ -1239,7 +1246,7 @@ siembox --url https://ingest.siembox.com scan upload \\
           data-instant={tabInstant ? 'true' : 'false'}
           data-refreshing={runsLoading && runs !== null ? 'true' : 'false'}
         >
-          <div className="sbx-table-wrap" style={{ minHeight: 180 }}>
+          <div className="sbx-table-wrap sbx-table-scroll" style={{ minHeight: 180 }}>
             <table className="sbx-table">
               <thead>
                 <tr>
@@ -1411,25 +1418,23 @@ siembox --url https://ingest.siembox.com scan upload \\
         width="min(500px, 100%)"
       >
         {promoteFinding && (
-          <div style={{ padding: 16 }}>
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                marginBottom: 12,
-              }}
-            >
-              <strong style={{ fontSize: 14 }}>Promote finding to case</strong>
+          <>
+            <div className="sbx-panel-header">
+              <span className="sbx-panel-title">Promote finding to case</span>
               <button
                 type="button"
                 className="sbx-btn sbx-btn-xs"
+                aria-label="Close dialog"
                 onClick={() => setPromoteFinding(null)}
               >
                 <IconClose size={12} />
               </button>
             </div>
-            <form onSubmit={handlePromoteSubmit} style={{ display: 'grid', gap: 10 }}>
+            <form
+              onSubmit={handlePromoteSubmit}
+              className="sbx-panel-body"
+              style={{ display: 'grid', gap: 10 }}
+            >
               <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
                 <span style={{ color: 'var(--text-secondary)' }}>Case title</span>
                 <input
@@ -1469,7 +1474,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                 </button>
               </div>
             </form>
-          </div>
+          </>
         )}
       </Modal>
     </div>

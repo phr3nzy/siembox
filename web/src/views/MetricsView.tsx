@@ -345,10 +345,27 @@ export function MetricsView({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
+      <div className="sbx-view-header">
+        <div className="sbx-view-title-group">
+          <h1 className="sbx-view-title">Metrics</h1>
+          {loading && seriesRes !== null && <SectionSpinner label="Refreshing" />}
+        </div>
+        <div className="sbx-view-actions">
+          <button
+            type="button"
+            className="sbx-btn"
+            onClick={() => void loadSeries()}
+            disabled={loading}
+          >
+            <IconRefresh size={13} /> Refresh
+          </button>
+        </div>
+      </div>
+
       <div className="sbx-panel">
         <div className="sbx-panel-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <span className="sbx-panel-title">Metrics</span>
+            <span className="sbx-panel-title">Time series</span>
             <Select
               ariaLabel="Metric Name"
               mono
@@ -386,17 +403,7 @@ export function MetricsView({
               }}
               label="Overlay p95 / p99 Quantiles"
             />
-            {loading && seriesRes !== null && <SectionSpinner label="Refreshing" />}
           </div>
-
-          <button
-            type="button"
-            className="sbx-btn"
-            onClick={() => void loadSeries()}
-            disabled={loading}
-          >
-            <IconRefresh size={13} /> Refresh
-          </button>
         </div>
 
         <div
@@ -500,10 +507,11 @@ export function MetricsView({
                     }`
                 );
                 const maxLen = Math.max(14, ...rowLabels.map((l) => l.length));
-                const cardW = Math.min(340, Math.max(194, Math.ceil(maxLen * 6.4 + 18)));
+                const maxAllowedW = Math.max(140, chart.plotW - 12);
+                const cardW = Math.min(maxAllowedW, 340, Math.max(180, Math.ceil(maxLen * 6.4 + 18)));
                 const cardH = 24 + scrubPoint.rows.length * 16;
-                const maxCardX = Math.max(chart.padL + 6, chart.padL + chart.plotW - cardW);
-                const cardX = Math.min(maxCardX, Math.max(chart.padL + 6, scrubPoint.x + 10));
+                const maxCardX = Math.max(chart.padL + 4, chart.padL + chart.plotW - cardW);
+                const cardX = Math.min(maxCardX, Math.max(chart.padL + 4, scrubPoint.x + 10));
 
                 let minOccupiedY = Infinity;
                 if (chart.toY) {
@@ -603,39 +611,41 @@ export function MetricsView({
                         }
                       }}
                     >
+                      <circle cx={ex.x} cy={ex.y} r={12} fill="transparent" />
                       <polygon
                         points={`${ex.x},${ex.y - r} ${ex.x + r},${ex.y} ${ex.x},${ex.y + r} ${ex.x - r},${ex.y}`}
                         fill="var(--sev-critical)"
                         stroke="#ffffff"
                         strokeWidth={1.3}
                       />
-                      {hoverIdx === idx && (
-                        <g
-                          pointerEvents="none"
-                          transform={`translate(${Math.min(
-                            Math.max(chart.padL, chart.padL + chart.plotW - 210),
-                            Math.max(chart.padL, ex.x - 95)
-                          )}, ${tipY})`}
-                        >
-                          <rect
-                            width={206}
-                            height={24}
-                            rx={4}
-                            fill="var(--bg-elevated)"
-                            stroke="var(--accent-cyan)"
-                          />
-                          <text
-                            x={8}
-                            y={15}
-                            fill="var(--text-primary)"
-                            fontSize={10}
-                            fontFamily="var(--font-mono)"
-                          >
-                            Exemplar {ex.pt.exemplar_trace_id?.slice(0, 10)}…
-                            {ex.pt.exemplar_span_id ? ` · ${ex.pt.exemplar_span_id.slice(0, 8)}` : ''}
-                          </text>
-                        </g>
-                      )}
+                      {hoverIdx === idx && (() => {
+                        const tipW = Math.min(206, Math.max(120, chart.plotW - 4));
+                        const tipX = Math.min(
+                          Math.max(chart.padL, chart.padL + chart.plotW - tipW),
+                          Math.max(chart.padL, ex.x - tipW / 2)
+                        );
+                        return (
+                          <g pointerEvents="none" transform={`translate(${tipX}, ${tipY})`}>
+                            <rect
+                              width={tipW}
+                              height={24}
+                              rx={4}
+                              fill="var(--bg-elevated)"
+                              stroke="var(--accent-cyan)"
+                            />
+                            <text
+                              x={8}
+                              y={15}
+                              fill="var(--text-primary)"
+                              fontSize={10}
+                              fontFamily="var(--font-mono)"
+                            >
+                              Exemplar {ex.pt.exemplar_trace_id?.slice(0, 10)}…
+                              {ex.pt.exemplar_span_id ? ` · ${ex.pt.exemplar_span_id.slice(0, 8)}` : ''}
+                            </text>
+                          </g>
+                        );
+                      })()}
                     </g>
                   );
                 })}
@@ -729,7 +739,7 @@ export function MetricsView({
             Trace exemplars ({seriesRes === null && loading ? '…' : chart.exemplars.length})
           </span>
         </div>
-        <div className="sbx-table-wrap" style={{ minHeight: 168 }}>
+        <div className="sbx-table-wrap sbx-table-scroll-sm" style={{ minHeight: 168 }}>
           <table className="sbx-table">
             <thead>
               <tr>

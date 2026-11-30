@@ -960,6 +960,25 @@ export function TracesView({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
+      <div className="sbx-view-header">
+        <div className="sbx-view-title-group">
+          <h1 className="sbx-view-title">Traces</h1>
+          {((tracesLoading && traces !== null) || (topologyLoading && topology !== null)) && (
+            <SectionSpinner label="Loading" />
+          )}
+        </div>
+        <div className="sbx-view-actions">
+          <button
+            type="button"
+            className="sbx-btn sbx-btn-primary"
+            onClick={submitSearch}
+            disabled={tracesLoading}
+          >
+            <IconRefresh size={13} /> Search Traces
+          </button>
+        </div>
+      </div>
+
       {/* Top Mode & Filter Bar */}
       <div className="sbx-panel">
         <div className="sbx-panel-header">
@@ -1012,6 +1031,7 @@ export function TracesView({
             <input
               aria-label="Filter Service"
               className="sbx-input mono"
+              style={{ flex: '1 1 150px', maxWidth: 220 }}
               placeholder="Service (e.g. api-gateway)"
               value={serviceFilter}
               onChange={(e) => setServiceFilter(e.target.value)}
@@ -1025,7 +1045,7 @@ export function TracesView({
             <input
               aria-label="Min Duration ms"
               className="sbx-input mono"
-              style={{ width: 125 }}
+              style={{ flex: '0 1 125px', minWidth: 96 }}
               placeholder="Min ms (e.g. 50)"
               value={minDurationMs}
               onChange={(e) => setMinDurationMs(e.target.value)}
@@ -1051,14 +1071,6 @@ export function TracesView({
                 void loadTraceList({ status: val });
               }}
             />
-            <button
-              type="button"
-              className="sbx-btn sbx-btn-primary"
-              onClick={submitSearch}
-              disabled={tracesLoading}
-            >
-              <IconRefresh size={13} /> Search Traces
-            </button>
           </div>
         </div>
       </div>
@@ -1350,7 +1362,7 @@ export function TracesView({
         >
           {/* Section 1: Trace List */}
           <div
-            className="sbx-panel sbx-section-dim"
+            className="sbx-panel sbx-split-pane sbx-section-dim"
             data-refreshing={tracesLoading && traces !== null ? 'true' : 'false'}
           >
             <div className="sbx-panel-header">
@@ -1359,7 +1371,7 @@ export function TracesView({
               </span>
               {tracesLoading && traces !== null && <SectionSpinner label="Loading" />}
             </div>
-            <div style={{ maxHeight: 580, overflowY: 'auto', minHeight: 280 }}>
+            <div className="sbx-split-scroll" style={{ minHeight: 200 }}>
               {traces === null && tracesLoading ? (
                 <ListSkeleton rows={6} />
               ) : (traces ?? []).length === 0 ? (
@@ -1439,19 +1451,26 @@ export function TracesView({
 
           {/* Section 2: Span Waterfall & Correlated Logs */}
           <div
-            className="sbx-panel sbx-section-dim"
+            className="sbx-panel sbx-split-pane sbx-section-dim"
             data-refreshing={detailLoading && traceDetail !== null ? 'true' : 'false'}
           >
             {(detailLoading || tracesLoading) && !traceDetail ? (
-              <div aria-busy="true" aria-label="Loading trace waterfall">
+              <div
+                aria-busy="true"
+                aria-label="Loading trace waterfall"
+                style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}
+              >
                 <div className="sbx-panel-header">
-                  <div style={{ display: 'grid', gap: 5 }}>
-                    <SkeletonBar width={260} height={14} />
-                    <SkeletonBar width={190} height={11} />
+                  <div style={{ display: 'grid', gap: 5, minWidth: 0, flex: '1 1 180px' }}>
+                    <SkeletonBar width="min(260px, 100%)" height={14} />
+                    <SkeletonBar width="min(190px, 100%)" height={11} />
                   </div>
-                  <SkeletonBar width={210} height={28} radius={6} />
+                  <SkeletonBar width="min(210px, 100%)" height={28} radius={6} />
                 </div>
-                <div className="sbx-panel-body" style={{ display: 'grid', gap: 10 }}>
+                <div
+                  className="sbx-panel-body sbx-split-scroll"
+                  style={{ display: 'grid', alignContent: 'start', gap: 10 }}
+                >
                   {Array.from({ length: 6 }, (_, idx) => (
                     <SkeletonBar key={idx} width="100%" height={34} radius={5} />
                   ))}
@@ -1459,14 +1478,17 @@ export function TracesView({
                 </div>
               </div>
             ) : !traceDetail ? (
-              <div style={{ padding: 28, color: 'var(--text-muted)', textAlign: 'center' }}>
+              <div
+                className="sbx-split-scroll"
+                style={{ padding: 28, color: 'var(--text-muted)', textAlign: 'center' }}
+              >
                 Select a trace to inspect its span waterfall and critical path.
               </div>
             ) : (
               <>
                 <div className="sbx-panel-header">
-                  <div>
-                    <div className="mono" style={{ fontWeight: 600, fontSize: 12.5 }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div className="mono sbx-wrap-anywhere" style={{ fontWeight: 600, fontSize: 12.5 }}>
                       Trace {traceDetail.trace_id}
                     </div>
                     <div
@@ -1534,9 +1556,9 @@ export function TracesView({
                 {detailTab === 'spans' ? (
                   <div
                     key="spans-tab"
-                    className="sbx-panel-body sbx-tab-stage"
+                    className="sbx-panel-body sbx-split-scroll sbx-tab-stage"
                     data-instant={tabInstant ? 'true' : 'false'}
-                    style={{ display: 'grid', gap: 12 }}
+                    style={{ display: 'grid', alignContent: 'start', gap: 12 }}
                   >
                     <div
                       style={{
@@ -1600,11 +1622,12 @@ export function TracesView({
                             >
                               <div
                                 style={{
-                                  paddingLeft: depth * 16,
+                                  paddingLeft: Math.min(depth, 6) * 14,
                                   display: 'flex',
                                   alignItems: 'center',
                                   gap: 6,
                                   overflow: 'hidden',
+                                  minWidth: 0,
                                 }}
                               >
                                 <span className="sbx-badge sbx-badge-low">{span.service}</span>
@@ -1698,7 +1721,7 @@ export function TracesView({
                             flexWrap: 'wrap',
                           }}
                         >
-                          <span className="mono" style={{ fontWeight: 600 }}>
+                          <span className="mono sbx-wrap-anywhere" style={{ fontWeight: 600 }}>
                             {activeSpan.service} :: {activeSpan.operation} ({activeSpan.span_id})
                           </span>
                           <button
@@ -1736,7 +1759,7 @@ export function TracesView({
                 ) : (
                   <div
                     key="logs-tab"
-                    className="sbx-table-wrap sbx-tab-stage"
+                    className="sbx-table-wrap sbx-split-scroll-both sbx-tab-stage"
                     data-instant={tabInstant ? 'true' : 'false'}
                   >
                     <table className="sbx-table">

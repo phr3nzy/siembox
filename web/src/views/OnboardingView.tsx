@@ -197,45 +197,51 @@ action(
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
+      <div className="sbx-view-header">
+        <div className="sbx-view-title-group">
+          <h1 className="sbx-view-title">Onboarding</h1>
+        </div>
+        <div className="sbx-view-actions">
+          {onOpenWizard && (
+            <button
+              type="button"
+              className="sbx-btn sbx-btn-xs"
+              onClick={onOpenWizard}
+            >
+              Guided Setup
+            </button>
+          )}
+          {onOpenSettings && (
+            <button
+              type="button"
+              className="sbx-btn sbx-btn-xs"
+              onClick={() => onOpenSettings('alerts')}
+            >
+              <IconSettings size={12} /> Settings
+            </button>
+          )}
+          {isDemo && (
+            <button
+              type="button"
+              className="sbx-btn sbx-btn-primary sbx-btn-xs"
+              onClick={onOpenAuthModal}
+            >
+              Sign in as admin
+            </button>
+          )}
+        </div>
+      </div>
+
       {/* Workspace Identity Card (renders at 0ms without blocking on keys API) */}
       <div className="sbx-panel">
         <div className="sbx-panel-header">
           <span className="sbx-panel-title">Workspace &amp; endpoints</span>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            {onOpenWizard && (
-              <button
-                type="button"
-                className="sbx-btn sbx-btn-xs"
-                onClick={onOpenWizard}
-              >
-                Guided Setup
-              </button>
-            )}
-            {onOpenSettings && (
-              <button
-                type="button"
-                className="sbx-btn sbx-btn-xs"
-                onClick={() => onOpenSettings('alerts')}
-              >
-                <IconSettings size={12} /> Settings
-              </button>
-            )}
-            {isDemo && (
-              <button
-                type="button"
-                className="sbx-btn sbx-btn-primary sbx-btn-xs"
-                onClick={onOpenAuthModal}
-              >
-                Sign in as admin
-              </button>
-            )}
-          </div>
         </div>
         <div
           className="sbx-panel-body"
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(min(200px, 100%), 1fr))',
             gap: 12,
           }}
         >
@@ -281,7 +287,7 @@ action(
             <input
               aria-label="Key Name"
               className="sbx-input mono"
-              style={{ width: 240 }}
+              style={{ flex: '1 1 200px', maxWidth: 280, minWidth: 0 }}
               placeholder="Key name (e.g. prod-otel-collector)"
               value={keyName}
               onChange={(e) => setKeyName(e.target.value)}
@@ -314,10 +320,11 @@ action(
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
+                flexWrap: 'wrap',
                 gap: 10,
               }}
             >
-              <div className="mono" style={{ fontSize: 12 }}>
+              <div className="mono sbx-wrap-anywhere" style={{ fontSize: 12 }}>
                 <strong>Copy secret key now (shown once):</strong> {mintedPlainKey}
               </div>
               <Tooltip content="Copy secret key">
@@ -333,7 +340,7 @@ action(
             </div>
           )}
 
-          <div className="sbx-table-wrap" style={{ minHeight: 96 }}>
+          <div className="sbx-table-wrap sbx-table-scroll-sm" style={{ minHeight: 96 }}>
             <table className="sbx-table">
               <thead>
                 <tr>

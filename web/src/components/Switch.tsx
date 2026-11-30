@@ -8,11 +8,13 @@ interface SwitchProps {
 }
 
 export function Switch({ checked, onChange, label, disabled = false }: SwitchProps) {
+  const switchId = useId();
   const labelId = useId();
 
   return (
     <div className="sbx-switch-row">
       <button
+        id={switchId}
         type="button"
         role="checkbox"
         aria-checked={checked}
@@ -30,15 +32,9 @@ export function Switch({ checked, onChange, label, disabled = false }: SwitchPro
       >
         <span className="sbx-switch-thumb" aria-hidden="true" />
       </button>
-      <span
-        id={labelId}
-        className="sbx-switch-label"
-        onClick={() => {
-          if (!disabled) onChange(!checked);
-        }}
-      >
+      <label id={labelId} htmlFor={switchId} className="sbx-switch-label">
         {label}
-      </span>
+      </label>
     </div>
   );
 }

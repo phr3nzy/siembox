@@ -792,25 +792,15 @@ export function PostureView({
       style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}
     >
       {/* Top Toolbar */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 10,
-          flexWrap: 'wrap',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <h1 style={{ margin: 0, fontSize: 16, fontWeight: 600, letterSpacing: '-0.02em' }}>
-            Posture
-          </h1>
+      <div className="sbx-view-header">
+        <div className="sbx-view-title-group">
+          <h1 className="sbx-view-title">Posture</h1>
           {(sitrepLoading || graphLoading) && (sitrep !== null || graph !== null) && (
             <SectionSpinner label="Syncing" />
           )}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <div className="sbx-view-actions">
           <Select
             ariaLabel="Posture Time Window"
             align="right"
@@ -985,7 +975,7 @@ export function PostureView({
 
       {/* Band 2: Interactive Service & Threat Map + Pinned Asset Inspector */}
       <div className="sbx-command-split">
-        <div className="sbx-panel" style={{ minWidth: 0 }}>
+        <div className="sbx-panel sbx-command-map-panel">
           <div className="sbx-panel-header">
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
               <span className="sbx-panel-title">Service &amp; Threat Map</span>
@@ -996,7 +986,7 @@ export function PostureView({
               )}
             </div>
           </div>
-          <div className="sbx-panel-body">
+          <div className="sbx-panel-body sbx-command-map-body">
             {graph === null && graphLoading ? (
               <ChartSkeleton height={360} variant="topology" />
             ) : (
@@ -1011,7 +1001,7 @@ export function PostureView({
         </div>
 
         {/* Right Pane: Pinned Asset Inspector OR Attack Story Kill-Chain Inspector */}
-        <div className="sbx-panel sbx-command-dossier-panel" style={{ minWidth: 0 }}>
+        <div className="sbx-panel sbx-command-dossier-panel">
           {selectedAsset ? (
             <div data-testid="command-tactical-dossier" className="sbx-command-dossier">
               <div className="sbx-panel-header">
@@ -1040,7 +1030,7 @@ export function PostureView({
               {dossierLoading && !dossier ? (
                 <DossierSkeleton />
               ) : !dossier ? (
-                <div className="sbx-panel-body" style={{ color: 'var(--text-muted)' }}>
+                <div className="sbx-panel-body sbx-dossier-body" style={{ color: 'var(--text-muted)' }}>
                   No telemetry or posture records found for {selectedAsset}.
                 </div>
               ) : (
@@ -1164,7 +1154,7 @@ export function PostureView({
                       summary={
                         <span className="mono">
                           {dossier.drift?.reason
-                            ? `${shortDigest(dossier.drift.running_digest) || 'no digest'} — ${dossier.drift.reason}`
+                            ? `${shortDigest(dossier.drift.running_digest) || 'no digest'}: ${dossier.drift.reason}`
                             : shortDigest(dossier.drift?.running_digest || dossier.asset?.image_digest) ||
                               'No container image digest observed.'}
                         </span>
@@ -1553,7 +1543,7 @@ export function PostureView({
               {storyLoading && !activeStory ? (
                 <DossierSkeleton />
               ) : !activeStory ? (
-                <div className="sbx-panel-body" style={{ color: 'var(--text-muted)' }}>
+                <div className="sbx-panel-body sbx-dossier-body" style={{ color: 'var(--text-muted)' }}>
                   Attack story not found.
                 </div>
               ) : (
@@ -1745,10 +1735,7 @@ export function PostureView({
               <div className="sbx-panel-header">
                 <span className="sbx-panel-title">Asset Inspector</span>
               </div>
-              <div
-                className="sbx-panel-body"
-                style={{ display: 'grid', gap: 10, alignContent: 'start' }}
-              >
+              <div className="sbx-panel-body sbx-dossier-body">
                 <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                   Select a map node or attack story to inspect findings, drift, egress, and traces.
                 </div>
@@ -1814,7 +1801,7 @@ export function PostureView({
                     summary={
                       toxicList[0] ? (
                         <span className="mono">
-                          {toxicList[0].service} —{' '}
+                          {toxicList[0].service}:{' '}
                           {(toxicList[0].factors ?? [])
                             .map((f) => `${f.label} +${f.points}`)
                             .join(' · ')}
@@ -1942,7 +1929,7 @@ export function PostureView({
               Query SiQL
             </button>
           </div>
-          <div className="sbx-table-wrap">
+          <div className="sbx-table-wrap sbx-table-scroll-sm">
             <table className="sbx-table sbx-table-compact sbx-command-table">
               <colgroup>
                 <col style={{ width: 78 }} />
@@ -2025,7 +2012,7 @@ export function PostureView({
               2-hop Code-to-Runtime Risk
             </span>
           </div>
-          <div className="sbx-table-wrap">
+          <div className="sbx-table-wrap sbx-table-scroll-sm">
             <table className="sbx-table sbx-table-compact sbx-command-table">
               <colgroup>
                 <col style={{ width: 146 }} />
@@ -2129,7 +2116,7 @@ export function PostureView({
             </div>
           )}
 
-          <div className="sbx-table-wrap" style={{ maxHeight: 220, overflowY: 'auto' }}>
+          <div className="sbx-table-wrap sbx-table-scroll-sm">
             <table className="sbx-table sbx-table-compact sbx-command-table">
               <colgroup>
                 <col style={{ width: 124 }} />
@@ -2198,10 +2185,8 @@ export function PostureView({
 
           <form
             onSubmit={(e) => void handleCreateMapping(e)}
+            className="sbx-settings-grid-2"
             style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-              gap: 10,
               borderTop: '1px solid var(--border-hairline)',
               paddingTop: 12,
             }}

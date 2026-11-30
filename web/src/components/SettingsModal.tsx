@@ -1046,13 +1046,13 @@ export function SettingsModal({
       width="min(960px, 94vw)"
     >
       <div className="sbx-panel-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
           <IconSettings size={15} />
           <span className="sbx-panel-title">Settings</span>
-          <span className="sbx-kbd">Ctrl+,</span>
+          <span className="sbx-kbd sbx-hide-mobile">Ctrl+,</span>
           {isDemo && <span className="sbx-demo-banner">READ-ONLY DEMO</span>}
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
           {onOpenWizard && (
             <button
               type="button"
@@ -2649,7 +2649,7 @@ export function SettingsModal({
                       <input
                         aria-label="Settings API Key Name"
                         className="sbx-input mono"
-                        style={{ flex: 1, minWidth: 180 }}
+                        style={{ flex: '1 1 160px', minWidth: 0 }}
                         placeholder="prod-otel-collector"
                         value={apiKeyName}
                         onChange={(e) => setApiKeyName(e.target.value)}

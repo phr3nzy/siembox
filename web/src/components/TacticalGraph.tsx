@@ -943,7 +943,7 @@ export function TacticalGraph({
           onClick={() => void handleToggleFullscreen()}
         >
           {isFullscreen ? <IconMinimize size={12} /> : <IconMaximize size={12} />}
-          <span>{isFullscreen ? 'Exit' : 'Fullscreen'}</span>
+          <span className="sbx-map-fs-label">{isFullscreen ? 'Exit' : 'Fullscreen'}</span>
         </button>
       </div>
 

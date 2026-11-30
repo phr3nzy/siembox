@@ -417,8 +417,8 @@ export function SetupWizardModal({
       width="min(780px, 94vw)"
     >
       <div className="sbx-panel-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <SiemboxLogo size={22} />
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+          <SiemboxLogo size={22} alt="" />
           <span className="sbx-panel-title">Guided Setup</span>
           {isDemo && <span className="sbx-demo-banner">READ-ONLY DEMO</span>}
         </div>
@@ -835,11 +835,11 @@ export function SetupWizardModal({
             <div className="sbx-settings-card">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <span className="sbx-kpi-label">Optional AI Agent MCP Key (sbx_agt_)</span>
-                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', maxWidth: '100%' }}>
                   <input
                     aria-label="Wizard Agent Name"
                     className="sbx-input mono"
-                    style={{ width: 150, height: 26, fontSize: 11.5 }}
+                    style={{ flex: '1 1 140px', minWidth: 120, maxWidth: 180 }}
                     disabled={isDemo || !canAdmin}
                     value={agentName}
                     onChange={(e) => setAgentName(e.target.value)}

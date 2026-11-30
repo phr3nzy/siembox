@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { CommandFocus, ConsoleViewId, SiemTabId } from '../types';
 import { highlightSiql, normalizeSignalSource } from '../utils/siql';
 import { IconClose, IconSearch } from './Icons';
+import { useDialogFocusTrap } from './Dialog';
 import { SiqlEditor } from './SiqlEditor';
 
 export interface PaletteCommand {
@@ -38,7 +39,10 @@ export function CommandPalette({
 }: CommandPaletteProps) {
   const [search, setSearch] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
-  const optionRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  useDialogFocusTrap(open, dialogRef);
 
   const commands: PaletteCommand[] = useMemo(
     () => [
@@ -303,13 +307,21 @@ export function CommandPalette({
   };
 
   return (
-    <div className="sbx-backdrop" onClick={onClose} role="presentation">
+    <div className="sbx-backdrop" role="presentation">
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label="Close Command Palette"
+        className="sbx-backdrop-scrim"
+        onClick={onClose}
+      />
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="sbx-modal sbx-palette-modal"
         role="dialog"
         aria-modal="true"
         aria-label="Command Palette"
-        onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >
         <div
@@ -344,14 +356,19 @@ export function CommandPalette({
             onClick={onClose}
             aria-label="Close Command Palette"
           >
-            <IconClose size={12} /> Esc
+            <IconClose size={12} /> <span className="sbx-hide-mobile">Esc</span>
           </button>
         </div>
 
         <div
           role="listbox"
           aria-label="Available Commands"
-          style={{ maxHeight: 352, overflowY: 'auto', borderRadius: '0 0 8px 8px' }}
+          style={{
+            maxHeight: 'min(352px, calc(100dvh - 140px))',
+            overflowY: 'auto',
+            overscrollBehavior: 'contain',
+            borderRadius: '0 0 8px 8px',
+          }}
         >
           {filtered.length === 0 ? (
             <div style={{ padding: 16, color: 'var(--text-muted)', textAlign: 'center' }}>
@@ -359,19 +376,21 @@ export function CommandPalette({
             </div>
           ) : (
             filtered.map((cmd, idx) => (
-              <div
+              <button
                 key={cmd.id}
+                type="button"
                 id={`sbx-cmd-${cmd.id}`}
                 ref={(el) => {
                   optionRefs.current[idx] = el;
                 }}
                 role="option"
+                tabIndex={-1}
                 aria-selected={idx === activeIdx}
                 className={`sbx-palette-item ${idx === activeIdx ? 'active' : ''}`}
                 onMouseEnter={() => setActiveIdx(idx)}
                 onClick={() => execute(cmd)}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
                   {cmd.siqlPreview ? (
                     <span
                       className="mono"
@@ -379,14 +398,23 @@ export function CommandPalette({
                       dangerouslySetInnerHTML={{ __html: highlightSiql(cmd.siqlPreview) }}
                     />
                   ) : (
-                    <span style={{ fontWeight: 500 }}>{cmd.label}</span>
+                    <span
+                      style={{
+                        fontWeight: 500,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {cmd.label}
+                    </span>
                   )}
                   <span style={{ fontSize: 11, color: 'var(--text-muted)', flexShrink: 0 }}>
                     {cmd.group}
                   </span>
                 </div>
                 <span className="sbx-kbd">{cmd.hint}</span>
-              </div>
+              </button>
             ))
           )}
         </div>

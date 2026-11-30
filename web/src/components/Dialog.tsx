@@ -3,16 +3,22 @@ import React, { useEffect, useRef, useState } from 'react';
 const FOCUSABLE_SELECTOR =
   'input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"]):not([disabled])';
 
-function useDialogFocusTrap(
+export function useDialogFocusTrap(
   open: boolean,
   containerRef: React.RefObject<HTMLDivElement | null>
 ): void {
   const prevFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+
+  // Capture trigger focus before React commits any autofocus child inside the dialog.
+  if (open && !wasOpenRef.current && typeof document !== 'undefined') {
+    prevFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
+  wasOpenRef.current = open;
 
   useEffect(() => {
     if (!open) return;
-    prevFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     const raf = window.requestAnimationFrame(() => {
       const root = containerRef.current;
@@ -125,10 +131,16 @@ export function Modal({
     <div
       className="sbx-backdrop sbx-modal-backdrop"
       data-open={visible ? 'true' : 'false'}
-      onClick={() => {
-        if (!required) onClose();
-      }}
     >
+      {!required && (
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label={`Close ${ariaLabel}`}
+          className="sbx-backdrop-scrim"
+          onClick={onClose}
+        />
+      )}
       <div
         ref={panelRef}
         tabIndex={-1}
@@ -138,7 +150,6 @@ export function Modal({
         role="dialog"
         aria-modal="true"
         aria-label={ariaLabel}
-        onClick={(e) => e.stopPropagation()}
       >
         {children}
       </div>
@@ -300,8 +311,14 @@ export function Drawer({
     <div
       className="sbx-backdrop sbx-drawer-backdrop"
       data-open={visible ? 'true' : 'false'}
-      onClick={onClose}
     >
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label={`Close ${ariaLabel}`}
+        className="sbx-backdrop-scrim"
+        onClick={onClose}
+      />
       <div
         ref={sheetRef}
         tabIndex={-1}
@@ -310,7 +327,6 @@ export function Drawer({
         aria-label={ariaLabel}
         className={`sbx-drawer sbx-drawer-${side}`}
         data-open={visible ? 'true' : 'false'}
-        onClick={(e) => e.stopPropagation()}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={finishDrag}

@@ -390,6 +390,64 @@ export function ExplorerView({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
+      <div className="sbx-view-header">
+        <div className="sbx-view-title-group">
+          <h1 className="sbx-view-title">Explorer</h1>
+          {loading && result !== null && !tailActive && <SectionSpinner label="Querying" />}
+        </div>
+        <div className="sbx-view-actions">
+          <Select
+            ariaLabel="Time Range"
+            value={timeWindow}
+            align="right"
+            options={TIME_WINDOWS.map((w) => ({ value: w.id, label: w.label }))}
+            onChange={(val) => {
+              setTimeWindow(val);
+              if (!tailActive) {
+                void runQuery(undefined, { range: val, syncUrl: true });
+              } else {
+                onSyncRoute?.({ range: val, replace: true });
+              }
+            }}
+          />
+          <Select
+            ariaLabel="Row Limit"
+            mono
+            align="right"
+            value={limit}
+            options={[
+              { value: 100, label: '100 rows' },
+              { value: 200, label: '200 rows' },
+              { value: 500, label: '500 rows' },
+            ]}
+            onChange={(val) => {
+              setLimit(val);
+              if (!tailActive) {
+                void runQuery(undefined, { rowLimit: val, syncUrl: true });
+              } else {
+                onSyncRoute?.({ limit: val, replace: true });
+              }
+            }}
+          />
+          <button
+            type="button"
+            className={`sbx-btn ${tailActive ? 'sbx-btn-danger' : ''}`}
+            onClick={() => {
+              const next = !tailActive;
+              setTailActive(next);
+              onSyncRoute?.({
+                tail: next,
+                tailSignal,
+                tailFilter,
+                replace: false,
+              });
+            }}
+          >
+            <IconPlay size={12} /> {tailActive ? 'Stop Live Tail' : 'Live Tail'}
+          </button>
+        </div>
+      </div>
+
       {/* Query Editor Panel */}
       <div className="sbx-panel">
         <div className="sbx-panel-header">
@@ -411,66 +469,13 @@ export function ExplorerView({
                 </button>
               ))}
             </div>
-            {loading && result !== null && !tailActive && <SectionSpinner label="Querying" />}
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Select
-              ariaLabel="Time Range"
-              value={timeWindow}
-              align="right"
-              options={TIME_WINDOWS.map((w) => ({ value: w.id, label: w.label }))}
-              onChange={(val) => {
-                setTimeWindow(val);
-                if (!tailActive) {
-                  void runQuery(undefined, { range: val, syncUrl: true });
-                } else {
-                  onSyncRoute?.({ range: val, replace: true });
-                }
-              }}
-            />
-            <Select
-              ariaLabel="Row Limit"
-              mono
-              align="right"
-              value={limit}
-              options={[
-                { value: 100, label: '100 rows' },
-                { value: 200, label: '200 rows' },
-                { value: 500, label: '500 rows' },
-              ]}
-              onChange={(val) => {
-                setLimit(val);
-                if (!tailActive) {
-                  void runQuery(undefined, { rowLimit: val, syncUrl: true });
-                } else {
-                  onSyncRoute?.({ limit: val, replace: true });
-                }
-              }}
-            />
-            <button
-              type="button"
-              className={`sbx-btn ${tailActive ? 'sbx-btn-danger' : ''}`}
-              onClick={() => {
-                const next = !tailActive;
-                setTailActive(next);
-                onSyncRoute?.({
-                  tail: next,
-                  tailSignal,
-                  tailFilter,
-                  replace: false,
-                });
-              }}
-            >
-              <IconPlay size={12} /> {tailActive ? 'Stop Live Tail' : 'Live Tail'}
-            </button>
           </div>
         </div>
 
         <div className="sbx-panel-body" style={{ display: 'grid', gap: 9 }}>
           {!tailActive ? (
             <>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                 <SiqlEditor
                   ariaLabel="SiQL Query"
                   mode="query"
@@ -484,7 +489,7 @@ export function ExplorerView({
                 <button
                   type="button"
                   className="sbx-btn sbx-btn-primary"
-                  style={{ height: 34 }}
+                  style={{ minHeight: 34 }}
                   onClick={() => void runQuery(undefined, { syncUrl: true })}
                   disabled={loading}
                 >
@@ -577,7 +582,7 @@ export function ExplorerView({
             >
               {isInitialLoading ? (
                 <>
-                  <SkeletonBar width={320} height={12} />
+                  <SkeletonBar width="min(320px, 100%)" height={12} />
                   <SkeletonBar width={58} height={12} />
                 </>
               ) : result?.stats ? (
@@ -756,13 +761,13 @@ export function ExplorerView({
       {/* Facet Sidebar + Results Table + Row Inspector */}
       <div className="sbx-explorer-grid">
         <div
-          className="sbx-panel sbx-section-dim"
+          className="sbx-panel sbx-facets-panel sbx-section-dim"
           data-refreshing={loading && result !== null ? 'true' : 'false'}
         >
           <div className="sbx-panel-header">
             <span className="sbx-panel-title">Field facets</span>
           </div>
-          <div className="sbx-panel-body" style={{ display: 'grid', gap: 12, minHeight: 180 }}>
+          <div className="sbx-panel-body sbx-facets-body" style={{ minHeight: 180 }}>
             {isInitialLoading ? (
               Array.from({ length: 3 }, (_, gIdx) => (
                 <div key={gIdx} style={{ display: 'grid', gap: 5 }}>
@@ -797,12 +802,14 @@ export function ExplorerView({
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
                           whiteSpace: 'nowrap',
-                          maxWidth: 140,
+                          minWidth: 0,
+                          flex: 1,
+                          textAlign: 'left',
                         }}
                       >
                         {item.val}
                       </span>
-                      <span className="mono" style={{ color: 'var(--text-muted)' }}>
+                      <span className="mono" style={{ color: 'var(--text-muted)', flexShrink: 0 }}>
                         {item.count}
                       </span>
                     </button>
@@ -818,7 +825,7 @@ export function ExplorerView({
             className="sbx-panel sbx-section-dim"
             data-refreshing={loading && result !== null ? 'true' : 'false'}
           >
-            <div className="sbx-table-wrap" style={{ minHeight: 220 }}>
+            <div className="sbx-table-wrap sbx-table-scroll" style={{ minHeight: 220 }}>
               <table className="sbx-table">
                 <thead>
                   <tr>
@@ -827,7 +834,18 @@ export function ExplorerView({
                     ))}
                   </tr>
                 </thead>
-                <tbody>
+                <tbody
+                  onClick={(e) => {
+                    const target = e.target as HTMLElement | null;
+                    if (!target || target.closest('button, a, input, select')) return;
+                    const rowEl = target.closest('tr[data-row-idx]') as HTMLElement | null;
+                    if (!rowEl) return;
+                    const idx = Number(rowEl.dataset.rowIdx);
+                    if (!Number.isNaN(idx)) {
+                      setSelectedRowIdx((prev) => (prev === idx ? null : idx));
+                    }
+                  }}
+                >
                   {isInitialLoading ? (
                     <TableSkeleton columns={columns.length} rows={6} />
                   ) : displayedRows.length === 0 ? (
@@ -840,118 +858,145 @@ export function ExplorerView({
                       </td>
                     </tr>
                   ) : (
-                    displayedRows.map((row, rIdx) => (
-                      <tr
-                        key={rIdx}
-                        tabIndex={0}
-                        className={`clickable ${selectedRowIdx === rIdx ? 'selected' : ''}`}
-                        onClick={() =>
-                          setSelectedRowIdx((prev) => (prev === rIdx ? null : rIdx))
+                    displayedRows.map((row, rIdx) => {
+                      const primaryCol = columns.includes('body')
+                        ? 'body'
+                        : columns.includes('title')
+                        ? 'title'
+                        : columns[0];
+                      const handleRowKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+                        if (e.key === 'ArrowDown' && rIdx + 1 < displayedRows.length) {
+                          e.preventDefault();
+                          setSelectedRowIdx(rIdx + 1);
+                          const nextTr = e.currentTarget.closest('tr')?.nextElementSibling;
+                          (nextTr?.querySelector('.sbx-row-trigger-btn') as HTMLElement | null)?.focus();
+                        } else if (e.key === 'ArrowUp' && rIdx > 0) {
+                          e.preventDefault();
+                          setSelectedRowIdx(rIdx - 1);
+                          const prevTr = e.currentTarget.closest('tr')?.previousElementSibling;
+                          (prevTr?.querySelector('.sbx-row-trigger-btn') as HTMLElement | null)?.focus();
                         }
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            setSelectedRowIdx((prev) => (prev === rIdx ? null : rIdx));
-                          } else if (e.key === 'ArrowDown' && rIdx + 1 < displayedRows.length) {
-                            e.preventDefault();
-                            setSelectedRowIdx(rIdx + 1);
-                            (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
-                          } else if (e.key === 'ArrowUp' && rIdx > 0) {
-                            e.preventDefault();
-                            setSelectedRowIdx(rIdx - 1);
-                            (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
-                          }
-                        }}
-                      >
-                        {columns.map((col) => {
-                          const val = row[col];
-                          if (col === 'timestamp') {
-                            const tsVal = val ?? row.last_seen_ts;
-                            return (
-                              <td
-                                key={col}
-                                className="mono"
-                                style={{ whiteSpace: 'nowrap', fontSize: 11.5 }}
-                              >
-                                {formatNsTimestamp(Number(tsVal))}
-                              </td>
-                            );
-                          }
-                          if (col === 'severity' || col === 'status_code') {
-                            const s = String(val ?? '');
-                            return (
-                              <td key={col}>
-                                <span className={`sbx-badge sbx-badge-${severityRank(s)}`}>
-                                  {s || 'INFO'}
-                                </span>
-                              </td>
-                            );
-                          }
-                          if (col === 'trace_id' && typeof val === 'string' && val) {
-                            const rowSpanId =
-                              typeof row.span_id === 'string' && row.span_id
-                                ? row.span_id
-                                : undefined;
-                            return (
-                              <td
-                                key={col}
-                                className="mono"
-                                onClick={(e) => e.stopPropagation()}
-                              >
-                                <button
-                                  type="button"
-                                  className="sbx-link-btn"
-                                  aria-label={`Open trace ${val}`}
-                                  onClick={() => onJumpToTrace(val, rowSpanId)}
+                      };
+                      return (
+                        <tr
+                          key={rIdx}
+                          data-row-idx={rIdx}
+                          className={`clickable ${selectedRowIdx === rIdx ? 'selected' : ''}`}
+                        >
+                          {columns.map((col) => {
+                            const val = row[col];
+                            if (col === 'timestamp') {
+                              const tsVal = val ?? row.last_seen_ts;
+                              const formatted = formatNsTimestamp(Number(tsVal));
+                              return (
+                                <td
+                                  key={col}
+                                  className="mono"
+                                  style={{ whiteSpace: 'nowrap', fontSize: 11.5 }}
                                 >
-                                  {val.slice(0, 12)}…
-                                </button>
-                              </td>
-                            );
-                          }
-                          if (
-                            col === 'span_id' &&
-                            typeof val === 'string' &&
-                            val &&
-                            typeof row.trace_id === 'string' &&
-                            row.trace_id
-                          ) {
-                            return (
-                              <td
-                                key={col}
-                                className="mono"
-                                onClick={(e) => e.stopPropagation()}
-                              >
-                                <button
-                                  type="button"
-                                  className="sbx-link-btn"
-                                  aria-label={`Open span ${val}`}
-                                  onClick={() => onJumpToTrace(String(row.trace_id), val)}
-                                >
-                                  {val}
-                                </button>
-                              </td>
-                            );
-                          }
-                          return (
-                            <td
-                              key={col}
-                              className="mono"
-                              style={{
-                                maxWidth: col === 'body' ? 460 : 180,
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
-                              }}
-                            >
-                              {typeof val === 'object' && val !== null
+                                  {col === primaryCol ? (
+                                    <button
+                                      type="button"
+                                      className="sbx-row-trigger-btn mono"
+                                      aria-expanded={selectedRowIdx === rIdx}
+                                      onClick={() =>
+                                        setSelectedRowIdx((prev) => (prev === rIdx ? null : rIdx))
+                                      }
+                                      onKeyDown={handleRowKeyDown}
+                                    >
+                                      {formatted}
+                                    </button>
+                                  ) : (
+                                    formatted
+                                  )}
+                                </td>
+                              );
+                            }
+                            if (col === 'severity' || col === 'status_code') {
+                              const s = String(val ?? '');
+                              return (
+                                <td key={col}>
+                                  <span className={`sbx-badge sbx-badge-${severityRank(s)}`}>
+                                    {s || 'INFO'}
+                                  </span>
+                                </td>
+                              );
+                            }
+                            if (col === 'trace_id' && typeof val === 'string' && val) {
+                              const rowSpanId =
+                                typeof row.span_id === 'string' && row.span_id
+                                  ? row.span_id
+                                  : undefined;
+                              return (
+                                <td key={col} className="mono">
+                                  <button
+                                    type="button"
+                                    className="sbx-link-btn"
+                                    aria-label={`Open trace ${val}`}
+                                    onClick={() => onJumpToTrace(val, rowSpanId)}
+                                  >
+                                    {val.slice(0, 12)}…
+                                  </button>
+                                </td>
+                              );
+                            }
+                            if (
+                              col === 'span_id' &&
+                              typeof val === 'string' &&
+                              val &&
+                              typeof row.trace_id === 'string' &&
+                              row.trace_id
+                            ) {
+                              return (
+                                <td key={col} className="mono">
+                                  <button
+                                    type="button"
+                                    className="sbx-link-btn"
+                                    aria-label={`Open span ${val}`}
+                                    onClick={() => onJumpToTrace(String(row.trace_id), val)}
+                                  >
+                                    {val}
+                                  </button>
+                                </td>
+                              );
+                            }
+                            const textVal =
+                              typeof val === 'object' && val !== null
                                 ? JSON.stringify(val)
-                                : String(val ?? '—')}
-                            </td>
-                          );
-                        })}
-                      </tr>
-                    ))
+                                : String(val ?? '—');
+                            return (
+                              <td
+                                key={col}
+                                className="mono"
+                                style={{
+                                  maxWidth: col === 'body' ? 460 : 180,
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                {col === primaryCol ? (
+                                  <button
+                                    type="button"
+                                    className="sbx-row-trigger-btn mono"
+                                    aria-expanded={selectedRowIdx === rIdx}
+                                    title={textVal}
+                                    onClick={() =>
+                                      setSelectedRowIdx((prev) => (prev === rIdx ? null : rIdx))
+                                    }
+                                    onKeyDown={handleRowKeyDown}
+                                  >
+                                    {textVal}
+                                  </button>
+                                ) : (
+                                  textVal
+                                )}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -1023,7 +1068,7 @@ export function ExplorerView({
                   <div
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fill, minmax(270px, 1fr))',
+                      gridTemplateColumns: 'repeat(auto-fill, minmax(min(250px, 100%), 1fr))',
                       gap: 6,
                     }}
                   >
@@ -1119,18 +1164,23 @@ function AttributeChip({
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'space-between',
+        flexWrap: 'wrap',
         gap: 6,
-        padding: '5px 8px',
+        padding: '6px 8px',
         background: 'var(--bg-canvas)',
         border: '1px solid var(--border-hairline)',
         borderRadius: 5,
+        minWidth: 0,
       }}
     >
-      <div className="mono" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+      <div
+        className="mono"
+        style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0, flex: '1 1 120px' }}
+      >
         <span style={{ color: 'var(--text-muted)' }}>{field}=</span>
         <span style={{ color: 'var(--text-primary)' }}>{value}</span>
       </div>
-      <div style={{ display: 'flex', gap: 4 }}>
+      <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
         <Tooltip content={`Include ${field} == "${value}"`}>
           <button
             type="button"
