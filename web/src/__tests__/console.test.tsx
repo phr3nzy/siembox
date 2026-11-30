@@ -763,12 +763,19 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     fireEvent.keyDown(window, { key: '/' });
     expect(document.activeElement).toBe(siqlInput);
 
-    // Blur input, then G -> V chord jumps straight to Command Center
+    // Blur input, then G -> P chord jumps straight to Posture (and G -> V alias still works)
     siqlInput.blur();
     fireEvent.keyDown(window, { key: 'g' });
     expect(await screen.findByText(/G …/i)).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'p' });
+    expect(await screen.findByTestId('view-stage-posture')).toHaveAttribute('data-instant', 'true');
+    expect(window.location.pathname).toBe('/posture');
+
+    fireEvent.keyDown(window, { key: '2' });
+    expect(await screen.findByTestId('view-stage-overview')).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'g' });
     fireEvent.keyDown(window, { key: 'v' });
-    expect(await screen.findByTestId('view-stage-command')).toHaveAttribute('data-instant', 'true');
+    expect(await screen.findByTestId('view-stage-posture')).toHaveAttribute('data-instant', 'true');
 
     // G -> T chord jumps straight to Traces
     fireEvent.keyDown(window, { key: 'g' });

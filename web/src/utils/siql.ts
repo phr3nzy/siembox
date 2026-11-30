@@ -70,6 +70,9 @@ const SOURCES = new Set([
   'scan',
   'stories',
   'story',
+  'audit',
+  'audit_log',
+  'audit_logs',
 ]);
 
 const STAGE_KEYWORDS = new Set([
@@ -216,6 +219,23 @@ export const SIGNAL_FIELDS: Record<string, Array<{ name: string; detail: string 
     { name: 'last_seen_ts', detail: 'Story latest event timestamp (ns)' },
     { name: 'timestamp', detail: 'Story last seen timestamp (ns)' },
   ],
+  audit: [
+    { name: 'seq', detail: 'Monotonic tenant audit sequence number' },
+    { name: 'timestamp', detail: 'Audit event epoch nanoseconds' },
+    { name: 'actor_type', detail: 'agent | user | api_key | system' },
+    { name: 'actor_id', detail: 'Actor user ID or key ID' },
+    { name: 'actor_name', detail: 'Actor email or agent name' },
+    { name: 'role', detail: 'owner | admin | operator | analyst | viewer | read | triage | ops_admin' },
+    { name: 'action', detail: 'Audited operation or MCP tool call' },
+    { name: 'resource_type', detail: 'Target resource kind' },
+    { name: 'resource_id', detail: 'Target resource identifier' },
+    { name: 'status', detail: 'ok | denied | error' },
+    { name: 'ip', detail: 'Client IP address' },
+    { name: 'before_json', detail: 'Redacted pre-change state JSON' },
+    { name: 'after_json', detail: 'Redacted post-change state JSON' },
+    { name: 'prev_hash', detail: 'SHA-256 link to previous entry' },
+    { name: 'entry_hash', detail: 'SHA-256 tamper-evident entry digest' },
+  ],
 };
 
 const ALL_KNOWN_FIELDS = new Set<string>(
@@ -267,7 +287,12 @@ const ENUM_VALUES_BY_FIELD: Record<string, string[]> = {
     'resolved',
     'accepted_risk',
     'false_positive',
+    'ok',
+    'denied',
+    'error',
   ],
+  actor_type: ['agent', 'user', 'api_key', 'system'],
+  role: ['owner', 'admin', 'operator', 'analyst', 'viewer', 'read', 'triage', 'ops_admin'],
   entity_type: ['ip', 'user', 'host', 'service'],
   scanner: [
     'trivy',
@@ -325,6 +350,10 @@ export function normalizeSignalSource(raw: string): string | null {
     case 'stories':
     case 'story':
       return 'stories';
+    case 'audit':
+    case 'audit_log':
+    case 'audit_logs':
+      return 'audit';
     default:
       return null;
   }
@@ -787,6 +816,12 @@ export function getSiqlCompletions(
         insertText: 'stories ',
         kind: 'source',
         detail: 'Correlated kill-chain attack stories',
+      });
+      sourceItems.push({
+        label: 'audit',
+        insertText: 'audit ',
+        kind: 'source',
+        detail: 'Immutable SHA-256 governance & AI agent audit log',
       });
       return {
         items: filterAndRankSuggestions(sourceItems, prefix, opts.force),

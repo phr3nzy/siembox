@@ -7,6 +7,7 @@ import type {
   LoginRequest,
   Principal,
   ScansTabId,
+  SettingsSectionId,
   SiemTabId,
 } from './types';
 import {
@@ -24,16 +25,20 @@ import {
   IconOverview,
   IconScans,
   IconSearch,
+  IconSettings,
   IconSiem,
   IconTraces,
+  SiemboxLogo,
 } from './components/Icons';
 import { CommandPalette } from './components/CommandPalette';
 import { AuthModal } from './components/AuthModal';
+import { SettingsModal } from './components/SettingsModal';
+import { SetupWizardModal } from './components/SetupWizardModal';
 import { Drawer } from './components/Dialog';
 import { Tooltip } from './components/Tooltip';
 import { ToastHost, toast } from './components/ToastHost';
 import { WorkspaceSkeleton } from './components/Skeleton';
-import { CommandView, type CommandRouteSync } from './views/CommandView';
+import { PostureView, type PostureRouteSync } from './views/PostureView';
 import { OverviewView } from './views/OverviewView';
 import { ExplorerView, type ExplorerRouteSync } from './views/ExplorerView';
 import { TracesView, type TracesRouteSync } from './views/TracesView';
@@ -56,9 +61,19 @@ export function App() {
   const chordTimerRef = useRef<number | null>(null);
 
   // URL-driven stateful routing & transition trigger state
-  const [route, setRoute] = useState<ConsoleRouteState>(() =>
-    parseConsoleUrl(window.location.pathname, window.location.search)
+  const [route, setRoute] = useState<ConsoleRouteState>(() => {
+    const parsed = parseConsoleUrl(window.location.pathname, window.location.search);
+    if (window.location.pathname.toLowerCase().startsWith('/command')) {
+      window.history.replaceState(null, '', buildConsoleUrl(parsed));
+    }
+    return parsed;
+  });
+  const [settingsOpen, setSettingsOpen] = useState(() => Boolean(route.settingsOpen));
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>(
+    () => route.settingsSection ?? 'alerts'
   );
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const wizardCheckedRef = useRef<string | null>(null);
   const [stageInstant, setStageInstant] = useState(false);
 
   const commitRoute = useCallback(
@@ -90,11 +105,69 @@ export function App() {
   useEffect(() => {
     const onPopState = () => {
       setStageInstant(false);
-      setRoute(parseConsoleUrl(window.location.pathname, window.location.search));
+      const parsed = parseConsoleUrl(window.location.pathname, window.location.search);
+      if (window.location.pathname.toLowerCase().startsWith('/command')) {
+        window.history.replaceState(null, '', buildConsoleUrl(parsed));
+      }
+      setRoute(parsed);
+      if (parsed.settingsOpen) {
+        setSettingsOpen(true);
+        if (parsed.settingsSection) setSettingsSection(parsed.settingsSection);
+      } else {
+        setSettingsOpen(false);
+      }
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
+
+  const isDemoMode = Boolean(
+    principal?.is_demo ||
+      principal?.scope === 'readonly_demo' ||
+      (!principal && authStatus?.demo_enabled)
+  );
+  const authRequiredGate = Boolean(!booting && !principal && !authStatus?.demo_enabled);
+
+  const openSettings = useCallback(
+    (section?: SettingsSectionId) => {
+      if (authRequiredGate) return;
+      setWizardOpen(false);
+      if (section) setSettingsSection(section);
+      setSettingsOpen(true);
+    },
+    [authRequiredGate]
+  );
+
+  const handleSettingsSectionChange = useCallback(
+    (next: SettingsSectionId) => {
+      setSettingsSection(next);
+      if (window.location.pathname.toLowerCase().startsWith('/settings')) {
+        commitRoute(
+          (prev) => ({
+            ...prev,
+            settingsOpen: true,
+            settingsSection: next,
+          }),
+          { replace: true }
+        );
+      }
+    },
+    [commitRoute]
+  );
+
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false);
+    if (window.location.pathname.toLowerCase().startsWith('/settings')) {
+      commitRoute(
+        (prev) => ({
+          ...prev,
+          settingsOpen: false,
+          settingsSection: undefined,
+        }),
+        { replace: true }
+      );
+    }
+  }, [commitRoute]);
 
   const navigateView = useCallback(
     (view: ConsoleViewId, instant = false) => {
@@ -125,14 +198,46 @@ export function App() {
     void bootstrapAuth();
   }, [bootstrapAuth]);
 
-  const isDemoMode = Boolean(
-    principal?.is_demo ||
-      principal?.scope === 'readonly_demo' ||
-      (!principal && authStatus?.demo_enabled)
-  );
-  const authRequiredGate = Boolean(!booting && !principal && !authStatus?.demo_enabled);
+  // Auto-open First-Run Guided Setup Wizard once for authenticated non-demo owners/admins when onboarding_completed === false
+  useEffect(() => {
+    if (booting || !principal || isDemoMode) return;
+    const role = (principal.role ?? '').toLowerCase();
+    const isAdmin =
+      role === 'owner' || role === 'admin' || (!principal.user_id && principal.scope === 'admin');
+    if (!isAdmin) return;
+    const key = `${principal.tenant_id}:${principal.user_id ?? principal.key_id ?? principal.scope}`;
+    if (wizardCheckedRef.current === key) return;
+    wizardCheckedRef.current = key;
 
-  // Real Linear/Raycast keyboard router: Ctrl/Cmd+K, 1–7 views, G+O/E/T/M/S/C/K chords, / search, Escape
+    let cancelled = false;
+    api
+      .getSettings()
+      .then((res) => {
+        if (!cancelled && res?.tenant_settings?.onboarding_completed === false) {
+          setWizardOpen(true);
+        }
+      })
+      .catch(() => {
+        // Non-fatal: keep console interactive if settings endpoint is unavailable.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, booting, principal, isDemoMode]);
+
+  // Exit native browser fullscreen when any global modal opens so browser Top Layer cannot hide dialogs.
+  useEffect(() => {
+    if (
+      (settingsOpen || paletteOpen || wizardOpen || authModalOpen || authRequiredGate) &&
+      typeof document !== 'undefined' &&
+      document.fullscreenElement &&
+      typeof document.exitFullscreen === 'function'
+    ) {
+      void document.exitFullscreen().catch(() => {});
+    }
+  }, [settingsOpen, paletteOpen, wizardOpen, authModalOpen, authRequiredGate]);
+
+  // Real Linear/Raycast keyboard router: Ctrl/Cmd+K, Ctrl/Cmd+,, 1–8 views, G+P/O/E/T/M/S/C/K chords, / search, Escape
   useEffect(() => {
     const clearChord = () => {
       setChordArmed(false);
@@ -143,10 +248,27 @@ export function App() {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (authRequiredGate) return;
+
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         clearChord();
+        closeSettings();
+        setWizardOpen(false);
         setPaletteOpen((prev) => !prev);
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.key === ',') {
+        e.preventDefault();
+        clearChord();
+        setPaletteOpen(false);
+        setWizardOpen(false);
+        if (settingsOpen) {
+          closeSettings();
+        } else {
+          setSettingsOpen(true);
+        }
         return;
       }
 
@@ -164,7 +286,9 @@ export function App() {
         }
       }
 
-      if (paletteOpen || authModalOpen || authRequiredGate || mobileNavOpen) return;
+      if (paletteOpen || authModalOpen || authRequiredGate || mobileNavOpen || settingsOpen || wizardOpen) {
+        return;
+      }
 
       const target = e.target;
       if (
@@ -185,7 +309,8 @@ export function App() {
       const key = e.key.toLowerCase();
       if (chordArmed) {
         const chordMap: Record<string, ConsoleViewId> = {
-          v: 'command',
+          p: 'posture',
+          v: 'posture',
           o: 'overview',
           e: 'explorer',
           t: 'traces',
@@ -210,7 +335,7 @@ export function App() {
       }
 
       const directView: Record<string, ConsoleViewId> = {
-        '1': 'command',
+        '1': 'posture',
         '2': 'overview',
         '3': 'explorer',
         '4': 'traces',
@@ -239,10 +364,21 @@ export function App() {
       window.removeEventListener('keydown', onKeyDown);
       if (chordTimerRef.current !== null) window.clearTimeout(chordTimerRef.current);
     };
-  }, [paletteOpen, authModalOpen, authRequiredGate, mobileNavOpen, chordArmed, navigateView]);
+  }, [
+    paletteOpen,
+    authModalOpen,
+    authRequiredGate,
+    mobileNavOpen,
+    settingsOpen,
+    wizardOpen,
+    chordArmed,
+    navigateView,
+    closeSettings,
+  ]);
 
   const handleLogin = async (req: LoginRequest) => {
     const res = await api.login(req);
+    wizardCheckedRef.current = null;
     setPrincipal(res.principal);
     setAuthModalOpen(false);
     toast.success(`Signed in to ${res.principal.tenant_id}`);
@@ -250,6 +386,9 @@ export function App() {
 
   const handleLogout = async () => {
     await api.logout();
+    wizardCheckedRef.current = null;
+    setWizardOpen(false);
+    setSettingsOpen(false);
     await bootstrapAuth();
     toast.info('Signed out');
   };
@@ -372,7 +511,7 @@ export function App() {
     (opts?: { asset?: string; storyId?: string; focus?: CommandFocus }, instant = false) => {
       commitRoute(
         {
-          view: 'command',
+          view: 'posture',
           commandAsset: opts?.asset,
           commandStoryId: opts?.storyId,
           commandFocus: opts?.focus,
@@ -385,11 +524,11 @@ export function App() {
 
   // Per-view URL state synchronizers
   const syncCommandRoute = useCallback(
-    (next: CommandRouteSync) => {
+    (next: PostureRouteSync) => {
       commitRoute(
         (prev) => ({
           ...prev,
-          view: 'command',
+          view: 'posture',
           commandAsset:
             next.asset === null
               ? undefined
@@ -551,7 +690,7 @@ export function App() {
     shortcut: string;
     icon: React.ReactNode;
   }> = [
-    { id: 'command', label: 'Command', shortcut: '1', icon: <IconCommand /> },
+    { id: 'posture', label: 'Posture', shortcut: '1', icon: <IconCommand /> },
     { id: 'overview', label: 'Overview', shortcut: '2', icon: <IconOverview /> },
     { id: 'explorer', label: 'Explorer', shortcut: '3', icon: <IconExplorer /> },
     { id: 'traces', label: 'Traces', shortcut: '4', icon: <IconTraces /> },
@@ -567,10 +706,10 @@ export function App() {
     <>
       <div className="sbx-brand">
         <div className="sbx-brand-logo">
-          <span className="sbx-brand-mark">SB</span>
+          <SiemboxLogo size={22} />
           <span>Siembox</span>
         </div>
-        <span className="sbx-version-tag">v1.6.1</span>
+        <span className="sbx-version-tag">v2.0.0</span>
       </div>
 
       <nav className="sbx-nav">
@@ -594,6 +733,21 @@ export function App() {
       </nav>
 
       <div className="sbx-rail-footer">
+        <button
+          type="button"
+          className="sbx-nav-btn sbx-rail-settings-btn"
+          aria-label="Open Settings"
+          onClick={() => {
+            openSettings();
+            onSelect?.();
+          }}
+        >
+          <span className="sbx-nav-label">
+            <IconSettings size={14} />
+            <span>Settings</span>
+          </span>
+          <span className="sbx-kbd">Ctrl+,</span>
+        </button>
         <div className="sbx-shortcut-row">
           <span>Switch view</span>
           <span className="sbx-kbd">1–8</span>
@@ -642,12 +796,28 @@ export function App() {
             {isDemoMode && <span className="sbx-demo-banner">READ-ONLY DEMO</span>}
             {chordArmed && (
               <span className="sbx-chord-pill" role="status">
-                G … (V / O / E / T / M / S / C / K)
+                G … (P / O / E / T / M / S / C / K)
               </span>
             )}
           </div>
 
           <div className="sbx-topbar-right">
+            <Tooltip
+              content="Workspace Settings"
+              shortcut="Ctrl+,"
+              side="bottom"
+              align="right"
+            >
+              <button
+                type="button"
+                className="sbx-btn"
+                onClick={() => openSettings()}
+                aria-label="Workspace Settings"
+              >
+                <IconSettings size={13} />
+              </button>
+            </Tooltip>
+
             <Tooltip
               content="Search views, presets, and auth"
               shortcut="Ctrl+K"
@@ -690,7 +860,7 @@ export function App() {
         </header>
 
         <main className="sbx-content">
-          {booting ? (
+          {booting || authRequiredGate ? (
             <WorkspaceSkeleton />
           ) : (
             <div
@@ -699,8 +869,8 @@ export function App() {
               className="sbx-view-stage"
               data-instant={stageInstant ? 'true' : 'false'}
             >
-              {activeView === 'command' && (
-                <CommandView
+              {activeView === 'posture' && (
+                <PostureView
                   api={api}
                   isDemo={isDemoMode}
                   initialAsset={route.commandAsset}
@@ -776,6 +946,7 @@ export function App() {
                   onSyncRoute={syncSiemRoute}
                   onJumpToTrace={jumpToTrace}
                   onPivotExplorer={(q) => pivotToExplorer(q, false)}
+                  onOpenSettings={openSettings}
                 />
               )}
               {activeView === 'scans' && (
@@ -813,6 +984,8 @@ export function App() {
                     )
                   }
                   onOpenAuthModal={() => setAuthModalOpen(true)}
+                  onOpenWizard={() => setWizardOpen(true)}
+                  onOpenSettings={openSettings}
                 />
               )}
             </div>
@@ -828,11 +1001,44 @@ export function App() {
         onNavigateSiem={(tab) => jumpToSiem({ tab }, true)}
         onRunSiqlPreset={(q) => pivotToExplorer(q, true)}
         onOpenAuthModal={() => setAuthModalOpen(true)}
+        onOpenSettings={() => openSettings()}
+        onOpenSetupWizard={() => setWizardOpen(true)}
+      />
+
+      <SettingsModal
+        open={settingsOpen && !authRequiredGate}
+        initialSection={settingsSection}
+        api={api}
+        principal={principal}
+        isDemo={isDemoMode}
+        onClose={closeSettings}
+        onSectionChange={handleSettingsSectionChange}
+        onOpenWizard={() => {
+          closeSettings();
+          setWizardOpen(true);
+        }}
+        onPivotExplorer={(q) => {
+          closeSettings();
+          pivotToExplorer(q, false);
+        }}
+      />
+
+      <SetupWizardModal
+        open={wizardOpen}
+        api={api}
+        principal={principal}
+        isDemo={isDemoMode}
+        onClose={() => setWizardOpen(false)}
+        onComplete={() => {
+          setWizardOpen(false);
+          navigateView('posture', false);
+        }}
       />
 
       <AuthModal
         open={authModalOpen || authRequiredGate}
         required={authRequiredGate}
+        singleOrg={authStatus?.single_org ?? true}
         onClose={() => setAuthModalOpen(false)}
         onLogin={handleLogin}
       />

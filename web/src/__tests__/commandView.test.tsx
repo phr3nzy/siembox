@@ -1080,4 +1080,218 @@ describe('Virtual Commander Command Center UI & SIEM Webhooks (Task 9)', () => {
     });
     expect(await screen.findByText('SecOps Discord')).toBeInTheDocument();
   });
+
+  it('redirects /command -> /posture seamlessly, renders Siembox SVG logo, supports Ctrl+wheel cursor-focal zoom, pan, pinch, toolbar controls, fullscreen, zoom-compensated drag, and equal-height expandable Asset Inspector cards', async () => {
+    const mock = createCommandMock();
+    vi.stubGlobal('fetch', mock.fetchImpl);
+
+    // 1. Navigating to legacy /command bookmark canonicalizes cleanly to /posture preserving query params
+    window.history.replaceState(null, '', '/command?range=7d');
+    render(<App />);
+
+    expect(window.location.pathname).toBe('/posture');
+    expect(window.location.search).toContain('range=7d');
+    expect(await screen.findByRole('heading', { name: 'Posture' })).toBeInTheDocument();
+    expect(screen.getByText('Service & Threat Map')).toBeInTheDocument();
+    expect(screen.getByText('Asset Inspector')).toBeInTheDocument();
+
+    // Brand SVG logo rendered in sidebar
+    const logos = document.querySelectorAll<HTMLImageElement>('img[src="/siembox-logo.svg"]');
+    expect(logos.length).toBeGreaterThanOrEqual(1);
+
+    const viewport = await screen.findByTestId('tactical-graph-viewport');
+    const stage = await screen.findByTestId('tactical-graph-stage');
+    const readout = screen.getByTestId('map-zoom-readout');
+    expect(readout).toHaveTextContent('100%');
+
+    vi.spyOn(viewport, 'getBoundingClientRect').mockReturnValue({
+      left: 100,
+      top: 100,
+      right: 900,
+      bottom: 500,
+      width: 800,
+      height: 400,
+      x: 100,
+      y: 100,
+      toJSON: () => ({}),
+    });
+
+    // 2. Plain scrollwheel WITHOUT Ctrl/Meta MUST NOT preventDefault or change zoom
+    const plainWheel = new WheelEvent('wheel', { deltaY: -100, cancelable: true, bubbles: true });
+    fireEvent(viewport, plainWheel);
+    expect(plainWheel.defaultPrevented).toBe(false);
+    expect(readout).toHaveTextContent('100%');
+
+    // 3. Ctrl + scrollwheel zooms around cursor and prevents default browser zoom
+    const ctrlWheelIn = new WheelEvent('wheel', {
+      deltaY: -120,
+      ctrlKey: true,
+      clientX: 300,
+      clientY: 220,
+      cancelable: true,
+      bubbles: true,
+    });
+    fireEvent(viewport, ctrlWheelIn);
+    expect(ctrlWheelIn.defaultPrevented).toBe(true);
+    const zoomedVal = Number(stage.getAttribute('data-zoom'));
+    expect(zoomedVal).toBeGreaterThan(1.1);
+    expect(Number(stage.getAttribute('data-pan-x'))).toBeLessThan(0);
+
+    // 3b. 2-finger pinch gesture scales zoom smoothly
+    fireEvent.pointerDown(viewport, { pointerId: 31, pointerType: 'touch', clientX: 250, clientY: 200 });
+    fireEvent.pointerDown(viewport, { pointerId: 32, pointerType: 'touch', clientX: 350, clientY: 200 });
+    fireEvent.pointerMove(viewport, { pointerId: 32, pointerType: 'touch', clientX: 400, clientY: 200 });
+    expect(Number(stage.getAttribute('data-zoom'))).toBeGreaterThan(zoomedVal);
+    fireEvent.pointerUp(viewport, { pointerId: 31, pointerType: 'touch', clientX: 250, clientY: 200 });
+    fireEvent.pointerUp(viewport, { pointerId: 32, pointerType: 'touch', clientX: 400, clientY: 200 });
+
+    // 4. Canvas drag pan updates pan-x / pan-y
+    const panXBefore = Number(stage.getAttribute('data-pan-x'));
+    const panYBefore = Number(stage.getAttribute('data-pan-y'));
+    fireEvent.pointerDown(viewport, { pointerId: 11, pointerType: 'mouse', button: 0, clientX: 250, clientY: 200 });
+    fireEvent.pointerMove(viewport, { pointerId: 11, pointerType: 'mouse', clientX: 330, clientY: 245 });
+    fireEvent.pointerUp(viewport, { pointerId: 11, pointerType: 'mouse', clientX: 330, clientY: 245 });
+    expect(Number(stage.getAttribute('data-pan-x'))).toBe(panXBefore + 80);
+    expect(Number(stage.getAttribute('data-pan-y'))).toBe(panYBefore + 45);
+
+    // 5. Toolbar +, -, 100%, Fit, Reset, and Fullscreen (+ Escape exit)
+    fireEvent.click(screen.getByRole('button', { name: 'Reset zoom to 100%' }));
+    expect(readout).toHaveTextContent('100%');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+    expect(readout).toHaveTextContent('120%');
+    fireEvent.click(screen.getByRole('button', { name: 'Zoom out' }));
+    expect(readout).toHaveTextContent('100%');
+
+    // Zoom in to ~2.0x via + clicks and verify zoom-compensated 1:1 node drag
+    fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+    const activeZoom = Number(stage.getAttribute('data-zoom'));
+    expect(activeZoom).toBeGreaterThan(1.9);
+
+    const apiNode = screen.getByTestId('tactical-node-service:checkout-api');
+    const parseNodeXY = (el: Element) => {
+      const m = /translate\(([-\d.]+),\s*([-\d.]+)\)/.exec(el.getAttribute('transform') ?? '');
+      return { x: Number(m?.[1] ?? 0), y: Number(m?.[2] ?? 0) };
+    };
+    const beforeDrag = parseNodeXY(apiNode);
+    fireEvent.pointerDown(apiNode, { pointerId: 21, button: 0, clientX: 300, clientY: 200 });
+    fireEvent.pointerMove(apiNode, { pointerId: 21, clientX: 400, clientY: 260 });
+    fireEvent.pointerUp(apiNode, { pointerId: 21, clientX: 400, clientY: 260 });
+    const afterDrag = parseNodeXY(apiNode);
+    const expectedDx = Math.round(100 / activeZoom);
+    const expectedDy = Math.round(60 / activeZoom);
+    expect(Math.abs(afterDrag.x - beforeDrag.x - expectedDx)).toBeLessThanOrEqual(1);
+    expect(Math.abs(afterDrag.y - beforeDrag.y - expectedDy)).toBeLessThanOrEqual(1);
+
+    // Fit & Reset buttons
+    fireEvent.click(screen.getByRole('button', { name: 'Fit map' }));
+    expect(Number(stage.getAttribute('data-zoom'))).toBeGreaterThanOrEqual(0.4);
+    expect(Number(stage.getAttribute('data-zoom'))).toBeLessThanOrEqual(2.2);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reset layout' }));
+    expect(readout).toHaveTextContent('100%');
+    expect(parseNodeXY(apiNode)).toEqual(beforeDrag);
+
+    // Fullscreen toggle (CSS fallback when requestFullscreen unavailable in jsdom) + Escape exit
+    const frame = screen.getByTestId('tactical-graph-frame');
+    fireEvent.click(screen.getByRole('button', { name: 'Fullscreen' }));
+    expect(frame).toHaveAttribute('data-fullscreen', 'true');
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(frame).toHaveAttribute('data-fullscreen', 'false');
+
+    // 6. Asset Inspector equal-height cards & Expand/Collapse toggles (overview + selected asset)
+    const overviewCards = screen.getByTestId('asset-inspector-cards');
+    const leadExpandBtn = within(overviewCards).getByRole('button', { name: /Expand Lead Attack Story/i });
+    expect(leadExpandBtn).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(leadExpandBtn);
+    expect(
+      within(overviewCards).getByRole('button', { name: /Collapse Lead Attack Story/i })
+    ).toHaveAttribute('aria-expanded', 'true');
+    expect(within(overviewCards).getByTestId('inspector-card-lead-story')).toHaveAttribute(
+      'data-expanded',
+      'true'
+    );
+
+    // Click checkout-api -> opens selected Asset Inspector with equal-height expandable metadata cards
+    fireEvent.click(apiNode);
+    const dossier = await screen.findByTestId('command-tactical-dossier');
+    const assetCards = within(dossier).getByTestId('asset-inspector-cards');
+    const imgExpandBtn = within(assetCards).getByRole('button', { name: /Expand Image & Integrity/i });
+    expect(imgExpandBtn).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(imgExpandBtn);
+    expect(
+      within(assetCards).getByRole('button', { name: /Collapse Image & Integrity/i })
+    ).toHaveAttribute('aria-expanded', 'true');
+    expect(within(assetCards).getByText(/sha256:7f31a92c401988aa/i)).toBeInTheDocument();
+  });
+
+  it('cancels active node drag when a second touch arrives, recovers from touchCancel, and keeps fullscreen open when Escape closes a stacked modal', async () => {
+    const mock = createCommandMock();
+    vi.stubGlobal('fetch', mock.fetchImpl);
+
+    window.history.replaceState(null, '', '/posture');
+    render(<App />);
+
+    const viewport = await screen.findByTestId('tactical-graph-viewport');
+    const stage = await screen.findByTestId('tactical-graph-stage');
+    const frame = screen.getByTestId('tactical-graph-frame');
+    const apiNode = screen.getByTestId('tactical-node-service:checkout-api');
+
+    vi.spyOn(viewport, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 800,
+      bottom: 400,
+      width: 800,
+      height: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    const origTransform = apiNode.getAttribute('transform');
+
+    // Start node drag, then immediately place 2 fingers on viewport -> drag cancelled & pinch zooms
+    fireEvent.pointerDown(apiNode, { pointerId: 40, pointerType: 'touch', button: 0, clientX: 200, clientY: 200 });
+    fireEvent.touchStart(viewport, {
+      touches: [
+        { identifier: 1, clientX: 200, clientY: 200 },
+        { identifier: 2, clientX: 300, clientY: 200 },
+      ],
+    });
+    // Pointer move on the cancelled drag should NOT move the node
+    fireEvent.pointerMove(apiNode, { pointerId: 40, pointerType: 'touch', clientX: 350, clientY: 320 });
+    expect(apiNode.getAttribute('transform')).toBe(origTransform);
+
+    // Pinch outward zooms stage, then touchCancel cleans up cleanly
+    fireEvent.touchMove(viewport, {
+      touches: [
+        { identifier: 1, clientX: 150, clientY: 200 },
+        { identifier: 2, clientX: 350, clientY: 200 },
+      ],
+    });
+    const zoomed = Number(stage.getAttribute('data-zoom'));
+    expect(zoomed).toBeGreaterThan(1.5);
+    fireEvent.touchCancel(viewport, { touches: [] });
+
+    // Enter fallback fullscreen, open SettingsModal over it, press Escape -> closes modal ONLY
+    fireEvent.click(screen.getByRole('button', { name: 'Fullscreen' }));
+    expect(frame).toHaveAttribute('data-fullscreen', 'true');
+
+    fireEvent.keyDown(window, { key: ',', ctrlKey: true });
+    expect(await screen.findByRole('dialog', { name: /Workspace Settings/i })).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /Workspace Settings/i })).not.toBeInTheDocument();
+    });
+    expect(frame).toHaveAttribute('data-fullscreen', 'true');
+
+    // Second Escape exits fullscreen cleanly
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(frame).toHaveAttribute('data-fullscreen', 'false');
+  });
 });

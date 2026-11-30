@@ -5,6 +5,23 @@ interface IconProps {
   className?: string;
 }
 
+interface LogoProps {
+  size?: number;
+  className?: string;
+  alt?: string;
+}
+
+export const SiemboxLogo = ({ size = 22, className, alt = 'Siembox' }: LogoProps) => (
+  <img
+    src="/siembox-logo.svg"
+    width={size}
+    height={size}
+    alt={alt}
+    className={className ? `sbx-brand-svg ${className}` : 'sbx-brand-svg'}
+    decoding="async"
+  />
+);
+
 const base = (size = 15, className?: string): React.SVGProps<SVGSVGElement> => ({
   width: size,
   height: size,
@@ -165,5 +182,50 @@ export const IconAlert = ({ size, className }: IconProps) => (
     <circle cx="12" cy="12" r="9" />
     <line x1="12" y1="8" x2="12" y2="12" />
     <line x1="12" y1="16" x2="12.01" y2="16" />
+  </svg>
+);
+
+export const IconSettings = ({ size, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <circle cx="12" cy="12" r="3" />
+    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+  </svg>
+);
+
+export const IconPlus = ({ size, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <line x1="12" y1="5" x2="12" y2="19" />
+    <line x1="5" y1="12" x2="19" y2="12" />
+  </svg>
+);
+
+export const IconMinus = ({ size, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <line x1="5" y1="12" x2="19" y2="12" />
+  </svg>
+);
+
+export const IconMaximize = ({ size, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <polyline points="15 3 21 3 21 9" />
+    <polyline points="9 21 3 21 3 15" />
+    <line x1="21" y1="3" x2="14" y2="10" />
+    <line x1="3" y1="21" x2="10" y2="14" />
+  </svg>
+);
+
+export const IconMinimize = ({ size, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <polyline points="4 14 10 14 10 20" />
+    <polyline points="20 10 14 10 14 4" />
+    <line x1="14" y1="10" x2="21" y2="3" />
+    <line x1="3" y1="21" x2="10" y2="14" />
+  </svg>
+);
+
+export const IconShieldCheck = ({ size, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+    <polyline points="9 12 11 14 15 10" />
   </svg>
 );

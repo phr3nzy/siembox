@@ -3,6 +3,7 @@ import type {
   CommandRange,
   ConsoleViewId,
   ScansTabId,
+  SettingsSectionId,
   SiemTabId,
   SignalType,
 } from '../types';
@@ -63,7 +64,20 @@ export interface ConsoleRouteState {
   scansSnippet?: ScansCiSnippetTab;
   // Onboarding
   onboardingSnippet?: OnboardingSnippetTab;
+  // Global Settings modal route alias (/settings or /settings/<section>)
+  settingsOpen?: boolean;
+  settingsSection?: SettingsSectionId;
 }
+
+const VALID_SETTINGS_SECTIONS = new Set<SettingsSectionId>([
+  'alerts',
+  'repos',
+  'cloud',
+  'storage',
+  'users',
+  'agents',
+  'keys',
+]);
 
 const VALID_SIEM_TABS = new Set<SiemTabId>([
   'signals',
@@ -82,6 +96,7 @@ const VALID_SIGNALS = new Set<SignalType>([
   'signals',
   'findings',
   'stories',
+  'audit',
 ]);
 const VALID_COMMAND_RANGES = new Set<CommandRange>(['1h', '24h', '7d']);
 const VALID_COMMAND_FOCUS = new Set<CommandFocus>(['toxic', 'stories', 'anomalies', 'drift']);
@@ -108,13 +123,13 @@ export function parseConsoleUrl(pathname: string, search: string): ConsoleRouteS
     return { view: 'overview' };
   }
 
-  if (root === 'command') {
+  if (root === 'posture' || root === 'command') {
     const rawRange = (qs.get('range') ?? '').toLowerCase() as CommandRange;
     const rawFocus = (qs.get('focus') ?? '').toLowerCase() as CommandFocus;
     const asset = qs.get('asset')?.trim() || undefined;
     const story = qs.get('story')?.trim() || undefined;
     return {
-      view: 'command',
+      view: 'posture',
       ...(asset ? { commandAsset: asset } : {}),
       ...(story ? { commandStoryId: story } : {}),
       ...(VALID_COMMAND_FOCUS.has(rawFocus) ? { commandFocus: rawFocus } : {}),
@@ -194,7 +209,16 @@ export function parseConsoleUrl(pathname: string, search: string): ConsoleRouteS
     };
   }
 
-  if (root === 'onboarding' || root === 'settings') {
+  if (root === 'settings') {
+    const rawSec = (sub || qs.get('section') || 'alerts').toLowerCase() as SettingsSectionId;
+    return {
+      view: 'posture',
+      settingsOpen: true,
+      settingsSection: VALID_SETTINGS_SECTIONS.has(rawSec) ? rawSec : 'alerts',
+    };
+  }
+
+  if (root === 'onboarding') {
     const rawSnip = (qs.get('snippet') ?? '') as OnboardingSnippetTab;
     return {
       view: 'onboarding',
@@ -209,9 +233,17 @@ export function buildConsoleUrl(route: ConsoleRouteState): string {
   const qs = new URLSearchParams();
   let path = '/';
 
+  if (route.settingsOpen) {
+    const sec =
+      route.settingsSection && route.settingsSection !== 'alerts'
+        ? route.settingsSection
+        : undefined;
+    return sec ? `/settings/${sec}` : '/settings';
+  }
+
   switch (route.view) {
-    case 'command': {
-      path = '/command';
+    case 'posture': {
+      path = '/posture';
       if (route.commandAsset?.trim()) qs.set('asset', route.commandAsset.trim());
       if (route.commandStoryId?.trim()) qs.set('story', route.commandStoryId.trim());
       if (route.commandFocus && VALID_COMMAND_FOCUS.has(route.commandFocus)) {

@@ -282,14 +282,22 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     });
     expect(buildConsoleUrl(mitreRoute)).toBe('/siem/mitre?technique=T1190');
 
-    // Command Center routes including slash-bearing ARNs, story deep-links, and /siem/webhooks
+    // Posture routes (including seamless /command -> /posture alias, slash-bearing ARNs, story deep-links, and /siem/webhooks)
     const cmdSvcRoute = parseConsoleUrl('/command', '?asset=service:checkout-api&range=24h');
     expect(cmdSvcRoute).toMatchObject({
-      view: 'command',
+      view: 'posture',
       commandAsset: 'service:checkout-api',
       commandRange: '24h',
     });
-    expect(buildConsoleUrl(cmdSvcRoute)).toBe('/command?asset=service%3Acheckout-api');
+    expect(buildConsoleUrl(cmdSvcRoute)).toBe('/posture?asset=service%3Acheckout-api');
+
+    const postureDirect = parseConsoleUrl('/posture', '?asset=service:checkout-api&range=7d');
+    expect(postureDirect).toMatchObject({
+      view: 'posture',
+      commandAsset: 'service:checkout-api',
+      commandRange: '7d',
+    });
+    expect(buildConsoleUrl(postureDirect)).toBe('/posture?asset=service%3Acheckout-api&range=7d');
 
     const arnAsset = 'datastore:arn:aws:rds:eu-west-1:123456789012:db:orders-prod/primary';
     const cmdArnRoute = parseConsoleUrl(
@@ -297,12 +305,13 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
       `?asset=${encodeURIComponent(arnAsset)}&range=7d&focus=toxic`
     );
     expect(cmdArnRoute).toMatchObject({
-      view: 'command',
+      view: 'posture',
       commandAsset: arnAsset,
       commandRange: '7d',
       commandFocus: 'toxic',
     });
     const rebuiltArn = buildConsoleUrl(cmdArnRoute);
+    expect(rebuiltArn.startsWith('/posture?')).toBe(true);
     const reparsedArn = parseConsoleUrl(
       rebuiltArn.split('?')[0],
       `?${rebuiltArn.split('?')[1] ?? ''}`
@@ -311,11 +320,19 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
 
     const cmdStoryRoute = parseConsoleUrl('/command', '?story=story-abc-123&focus=stories');
     expect(cmdStoryRoute).toMatchObject({
-      view: 'command',
+      view: 'posture',
       commandStoryId: 'story-abc-123',
       commandFocus: 'stories',
     });
-    expect(buildConsoleUrl(cmdStoryRoute)).toBe('/command?story=story-abc-123&focus=stories');
+    expect(buildConsoleUrl(cmdStoryRoute)).toBe('/posture?story=story-abc-123&focus=stories');
+
+    const settingsRoute = parseConsoleUrl('/settings/storage', '');
+    expect(settingsRoute).toMatchObject({
+      view: 'posture',
+      settingsOpen: true,
+      settingsSection: 'storage',
+    });
+    expect(buildConsoleUrl(settingsRoute)).toBe('/settings/storage');
 
     const webhooksRoute = parseConsoleUrl('/siem/webhooks', '');
     expect(webhooksRoute).toMatchObject({
@@ -569,12 +586,13 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
       'true'
     );
 
-    // Keyboard shortcut '1' -> instant 0ms snap to Command Center (data-instant="true")
+    // Keyboard shortcut '1' -> instant 0ms snap to Posture (data-instant="true")
     fireEvent.keyDown(window, { key: '1' });
-    expect(await screen.findByTestId('view-stage-command')).toHaveAttribute(
+    expect(await screen.findByTestId('view-stage-posture')).toHaveAttribute(
       'data-instant',
       'true'
     );
+    expect(window.location.pathname).toBe('/posture');
   });
 
   it('lays out cyclic and large disconnected service graphs without overlapping nodes and supports keyboard nudging + pointerCancel', async () => {

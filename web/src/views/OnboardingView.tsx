@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import type { SiemboxApiClient } from '../api/client';
-import type { APIKeyRecord, KeyScope, Principal } from '../types';
+import type { APIKeyRecord, KeyScope, Principal, SettingsSectionId } from '../types';
 import type { OnboardingSnippetTab } from '../utils/router';
 import { formatNsTimestamp } from '../utils/format';
 import { highlightCode } from '../utils/highlight';
 import { toast } from '../components/ToastHost';
-import { IconCheck, IconCopy } from '../components/Icons';
+import { IconCheck, IconCopy, IconSettings } from '../components/Icons';
 import { Select } from '../components/Select';
 import { Tooltip } from '../components/Tooltip';
 import { SectionSpinner, TableSkeleton } from '../components/Skeleton';
@@ -17,6 +17,8 @@ interface OnboardingViewProps {
   initialSnippet?: OnboardingSnippetTab;
   onSyncRoute?: (snippet: OnboardingSnippetTab) => void;
   onOpenAuthModal: () => void;
+  onOpenWizard?: () => void;
+  onOpenSettings?: (section?: SettingsSectionId) => void;
 }
 
 export function OnboardingView({
@@ -26,6 +28,8 @@ export function OnboardingView({
   initialSnippet = 'otel',
   onSyncRoute,
   onOpenAuthModal,
+  onOpenWizard,
+  onOpenSettings,
 }: OnboardingViewProps) {
   const [keys, setKeys] = useState<APIKeyRecord[] | null>(null);
   const [keysLoading, setKeysLoading] = useState(true);
@@ -189,7 +193,7 @@ action(
       [tokenPlaceholder]
     );
 
-  const keyList = keys ?? [];
+  const keyList = (keys ?? []).filter((k) => !k.revoked_at);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
@@ -197,15 +201,35 @@ action(
       <div className="sbx-panel">
         <div className="sbx-panel-header">
           <span className="sbx-panel-title">Workspace &amp; endpoints</span>
-          {isDemo && (
-            <button
-              type="button"
-              className="sbx-btn sbx-btn-primary sbx-btn-xs"
-              onClick={onOpenAuthModal}
-            >
-              Sign in as admin
-            </button>
-          )}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            {onOpenWizard && (
+              <button
+                type="button"
+                className="sbx-btn sbx-btn-xs"
+                onClick={onOpenWizard}
+              >
+                Guided Setup
+              </button>
+            )}
+            {onOpenSettings && (
+              <button
+                type="button"
+                className="sbx-btn sbx-btn-xs"
+                onClick={() => onOpenSettings('alerts')}
+              >
+                <IconSettings size={12} /> Settings
+              </button>
+            )}
+            {isDemo && (
+              <button
+                type="button"
+                className="sbx-btn sbx-btn-primary sbx-btn-xs"
+                onClick={onOpenAuthModal}
+              >
+                Sign in as admin
+              </button>
+            )}
+          </div>
         </div>
         <div
           className="sbx-panel-body"

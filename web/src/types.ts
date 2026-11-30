@@ -1,9 +1,22 @@
-export type SignalType = 'logs' | 'spans' | 'metrics' | 'signals' | 'findings' | 'stories';
+export type SignalType = 'logs' | 'spans' | 'metrics' | 'signals' | 'findings' | 'stories' | 'audit';
 
-export type KeyScope = 'ingest' | 'query' | 'admin' | 'readonly_demo';
+export type KeyScope = 'ingest' | 'query' | 'admin' | 'readonly_demo' | 'agent';
+
+export type RoleType = 'owner' | 'admin' | 'operator' | 'analyst' | 'viewer';
+
+export type AgentPermissions = 'read' | 'triage' | 'ops_admin';
+
+export type SettingsSectionId =
+  | 'alerts'
+  | 'repos'
+  | 'cloud'
+  | 'storage'
+  | 'users'
+  | 'agents'
+  | 'keys';
 
 export type ConsoleViewId =
-  | 'command'
+  | 'posture'
   | 'overview'
   | 'explorer'
   | 'traces'
@@ -17,9 +30,15 @@ export type SiemTabId = 'signals' | 'mitre' | 'entities' | 'rules' | 'cases' | '
 export interface Principal {
   tenant_id: string;
   scope: KeyScope | string;
+  key_id?: string;
+  user_id?: string;
   email?: string;
-  role?: string;
+  role?: RoleType | string;
   is_demo: boolean;
+  bootstrap_owner?: boolean;
+  agent_name?: string;
+  agent_permissions?: AgentPermissions | string;
+  rate_limit_rpm?: number;
 }
 
 export interface AuthStatusResponse {
@@ -30,7 +49,7 @@ export interface AuthStatusResponse {
 }
 
 export type LoginRequest =
-  | { email: string; password: string }
+  | { email: string; password: string; tenant_slug?: string }
   | { api_key: string };
 
 export interface LoginResponse {
@@ -357,6 +376,11 @@ export interface APIKeyRecord {
   name: string;
   prefix: string;
   scope: KeyScope;
+  agent_name?: string;
+  agent_permissions?: AgentPermissions | string;
+  expires_at?: number;
+  rate_limit_rpm?: number;
+  created_by_user_id?: string;
   created_at: number;
   revoked_at?: number;
   last_used_at?: number;
@@ -471,6 +495,7 @@ export type CommandFocus = 'toxic' | 'stories' | 'anomalies' | 'drift';
 export type DriftStatus = 'verified' | 'drifted' | 'unscanned' | 'unknown';
 export type StoryStatus = 'open' | 'investigating' | 'contained' | 'false_positive';
 export type MappingKind =
+  | 'repo'
   | 'waf_host'
   | 'waf_webacl'
   | 'dast_host'
@@ -739,4 +764,203 @@ export interface AlertWebhook {
   last_error?: string;
   last_sent_ts?: number;
   created_at: number;
+}
+
+// --- v2.0.0 Enterprise Integrations, Settings, RBAC & Audit Log ---
+
+export type IntegrationProvider = 'github' | 'gitlab' | 'aws' | 'cloudflare';
+
+export interface DiscoveredResource {
+  id: string;
+  kind: string;
+  name: string;
+  region?: string;
+  default_branch?: string;
+  language?: string;
+  arn?: string;
+  endpoint?: string;
+  url?: string;
+  meta?: Record<string, string>;
+}
+
+export interface SelectedResource {
+  id: string;
+  kind: string;
+  name: string;
+  target_asset_type?: string;
+  target_asset_id?: string;
+  attach_k2?: boolean;
+  k2_start_at?: string;
+}
+
+export interface Integration {
+  id: string;
+  tenant_id: string;
+  provider: IntegrationProvider | string;
+  name: string;
+  config: Record<string, unknown>;
+  has_secret: boolean;
+  has_r2_keys?: boolean;
+  status: string;
+  last_sync_ts?: number;
+  last_error?: string;
+  discovered: DiscoveredResource[];
+  selected: SelectedResource[];
+  created_at: number;
+  updated_at: number;
+}
+
+export interface R2PreFill {
+  endpoint: string;
+  region: string;
+  bucket?: string;
+  has_r2_keys: boolean;
+}
+
+export interface DiscoveryResult {
+  provider: IntegrationProvider | string;
+  synthetic_preview?: boolean;
+  resources: DiscoveredResource[];
+  ci_snippet?: string;
+  suggested_r2?: R2PreFill;
+  synced_at: number;
+}
+
+export interface TenantSettings {
+  tenant_id: string;
+  workspace_name?: string;
+  retention_logs_days: number;
+  retention_spans_days: number;
+  retention_metrics_days: number;
+  quota_bytes: number;
+  platform_quota_bytes: number;
+  onboarding_completed: boolean;
+  k2_consume_enabled: boolean;
+  k2_stream_id?: string;
+  k2_endpoint?: string;
+  k2_subscription?: string;
+  k2_start_at?: string;
+  has_k2_token: boolean;
+  k2_produce_enabled: boolean;
+  k2_mirror_signals?: string[];
+  updated_at: number;
+}
+
+export interface InstanceSettings {
+  storage_backend: 'local' | 's3' | 'r2' | string;
+  s3_endpoint?: string;
+  s3_region?: string;
+  s3_bucket?: string;
+  s3_prefix?: string;
+  has_s3_credentials: boolean;
+  s3_path_style?: boolean;
+  object_cache_bytes: number;
+  updated_at: number;
+}
+
+export interface SettingsResponse {
+  tenant_settings: TenantSettings;
+  instance_settings: InstanceSettings;
+  can_manage_storage: boolean;
+  active_backend: string;
+}
+
+export interface PatchSettingsRequest {
+  workspace_name?: string;
+  retention_logs_days?: number;
+  retention_spans_days?: number;
+  retention_metrics_days?: number;
+  quota_bytes?: number;
+  onboarding_completed?: boolean;
+  k2_consume_enabled?: boolean;
+  k2_stream_id?: string;
+  k2_endpoint?: string;
+  k2_subscription?: string;
+  k2_start_at?: string;
+  k2_token?: string;
+  k2_produce_enabled?: boolean;
+  k2_mirror_signals?: string[];
+  storage_backend?: 'local' | 's3' | 'r2';
+  s3_endpoint?: string;
+  s3_region?: string;
+  s3_bucket?: string;
+  s3_prefix?: string;
+  s3_access_key?: string;
+  s3_secret_key?: string;
+  s3_session_token?: string;
+  s3_path_style?: boolean;
+  object_cache_bytes?: number;
+}
+
+export interface PatchSettingsResponse {
+  tenant_settings: TenantSettings;
+  instance_settings: InstanceSettings;
+  quota_clamped: boolean;
+  active_backend: string;
+}
+
+export interface CleanupPlan {
+  tenant_id: string;
+  expired_segments: number;
+  expired_segment_ids?: string[];
+  reclaimable_bytes: number;
+  l0_compactable_segments: number;
+  expired_containers: number;
+  expired_waf_stats: number;
+  expired_closed_stories: number;
+  expired_sessions: number;
+  audit_logs_preserved: boolean;
+  plan_hash: string;
+  confirm_token?: string;
+  confirm_expires_at?: number;
+}
+
+export interface CleanupResult {
+  dry_run: boolean;
+  plan: CleanupPlan;
+  deleted_segments: number;
+  compacted_segments: number;
+  freed_bytes: number;
+  pruned_containers: number;
+  pruned_waf_stats: number;
+  pruned_closed_stories: number;
+  pruned_sessions: number;
+  audit_logs_preserved: boolean;
+}
+
+export interface UserRecord {
+  id: string;
+  tenant_id: string;
+  email: string;
+  role: RoleType | string;
+  created_at: number;
+  disabled_at?: number;
+  last_login_at?: number;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  tenant_id: string;
+  seq: number;
+  timestamp: number;
+  actor_type: string;
+  actor_id: string;
+  actor_name: string;
+  role: string;
+  action: string;
+  resource_type: string;
+  resource_id: string;
+  status: string;
+  ip?: string;
+  before_json?: string;
+  after_json?: string;
+  prev_hash: string;
+  entry_hash: string;
+}
+
+export interface AuditVerifyResult {
+  valid: boolean;
+  checked_entries: number;
+  broken_at_seq: number;
+  reason?: string;
 }
