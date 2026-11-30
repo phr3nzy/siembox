@@ -1,10 +1,17 @@
 import type {
   APIKeyRecord,
+  AlertWebhook,
+  AssetMapping,
+  AttackStory,
   AuthStatusResponse,
   CaseComment,
   CaseDetailResponse,
   CaseRecord,
   CaseStatus,
+  CommandAssetDossier,
+  CommandGraphResponse,
+  CommandRange,
+  CommandSitrepResponse,
   CreateKeyResponse,
   EntityRisk,
   FindingStatus,
@@ -12,6 +19,7 @@ import type {
   LoginRequest,
   LoginResponse,
   MITREResponse,
+  MappingKind,
   MetricSeriesResponse,
   OverviewResponse,
   QueryRequest,
@@ -25,10 +33,13 @@ import type {
   SiemRule,
   SignalStatus,
   SignalType,
+  StoryStatus,
   TailFrame,
+  TenantBaseline,
   TopologyResponse,
   TraceDetailResponse,
   TraceSummary,
+  WebhookProvider,
 } from '../types';
 
 const TOKEN_STORAGE_KEY = 'siembox_session_token';
@@ -447,5 +458,189 @@ export class SiemboxApiClient {
       method: 'PATCH',
       body: JSON.stringify({ status }),
     });
+  }
+
+  // --- Virtual Commander Command Center APIs (v1.6.0) ---
+
+  async getCommandSitrep(params?: {
+    range?: CommandRange;
+    section?: 'summary' | 'stories' | 'graph' | 'toxic';
+    signal?: AbortSignal;
+  }): Promise<CommandSitrepResponse> {
+    const qs = new URLSearchParams();
+    if (params?.range) qs.set('range', params.range);
+    if (params?.section) qs.set('section', params.section);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request<CommandSitrepResponse>(
+      `/api/v1/command/sitrep${suffix}`,
+      params?.signal ? { signal: params.signal } : undefined
+    );
+  }
+
+  async getCommandGraph(params?: {
+    range?: CommandRange;
+    signal?: AbortSignal;
+  }): Promise<CommandGraphResponse> {
+    const qs = new URLSearchParams();
+    if (params?.range) qs.set('range', params.range);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request<CommandGraphResponse>(
+      `/api/v1/command/graph${suffix}`,
+      params?.signal ? { signal: params.signal } : undefined
+    );
+  }
+
+  async getCommandAssetDossier(
+    assetType: string,
+    assetId: string,
+    params?: { range?: CommandRange; signal?: AbortSignal }
+  ): Promise<CommandAssetDossier> {
+    const qs = new URLSearchParams();
+    if (params?.range) qs.set('range', params.range);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const encodedId = assetId
+      .split('/')
+      .map((seg) => encodeURIComponent(seg).replace(/%3A/gi, ':'))
+      .join('/');
+    return this.request<CommandAssetDossier>(
+      `/api/v1/command/assets/${encodeURIComponent(assetType)}/${encodedId}${suffix}`,
+      params?.signal ? { signal: params.signal } : undefined
+    );
+  }
+
+  async listCommandStories(params?: {
+    status?: string;
+    severity?: string;
+    service?: string;
+    actor?: string;
+    limit?: number;
+    signal?: AbortSignal;
+  }): Promise<{ stories: AttackStory[] }> {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set('status', params.status);
+    if (params?.severity) qs.set('severity', params.severity);
+    if (params?.service) qs.set('service', params.service);
+    if (params?.actor) qs.set('actor', params.actor);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request<{ stories: AttackStory[] }>(
+      `/api/v1/command/stories${suffix}`,
+      params?.signal ? { signal: params.signal } : undefined
+    );
+  }
+
+  async getCommandStory(
+    id: string,
+    opts?: { signal?: AbortSignal }
+  ): Promise<{ story: AttackStory }> {
+    return this.request<{ story: AttackStory }>(
+      `/api/v1/command/stories/${encodeURIComponent(id)}`,
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
+  }
+
+  async updateCommandStoryStatus(
+    id: string,
+    status: StoryStatus
+  ): Promise<{ story: AttackStory }> {
+    return this.request<{ story: AttackStory }>(
+      `/api/v1/command/stories/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      }
+    );
+  }
+
+  async promoteCommandStory(
+    id: string,
+    assignee?: string
+  ): Promise<{ case: CaseRecord; story: AttackStory }> {
+    return this.request<{ case: CaseRecord; story: AttackStory }>(
+      `/api/v1/command/stories/${encodeURIComponent(id)}/promote`,
+      {
+        method: 'POST',
+        body: JSON.stringify(assignee ? { assignee } : {}),
+      }
+    );
+  }
+
+  async trustCommandBaseline(payload: {
+    scope_key: string;
+    kind: string;
+    value: string;
+  }): Promise<{ baseline: TenantBaseline }> {
+    return this.request<{ baseline: TenantBaseline }>('/api/v1/command/baselines/trust', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async listCommandMappings(opts?: {
+    signal?: AbortSignal;
+  }): Promise<{ mappings: AssetMapping[] }> {
+    return this.request<{ mappings: AssetMapping[] }>(
+      '/api/v1/command/mappings',
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
+  }
+
+  async createCommandMapping(payload: {
+    match_kind: MappingKind | string;
+    pattern: string;
+    target_asset_type: string;
+    target_asset_id: string;
+  }): Promise<{ mapping: AssetMapping }> {
+    return this.request<{ mapping: AssetMapping }>('/api/v1/command/mappings', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async deleteCommandMapping(id: string): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(`/api/v1/command/mappings/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  // --- Admin-only Alert Webhooks APIs (v1.6.0) ---
+
+  async listAlertWebhooks(opts?: {
+    signal?: AbortSignal;
+  }): Promise<{ webhooks: AlertWebhook[] }> {
+    return this.request<{ webhooks: AlertWebhook[] }>(
+      '/api/v1/admin/webhooks',
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
+  }
+
+  async createAlertWebhook(payload: {
+    name: string;
+    provider: WebhookProvider | string;
+    url: string;
+    secret?: string;
+    min_severity?: string;
+    events?: string[];
+    enabled?: boolean;
+  }): Promise<{ webhook: AlertWebhook }> {
+    return this.request<{ webhook: AlertWebhook }>('/api/v1/admin/webhooks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async deleteAlertWebhook(id: string): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(`/api/v1/admin/webhooks/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async testAlertWebhook(
+    id: string
+  ): Promise<{ ok: boolean; status_code: number; error?: string }> {
+    return this.request<{ ok: boolean; status_code: number; error?: string }>(
+      `/api/v1/admin/webhooks/${encodeURIComponent(id)}/test`,
+      { method: 'POST' }
+    );
   }
 }

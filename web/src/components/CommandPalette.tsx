@@ -1,12 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import type { ConsoleViewId, SiemTabId } from '../types';
+import type { CommandFocus, ConsoleViewId, SiemTabId } from '../types';
 import { highlightSiql, normalizeSignalSource } from '../utils/siql';
 import { IconClose, IconSearch } from './Icons';
 import { SiqlEditor } from './SiqlEditor';
 
 export interface PaletteCommand {
   id: string;
-  group: 'Views' | 'SIEM' | 'SiQL presets' | 'Session';
+  group: 'Views' | 'Command' | 'SIEM' | 'SiQL presets' | 'Session';
   label: string;
   hint: string;
   siqlPreview?: string;
@@ -17,6 +17,7 @@ interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
   onNavigate: (view: ConsoleViewId) => void;
+  onNavigateCommand?: (focus?: CommandFocus) => void;
   onNavigateSiem: (tab: SiemTabId) => void;
   onRunSiqlPreset: (query: string) => void;
   onOpenAuthModal: () => void;
@@ -26,6 +27,7 @@ export function CommandPalette({
   open,
   onClose,
   onNavigate,
+  onNavigateCommand,
   onNavigateSiem,
   onRunSiqlPreset,
   onOpenAuthModal,
@@ -36,6 +38,13 @@ export function CommandPalette({
 
   const commands: PaletteCommand[] = useMemo(
     () => [
+      {
+        id: 'nav-command',
+        group: 'Views',
+        label: 'Command Center',
+        hint: 'G V',
+        action: () => onNavigate('command'),
+      },
       {
         id: 'nav-overview',
         group: 'Views',
@@ -86,6 +95,20 @@ export function CommandPalette({
         action: () => onNavigate('onboarding'),
       },
       {
+        id: 'cmd-stories',
+        group: 'Command',
+        label: 'Active Attack Stories',
+        hint: 'Stories',
+        action: () => (onNavigateCommand ? onNavigateCommand('stories') : onNavigate('command')),
+      },
+      {
+        id: 'cmd-toxic',
+        group: 'Command',
+        label: 'Toxic Combinations',
+        hint: 'Risk',
+        action: () => (onNavigateCommand ? onNavigateCommand('toxic') : onNavigate('command')),
+      },
+      {
         id: 'siem-mitre',
         group: 'SIEM',
         label: 'MITRE ATT&CK Matrix',
@@ -105,6 +128,21 @@ export function CommandPalette({
         label: 'Caseboard',
         hint: 'Cases',
         action: () => onNavigateSiem('cases'),
+      },
+      {
+        id: 'siem-webhooks',
+        group: 'SIEM',
+        label: 'Alert Webhooks',
+        hint: 'Alerts',
+        action: () => onNavigateSiem('webhooks'),
+      },
+      {
+        id: 'siql-stories',
+        group: 'SiQL presets',
+        label: 'Active Attack Stories',
+        hint: 'SiQL',
+        action: () =>
+          onRunSiqlPreset('stories | where status != "false_positive" | sort by last_seen_ts desc | limit 100'),
       },
       {
         id: 'siql-errors',
@@ -142,7 +180,7 @@ export function CommandPalette({
         action: () => onOpenAuthModal(),
       },
     ],
-    [onNavigate, onNavigateSiem, onRunSiqlPreset, onOpenAuthModal]
+    [onNavigate, onNavigateCommand, onNavigateSiem, onRunSiqlPreset, onOpenAuthModal]
   );
 
   const filtered: PaletteCommand[] = useMemo(() => {

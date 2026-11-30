@@ -371,11 +371,12 @@ function renderSite(): void {
     <main>
       <section class="hero">
         <div class="container">
-          <h1>OTLP observability and streaming Sigma SIEM in one static Go binary</h1>
+          <h1>Code-to-runtime security command center and OTLP SIEM in one static Go binary</h1>
           <p class="hero-lead">
-            Ingest OpenTelemetry logs, distributed traces, metrics, Syslog/CEF, and CI security scans (SARIF 2.1.0, Trivy,
-            Semgrep, Gitleaks) into Zstd Parquet segments with <code>.sbidx</code> Bloom sidecars. Query hot and cold tiers
-            with <code>SiQL</code>, inspect critical-path waterfalls, and correlate attack sequences across spans and logs.
+            Ingest OpenTelemetry logs, traces, metrics, Syslog/CEF, AWS WAF logs, and 7-pillar security scans (SARIF,
+            Trivy, Semgrep, Gitleaks, Nuclei, ZAP, Checkov, Prowler, AWS Security Hub) into Zstd Parquet with
+            <code>.sbidx</code> Bloom sidecars. Inspect live kill-chain Attack Stories, strict container image drift,
+            behavioral anomalies, toxic combinations, and highlighted offending source lines from one console.
           </p>
 
           <div class="hero-actions">
@@ -514,29 +515,31 @@ function renderSite(): void {
 
           <div class="cap-grid">
             <div class="cap-cell">
-              <h3>Span-to-log sequence detection</h3>
+              <h3>Code-to-Runtime Command Center</h3>
               <p>
-                Match an OpenTelemetry HTTP 500 database span followed within 2 minutes by a
-                <code>/bin/sh</code> egress log sharing the same <code>trace_id</code> or <code>host</code>.
+                Explore an interactive Tactical Graph from external actors and WAF edges through running containers to
+                datastores and outbound egress, with pinned dossiers showing redacted offending source lines.
               </p>
             </div>
             <div class="cap-cell">
-              <h3>Unified HotRing + Parquet queries</h3>
+              <h3>Early-warning anomaly radar &amp; image drift</h3>
               <p>
-                Query arriving telemetry before segment flush, merged and deduplicated by monotonic tenant sequence
-                against Bloom-pruned Parquet files.
+                Flag first-seen egress destinations, unexpected TLS CA issuers, WAF-to-origin penetrations, and strict
+                container image digest drift against authoritative passing main scans.
               </p>
             </div>
             <div class="cap-cell">
-              <h3>Exemplars wired to trace waterfalls</h3>
+              <h3>Live Attack Stories &amp; Toxic Combinations</h3>
               <p>
-                Jump from a p99 latency spike diamond directly to its critical-path span waterfall and correlated host logs.
+                Fuse WAF bursts, correlated trace spans, linked source findings, and behavioral anomalies into ordered
+                MITRE kill-chain timelines with deterministic 2-hop toxic risk scoring and 1-click case promotion.
               </p>
             </div>
             <div class="cap-cell">
               <h3>Hardened multi-tenant self-hosting</h3>
               <p>
-                Argon2id sessions, SHA-256 constant-time scoped keys, DNS-pinned SSRF-safe webhooks, and outbound Cloudflare Tunnel support.
+                Argon2id sessions, SHA-256 constant-time scoped keys, SSRF-safe Slack, Discord, PagerDuty, and Generic
+                HMAC-SHA256 alert webhooks, and outbound Cloudflare Tunnel support.
               </p>
             </div>
           </div>
@@ -550,7 +553,7 @@ function renderSite(): void {
                 <thead>
                   <tr>
                     <th>Capability</th>
-                    <th>Siembox v1</th>
+                    <th>Siembox v1.6</th>
                     <th>OpenObserve</th>
                     <th>Datadog + Cloud SIEM</th>
                     <th>Elastic / Wazuh</th>
@@ -565,29 +568,29 @@ function renderSite(): void {
                     <td>Multi-node JVM cluster</td>
                   </tr>
                   <tr>
-                    <td>Cross-signal span + log sequence rules</td>
-                    <td class="cmp-highlight">Built-in streaming evaluator</td>
+                    <td>Code-to-Runtime Tactical Graph + LoC Dossier</td>
+                    <td class="cmp-highlight">Built-in (7 pillars + drift)</td>
+                    <td>Not included</td>
+                    <td>Separate AppSec + CSM SKUs</td>
+                    <td>External integrations</td>
+                  </tr>
+                  <tr>
+                    <td>Live Attack Stories + 2-hop Toxic Combinations</td>
+                    <td class="cmp-highlight">Streaming kill-chain correlator</td>
                     <td>Scheduled alert queries</td>
-                    <td>Separate per-GB SKU</td>
+                    <td>Separate Cloud SIEM SKU</td>
                     <td>Separate APM and SIEM engines</td>
                   </tr>
                   <tr>
-                    <td>Metric exemplars to critical-path waterfall</td>
-                    <td class="cmp-highlight">1-click trace pivot</td>
-                    <td>Partial</td>
-                    <td>Supported</td>
-                    <td>Supported</td>
-                  </tr>
-                  <tr>
-                    <td>MITRE ATT&amp;CK matrix + YAML rule replay</td>
-                    <td class="cmp-highlight">40 built-in rules + sandbox</td>
+                    <td>Behavioral anomaly radar (egress, TLS CA, drift)</td>
+                    <td class="cmp-highlight">Stateful baseline + Trust UI</td>
                     <td>Not included</td>
-                    <td>Supported</td>
-                    <td>Supported</td>
+                    <td>Paid add-on</td>
+                    <td>Paid ML license</td>
                   </tr>
                   <tr>
-                    <td>CI scans (SARIF, Trivy, Semgrep, Gitleaks)</td>
-                    <td class="cmp-highlight">Auto-reconciled + live trace correlation</td>
+                    <td>Scanners (SARIF, Trivy, Semgrep, Gitleaks, Nuclei, ZAP, Checkov, Prowler, ASFF)</td>
+                    <td class="cmp-highlight">Auto-reconciled + redacted LoC + Slack/Discord/PagerDuty webhooks</td>
                     <td>Not included</td>
                     <td>Separate AppSec SKU</td>
                     <td>External integration</td>

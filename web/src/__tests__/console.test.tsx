@@ -749,12 +749,12 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     expect(await screen.findByText('prod-otel-collector')).toBeInTheDocument();
   });
 
-  it('supports instant single-key (1-6), G+key chord navigation, and / SiQL focus', async () => {
+  it('supports instant single-key (1-8), G+key chord navigation, and / SiQL focus', async () => {
     render(<App />);
     await screen.findByText(/READ-ONLY DEMO/i);
 
-    // Direct key '2' jumps to Explorer without animation delay
-    fireEvent.keyDown(window, { key: '2' });
+    // Direct key '3' jumps to Explorer without animation delay (Nav 1 is Command, Nav 2 is Overview)
+    fireEvent.keyDown(window, { key: '3' });
     const siqlInput = await screen.findByLabelText(/SiQL Query/i);
     expect(siqlInput).toBeInTheDocument();
 
@@ -763,10 +763,15 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     fireEvent.keyDown(window, { key: '/' });
     expect(document.activeElement).toBe(siqlInput);
 
-    // Blur input, then G -> T chord jumps straight to Traces
+    // Blur input, then G -> V chord jumps straight to Command Center
     siqlInput.blur();
     fireEvent.keyDown(window, { key: 'g' });
     expect(await screen.findByText(/G …/i)).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'v' });
+    expect(await screen.findByTestId('view-stage-command')).toHaveAttribute('data-instant', 'true');
+
+    // G -> T chord jumps straight to Traces
+    fireEvent.keyDown(window, { key: 'g' });
     fireEvent.keyDown(window, { key: 't' });
     expect(await screen.findByText('POST /checkout')).toBeInTheDocument();
   });
@@ -776,14 +781,14 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     await screen.findByText(/READ-ONLY DEMO/i);
 
     // Explorer custom Select (Time Range & Row Limit)
-    fireEvent.keyDown(window, { key: '2' });
+    fireEvent.keyDown(window, { key: '3' });
     const rangeCombo = await screen.findByRole('combobox', { name: 'Time Range' });
     fireEvent.click(rangeCombo);
     const rangeMenu = screen.getByRole('listbox', { name: 'Time Range' });
     fireEvent.click(within(rangeMenu).getByRole('option', { name: 'Last 1h' }));
     expect(rangeCombo).toHaveTextContent('Last 1h');
 
-    // Opening a combobox via keyboard and pressing '5' type-ahead must NOT jump to SIEM view
+    // Opening a combobox via keyboard and pressing '6' type-ahead must NOT jump to SIEM view
     const limitCombo = screen.getByRole('combobox', { name: 'Row Limit' });
     fireEvent.keyDown(limitCombo, { key: 'ArrowDown' });
     fireEvent.keyDown(limitCombo, { key: '5' });
@@ -792,7 +797,7 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     expect(screen.getByLabelText(/SiQL Query/i)).toBeInTheDocument();
 
     // Metrics custom Switch (Overlay p95 / p99 Quantiles)
-    fireEvent.keyDown(window, { key: '4' });
+    fireEvent.keyDown(window, { key: '5' });
     const quantileSwitch = await screen.findByRole('checkbox', {
       name: /Overlay p95 \/ p99 Quantiles/i,
     });
@@ -805,15 +810,15 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     render(<App />);
     await screen.findByText(/READ-ONLY DEMO/i);
 
-    // Open mobile navigation drawer; pressing '2' must NOT switch away from Overview
+    // Open mobile navigation drawer; pressing '3' must NOT switch away from Overview
     fireEvent.click(screen.getByLabelText('Open navigation menu'));
     expect(await screen.findByRole('dialog', { name: 'Navigation Drawer' })).toBeInTheDocument();
-    fireEvent.keyDown(window, { key: '2' });
+    fireEvent.keyDown(window, { key: '3' });
     expect(screen.queryByLabelText(/SiQL Query/i)).not.toBeInTheDocument();
     fireEvent.keyDown(window, { key: 'Escape' });
 
     // Switch to Traces, press Enter in Filter Service, and activate a Service Map node via keyboard
-    fireEvent.keyDown(window, { key: '3' });
+    fireEvent.keyDown(window, { key: '4' });
     const svcInput = await screen.findByLabelText(/Filter Service/i);
     fireEvent.change(svcInput, { target: { value: 'payments-db' } });
     fireEvent.keyDown(svcInput, { key: 'Enter' });
@@ -877,8 +882,8 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     fireEvent.click(liveBadge);
     expect(await screen.findByText('POST /checkout')).toBeInTheDocument();
 
-    // Jump back via key '6', test '/' focus on Scans SiQL input + runtimeOnly Explorer pivot
-    fireEvent.keyDown(window, { key: '6' });
+    // Jump back via key '7', test '/' focus on Scans SiQL input + runtimeOnly Explorer pivot
+    fireEvent.keyDown(window, { key: '7' });
     await screen.findByTestId('scans-open-hero');
     const scansSiqlInput = screen.getByLabelText('Filter Findings SiQL') as HTMLInputElement;
     scansSiqlInput.blur();

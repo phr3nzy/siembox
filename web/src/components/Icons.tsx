@@ -18,6 +18,17 @@ const base = (size = 15, className?: string): React.SVGProps<SVGSVGElement> => (
   'aria-hidden': true,
 });
 
+export const IconCommand = ({ size, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <circle cx="12" cy="12" r="8" />
+    <circle cx="12" cy="12" r="3" />
+    <line x1="12" y1="2" x2="12" y2="5" />
+    <line x1="12" y1="19" x2="12" y2="22" />
+    <line x1="2" y1="12" x2="5" y2="12" />
+    <line x1="19" y1="12" x2="22" y2="12" />
+  </svg>
+);
+
 export const IconOverview = ({ size, className }: IconProps) => (
   <svg {...base(size, className)}>
     <rect x="3" y="3" width="7" height="7" rx="1.5" />

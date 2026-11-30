@@ -282,6 +282,51 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     });
     expect(buildConsoleUrl(mitreRoute)).toBe('/siem/mitre?technique=T1190');
 
+    // Command Center routes including slash-bearing ARNs, story deep-links, and /siem/webhooks
+    const cmdSvcRoute = parseConsoleUrl('/command', '?asset=service:b2b-platform-api&range=24h');
+    expect(cmdSvcRoute).toMatchObject({
+      view: 'command',
+      commandAsset: 'service:b2b-platform-api',
+      commandRange: '24h',
+    });
+    expect(buildConsoleUrl(cmdSvcRoute)).toBe('/command?asset=service%3Ab2b-platform-api');
+
+    const arnAsset = 'datastore:arn:aws:rds:eu-west-1:123456789012:db:twig-prod/primary';
+    const cmdArnRoute = parseConsoleUrl(
+      '/command',
+      `?asset=${encodeURIComponent(arnAsset)}&range=7d&focus=toxic`
+    );
+    expect(cmdArnRoute).toMatchObject({
+      view: 'command',
+      commandAsset: arnAsset,
+      commandRange: '7d',
+      commandFocus: 'toxic',
+    });
+    const rebuiltArn = buildConsoleUrl(cmdArnRoute);
+    const reparsedArn = parseConsoleUrl(
+      rebuiltArn.split('?')[0],
+      `?${rebuiltArn.split('?')[1] ?? ''}`
+    );
+    expect(reparsedArn).toEqual(cmdArnRoute);
+
+    const cmdStoryRoute = parseConsoleUrl('/command', '?story=story-abc-123&focus=stories');
+    expect(cmdStoryRoute).toMatchObject({
+      view: 'command',
+      commandStoryId: 'story-abc-123',
+      commandFocus: 'stories',
+    });
+    expect(buildConsoleUrl(cmdStoryRoute)).toBe('/command?story=story-abc-123&focus=stories');
+
+    const webhooksRoute = parseConsoleUrl('/siem/webhooks', '');
+    expect(webhooksRoute).toMatchObject({
+      view: 'siem',
+      siemTab: 'webhooks',
+    });
+    expect(buildConsoleUrl(webhooksRoute)).toBe('/siem/webhooks');
+
+    // Root '/' still resolves cleanly to overview
+    expect(parseConsoleUrl('/', '')).toEqual({ view: 'overview' });
+
     // Unknown paths gracefully fall back to overview
     expect(parseConsoleUrl('/non-existent-route', '')).toEqual({ view: 'overview' });
   });
@@ -517,9 +562,16 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
       'false'
     );
 
-    // Keyboard shortcut '4' -> instant 0ms snap (data-instant="true")
-    fireEvent.keyDown(window, { key: '4' });
+    // Keyboard shortcut '5' -> instant 0ms snap to Metrics (data-instant="true")
+    fireEvent.keyDown(window, { key: '5' });
     expect(await screen.findByTestId('view-stage-metrics')).toHaveAttribute(
+      'data-instant',
+      'true'
+    );
+
+    // Keyboard shortcut '1' -> instant 0ms snap to Command Center (data-instant="true")
+    fireEvent.keyDown(window, { key: '1' });
+    expect(await screen.findByTestId('view-stage-command')).toHaveAttribute(
       'data-instant',
       'true'
     );
@@ -861,7 +913,7 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
 
     // Switch to Traces (waterfall mode): shows waterfall skeleton immediately without empty-state flash, and skips /topology scan
     const topoCallsBefore = mock.calls.filter((c) => c.includes('/api/v1/topology')).length;
-    fireEvent.keyDown(window, { key: '3' });
+    fireEvent.keyDown(window, { key: '4' });
     expect(await screen.findByLabelText('Loading trace waterfall')).toBeInTheDocument();
     expect(
       screen.queryByText(/Select a trace to inspect its span waterfall/i)
@@ -913,7 +965,7 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     expect(window.location.search).toContain('range=15m');
 
     // Navigate to Traces, click child span-db-003, then Browser Back resets active span to span-root-001
-    fireEvent.keyDown(window, { key: '3' });
+    fireEvent.keyDown(window, { key: '4' });
     const childRow = await screen.findByTestId('waterfall-span-span-db-003');
     fireEvent.click(childRow);
     expect(await screen.findByTestId('active-span-inspector')).toHaveTextContent('(span-db-003)');
