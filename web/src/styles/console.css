@@ -2584,8 +2584,15 @@ button.sbx-badge {
   background: var(--bg-canvas);
   border: 1px solid var(--border-hairline);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   min-width: 0;
+  max-width: 100%;
+}
+
+.sbx-settings-card > * {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .sbx-settings-grid-2 {
@@ -2648,8 +2655,14 @@ button.sbx-badge {
   overflow-y: auto;
   overflow-x: hidden;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   min-width: 0;
+}
+
+.sbx-wizard-body > * {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .sbx-wizard-footer {

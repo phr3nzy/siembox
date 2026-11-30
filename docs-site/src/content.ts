@@ -1178,7 +1178,7 @@ export SIEMBOX_ENCRYPTION_KEY="<64-hex-char-key>"`,
         blocks: [
           {
             type: 'p',
-            text: 'Monitor `siemboxd` ingest throughput, WAL flush latency, HotRing occupancy, `CachedBlobStore` hit ratio, K2 dropped counters (`k2_dropped_total`), and SIEM evaluation latency via Prometheus.',
+            text: 'Monitor `siemboxd` ingest throughput, WAL flush latency, HotRing occupancy, `CachedBlobStore` hit ratio, K2 dropped counters (`siembox_k2_dropped_total`), and SIEM evaluation latency via Prometheus.',
           },
           {
             type: 'code',

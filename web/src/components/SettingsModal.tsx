@@ -2419,6 +2419,7 @@ export function SettingsModal({
                   </div>
                   <Select
                     ariaLabel="Filter Audit Actor Type"
+                    align="right"
                     value={auditActorFilter}
                     options={[
                       { value: 'all', label: 'All Actors' },
@@ -2455,14 +2456,28 @@ export function SettingsModal({
                         (auditEntries ?? []).map((ev) => (
                           <tr key={ev.id}>
                             <td className="mono tabular">#{ev.seq}</td>
-                            <td className="mono" style={{ fontSize: 11 }}>
+                            <td
+                              className="mono sbx-cell-truncate"
+                              style={{ maxWidth: 165, fontSize: 11 }}
+                              title={`${ev.actor_type} ${ev.actor_name || ev.actor_id}`}
+                            >
                               <span className={`sbx-badge ${ev.actor_type === 'agent' ? 'sbx-badge-high' : 'sbx-badge-low'}`}>
                                 {ev.actor_type}
                               </span>{' '}
                               {ev.actor_name || ev.actor_id}
                             </td>
-                            <td className="mono" style={{ fontSize: 11 }}>{ev.action}</td>
-                            <td className="mono sbx-cell-truncate" style={{ maxWidth: 160, fontSize: 11 }} title={`${ev.resource_type}:${ev.resource_id}`}>
+                            <td
+                              className="mono sbx-cell-truncate"
+                              style={{ maxWidth: 175, fontSize: 11 }}
+                              title={ev.action}
+                            >
+                              {ev.action}
+                            </td>
+                            <td
+                              className="mono sbx-cell-truncate"
+                              style={{ maxWidth: 145, fontSize: 11 }}
+                              title={`${ev.resource_type}:${ev.resource_id}`}
+                            >
                               {ev.resource_type}:{ev.resource_id}
                             </td>
                             <td>
@@ -2471,7 +2486,7 @@ export function SettingsModal({
                               </span>
                             </td>
                             <td className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }} title={ev.entry_hash}>
-                              {ev.entry_hash ? `${ev.entry_hash.slice(0, 10)}…` : '—'}
+                              {ev.entry_hash ? `${ev.entry_hash.slice(0, 8)}…` : '—'}
                             </td>
                           </tr>
                         ))
