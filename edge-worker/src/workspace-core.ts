@@ -40,7 +40,7 @@ import {
   listScanRuns,
   updateScanFindingStatus,
 } from './scans';
-import { compileWhereFilter, executeSiQL, parseSiQL } from './siql';
+import { compileWhereFilter, executeSiQL, parseSiQL, parseSourceType } from './siql';
 import { BlobStorage, MAX_INGEST_BYTES, readRequestBodyBytes } from './storage';
 import {
   addCaseComment,
@@ -538,6 +538,45 @@ export function initWorkspaceSchema(sql: SqlAdapter): void {
   }
 }
 
+export interface TailAttachment {
+  tenantId: string;
+  signal: string;
+  filter: string;
+}
+
+export interface TailWebSocketHost {
+  acceptWebSocket(ws: WebSocket, attachment: TailAttachment): void;
+  getWebSockets(): WebSocket[];
+}
+
+class HttpRequestError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+    this.name = 'HttpRequestError';
+  }
+}
+
+function isLoopbackOrLocalHost(host?: string): boolean {
+  const h = (host ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return (
+    h === 'localhost' ||
+    h === '127.0.0.1' ||
+    h === '::1' ||
+    h.endsWith('.localhost') ||
+    h.endsWith('.local')
+  );
+}
+
+function safeDecodeParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new HttpRequestError(400, 'invalid URL encoding in path parameter');
+  }
+}
+
 interface TailSubscriber {
   socket: WebSocket;
   tenantId: string;
@@ -551,8 +590,10 @@ export class WorkspaceCore {
   readonly blobs: BlobStorage;
   readonly vault: SecretVault;
   private readonly fetchImpl: typeof fetch;
+  private readonly wsHost?: TailWebSocketHost;
   private readonly mcp: MCPHandler;
   private readonly tailSubs = new Set<TailSubscriber>();
+  private readonly filterCache = new Map<string, (row: Record<string, unknown>) => boolean>();
   private bootstrapPromise: Promise<void> | null = null;
 
   constructor(opts: {
@@ -560,6 +601,7 @@ export class WorkspaceCore {
     env: Partial<Env>;
     doId: string;
     fetchImpl?: typeof fetch;
+    wsHost?: TailWebSocketHost;
   }) {
     this.sql = opts.sql;
     this.env = opts.env;
@@ -568,11 +610,13 @@ export class WorkspaceCore {
       opts.env.SIEMBOX_ENCRYPTION_KEY || `siembox-do-fallback:${opts.doId}`
     );
     this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.wsHost = opts.wsHost;
     this.mcp = new MCPHandler({
       sql: this.sql,
       blobs: this.blobs,
       vault: this.vault,
       allowedOrigins: this.allowedOrigins(),
+      allowPrivateUrls: this.allowPrivateUrls,
     });
   }
 
@@ -596,9 +640,9 @@ export class WorkspaceCore {
     ];
   }
 
-  async ensureBootstrapped(): Promise<void> {
+  async ensureBootstrapped(requestHostname?: string): Promise<void> {
     if (!this.bootstrapPromise) {
-      this.bootstrapPromise = this.runBootstrap().catch((err) => {
+      this.bootstrapPromise = this.runBootstrap(requestHostname).catch((err) => {
         this.bootstrapPromise = null;
         throw err;
       });
@@ -606,7 +650,7 @@ export class WorkspaceCore {
     return this.bootstrapPromise;
   }
 
-  private async runBootstrap(): Promise<void> {
+  private async runBootstrap(requestHostname?: string): Promise<void> {
     const now = nowNs();
     const workspaceName = (this.env.SIEMBOX_WORKSPACE_NAME ?? '').trim() || 'Siembox Cloud';
 
@@ -634,30 +678,33 @@ export class WorkspaceCore {
       now
     );
 
-    // 2. Seed owner account from SIEMBOX_OWNER_EMAIL + SIEMBOX_OWNER_PASSWORD
-    // (safe local dev fallback only if neither secret is configured).
+    // 2. Seed owner account from SIEMBOX_OWNER_EMAIL + SIEMBOX_OWNER_PASSWORD.
+    // Only fall back to dev default credentials when running on loopback/local hostnames!
     const envEmail = (this.env.SIEMBOX_OWNER_EMAIL ?? '').trim().toLowerCase();
     const envPass = (this.env.SIEMBOX_OWNER_PASSWORD ?? '').trim();
-    const ownerEmail = envEmail || 'admin@siembox.local';
-    const ownerPass = envPass || (envEmail ? '' : 'siembox-dev-admin');
+    const allowLocalDevFallback = !envEmail && !envPass && isLoopbackOrLocalHost(requestHostname);
+    const ownerEmail = envEmail || (allowLocalDevFallback ? 'admin@siembox.local' : '');
+    const ownerPass = envPass || (allowLocalDevFallback ? 'siembox-dev-admin' : '');
 
-    const existingOwner = this.sql.exec<{ id: string }>(
-      `SELECT id FROM users WHERE tenant_id = ? AND LOWER(email) = LOWER(?)`,
-      DEFAULT_TENANT_ID,
-      ownerEmail
-    )[0];
-
-    if (!existingOwner && ownerPass) {
-      const pwHash = await hashPasswordPBKDF2(ownerPass);
-      this.sql.exec(
-        `INSERT INTO users (id, tenant_id, email, password_hash, role, created_at, disabled_at, last_login_at)
-         VALUES (?, ?, ?, ?, 'owner', ?, 0, 0)`,
-        randomId(),
+    if (ownerEmail && ownerPass) {
+      const existingOwner = this.sql.exec<{ id: string }>(
+        `SELECT id FROM users WHERE tenant_id = ? AND LOWER(email) = LOWER(?)`,
         DEFAULT_TENANT_ID,
-        ownerEmail,
-        pwHash,
-        now
-      );
+        ownerEmail
+      )[0];
+
+      if (!existingOwner) {
+        const pwHash = await hashPasswordPBKDF2(ownerPass);
+        this.sql.exec(
+          `INSERT INTO users (id, tenant_id, email, password_hash, role, created_at, disabled_at, last_login_at)
+           VALUES (?, ?, ?, ?, 'owner', ?, 0, 0)`,
+          randomId(),
+          DEFAULT_TENANT_ID,
+          ownerEmail,
+          pwHash,
+          now
+        );
+      }
     }
 
     // 3. Seed optional pre-provisioned ingest key from SIEMBOX_INGEST_KEY.
@@ -716,9 +763,68 @@ export class WorkspaceCore {
     }
   }
 
+  private getCompiledFilter(filterRaw: string): (row: Record<string, unknown>) => boolean {
+    const key = filterRaw.trim();
+    const cached = this.filterCache.get(key);
+    if (cached) return cached;
+    const fn = compileWhereFilter(key);
+    if (this.filterCache.size > 256) this.filterCache.clear();
+    this.filterCache.set(key, fn);
+    return fn;
+  }
+
+  private activeTailSubscriberCount(tenantId: string): number {
+    let count = 0;
+    if (this.wsHost) {
+      for (const ws of this.wsHost.getWebSockets()) {
+        const att = ws.deserializeAttachment() as TailAttachment | null;
+        if (att && att.tenantId === tenantId) count++;
+      }
+    }
+    for (const sub of this.tailSubs) {
+      if (sub.tenantId === tenantId) count++;
+    }
+    return count;
+  }
+
+  private isAllowedTailOrigin(origin: string, reqUrl: URL): boolean {
+    try {
+      const u = new URL(origin);
+      if (u.host.toLowerCase() === reqUrl.host.toLowerCase()) return true;
+      if (isLoopbackOrLocalHost(reqUrl.hostname) && isLoopbackOrLocalHost(u.hostname)) {
+        return true;
+      }
+      const norm = origin.replace(/\/+$/, '').toLowerCase();
+      return this.allowedOrigins().some((a) => {
+        const na = a.trim().replace(/\/+$/, '').toLowerCase();
+        return na === '*' || na === norm;
+      });
+    } catch {
+      return false;
+    }
+  }
+
   private broadcastTail = (tenantId: string) => (signal: string, record: Record<string, unknown>) => {
-    if (this.tailSubs.size === 0) return;
+    const hostSockets = this.wsHost ? this.wsHost.getWebSockets() : [];
+    if (hostSockets.length === 0 && this.tailSubs.size === 0) return;
     const payload = JSON.stringify({ signal, record });
+
+    for (const ws of hostSockets) {
+      const att = ws.deserializeAttachment() as TailAttachment | null;
+      if (!att || att.tenantId !== tenantId || att.signal !== signal) continue;
+      try {
+        const fn = this.getCompiledFilter(att.filter);
+        if (!fn(record)) continue;
+        ws.send(payload);
+      } catch {
+        try {
+          ws.close(1011, 'tail delivery failed');
+        } catch {
+          // ignore
+        }
+      }
+    }
+
     for (const sub of this.tailSubs) {
       if (sub.tenantId !== tenantId || sub.signal !== signal) continue;
       try {
@@ -845,18 +951,33 @@ export class WorkspaceCore {
   }
 
   private async decodeJSON<T = Record<string, unknown>>(request: Request): Promise<T> {
-    const bytes = await readRequestBodyBytes(request, MAX_JSON_BODY);
+    let bytes: Uint8Array;
+    try {
+      bytes = await readRequestBodyBytes(request, MAX_JSON_BODY);
+    } catch (e) {
+      const msg = (e as Error).message;
+      throw new HttpRequestError(msg.includes('exceeds') ? 413 : 400, msg);
+    }
     const text = new TextDecoder().decode(bytes).trim();
     if (!text) return {} as T;
-    return JSON.parse(text) as T;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch (e) {
+      throw new HttpRequestError(400, `invalid JSON body: ${(e as Error).message}`);
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new HttpRequestError(400, 'request body must be a JSON object');
+    }
+    return parsed as T;
   }
 
   // --- Master Request Router ---
 
   async handleRequest(request: Request): Promise<Response> {
-    await this.ensureBootstrapped();
-
     const url = new URL(request.url);
+    await this.ensureBootstrapped(url.hostname);
+
     const path = url.pathname;
     const method = request.method.toUpperCase();
 
@@ -909,7 +1030,14 @@ export class WorkspaceCore {
       return jsonError(403, 'agent keys are restricted to /mcp');
     }
 
-    return this.routeAuthedAPI(request, url, path, method, principal);
+    try {
+      return await this.routeAuthedAPI(request, url, path, method, principal);
+    } catch (e) {
+      if (e instanceof HttpRequestError) {
+        return jsonError(e.status, e.message);
+      }
+      throw e;
+    }
   }
 
   // --- Auth Endpoints ---
@@ -955,7 +1083,8 @@ export class WorkspaceCore {
     try {
       body = await this.decodeJSON(request);
     } catch (e) {
-      return jsonError(400, (e as Error).message);
+      const status = e instanceof HttpRequestError ? e.status : 400;
+      return jsonError(status, (e as Error).message);
     }
 
     if (body.api_key?.trim()) {
@@ -1174,7 +1303,11 @@ export class WorkspaceCore {
     }
     let payload: Record<string, unknown>;
     try {
-      payload = text.trim() ? (JSON.parse(text) as Record<string, unknown>) : {};
+      const parsed: unknown = text.trim() ? JSON.parse(text) : {};
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return jsonError(400, 'invalid OTLP JSON payload: expected JSON object');
+      }
+      payload = parsed as Record<string, unknown>;
     } catch (e) {
       return jsonError(400, `invalid OTLP JSON payload: ${(e as Error).message}`);
     }
@@ -1211,16 +1344,27 @@ export class WorkspaceCore {
     // WebSocket Live Tail
     if (path === '/api/v1/tail' && method === 'GET') {
       if (!canQuery(p)) return jsonError(403, 'token scope cannot query');
-      const sig = (q.get('signal') ?? 'logs').trim().toLowerCase();
+      const origin = (request.headers.get('Origin') ?? '').trim();
+      if (origin && !this.isAllowedTailOrigin(origin, url)) {
+        return jsonError(403, 'origin not allowed for /api/v1/tail');
+      }
+      const rawSig = (q.get('signal') ?? 'logs').trim();
+      let sig: string;
+      try {
+        sig = parseSourceType(rawSig);
+      } catch {
+        return jsonError(400, `invalid tail signal "${rawSig}"`);
+      }
       if (sig === 'audit') {
         return jsonError(403, 'audit stream cannot be tailed over WebSocket');
       }
       if (!['logs', 'spans', 'metrics', 'signals'].includes(sig)) {
-        return jsonError(400, `invalid tail signal "${sig}"`);
+        return jsonError(400, `invalid tail signal "${rawSig}"`);
       }
+      const filterRaw = q.get('filter') ?? '';
       let filterFn: (row: Record<string, unknown>) => boolean;
       try {
-        filterFn = compileWhereFilter(q.get('filter') ?? '');
+        filterFn = this.getCompiledFilter(filterRaw);
       } catch (e) {
         return jsonError(400, (e as Error).message);
       }
@@ -1233,16 +1377,24 @@ export class WorkspaceCore {
       }
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
-      server.accept();
-      const sub: TailSubscriber = {
-        socket: server,
-        tenantId: p.tenant_id,
-        signal: sig,
-        filterFn,
-      };
-      this.tailSubs.add(sub);
-      server.addEventListener('close', () => this.tailSubs.delete(sub));
-      server.addEventListener('error', () => this.tailSubs.delete(sub));
+      if (this.wsHost) {
+        this.wsHost.acceptWebSocket(server, {
+          tenantId: p.tenant_id,
+          signal: sig,
+          filter: filterRaw,
+        });
+      } else {
+        server.accept();
+        const sub: TailSubscriber = {
+          socket: server,
+          tenantId: p.tenant_id,
+          signal: sig,
+          filterFn,
+        };
+        this.tailSubs.add(sub);
+        server.addEventListener('close', () => this.tailSubs.delete(sub));
+        server.addEventListener('error', () => this.tailSubs.delete(sub));
+      }
       return new Response(null, { status: 101, webSocket: client });
     }
 
@@ -1255,7 +1407,15 @@ export class WorkspaceCore {
     if (path === '/api/v1/overview' && method === 'GET') {
       if (!canQuery(p)) return jsonError(403, 'token scope cannot query');
       const limit = asNum(q.get('limit'), 10);
-      return jsonResponse(getOverview(this.sql, this.blobs, p.tenant_id, limit));
+      return jsonResponse(
+        getOverview(
+          this.sql,
+          this.blobs,
+          p.tenant_id,
+          limit,
+          this.activeTailSubscriberCount(p.tenant_id)
+        )
+      );
     }
 
     if (path === '/api/v1/query' && method === 'POST') {
@@ -1264,7 +1424,8 @@ export class WorkspaceCore {
       try {
         body = await this.decodeJSON(request);
       } catch (e) {
-        return jsonError(400, `invalid query JSON: ${(e as Error).message}`);
+        const status = e instanceof HttpRequestError ? e.status : 400;
+        return jsonError(status, `invalid query JSON: ${(e as Error).message}`);
       }
       try {
         const ast = parseSiQL(body.query ?? '');
@@ -1299,7 +1460,7 @@ export class WorkspaceCore {
 
     if (path.startsWith('/api/v1/traces/') && method === 'GET') {
       if (!canQuery(p)) return jsonError(403, 'token scope cannot query');
-      const traceId = decodeURIComponent(path.slice('/api/v1/traces/'.length));
+      const traceId = safeDecodeParam(path.slice('/api/v1/traces/'.length));
       const wf = getTraceWaterfall(this.sql, p.tenant_id, traceId);
       if (!wf) return jsonError(404, 'trace not found');
       return jsonResponse(wf);
@@ -1364,7 +1525,7 @@ export class WorkspaceCore {
           p.is_demo ? 'demo workspace is read-only' : 'analyst, admin, or owner role required'
         );
       }
-      const id = decodeURIComponent(path.slice('/api/v1/scans/findings/'.length));
+      const id = safeDecodeParam(path.slice('/api/v1/scans/findings/'.length));
       const body = await this.decodeJSON<{ status?: string }>(request);
       try {
         const ok = updateScanFindingStatus(this.sql, p.tenant_id, id, body.status ?? '');
@@ -1396,8 +1557,8 @@ export class WorkspaceCore {
       if (slash <= 0 || slash + 1 >= rest.length) {
         return jsonError(400, 'assetType and assetId are required');
       }
-      const assetType = decodeURIComponent(rest.slice(0, slash));
-      const assetId = decodeURIComponent(rest.slice(slash + 1));
+      const assetType = safeDecodeParam(rest.slice(0, slash));
+      const assetId = safeDecodeParam(rest.slice(slash + 1));
       return jsonResponse(
         getCommandAssetDossier(this.sql, p.tenant_id, assetType, assetId, q.get('range'))
       );
@@ -1421,7 +1582,7 @@ export class WorkspaceCore {
           p.is_demo ? 'demo workspace is read-only' : 'analyst, admin, or owner role required'
         );
       }
-      const id = decodeURIComponent(
+      const id = safeDecodeParam(
         path.slice('/api/v1/command/stories/'.length, -'/promote'.length)
       );
       const body = await this.decodeJSON<{ assignee?: string }>(request);
@@ -1438,7 +1599,7 @@ export class WorkspaceCore {
       return jsonResponse({ case: promoted.caseRecord, story: promoted.story });
     }
     if (path.startsWith('/api/v1/command/stories/')) {
-      const id = decodeURIComponent(path.slice('/api/v1/command/stories/'.length));
+      const id = safeDecodeParam(path.slice('/api/v1/command/stories/'.length));
       if (method === 'GET') {
         if (!canQuery(p)) return jsonError(403, 'token scope cannot query');
         const st = getCommandStory(this.sql, p.tenant_id, id);
@@ -1536,7 +1697,7 @@ export class WorkspaceCore {
           p.is_demo ? 'demo workspace is read-only' : 'operator, admin, or owner role required'
         );
       }
-      const id = decodeURIComponent(path.slice('/api/v1/command/mappings/'.length));
+      const id = safeDecodeParam(path.slice('/api/v1/command/mappings/'.length));
       const ok = deleteCommandMapping(this.sql, p.tenant_id, id);
       if (!ok) return jsonError(404, 'asset mapping not found');
       await recordPrincipalAudit(this.sql, p, request, 'mapping.delete', 'asset_mapping', id, 'ok');
@@ -1561,7 +1722,7 @@ export class WorkspaceCore {
           p.is_demo ? 'demo workspace is read-only' : 'analyst, admin, or owner role required'
         );
       }
-      const id = decodeURIComponent(path.slice('/api/v1/siem/signals/'.length));
+      const id = safeDecodeParam(path.slice('/api/v1/siem/signals/'.length));
       const body = await this.decodeJSON<{ status?: string }>(request);
       try {
         const ok = updateSignalStatus(this.sql, p.tenant_id, id, body.status ?? '');
@@ -1657,7 +1818,7 @@ export class WorkspaceCore {
           p.is_demo ? 'demo workspace is read-only' : 'analyst, admin, or owner role required'
         );
       }
-      const id = decodeURIComponent(path.slice('/api/v1/siem/cases/'.length, -'/comments'.length));
+      const id = safeDecodeParam(path.slice('/api/v1/siem/cases/'.length, -'/comments'.length));
       const body = await this.decodeJSON<{ author?: string; body?: string }>(request);
       try {
         const cmt = addCaseComment(
@@ -1674,7 +1835,7 @@ export class WorkspaceCore {
       }
     }
     if (path.startsWith('/api/v1/siem/cases/')) {
-      const id = decodeURIComponent(path.slice('/api/v1/siem/cases/'.length));
+      const id = safeDecodeParam(path.slice('/api/v1/siem/cases/'.length));
       if (method === 'GET') {
         if (!canQuery(p)) return jsonError(403, 'token scope cannot query');
         const detail = getCaseDetail(this.sql, p.tenant_id, id);
@@ -1728,21 +1889,35 @@ export class WorkspaceCore {
         }
         try {
           validateIntegrationConfig(body.config, this.allowPrivateUrls);
+          const cleanSecrets: Record<string, string> = {};
+          if (body.secrets && typeof body.secrets === 'object') {
+            for (const [k, v] of Object.entries(body.secrets)) {
+              if (typeof v === 'string' && v.trim().length > 0) {
+                cleanSecrets[k] = v.trim();
+              }
+            }
+          }
+          const hasNonEmptySecret = Object.keys(cleanSecrets).length > 0;
           const created = await saveIntegration(this.sql, this.vault, {
             id: '',
             tenant_id: p.tenant_id,
             provider: prov,
             name: body.name ?? `${prov}-integration`,
             config: body.config ?? {},
-            secrets: body.secrets,
-            has_secret: Boolean(body.secrets && Object.keys(body.secrets).length > 0),
-            status: body.secrets && Object.keys(body.secrets).length > 0 ? 'connected' : 'pending',
+            secrets: hasNonEmptySecret ? cleanSecrets : undefined,
+            has_secret: hasNonEmptySecret,
+            status: hasNonEmptySecret ? 'connected' : 'pending',
             discovered: [],
             selected: body.selected ?? [],
             created_at: 0,
             updated_at: 0,
           });
-          const { syncedMappings, k2Attached } = applyIntegrationSelections(this.sql, created);
+          const { syncedMappings, k2Attached } = await applyIntegrationSelections(
+            this.sql,
+            this.vault,
+            created,
+            this.allowPrivateUrls
+          );
           const sanitized = sanitizeIntegrationForAPI(created);
           await recordPrincipalAudit(
             this.sql,
@@ -1774,7 +1949,7 @@ export class WorkspaceCore {
       if (!canOperate(p) && !p.is_demo) {
         return jsonError(403, 'operator, admin, or owner role required');
       }
-      const id = decodeURIComponent(
+      const id = safeDecodeParam(
         path.slice('/api/v1/integrations/'.length, -'/discover'.length)
       );
       const integ = await getIntegration(this.sql, this.vault, p.tenant_id, id);
@@ -1836,7 +2011,7 @@ export class WorkspaceCore {
       }
     }
     if (path.startsWith('/api/v1/integrations/')) {
-      const id = decodeURIComponent(path.slice('/api/v1/integrations/'.length));
+      const id = safeDecodeParam(path.slice('/api/v1/integrations/'.length));
       if (method === 'PATCH') {
         if (!canAdmin(p)) {
           return jsonError(403, p.is_demo ? 'demo workspace is read-only' : 'admin scope required');
@@ -1851,15 +2026,32 @@ export class WorkspaceCore {
         }>(request);
         try {
           if (body.config) validateIntegrationConfig(body.config, this.allowPrivateUrls);
-          const mergedSecrets = { ...(existing.secrets ?? {}), ...(body.secrets ?? {}) };
+          const mergedSecrets: Record<string, string> = { ...(existing.secrets ?? {}) };
+          let addedSecret = false;
+          if (body.secrets && typeof body.secrets === 'object') {
+            for (const [k, v] of Object.entries(body.secrets)) {
+              if (typeof v === 'string' && v.trim().length > 0) {
+                mergedSecrets[k] = v.trim();
+                addedSecret = true;
+              }
+            }
+          }
+          const nextStatus =
+            addedSecret && existing.status === 'pending' ? 'connected' : existing.status;
           const updated = await saveIntegration(this.sql, this.vault, {
             ...existing,
             name: body.name?.trim() || existing.name,
             config: body.config ? { ...existing.config, ...body.config } : existing.config,
-            secrets: body.secrets ? mergedSecrets : existing.secrets,
+            secrets: Object.keys(mergedSecrets).length > 0 ? mergedSecrets : existing.secrets,
+            status: nextStatus,
             selected: body.selected ?? existing.selected,
           });
-          const { syncedMappings, k2Attached } = applyIntegrationSelections(this.sql, updated);
+          const { syncedMappings, k2Attached } = await applyIntegrationSelections(
+            this.sql,
+            this.vault,
+            updated,
+            this.allowPrivateUrls
+          );
           const sanitized = sanitizeIntegrationForAPI(updated);
           await recordPrincipalAudit(
             this.sql,
@@ -2044,7 +2236,7 @@ export class WorkspaceCore {
       }
     }
     if (path.startsWith('/api/v1/admin/users/')) {
-      const id = decodeURIComponent(path.slice('/api/v1/admin/users/'.length));
+      const id = safeDecodeParam(path.slice('/api/v1/admin/users/'.length));
       if (method === 'PATCH') {
         if (!canAdmin(p)) {
           return jsonError(403, p.is_demo ? 'demo workspace is read-only' : 'admin scope required');
@@ -2159,7 +2351,7 @@ export class WorkspaceCore {
       if (!canAdmin(p)) {
         return jsonError(403, p.is_demo ? 'demo workspace is read-only' : 'admin scope required');
       }
-      const id = decodeURIComponent(path.slice('/api/v1/admin/keys/'.length));
+      const id = safeDecodeParam(path.slice('/api/v1/admin/keys/'.length));
       const res = revokeAPIKey(this.sql, p, id);
       if (res.error) {
         if (res.status === 403) {
@@ -2252,7 +2444,7 @@ export class WorkspaceCore {
       if (!canAdmin(p)) {
         return jsonError(403, p.is_demo ? 'demo workspace is read-only' : 'admin scope required');
       }
-      const id = decodeURIComponent(
+      const id = safeDecodeParam(
         path.slice('/api/v1/admin/webhooks/'.length, -'/test'.length)
       );
       const res = await testWebhook(this.sql, p.tenant_id, id, this.fetchImpl, this.allowPrivateUrls);
@@ -2277,7 +2469,7 @@ export class WorkspaceCore {
       if (!canAdmin(p)) {
         return jsonError(403, p.is_demo ? 'demo workspace is read-only' : 'admin scope required');
       }
-      const id = decodeURIComponent(path.slice('/api/v1/admin/webhooks/'.length));
+      const id = safeDecodeParam(path.slice('/api/v1/admin/webhooks/'.length));
       const ok = deleteWebhook(this.sql, p.tenant_id, id);
       if (!ok) return jsonError(404, 'webhook not found');
       await recordPrincipalAudit(this.sql, p, request, 'webhook.delete', 'alert_webhook', id, 'ok');

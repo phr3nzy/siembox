@@ -224,7 +224,7 @@ export class SecretVault {
 
 const RE_QUERY_TOKEN =
   /([?&](?:token|api_key|apikey|access_token|secret|password|key)=)([^&\s"'`]+)/gi;
-const RE_SIEMBOX_TOKEN = /\bsbx_(?:adm|ing|qry|agt|dem|ses|cfm)_[A-Za-z0-9_-]{8,}\b/g;
+const RE_SIEMBOX_TOKEN = /\bsbx_[a-z0-9]{2,12}_[A-Za-z0-9_-]{6,}\b/gi;
 const RE_CLOUD_TOKEN =
   /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g;
 const RE_BEARER_TOKEN = /\b(Bearer\s+)([A-Za-z0-9._~+/-]{12,}=*)/gi;

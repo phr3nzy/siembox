@@ -14,34 +14,53 @@ type TokenKind =
   | 'ident'
   | 'string'
   | 'number'
+  | 'duration'
   | 'pipe'
   | 'lparen'
   | 'rparen'
   | 'comma'
+  | 'star'
   | 'op'
   | 'eof';
 
 interface Token {
   kind: TokenKind;
   val: string;
+  durNs?: number;
 }
 
 type Expr =
   | { type: 'logic'; op: 'and' | 'or'; left: Expr; right: Expr }
   | { type: 'not'; expr: Expr }
-  | { type: 'cmp'; field: string; op: string; value: unknown }
-  | { type: 'in'; field: string; values: unknown[] };
+  | { type: 'cmp'; field: string; op: string; value: unknown; regex?: RegExp }
+  | { type: 'in'; field: string; values: unknown[]; negate?: boolean };
+
+type SearchExpr =
+  | { type: 'logic'; op: 'and' | 'or'; left: SearchExpr; right: SearchExpr }
+  | { type: 'not'; expr: SearchExpr }
+  | { type: 'term'; term: string };
+
+type AggFn = 'count' | 'sum' | 'avg' | 'min' | 'max' | 'dc' | 'p50' | 'p95' | 'p99' | 'rate';
 
 interface StatsAgg {
-  fn: 'count' | 'sum' | 'avg' | 'min' | 'max';
+  fn: AggFn;
   field?: string;
   alias: string;
 }
 
+interface GroupBySpec {
+  field: string;
+  isBin: boolean;
+  binDurNs?: number;
+  colName: string;
+}
+
 type Stage =
   | { kind: 'where'; expr: Expr }
-  | { kind: 'search'; term: string }
-  | { kind: 'stats'; aggs: StatsAgg[]; by: string[] }
+  | { kind: 'search'; expr: SearchExpr }
+  | { kind: 'parse'; field: string; regex: RegExp; fields: string[] }
+  | { kind: 'json'; field: string }
+  | { kind: 'stats'; aggs: StatsAgg[]; by: GroupBySpec[] }
   | { kind: 'sort'; fields: Array<{ field: string; desc: boolean }> }
   | { kind: 'limit'; count: number }
   | { kind: 'fields'; cols: string[] };
@@ -49,6 +68,188 @@ type Stage =
 export interface ParsedSiQL {
   source: SignalType;
   stages: Stage[];
+}
+
+// --- Duration & Regex Safety Helpers ---
+
+function parseDurationNs(numStr: string, unit: string): number {
+  const v = Number(numStr);
+  if (!Number.isFinite(v) || v <= 0) {
+    throw new Error(`siql: invalid duration "${numStr}${unit}"`);
+  }
+  switch (unit) {
+    case 'ns':
+      return Math.trunc(v);
+    case 'us':
+    case 'µs':
+    case 'μs':
+      return Math.trunc(v * 1e3);
+    case 'ms':
+      return Math.trunc(v * 1e6);
+    case 's':
+      return Math.trunc(v * 1e9);
+    case 'm':
+      return Math.trunc(v * 60 * 1e9);
+    case 'h':
+      return Math.trunc(v * 3600 * 1e9);
+    case 'd':
+      return Math.trunc(v * 86_400 * 1e9);
+    case 'w':
+      return Math.trunc(v * 7 * 86_400 * 1e9);
+    default:
+      throw new Error(`siql: invalid duration unit "${unit}" in "${numStr}${unit}"`);
+  }
+}
+
+// Reject nested quantifiers / catastrophic backtracking patterns to prevent ReDoS on V8 isolates.
+function isReDoSProne(pattern: string): boolean {
+  let depth = 0;
+  const groupHasQuantifier: boolean[] = [false];
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (ch === '[') {
+      i++;
+      while (i < pattern.length && pattern[i] !== ']') {
+        if (pattern[i] === '\\') i++;
+        i++;
+      }
+      continue;
+    }
+    if (ch === '(') {
+      depth++;
+      groupHasQuantifier[depth] = false;
+      continue;
+    }
+    if (ch === ')') {
+      const innerHadQuant = groupHasQuantifier[depth] ?? false;
+      depth = Math.max(0, depth - 1);
+      const next = pattern[i + 1];
+      if (next === '+' || next === '*' || next === '{') {
+        if (innerHadQuant) return true;
+        groupHasQuantifier[depth] = true;
+      }
+      continue;
+    }
+    if (ch === '+' || ch === '*' || ch === '{') {
+      if (depth > 0) groupHasQuantifier[depth] = true;
+    }
+  }
+  return false;
+}
+
+function compileSafeRegex(pattern: string, flags = 'i'): RegExp {
+  if (pattern.length > 256) {
+    throw new Error('siql: regex pattern exceeds 256 character limit');
+  }
+  if (isReDoSProne(pattern)) {
+    throw new Error('siql: regex pattern rejected (nested quantifiers not allowed)');
+  }
+  try {
+    return new RegExp(pattern, flags);
+  } catch (e) {
+    throw new Error(`siql: invalid regex "${pattern}": ${(e as Error).message}`);
+  }
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function compileParsePattern(
+  pattern: string,
+  aliases: string[]
+): { regex: RegExp; fields: string[] } {
+  if (pattern.length > 256) {
+    throw new Error('siql: parse pattern exceeds 256 character limit');
+  }
+
+  type Seg = { isCapture?: boolean; isWild?: boolean; fieldName?: string; literal?: string };
+  const segs: Seg[] = [];
+  let lit = '';
+  let namedCount = 0;
+  let wildCount = 0;
+
+  const flushLit = () => {
+    if (lit) {
+      segs.push({ literal: lit });
+      lit = '';
+    }
+  };
+
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i];
+    if (ch === '<') {
+      const close = pattern.indexOf('>', i + 1);
+      if (close < 0) throw new Error('siql: unclosed "<" placeholder in parse pattern');
+      const name = pattern.slice(i + 1, close);
+      if (!/^[A-Za-z_][A-Za-z0-9_.]*$/.test(name)) {
+        throw new Error(`siql: invalid placeholder name "${name}" in parse pattern`);
+      }
+      flushLit();
+      segs.push({ isCapture: true, fieldName: name });
+      namedCount++;
+      i = close + 1;
+    } else if (ch === '*') {
+      const kvMatch = /([A-Za-z_][A-Za-z0-9_.]*)=$/.exec(lit);
+      if (kvMatch) {
+        flushLit();
+        segs.push({ isCapture: true, fieldName: kvMatch[1] });
+        namedCount++;
+      } else {
+        flushLit();
+        segs.push({ isWild: true });
+        wildCount++;
+      }
+      i++;
+    } else {
+      lit += ch;
+      i++;
+    }
+  }
+  flushLit();
+
+  let captureBareWildcards = false;
+  if (aliases.length > 0) {
+    if (aliases.length === namedCount + wildCount) {
+      captureBareWildcards = true;
+    } else if (aliases.length !== namedCount) {
+      throw new Error(
+        `siql: parse pattern has ${namedCount + wildCount} capture(s) but "as" specifies ${aliases.length}`
+      );
+    }
+  }
+
+  const fields: string[] = [];
+  let reSrc = '';
+  let aliasIdx = 0;
+  for (let idx = 0; idx < segs.length; idx++) {
+    const s = segs[idx];
+    const isLast = idx === segs.length - 1;
+    if (s.isCapture) {
+      const name = aliases.length > 0 ? aliases[aliasIdx++] : s.fieldName!;
+      fields.push(name);
+      reSrc += isLast ? '(.*)' : '(.*?)';
+    } else if (s.isWild) {
+      if (captureBareWildcards) {
+        fields.push(aliases[aliasIdx++]);
+        reSrc += isLast ? '(.*)' : '(.*?)';
+      } else {
+        reSrc += isLast ? '(?:.*)' : '(?:.*?)';
+      }
+    } else {
+      reSrc += escapeRegExp(s.literal ?? '');
+    }
+  }
+
+  if (fields.length === 0) {
+    throw new Error('siql: parse pattern must define at least one capture (<name> or key=*)');
+  }
+  return { regex: new RegExp(reSrc, 's'), fields };
 }
 
 // --- Lexer ---
@@ -62,6 +263,11 @@ function lexSiQL(input: string): Token[] {
     const ch = input[i];
     if (/\s/.test(ch)) {
       i++;
+      continue;
+    }
+    // Line comment starting with '#' (matches Go internal/siql/lexer.go)
+    if (ch === '#') {
+      while (i < n && input[i] !== '\n') i++;
       continue;
     }
     if (ch === '|') {
@@ -81,6 +287,11 @@ function lexSiQL(input: string): Token[] {
     }
     if (ch === ',') {
       tokens.push({ kind: 'comma', val: ',' });
+      i++;
+      continue;
+    }
+    if (ch === '*') {
+      tokens.push({ kind: 'star', val: '*' });
       i++;
       continue;
     }
@@ -104,7 +315,12 @@ function lexSiQL(input: string): Token[] {
       while (i < n && input[i] !== quote) {
         if (input[i] === '\\' && i + 1 < n) {
           i++;
-          val += input[i];
+          const esc = input[i];
+          if (esc === 'n') val += '\n';
+          else if (esc === 't') val += '\t';
+          else if (esc === 'r') val += '\r';
+          else if (esc === '\\' || esc === '"' || esc === "'") val += esc;
+          else val += '\\' + esc; // Preserve regex escapes like \d, \s, \w
         } else {
           val += input[i];
         }
@@ -119,7 +335,16 @@ function lexSiQL(input: string): Token[] {
       const start = i;
       if (ch === '-') i++;
       while (i < n && /[0-9.]/.test(input[i])) i++;
-      tokens.push({ kind: 'number', val: input.slice(start, i) });
+      const numStr = input.slice(start, i);
+      if (i < n && /[A-Za-zµμ]/.test(input[i])) {
+        const unitStart = i;
+        while (i < n && /[A-Za-z0-9_µμ]/.test(input[i])) i++;
+        const unit = input.slice(unitStart, i);
+        const durNs = parseDurationNs(numStr, unit);
+        tokens.push({ kind: 'duration', val: input.slice(start, i), durNs });
+      } else {
+        tokens.push({ kind: 'number', val: numStr });
+      }
       continue;
     }
     if (/[A-Za-z_@]/.test(ch)) {
@@ -179,8 +404,8 @@ class SiQLParser {
     this.tokens = tokens;
   }
 
-  private peek(): Token {
-    return this.tokens[this.pos] ?? { kind: 'eof', val: '' };
+  peek(offset = 0): Token {
+    return this.tokens[this.pos + offset] ?? { kind: 'eof', val: '' };
   }
 
   private next(): Token {
@@ -222,11 +447,17 @@ class SiQLParser {
       if (st === 'where') {
         stages.push({ kind: 'where', expr: this.parseOr() });
       } else if (st === 'search') {
-        const termTok = this.next();
-        if (termTok.kind !== 'string' && termTok.kind !== 'ident') {
-          throw new Error('siql: search requires a term');
+        stages.push({ kind: 'search', expr: this.parseSearchOr() });
+      } else if (st === 'parse') {
+        stages.push(this.parseParseStage());
+      } else if (st === 'json') {
+        if (this.peek().kind === 'pipe' || this.peek().kind === 'eof') {
+          stages.push({ kind: 'json', field: 'body' });
+        } else {
+          const ft = this.next();
+          if (ft.kind !== 'ident') throw new Error(`siql: expected field name after json, got "${ft.val}"`);
+          stages.push({ kind: 'json', field: ft.val });
         }
-        stages.push({ kind: 'search', term: termTok.val });
       } else if (st === 'stats') {
         stages.push(this.parseStats());
       } else if (st === 'sort') {
@@ -234,7 +465,9 @@ class SiQLParser {
       } else if (st === 'limit') {
         const numTok = this.next();
         const cnt = Number.parseInt(numTok.val, 10);
-        if (!Number.isFinite(cnt) || cnt < 0) throw new Error('siql: limit expects positive integer');
+        if (numTok.kind !== 'number' || !Number.isFinite(cnt) || cnt <= 0) {
+          throw new Error('siql: limit expects positive integer');
+        }
         stages.push({ kind: 'limit', count: cnt });
       } else if (st === 'fields') {
         const cols: string[] = [];
@@ -243,6 +476,7 @@ class SiQLParser {
           if (this.peek().kind === 'comma') this.next();
           else break;
         }
+        if (cols.length === 0) throw new Error('siql: fields requires at least one column');
         stages.push({ kind: 'fields', cols });
       } else {
         throw new Error(`siql: unsupported stage "${stTok.val}"`);
@@ -253,6 +487,61 @@ class SiQLParser {
       throw new Error(`siql: unexpected token "${this.peek().val}"`);
     }
     return { source, stages };
+  }
+
+  private parseSearchOr(): SearchExpr {
+    let left = this.parseSearchAnd();
+    while (this.consumeKw('or')) {
+      left = { type: 'logic', op: 'or', left, right: this.parseSearchAnd() };
+    }
+    return left;
+  }
+
+  private parseSearchAnd(): SearchExpr {
+    let left = this.parseSearchNot();
+    while (this.consumeKw('and')) {
+      left = { type: 'logic', op: 'and', left, right: this.parseSearchNot() };
+    }
+    return left;
+  }
+
+  private parseSearchNot(): SearchExpr {
+    if (this.consumeKw('not')) {
+      return { type: 'not', expr: this.parseSearchNot() };
+    }
+    if (this.peek().kind === 'lparen') {
+      this.next();
+      const inner = this.parseSearchOr();
+      if (this.peek().kind !== 'rparen') throw new Error('siql: expected ")" in search expression');
+      this.next();
+      return inner;
+    }
+    const tok = this.next();
+    if (tok.kind !== 'string' && tok.kind !== 'ident') {
+      throw new Error('siql: search requires a term');
+    }
+    return { type: 'term', term: tok.val };
+  }
+
+  private parseParseStage(): Stage {
+    const fieldTok = this.next();
+    if (fieldTok.kind !== 'ident') {
+      throw new Error(`siql: expected field name after parse, got "${fieldTok.val}"`);
+    }
+    const patTok = this.next();
+    if (patTok.kind !== 'string') {
+      throw new Error(`siql: expected parse pattern string, got "${patTok.val}"`);
+    }
+    const aliases: string[] = [];
+    if (this.consumeKw('as')) {
+      while (this.peek().kind === 'ident') {
+        aliases.push(this.next().val);
+        if (this.peek().kind === 'comma') this.next();
+        else break;
+      }
+    }
+    const { regex, fields } = compileParsePattern(patTok.val, aliases);
+    return { kind: 'parse', field: fieldTok.val, regex, fields };
   }
 
   parseOr(): Expr {
@@ -280,6 +569,21 @@ class SiQLParser {
     return this.parsePrimary();
   }
 
+  private parseInList(): unknown[] {
+    if (this.peek().kind !== 'lparen') throw new Error('siql: expected "(" after in');
+    this.next();
+    const values: unknown[] = [];
+    while (this.peek().kind !== 'rparen' && this.peek().kind !== 'eof') {
+      values.push(this.parseLiteral());
+      if (this.peek().kind === 'comma') this.next();
+      else break;
+    }
+    if (this.peek().kind !== 'rparen') throw new Error('siql: expected ")" in list');
+    if (values.length === 0) throw new Error('siql: empty "in ()" list is not allowed');
+    this.next();
+    return values;
+  }
+
   private parsePrimary(): Expr {
     if (this.peek().kind === 'lparen') {
       this.next();
@@ -295,18 +599,15 @@ class SiQLParser {
     }
     const field = fieldTok.val;
 
+    // Support `field not in (...)`
+    if (this.matchKw('not') && this.peek(1).kind === 'ident' && this.peek(1).val.toLowerCase() === 'in') {
+      this.next();
+      this.next();
+      return { type: 'in', field, values: this.parseInList(), negate: true };
+    }
+
     if (this.consumeKw('in')) {
-      if (this.peek().kind !== 'lparen') throw new Error('siql: expected "(" after in');
-      this.next();
-      const values: unknown[] = [];
-      while (this.peek().kind !== 'rparen' && this.peek().kind !== 'eof') {
-        values.push(this.parseLiteral());
-        if (this.peek().kind === 'comma') this.next();
-        else break;
-      }
-      if (this.peek().kind !== 'rparen') throw new Error('siql: expected ")" in list');
-      this.next();
-      return { type: 'in', field, values };
+      return { type: 'in', field, values: this.parseInList() };
     }
 
     const opTok = this.next();
@@ -323,6 +624,10 @@ class SiQLParser {
     }
 
     const value = this.parseLiteral();
+    if (op === 'matches') {
+      const regex = compileSafeRegex(asStr(value), 'i');
+      return { type: 'cmp', field, op, value, regex };
+    }
     return { type: 'cmp', field, op, value };
   }
 
@@ -330,6 +635,7 @@ class SiQLParser {
     const t = this.next();
     if (t.kind === 'string') return t.val;
     if (t.kind === 'number') return Number(t.val);
+    if (t.kind === 'duration') return t.durNs ?? 0;
     if (t.kind === 'ident') {
       if (t.val.toLowerCase() === 'true') return true;
       if (t.val.toLowerCase() === 'false') return false;
@@ -341,39 +647,100 @@ class SiQLParser {
 
   private parseStats(): Stage {
     const aggs: StatsAgg[] = [];
+    const allowedFns = new Set<string>([
+      'count',
+      'sum',
+      'avg',
+      'min',
+      'max',
+      'dc',
+      'p50',
+      'p95',
+      'p99',
+      'rate',
+    ]);
     while (this.peek().kind === 'ident' && !this.matchKw('by')) {
       const fnName = this.next().val.toLowerCase();
-      if (!['count', 'sum', 'avg', 'min', 'max'].includes(fnName)) {
+      if (!allowedFns.has(fnName)) {
         throw new Error(`siql: unsupported stats function "${fnName}"`);
       }
       if (this.peek().kind !== 'lparen') throw new Error(`siql: expected "(" after ${fnName}`);
       this.next();
       let field: string | undefined;
-      if (this.peek().kind === 'ident') {
+      if (this.peek().kind === 'star') {
+        this.next();
+      } else if (this.peek().kind === 'ident') {
         field = this.next().val;
       }
       if (this.peek().kind !== 'rparen') throw new Error(`siql: expected ")" in ${fnName}()`);
       this.next();
 
-      let alias = field ? `${fnName}_${field}` : fnName;
+      if (!field && !['count', 'rate'].includes(fnName)) {
+        throw new Error(`siql: aggregation ${fnName}() requires a field argument`);
+      }
+
+      let alias =
+        fnName === 'count' && !field
+          ? 'count'
+          : field
+            ? `${fnName}(${field})`
+            : fnName;
       if (this.consumeKw('as')) {
         const aliasTok = this.next();
         if (aliasTok.kind !== 'ident') throw new Error('siql: expected alias after "as"');
         alias = aliasTok.val;
       }
       aggs.push({
-        fn: fnName as StatsAgg['fn'],
+        fn: fnName as AggFn,
         field,
         alias,
       });
       if (this.peek().kind === 'comma') this.next();
       else break;
     }
+    if (aggs.length === 0) {
+      throw new Error('siql: stats requires at least one aggregation function');
+    }
 
-    const by: string[] = [];
+    const by: GroupBySpec[] = [];
     if (this.consumeKw('by')) {
       while (this.peek().kind === 'ident') {
-        by.push(this.next().val);
+        if (this.matchKw('bin') && this.peek(1).kind === 'lparen') {
+          this.next(); // bin
+          this.next(); // (
+          const tsTok = this.next();
+          if (tsTok.kind !== 'ident' || !['ts', 'timestamp'].includes(tsTok.val.toLowerCase())) {
+            throw new Error(`siql: bin() first argument must be ts or timestamp, got "${tsTok.val}"`);
+          }
+          if (this.peek().kind !== 'comma') {
+            throw new Error('siql: expected "," inside bin(timestamp, <duration>)');
+          }
+          this.next();
+          const durTok = this.next();
+          if (durTok.kind !== 'duration' || !durTok.durNs || durTok.durNs <= 0) {
+            throw new Error(`siql: expected positive duration in bin(), got "${durTok.val}"`);
+          }
+          if (this.peek().kind !== 'rparen') {
+            throw new Error('siql: expected ")" after bin duration');
+          }
+          this.next();
+          let colName = tsTok.val;
+          if (this.consumeKw('as')) {
+            const al = this.next();
+            if (al.kind !== 'ident') throw new Error('siql: expected alias after "as"');
+            colName = al.val;
+          }
+          by.push({ field: tsTok.val, isBin: true, binDurNs: durTok.durNs, colName });
+        } else {
+          const f = this.next().val;
+          let colName = f;
+          if (this.consumeKw('as')) {
+            const al = this.next();
+            if (al.kind !== 'ident') throw new Error('siql: expected alias after "as"');
+            colName = al.val;
+          }
+          by.push({ field: f, isBin: false, colName });
+        }
         if (this.peek().kind === 'comma') this.next();
         else break;
       }
@@ -382,6 +749,9 @@ class SiQLParser {
   }
 
   private parseSort(): Stage {
+    // Accept both `sort by <field> [asc|desc]` (used across React Console) and `sort <field> [asc|desc]`.
+    this.consumeKw('by');
+
     const fields: Array<{ field: string; desc: boolean }> = [];
     while (this.peek().kind === 'ident') {
       const field = this.next().val;
@@ -391,6 +761,9 @@ class SiQLParser {
       fields.push({ field, desc });
       if (this.peek().kind === 'comma') this.next();
       else break;
+    }
+    if (fields.length === 0) {
+      throw new Error('siql: sort expects at least one field');
     }
     return { kind: 'sort', fields };
   }
@@ -407,7 +780,11 @@ export function compileWhereFilter(exprStr: string): (row: Record<string, unknow
   const trimmed = exprStr.trim();
   if (!trimmed) return () => true;
   const tokens = lexSiQL(trimmed);
-  const expr = new SiQLParser(tokens).parseOr();
+  const parser = new SiQLParser(tokens);
+  const expr = parser.parseOr();
+  if (parser.peek().kind !== 'eof') {
+    throw new Error(`siql: unexpected token "${parser.peek().val}" in filter expression`);
+  }
   return (row) => evalExpr(expr, row);
 }
 
@@ -415,6 +792,7 @@ export function compileWhereFilter(exprStr: string): (row: Record<string, unknow
 
 function getField(row: Record<string, unknown>, field: string): unknown {
   if (field in row) return row[field];
+  if (field === 'ts' && 'timestamp' in row) return row.timestamp;
   if (field.startsWith('attrs.')) {
     const sub = field.slice('attrs.'.length);
     const attrs = row.attrs as Record<string, unknown> | undefined;
@@ -425,13 +803,14 @@ function getField(row: Record<string, unknown>, field: string): unknown {
   return undefined;
 }
 
-function safeRegexTest(pattern: string, input: string): boolean {
-  if (pattern.length > 256) return false;
-  try {
-    return new RegExp(pattern, 'i').test(input);
-  } catch {
-    return false;
+function evalSearchExpr(expr: SearchExpr, serializedLower: string): boolean {
+  if (expr.type === 'logic') {
+    return expr.op === 'and'
+      ? evalSearchExpr(expr.left, serializedLower) && evalSearchExpr(expr.right, serializedLower)
+      : evalSearchExpr(expr.left, serializedLower) || evalSearchExpr(expr.right, serializedLower);
   }
+  if (expr.type === 'not') return !evalSearchExpr(expr.expr, serializedLower);
+  return serializedLower.includes(expr.term.toLowerCase());
 }
 
 function evalExpr(expr: Expr, row: Record<string, unknown>): boolean {
@@ -445,9 +824,10 @@ function evalExpr(expr: Expr, row: Record<string, unknown>): boolean {
   const actual = getField(row, expr.field);
   if (expr.type === 'in') {
     const actualStr = asStr(actual).toLowerCase();
-    return expr.values.some(
+    const matched = expr.values.some(
       (v) => v === actual || asStr(v).toLowerCase() === actualStr
     );
+    return expr.negate ? !matched : matched;
   }
 
   const target = expr.value;
@@ -475,10 +855,17 @@ function evalExpr(expr: Expr, row: Record<string, unknown>): boolean {
     case 'endswith':
       return asStr(actual).toLowerCase().endsWith(asStr(target).toLowerCase());
     case 'matches':
-      return safeRegexTest(asStr(target), asStr(actual));
+      return expr.regex ? expr.regex.test(asStr(actual)) : false;
     default:
       return false;
   }
+}
+
+function quantile(nums: number[], p: number): number {
+  if (nums.length === 0) return 0;
+  const sorted = [...nums].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+  return Math.round(sorted[idx] * 1000) / 1000;
 }
 
 function loadSourceRows(
@@ -731,23 +1118,63 @@ export function executeSiQL(
   );
 
   let rows = initialRows;
-  let columns = defaultCols;
+  let columns = [...defaultCols];
   const rowsScanned = initialRows.length;
+  let hasExplicitLimit = false;
 
   for (const stage of ast.stages) {
     if (stage.kind === 'where') {
       rows = rows.filter((r) => evalExpr(stage.expr, r));
     } else if (stage.kind === 'search') {
-      const needle = stage.term.toLowerCase();
-      rows = rows.filter((r) => JSON.stringify(r).toLowerCase().includes(needle));
+      rows = rows.filter((r) => evalSearchExpr(stage.expr, JSON.stringify(r).toLowerCase()));
+    } else if (stage.kind === 'parse') {
+      for (const f of stage.fields) {
+        if (!columns.includes(f)) columns.push(f);
+      }
+      rows = rows.map((r) => {
+        const src = asStr(getField(r, stage.field));
+        const m = stage.regex.exec(src);
+        if (!m) return r;
+        const next = { ...r };
+        for (let idx = 0; idx < stage.fields.length; idx++) {
+          next[stage.fields[idx]] = m[idx + 1] ?? '';
+        }
+        return next;
+      });
+    } else if (stage.kind === 'json') {
+      rows = rows.map((r) => {
+        const raw = asStr(getField(r, stage.field)).trim();
+        if (!raw.startsWith('{')) return r;
+        try {
+          const parsed = JSON.parse(raw) as unknown;
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return r;
+          const next = { ...r };
+          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (!(k in next)) next[k] = v;
+            if (!columns.includes(k)) columns.push(k);
+          }
+          return next;
+        } catch {
+          return r;
+        }
+      });
     } else if (stage.kind === 'stats') {
-      const groups = new Map<string, { keyObj: Record<string, unknown>; items: Record<string, unknown>[] }>();
+      const groups = new Map<
+        string,
+        { keyObj: Record<string, unknown>; items: Record<string, unknown>[] }
+      >();
       for (const r of rows) {
         const keyVals: Record<string, unknown> = {};
         const keyParts: string[] = [];
         for (const b of stage.by) {
-          const val = getField(r, b) ?? '';
-          keyVals[b] = val;
+          let val: unknown;
+          if (b.isBin && b.binDurNs) {
+            const rawTs = asNum(getField(r, b.field), 0);
+            val = Math.floor(rawTs / b.binDurNs) * b.binDurNs;
+          } else {
+            val = getField(r, b.field) ?? '';
+          }
+          keyVals[b.colName] = val;
           keyParts.push(asStr(val));
         }
         const gKey = keyParts.join('\0');
@@ -763,12 +1190,28 @@ export function executeSiQL(
         groups.set('', { keyObj: {}, items: [] });
       }
 
+      const binSpec = stage.by.find((b) => b.isBin && b.binDurNs);
+      const rateDivSec = binSpec?.binDurNs
+        ? Math.max(1, binSpec.binDurNs / 1e9)
+        : req.start_ns && req.end_ns && req.end_ns > req.start_ns
+          ? Math.max(1, (req.end_ns - req.start_ns) / 1e9)
+          : 60;
+
       const aggRows: Array<Record<string, unknown>> = [];
       for (const grp of groups.values()) {
         const out: Record<string, unknown> = { ...grp.keyObj };
         for (const agg of stage.aggs) {
           if (agg.fn === 'count') {
             out[agg.alias] = grp.items.length;
+          } else if (agg.fn === 'rate') {
+            out[agg.alias] = Math.round((grp.items.length / rateDivSec) * 1000) / 1000;
+          } else if (agg.fn === 'dc') {
+            const uniq = new Set<string>();
+            for (const it of grp.items) {
+              const v = agg.field ? getField(it, agg.field) : undefined;
+              if (v !== undefined && v !== null && v !== '') uniq.add(asStr(v));
+            }
+            out[agg.alias] = uniq.size;
           } else {
             const nums = grp.items
               .map((it) => asNum(agg.field ? getField(it, agg.field) : undefined, NaN))
@@ -781,13 +1224,19 @@ export function executeSiQL(
               out[agg.alias] = nums.length ? Math.min(...nums) : 0;
             } else if (agg.fn === 'max') {
               out[agg.alias] = nums.length ? Math.max(...nums) : 0;
+            } else if (agg.fn === 'p50') {
+              out[agg.alias] = quantile(nums, 50);
+            } else if (agg.fn === 'p95') {
+              out[agg.alias] = quantile(nums, 95);
+            } else if (agg.fn === 'p99') {
+              out[agg.alias] = quantile(nums, 99);
             }
           }
         }
         aggRows.push(out);
       }
       rows = aggRows;
-      columns = [...stage.by, ...stage.aggs.map((a) => a.alias)];
+      columns = [...stage.by.map((b) => b.colName), ...stage.aggs.map((a) => a.alias)];
     } else if (stage.kind === 'sort') {
       rows = [...rows].sort((a, b) => {
         for (const sf of stage.fields) {
@@ -804,7 +1253,8 @@ export function executeSiQL(
         return 0;
       });
     } else if (stage.kind === 'limit') {
-      rows = rows.slice(0, stage.count);
+      hasExplicitLimit = true;
+      rows = rows.slice(0, Math.min(stage.count, 5000));
     } else if (stage.kind === 'fields') {
       columns = stage.cols;
       rows = rows.map((r) => {
@@ -815,7 +1265,12 @@ export function executeSiQL(
     }
   }
 
-  const maxLimit = req.limit && req.limit > 0 ? Math.min(req.limit, 5000) : 500;
+  const maxLimit =
+    req.limit && req.limit > 0
+      ? Math.min(req.limit, 5000)
+      : hasExplicitLimit
+        ? 5000
+        : 500;
   if (rows.length > maxLimit) {
     rows = rows.slice(0, maxLimit);
   }

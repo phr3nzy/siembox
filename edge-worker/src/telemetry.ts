@@ -882,6 +882,16 @@ function otlpAttrsToMap(raw: unknown): Record<string, string> {
   return out;
 }
 
+function severityFromOTLPNumber(num: number): string {
+  if (!Number.isFinite(num) || num <= 0) return 'INFO';
+  if (num <= 4) return 'TRACE';
+  if (num <= 8) return 'DEBUG';
+  if (num <= 12) return 'INFO';
+  if (num <= 16) return 'WARN';
+  if (num <= 20) return 'ERROR';
+  return 'FATAL';
+}
+
 export function ingestOTLPLogsJSON(
   sql: SqlAdapter,
   tenantId: string,
@@ -908,11 +918,13 @@ export function ingestOTLPLogsJSON(
         const attrs = { ...resAttrs, ...otlpAttrsToMap(lr.attributes) };
         const bodyObj = lr.body as Record<string, unknown> | undefined;
         const body = asStr(bodyObj?.stringValue ?? lr.body);
+        const sevText = asStr(lr.severityText).trim();
+        const severity = sevText || severityFromOTLPNumber(asNum(lr.severityNumber, 0));
         records.push({
           timestamp: parseTimestampNs(lr.timeUnixNano ?? lr.observedTimeUnixNano, now),
           trace_id: asStr(lr.traceId) || undefined,
           span_id: asStr(lr.spanId) || undefined,
-          severity: asStr(lr.severityText) || 'INFO',
+          severity,
           service,
           host: host || undefined,
           body,
@@ -958,6 +970,14 @@ export function ingestOTLPTracesJSON(
               ? 'OK'
               : 'UNSET';
         const attrs = { ...resAttrs, ...otlpAttrsToMap(sp.attributes) };
+        const rawEvents = Array.isArray(sp.events)
+          ? (sp.events as Record<string, unknown>[])
+          : [];
+        const events = rawEvents.map((ev) => ({
+          timestamp: parseTimestampNs(ev.timeUnixNano, startNs),
+          name: asStr(ev.name),
+          attrs: otlpAttrsToMap(ev.attributes),
+        }));
         const spanRec: SpanRecord = {
           tenant_id: tenantId,
           timestamp: startNs,
@@ -973,13 +993,14 @@ export function ingestOTLPTracesJSON(
           status_msg: asStr(statusObj.message) || undefined,
           host: host || undefined,
           attrs,
+          events,
         };
 
         sql.exec(
           `INSERT INTO spans (
             tenant_id, timestamp, end_timestamp, duration_ns, trace_id, span_id,
             parent_span_id, service, operation, kind, status_code, status_msg, host, attrs, events
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]')`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           tenantId,
           spanRec.timestamp,
           spanRec.end_timestamp,
@@ -993,7 +1014,8 @@ export function ingestOTLPTracesJSON(
           spanRec.status_code,
           spanRec.status_msg ?? '',
           spanRec.host ?? '',
-          JSON.stringify(attrs)
+          JSON.stringify(attrs),
+          JSON.stringify(events)
         );
         sql.exec(
           `INSERT INTO runtime_assets (
@@ -1106,7 +1128,8 @@ export function getOverview(
   sql: SqlAdapter,
   blobs: BlobStorage,
   tenantId: string,
-  limit = 10
+  limit = 10,
+  liveSubscribers = 0
 ): Record<string, unknown> {
   const settings = loadTenantSettings(sql, tenantId);
   const blobStats = blobs.stats(tenantId);
@@ -1163,6 +1186,53 @@ export function getOverview(
       tenantId
     )[0]?.c
   );
+  const activeHosts = asNum(
+    sql.exec<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM (
+        SELECT DISTINCT host FROM logs WHERE tenant_id = ? AND host != ''
+        UNION
+        SELECT DISTINCT host FROM spans WHERE tenant_id = ? AND host != ''
+        UNION
+        SELECT DISTINCT host FROM runtime_assets WHERE tenant_id = ? AND host != ''
+      )`,
+      tenantId,
+      tenantId,
+      tenantId
+    )[0]?.c
+  );
+  const logServices = sql.exec<{ service: string; total: number; errs: number }>(
+    `SELECT service, COUNT(*) AS total,
+            SUM(CASE WHEN UPPER(severity) IN ('ERROR', 'FATAL', 'CRITICAL') THEN 1 ELSE 0 END) AS errs
+     FROM logs WHERE tenant_id = ? AND service != ''
+     GROUP BY service
+     ORDER BY total DESC LIMIT 50`,
+    tenantId
+  );
+  const serviceStats = topo.nodes.map((n) => ({
+    service: n.service,
+    requests: n.calls,
+    errors: n.errors,
+    error_rate: n.calls > 0 ? n.errors / n.calls : 0,
+    p50_ms: n.p50_ms,
+    p95_ms: n.p95_ms,
+    p99_ms: n.p99_ms,
+  }));
+  const seenSvcs = new Set(serviceStats.map((s) => s.service.toLowerCase()));
+  for (const ls of logServices) {
+    if (seenSvcs.has(ls.service.toLowerCase())) continue;
+    seenSvcs.add(ls.service.toLowerCase());
+    const reqs = asNum(ls.total);
+    const errs = asNum(ls.errs);
+    serviceStats.push({
+      service: ls.service,
+      requests: reqs,
+      errors: errs,
+      error_rate: reqs > 0 ? errs / reqs : 0,
+      p50_ms: 0,
+      p95_ms: 0,
+      p99_ms: 0,
+    });
+  }
   const rules = listSiemRules(sql, tenantId);
 
   return {
@@ -1181,7 +1251,7 @@ export function getOverview(
     hot_ring_bytes: 0,
     hot_ring_cap_bytes: 64 * 1024 * 1024,
     hot_events: logCount + spanCount + metricCount,
-    live_subscribers: 0,
+    live_subscribers: liveSubscribers,
     wal_bytes: 0,
     l0_buffered_rows: 0,
     l0_buffered_bytes: 0,
@@ -1197,8 +1267,8 @@ export function getOverview(
     tracked_entities: topEntities.length,
     open_cases: caseCounts.open + caseCounts.investigating,
     cases_by_status: caseCounts,
-    active_services: Math.max(activeServices, topo.nodes.length),
-    active_hosts: activeServices,
+    active_services: Math.max(activeServices, serviceStats.length),
+    active_hosts: activeHosts,
     metric_series: metricNames.length,
     metric_names: metricNames.length,
     retention_logs_days: settings.retention_logs_days,
@@ -1216,8 +1286,8 @@ export function getOverview(
         saved_bytes: logCount * 128,
         compression_ratio: 2,
         compression_pct: 50,
-        segment_count: 1,
-        l0_segments: 1,
+        segment_count: logCount > 0 ? 1 : 0,
+        l0_segments: logCount > 0 ? 1 : 0,
         l1_segments: 0,
         retention_days: settings.retention_logs_days,
       },
@@ -1233,8 +1303,8 @@ export function getOverview(
         saved_bytes: spanCount * 160,
         compression_ratio: 2,
         compression_pct: 50,
-        segment_count: 1,
-        l0_segments: 1,
+        segment_count: spanCount > 0 ? 1 : 0,
+        l0_segments: spanCount > 0 ? 1 : 0,
         l1_segments: 0,
         retention_days: settings.retention_spans_days,
       },
@@ -1250,22 +1320,14 @@ export function getOverview(
         saved_bytes: metricCount * 64,
         compression_ratio: 2,
         compression_pct: 50,
-        segment_count: 1,
-        l0_segments: 1,
+        segment_count: metricCount > 0 ? 1 : 0,
+        l0_segments: metricCount > 0 ? 1 : 0,
         l1_segments: 0,
         retention_days: settings.retention_metrics_days,
       },
     ],
     top_entities: topEntities,
-    services: topo.nodes.map((n) => ({
-      service: n.service,
-      requests: n.calls,
-      errors: n.errors,
-      error_rate: n.calls > 0 ? n.errors / n.calls : 0,
-      p50_ms: n.p50_ms,
-      p95_ms: n.p95_ms,
-      p99_ms: n.p99_ms,
-    })),
+    services: serviceStats,
     service_edges: topo.edges.length,
   };
 }
@@ -1519,7 +1581,8 @@ export function getTopology(
   const pct = (arr: number[], p: number) => {
     if (!arr.length) return 0;
     const s = [...arr].sort((a, b) => a - b);
-    return Math.round(s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))] * 100) / 100;
+    const idx = Math.min(s.length - 1, Math.max(0, Math.ceil((p / 100) * s.length) - 1));
+    return Math.round(s[idx] * 100) / 100;
   };
 
   return {
@@ -2089,6 +2152,7 @@ export async function patchSettings(
   };
 
   try {
+    // Phase 1: Validate and authorize ALL fields before mutating any database rows.
     const lDays = validateDays('retention_logs_days', body.retention_logs_days);
     const sDays = validateDays('retention_spans_days', body.retention_spans_days);
     const mDays = validateDays('retention_metrics_days', body.retention_metrics_days);
@@ -2096,6 +2160,7 @@ export async function patchSettings(
     if (sDays !== undefined) ts.retention_spans_days = sDays;
     if (mDays !== undefined) ts.retention_metrics_days = mDays;
 
+    let pendingQuotaBytes: number | undefined;
     if (body.quota_bytes !== undefined) {
       let q = asNum(body.quota_bytes, -1);
       if (q <= 0) throw new Error('quota_bytes must be > 0');
@@ -2104,12 +2169,13 @@ export async function patchSettings(
         quotaClamped = true;
       }
       ts.quota_bytes = q;
-      sql.exec(`UPDATE tenants SET quota_bytes = ? WHERE id = ?`, q, principal.tenant_id);
+      pendingQuotaBytes = q;
     }
 
+    let pendingWorkspaceName: string | undefined;
     if (typeof body.workspace_name === 'string' && body.workspace_name.trim()) {
       ts.workspace_name = body.workspace_name.trim();
-      sql.exec(`UPDATE tenants SET name = ? WHERE id = ?`, ts.workspace_name, principal.tenant_id);
+      pendingWorkspaceName = ts.workspace_name;
     }
     if (typeof body.onboarding_completed === 'boolean') {
       ts.onboarding_completed = body.onboarding_completed;
@@ -2129,11 +2195,6 @@ export async function patchSettings(
     if (Array.isArray(body.k2_mirror_signals)) {
       ts.k2_mirror_signals = body.k2_mirror_signals.map(String);
     }
-    let k2TokenEnc = '';
-    if (typeof body.k2_token === 'string' && body.k2_token.trim()) {
-      k2TokenEnc = await vault.encrypt(body.k2_token.trim());
-      ts.has_k2_token = true;
-    }
 
     const storageKeys = [
       'storage_backend',
@@ -2143,10 +2204,13 @@ export async function patchSettings(
       's3_prefix',
       's3_access_key',
       's3_secret_key',
+      's3_session_token',
       's3_path_style',
       'object_cache_bytes',
     ];
-    if (storageKeys.some((k) => body[k] !== undefined)) {
+    const hasStoragePatch = storageKeys.some((k) => body[k] !== undefined);
+    let s3CredsEnc = '';
+    if (hasStoragePatch) {
       if (!canManageOwners(principal)) {
         return {
           status: 403,
@@ -2173,19 +2237,38 @@ export async function patchSettings(
       if (body.object_cache_bytes !== undefined && asNum(body.object_cache_bytes) > 0) {
         is.object_cache_bytes = asNum(body.object_cache_bytes);
       }
-      let s3CredsEnc = '';
       if (
         typeof body.s3_access_key === 'string' &&
         body.s3_access_key.trim() &&
         typeof body.s3_secret_key === 'string' &&
         body.s3_secret_key.trim()
       ) {
-        s3CredsEnc = await vault.encryptJSON({
+        const credsPayload: Record<string, string> = {
           access_key: body.s3_access_key.trim(),
           secret_key: body.s3_secret_key.trim(),
-        });
+        };
+        if (typeof body.s3_session_token === 'string' && body.s3_session_token.trim()) {
+          credsPayload.session_token = body.s3_session_token.trim();
+        }
+        s3CredsEnc = await vault.encryptJSON(credsPayload);
         is.has_s3_credentials = true;
       }
+    }
+
+    let k2TokenEnc = '';
+    if (typeof body.k2_token === 'string' && body.k2_token.trim()) {
+      k2TokenEnc = await vault.encrypt(body.k2_token.trim());
+      ts.has_k2_token = true;
+    }
+
+    // Phase 2: All validation and authorization succeeded — commit writes atomically.
+    if (pendingQuotaBytes !== undefined) {
+      sql.exec(`UPDATE tenants SET quota_bytes = ? WHERE id = ?`, pendingQuotaBytes, principal.tenant_id);
+    }
+    if (pendingWorkspaceName !== undefined) {
+      sql.exec(`UPDATE tenants SET name = ? WHERE id = ?`, pendingWorkspaceName, principal.tenant_id);
+    }
+    if (hasStoragePatch) {
       sql.exec(
         `INSERT INTO instance_settings (
           id, storage_backend, s3_endpoint, s3_region, s3_bucket, s3_prefix,
@@ -2414,7 +2497,7 @@ export async function runTenantCleanup(
     tenantId,
     logsCutoff
   );
-  const blobDel = await blobs.deleteExpiredBlobs(tenantId, 'scans', logsCutoff);
+  const blobDel = await blobs.deleteExpiredBlobs(tenantId, undefined, logsCutoff);
 
   return {
     dry_run: false,

@@ -26,6 +26,11 @@ const ALLOWED_HEADERS = [
   'MCP-Protocol-Version',
 ].join(', ');
 
+function isLoopbackHost(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h.endsWith('.localhost') || h === '127.0.0.1' || h === '::1';
+}
+
 function resolveCorsOrigin(request: Request, env: Env): string | null {
   const origin = (request.headers.get('Origin') ?? '').trim();
   if (!origin) return null;
@@ -42,8 +47,10 @@ function resolveCorsOrigin(request: Request, env: Env): string | null {
   const norm = origin.replace(/\/+$/, '').toLowerCase();
   if (allowed.includes('*') || allowed.includes(norm)) return origin;
   try {
+    const reqUrl = new URL(request.url);
     const u = new URL(origin);
-    if (u.hostname === 'localhost' || u.hostname === '127.0.0.1') return origin;
+    // Allow arbitrary loopback dev ports ONLY when the Worker itself is served on loopback.
+    if (isLoopbackHost(reqUrl.hostname) && isLoopbackHost(u.hostname)) return origin;
   } catch {
     return null;
   }

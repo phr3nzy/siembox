@@ -16,7 +16,7 @@ import {
 } from './posture';
 import { updateScanFindingStatus } from './scans';
 import { executeSiQL, parseSiQL } from './siql';
-import type { BlobStorage } from './storage';
+import { readRequestBodyBytes, type BlobStorage } from './storage';
 import {
   getOverview,
   getTraceWaterfall,
@@ -42,6 +42,7 @@ import {
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
 const MAX_MCP_BATCH_SIZE = 32;
+const MAX_MCP_BODY_BYTES = 4 * 1024 * 1024;
 const RATE_AUDIT_DEBOUNCE_MS = 10_000;
 
 interface JSONRPCRequest {
@@ -270,12 +271,11 @@ function isLoopbackHost(host: string): boolean {
   return h === 'localhost' || h.endsWith('.localhost') || h === '127.0.0.1' || h === '::1';
 }
 
-function isAllowedMCPOrigin(origin: string, reqHost: string, allowedOrigins: string[]): boolean {
+function isAllowedMCPOrigin(origin: string, reqHostname: string, allowedOrigins: string[]): boolean {
   try {
     const u = new URL(origin);
     if (isLoopbackHost(u.hostname)) {
-      const hostOnly = reqHost.split(':')[0] ?? '';
-      return isLoopbackHost(hostOnly);
+      return isLoopbackHost(reqHostname);
     }
     const norm = origin.replace(/\/+$/, '').toLowerCase();
     return allowedOrigins.some((a) => a.trim().replace(/\/+$/, '').toLowerCase() === norm);
@@ -307,6 +307,7 @@ export class MCPHandler {
   private readonly blobs: BlobStorage;
   private readonly vault: SecretVault;
   private readonly allowedOrigins: string[];
+  private readonly allowPrivateUrls: boolean;
   private readonly buckets = new Map<string, RateBucket>();
   private readonly lastRateAuditMs = new Map<string, number>();
 
@@ -315,11 +316,13 @@ export class MCPHandler {
     blobs: BlobStorage;
     vault: SecretVault;
     allowedOrigins: string[];
+    allowPrivateUrls?: boolean;
   }) {
     this.sql = opts.sql;
     this.blobs = opts.blobs;
     this.vault = opts.vault;
     this.allowedOrigins = opts.allowedOrigins;
+    this.allowPrivateUrls = opts.allowPrivateUrls ?? false;
   }
 
   private allowKeyRequest(keyId: string, rpm: number): boolean {
@@ -371,8 +374,8 @@ export class MCPHandler {
 
     const origin = (request.headers.get('Origin') ?? '').trim();
     if (origin) {
-      const host = new URL(request.url).host;
-      if (!isAllowedMCPOrigin(origin, host, this.allowedOrigins)) {
+      const hostname = new URL(request.url).hostname;
+      if (!isAllowedMCPOrigin(origin, hostname, this.allowedOrigins)) {
         return jsonError(403, 'origin not allowed for /mcp', baseHeaders);
       }
       baseHeaders['Access-Control-Allow-Origin'] = origin;
@@ -402,7 +405,15 @@ export class MCPHandler {
       return jsonError(403, 'token scope cannot access /mcp', baseHeaders);
     }
 
-    const rawText = (await request.text()).trim();
+    let rawBytes: Uint8Array;
+    try {
+      rawBytes = await readRequestBodyBytes(request, MAX_MCP_BODY_BYTES);
+    } catch (e) {
+      const msg = (e as Error).message;
+      const status = msg.includes('exceeds') ? 413 : 400;
+      return jsonError(status, msg, baseHeaders);
+    }
+    const rawText = new TextDecoder().decode(rawBytes).trim();
     if (!rawText) {
       return new Response(
         JSON.stringify({
@@ -421,6 +432,16 @@ export class MCPHandler {
         JSON.stringify({
           jsonrpc: '2.0',
           error: { code: -32700, message: `parse error: ${(e as Error).message}` },
+        }),
+        { status: 200, headers: { ...baseHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (parsed === null || typeof parsed !== 'object') {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          error: { code: -32600, message: 'invalid request: expected JSON-RPC object or array' },
         }),
         { status: 200, headers: { ...baseHeaders, 'Content-Type': 'application/json' } }
       );
@@ -461,14 +482,34 @@ export class MCPHandler {
           }
         }
       }
-      const batch = parsed as JSONRPCRequest[];
-      if (!sessionId && batch.some((b) => b.method === 'initialize')) {
+      if (
+        !sessionId &&
+        parsed.some(
+          (b) => b && typeof b === 'object' && !Array.isArray(b) && (b as JSONRPCRequest).method === 'initialize'
+        )
+      ) {
         sessionId = `mcp_${randomHex(16)}`;
       }
       if (sessionId) baseHeaders['Mcp-Session-Id'] = sessionId;
 
       const responses: JSONRPCResponse[] = [];
-      for (const item of batch) {
+      for (const rawItem of parsed) {
+        if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+          responses.push({
+            jsonrpc: '2.0',
+            error: { code: -32600, message: 'invalid request object in batch' },
+          });
+          continue;
+        }
+        const item = rawItem as JSONRPCRequest;
+        if (typeof item.method !== 'string' || !item.method) {
+          responses.push({
+            jsonrpc: '2.0',
+            id: item.id,
+            error: { code: -32600, message: 'invalid request: missing method' },
+          });
+          continue;
+        }
         if (item.id === undefined) continue;
         responses.push(await this.dispatchRPC(request, principal, item));
       }
@@ -492,6 +533,16 @@ export class MCPHandler {
     }
 
     const req = parsed as JSONRPCRequest;
+    if (typeof req.method !== 'string' || !req.method) {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: req.id,
+          error: { code: -32600, message: 'invalid request: missing method' },
+        }),
+        { status: 200, headers: { ...baseHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
     if (!sessionId && req.method === 'initialize') {
       sessionId = `mcp_${randomHex(16)}`;
     }
@@ -821,6 +872,12 @@ export class MCPHandler {
           if (!findingId || !status) throw new Error('finding_id and status are required');
           resType = 'scan_finding';
           resId = findingId;
+          const prevRow = this.sql.exec<{ status: string }>(
+            `SELECT status FROM scan_findings WHERE tenant_id = ? AND id = ?`,
+            p.tenant_id,
+            findingId
+          )[0];
+          if (prevRow) before = { status: prevRow.status };
           const ok = updateScanFindingStatus(this.sql, p.tenant_id, findingId, status);
           if (!ok) throw new Error('finding not found');
           out = { finding_id: findingId, status, ok: true };
@@ -883,12 +940,19 @@ export class MCPHandler {
             has_secret: existing?.has_secret ?? false,
             has_r2_keys: existing?.has_r2_keys ?? false,
             status: existing?.status ?? 'pending',
+            last_sync_ts: existing?.last_sync_ts,
+            last_error: existing?.last_error,
             discovered: existing?.discovered ?? [],
             selected,
             created_at: existing?.created_at ?? 0,
             updated_at: 0,
           });
-          const { syncedMappings } = applyIntegrationSelections(this.sql, saved);
+          const { syncedMappings } = await applyIntegrationSelections(
+            this.sql,
+            this.vault,
+            saved,
+            this.allowPrivateUrls
+          );
           resType = 'integration';
           resId = saved.id;
           out = { integration: sanitizeIntegrationForAPI(saved), synced_mappings: syncedMappings };

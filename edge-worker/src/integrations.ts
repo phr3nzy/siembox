@@ -45,6 +45,7 @@ function isBlockedIPv4(ip: string): boolean {
   if (a === 169 && b === 254) return true; // link-local / cloud metadata 169.254.0.0/16
   if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918 172.16.0.0/12
   if (a === 192 && b === 168) return true; // RFC1918 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // RFC 2544 benchmarking 198.18.0.0/15
   if (a >= 224) return true; // multicast / reserved
   return false;
 }
@@ -53,6 +54,10 @@ function isBlockedIPv6(rawHost: string): boolean {
   const h = rawHost.replace(/^\[|\]$/g, '').toLowerCase();
   if (!h.includes(':')) return false;
   if (h === '::' || h === '::1' || h === '0:0:0:0:0:0:0:1' || h === '0:0:0:0:0:0:0:0') {
+    return true;
+  }
+  // RFC 6052 / RFC 8215 NAT64 prefixes (64:ff9b::/96 and 64:ff9b:1::/48)
+  if (h.startsWith('64:ff9b:') || h.startsWith('0064:ff9b:')) {
     return true;
   }
   // IPv4-mapped IPv6 ::ffff:127.0.0.1 or ::ffff:7f00:1
@@ -154,8 +159,15 @@ async function safeFetch(
   allowPrivate = false
 ): Promise<{ status: number; text: string }> {
   validateBaseURL(url, allowPrivate);
+  const timeoutSignal =
+    !init.signal &&
+    typeof AbortSignal !== 'undefined' &&
+    typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(15_000)
+      : init.signal;
   const resp = await fetchImpl(url, {
     ...init,
+    signal: timeoutSignal,
     redirect: 'manual',
   });
   if (resp.status >= 300 && resp.status < 400) {
@@ -902,10 +914,12 @@ export async function saveIntegration(
   };
 }
 
-export function applyIntegrationSelections(
+export async function applyIntegrationSelections(
   sql: SqlAdapter,
-  integ: Integration
-): { syncedMappings: number; k2Attached: boolean } {
+  vault: SecretVault,
+  integ: Integration,
+  allowPrivate = false
+): Promise<{ syncedMappings: number; k2Attached: boolean }> {
   if (!integ.selected?.length) return { syncedMappings: 0, k2Attached: false };
   const discoveredById = new Map<string, DiscoveredResource>();
   for (const d of integ.discovered ?? []) {
@@ -924,13 +938,26 @@ export function applyIntegrationSelections(
     if (integ.provider === 'cloudflare' && kind === 'cf_k2_stream' && sel.attach_k2) {
       const streamId = firstNonEmpty(sel.id, sel.name);
       if (streamId) {
+        const endpoint = (disc?.endpoint ?? '').trim();
+        if (endpoint) validateBaseURL(endpoint, allowPrivate);
+        const k2Token = firstSecret(integ.secrets, 'api_token', 'token');
+        const k2TokenEnc = k2Token ? await vault.encrypt(k2Token) : '';
         sql.exec(
-          `UPDATE tenant_settings SET k2_consume_enabled = 1, k2_stream_id = ?, k2_endpoint = ?,
-                  k2_start_at = ?, updated_at = ?
+          `UPDATE tenant_settings SET
+              k2_consume_enabled = 1,
+              k2_stream_id = ?,
+              k2_endpoint = ?,
+              k2_start_at = ?,
+              k2_token_enc = CASE WHEN ? != '' THEN ? ELSE k2_token_enc END,
+              has_k2_token = CASE WHEN ? != '' THEN 1 ELSE has_k2_token END,
+              updated_at = ?
            WHERE tenant_id = ?`,
           streamId,
-          disc?.endpoint ?? '',
+          endpoint,
           sel.k2_start_at || 'latest',
+          k2TokenEnc,
+          k2TokenEnc,
+          k2TokenEnc,
           now,
           integ.tenant_id
         );

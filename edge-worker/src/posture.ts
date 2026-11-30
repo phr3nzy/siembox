@@ -664,6 +664,57 @@ function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string
     }
   }
 
+  // Build directed span adjacency maps for 2-hop internet exposure & datastore reachability.
+  const outEdges = new Map<string, Array<{ low: string; name: string }>>();
+  for (const e of spanEdges) {
+    const src = e.source.toLowerCase();
+    const dst = e.target.toLowerCase();
+    const arr = outEdges.get(src) ?? [];
+    arr.push({ low: dst, name: e.target });
+    outEdges.set(src, arr);
+  }
+
+  // 2-hop BFS from directly internet-facing / WAF-exposed services.
+  const internetReachable = new Map<string, number>(); // svcLow -> min hops (0 = direct, 1..2 = transitive)
+  const bfsQueue: Array<{ svc: string; hops: number }> = [];
+  for (const [lowSvc, asset] of serviceAssets) {
+    if (datastores.has(lowSvc)) continue;
+    if (asset.internet_facing || wafProtected.has(lowSvc)) {
+      internetReachable.set(lowSvc, 0);
+      bfsQueue.push({ svc: lowSvc, hops: 0 });
+    }
+  }
+  while (bfsQueue.length > 0) {
+    const cur = bfsQueue.shift()!;
+    if (cur.hops >= 2) continue;
+    for (const next of outEdges.get(cur.svc) ?? []) {
+      if (datastores.has(next.low)) continue;
+      if (!internetReachable.has(next.low)) {
+        internetReachable.set(next.low, cur.hops + 1);
+        bfsQueue.push({ svc: next.low, hops: cur.hops + 1 });
+      }
+    }
+  }
+
+  const findReachedDatastores = (startLow: string): string[] => {
+    const found = new Map<string, string>();
+    const seen = new Set<string>([startLow]);
+    const q: Array<{ svc: string; hops: number }> = [{ svc: startLow, hops: 0 }];
+    while (q.length > 0) {
+      const cur = q.shift()!;
+      if (cur.hops >= 2) continue;
+      for (const next of outEdges.get(cur.svc) ?? []) {
+        if (datastores.has(next.low)) {
+          if (!found.has(next.low)) found.set(next.low, next.name);
+        } else if (!seen.has(next.low)) {
+          seen.add(next.low);
+          q.push({ svc: next.low, hops: cur.hops + 1 });
+        }
+      }
+    }
+    return [...found.values()].sort();
+  };
+
   const driftBySvc = new Map<string, DriftVerdict>();
   const toxicBySvc = new Map<string, ToxicCombination>();
   const toxicList: ToxicCombination[] = [];
@@ -713,16 +764,20 @@ function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string
     // Deterministic 0-100 Toxic Combination score
     let score = 0;
     const factors: ToxicFactor[] = [];
-    const isInternet = asset.internet_facing || wafProtected.has(lowSvc);
+    const internetHops = internetReachable.get(lowSvc);
+    const isInternet = internetHops !== undefined;
     if (isInternet) {
       score += 25;
       factors.push({
         kind: 'internet_facing',
-        label: 'Internet-Facing',
+        label: internetHops === 0 ? 'Internet-Facing' : `Internet-Reachable (${internetHops}-hop)`,
         points: 25,
-        detail: wafProtected.has(lowSvc)
-          ? 'Exposed behind WAF/edge perimeter'
-          : 'Receives direct public ingress',
+        detail:
+          internetHops > 0
+            ? `Reachable within ${internetHops} service hop(s) from public ingress`
+            : wafProtected.has(lowSvc)
+              ? 'Exposed behind WAF/edge perimeter'
+              : 'Receives direct public ingress',
       });
     }
 
@@ -780,13 +835,8 @@ function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string
       });
     }
 
-    // Reached datastores via span edges
-    const reachedDS: string[] = [];
-    for (const e of spanEdges) {
-      if (e.source.toLowerCase() === lowSvc && datastores.has(e.target.toLowerCase())) {
-        reachedDS.push(e.target);
-      }
-    }
+    // Reached datastores via up to 2-hop span BFS
+    const reachedDS = findReachedDatastores(lowSvc);
     if (reachedDS.length > 0) {
       score += 15;
       factors.push({
@@ -915,12 +965,11 @@ function buildGraphFromSnapshot(snap: FleetSnapshot): CommandGraphResponse {
   }
 
   // Layer 1: Mapped Repository nodes -> Service edges (visualizes Code-to-Runtime link!)
-  for (const m of snap.mappings) {
-    if (m.match_kind !== 'repo' || !m.pattern || !m.target_asset_id) continue;
-    const repoId = `repo:${m.pattern}`;
+  const ensureRepoNode = (repoSlug: string): string => {
+    const repoId = `repo:${repoSlug}`;
     if (!nodeMap.has(repoId)) {
       const repoFinds = snap.openFinds.filter(
-        (f) => (f.repo ?? '').toLowerCase() === m.pattern.toLowerCase()
+        (f) => (f.repo ?? '').toLowerCase() === repoSlug.toLowerCase()
       );
       const crit = repoFinds.filter((f) => f.severity === 'critical').length;
       const high = repoFinds.filter((f) => f.severity === 'high').length;
@@ -929,8 +978,8 @@ function buildGraphFromSnapshot(snap: FleetSnapshot): CommandGraphResponse {
       nodeMap.set(repoId, {
         id: repoId,
         asset_type: 'repo',
-        asset_id: m.pattern,
-        label: m.pattern,
+        asset_id: repoSlug,
+        label: repoSlug,
         layer: 1,
         status: crit > 0 ? 'critical' : high > 0 ? 'warn' : 'ok',
         internet_facing: false,
@@ -945,6 +994,12 @@ function buildGraphFromSnapshot(snap: FleetSnapshot): CommandGraphResponse {
         toxic_score: 0,
       });
     }
+    return repoId;
+  };
+
+  for (const m of snap.mappings) {
+    if (m.match_kind !== 'repo' || !m.pattern || !m.target_asset_id) continue;
+    const repoId = ensureRepoNode(m.pattern);
     const tgt = `${m.target_asset_type || 'service'}:${m.target_asset_id}`;
     const ek = `${repoId}->${tgt}`;
     edgeMap.set(ek, {
@@ -955,6 +1010,26 @@ function buildGraphFromSnapshot(snap: FleetSnapshot): CommandGraphResponse {
       label: 'deploys',
       badge: 'CI',
     });
+  }
+
+  // Also link monorepo / scan-observed (repo -> service) pairs so every scanned service appears connected.
+  for (const f of snap.openFinds) {
+    const repo = (f.repo ?? '').trim();
+    const svc = (f.service ?? '').trim();
+    if (!repo || !svc) continue;
+    const repoId = ensureRepoNode(repo);
+    const tgt = `service:${svc}`;
+    const ek = `${repoId}->${tgt}`;
+    if (!edgeMap.has(ek)) {
+      edgeMap.set(ek, {
+        id: ek,
+        source: repoId,
+        target: tgt,
+        kind: 'service_call',
+        label: 'deploys',
+        badge: 'CI',
+      });
+    }
   }
 
   // Layer 0: Actor nodes from active stories
@@ -1225,8 +1300,15 @@ export function getCommandAssetDossier(
     if (effectiveType === 'repo') {
       return (f.repo ?? '').toLowerCase() === effectiveId.toLowerCase();
     }
-    if ((f.service ?? '').toLowerCase() === effectiveId.toLowerCase()) return true;
-    if (f.repo && linkedRepos.some((lr) => lr.toLowerCase() === f.repo?.toLowerCase())) return true;
+    const findingSvc = (f.service ?? '').trim().toLowerCase();
+    if (findingSvc === effectiveId.toLowerCase()) return true;
+    if (
+      !findingSvc &&
+      f.repo &&
+      linkedRepos.some((lr) => lr.toLowerCase() === f.repo?.toLowerCase())
+    ) {
+      return true;
+    }
     if (f.resource_id && f.resource_id.toLowerCase() === effectiveId.toLowerCase()) return true;
     return false;
   });

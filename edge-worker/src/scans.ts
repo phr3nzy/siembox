@@ -878,11 +878,12 @@ function deterministicSARIFFingerprintSeed(m: unknown): string {
   return entries.map(([k, v]) => `${k}=${v}`).join('\x1f');
 }
 
-function mapSARIFSeverity(level: string, cvss: number): string {
+function mapSARIFSeverity(level: string, cvss: number, tags: string[] = []): string {
   if (cvss >= 9.0) return 'critical';
   if (cvss >= 7.0) return 'high';
   if (cvss >= 4.0) return 'medium';
   if (cvss > 0) return 'low';
+  if (tags.some((t) => t.trim().toUpperCase() === 'CRITICAL')) return 'critical';
   switch (level.trim().toLowerCase()) {
     case 'error':
       return 'high';
@@ -912,7 +913,8 @@ function inferSARIFCategory(toolName: string, ruleId: string, tags: string[]): s
     tl.includes('checkov') ||
     tl.includes('tfsec') ||
     rl.startsWith('avd-') ||
-    rl.startsWith('ds') ||
+    /^ds\d/i.test(rl) ||
+    /^ksv\d/i.test(rl) ||
     rl.includes('dockerfile')
   ) {
     return 'iac';
@@ -1001,8 +1003,8 @@ async function parseSARIF(
       const secSevRaw = asStr(props['security-severity']).trim();
       const cvss = secSevRaw ? Number.parseFloat(secSevRaw) || 0 : 0;
       const lvl = firstNonEmpty(asStr(res.level), asStr(defaultCfg.level));
-      const sev = mapSARIFSeverity(lvl, cvss);
       const tags = anyToStringArray(props.tags);
+      const sev = mapSARIFSeverity(lvl, cvss, tags);
       const cwe = extractCodePrefix(tags, 'CWE-');
       let cve = extractCodePrefix(tags, 'CVE-');
       if (!cve && ruleId.toUpperCase().startsWith('CVE-')) cve = ruleId.toUpperCase();

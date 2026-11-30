@@ -213,16 +213,23 @@ export class BlobStorage {
 
   async deleteExpiredBlobs(
     tenantId: string,
-    kind: string,
+    kind: string | undefined,
     cutoffNs: number
   ): Promise<{ deleted_count: number; freed_bytes: number }> {
-    const rows = this.sql.exec<{ key: string; backend: string; stored_bytes: number }>(
-      `SELECT key, backend, stored_bytes FROM blob_store
-       WHERE tenant_id = ? AND kind = ? AND created_at < ?`,
-      tenantId,
-      kind,
-      cutoffNs
-    );
+    const rows = kind
+      ? this.sql.exec<{ key: string; backend: string; stored_bytes: number }>(
+          `SELECT key, backend, stored_bytes FROM blob_store
+           WHERE tenant_id = ? AND kind = ? AND created_at < ?`,
+          tenantId,
+          kind,
+          cutoffNs
+        )
+      : this.sql.exec<{ key: string; backend: string; stored_bytes: number }>(
+          `SELECT key, backend, stored_bytes FROM blob_store
+           WHERE tenant_id = ? AND created_at < ?`,
+          tenantId,
+          cutoffNs
+        );
     if (rows.length === 0) return { deleted_count: 0, freed_bytes: 0 };
 
     let freed = 0;
@@ -234,12 +241,20 @@ export class BlobStorage {
     if (this.r2 && r2Keys.length > 0) {
       await this.r2.delete(r2Keys);
     }
-    this.sql.exec(
-      `DELETE FROM blob_store WHERE tenant_id = ? AND kind = ? AND created_at < ?`,
-      tenantId,
-      kind,
-      cutoffNs
-    );
+    if (kind) {
+      this.sql.exec(
+        `DELETE FROM blob_store WHERE tenant_id = ? AND kind = ? AND created_at < ?`,
+        tenantId,
+        kind,
+        cutoffNs
+      );
+    } else {
+      this.sql.exec(
+        `DELETE FROM blob_store WHERE tenant_id = ? AND created_at < ?`,
+        tenantId,
+        cutoffNs
+      );
+    }
     return { deleted_count: rows.length, freed_bytes: freed };
   }
 
