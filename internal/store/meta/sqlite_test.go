@@ -394,3 +394,233 @@ func TestConcurrentWritersAndReadersRaceFree(t *testing.T) {
 		t.Fatalf("TenantStorageBytes = %d, want %d", bytesUsed, want)
 	}
 }
+
+func TestScanMigrationAndNativeASFFResolution(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "meta.db")
+
+	st1, err := meta.Open(dbPath)
+	if err != nil {
+		t.Fatalf("meta.Open (1): %v", err)
+	}
+	if err := st1.Close(); err != nil {
+		t.Fatalf("st1.Close: %v", err)
+	}
+
+	// Opening a second time must re-run migrations cleanly and idempotently.
+	st, err := meta.Open(dbPath)
+	if err != nil {
+		t.Fatalf("meta.Open (2): %v", err)
+	}
+	defer st.Close()
+
+	// Insert two open ASFF misconfig findings carrying new v1.6 columns.
+	res1, err := st.RecordScanRunWithGate(ctx, "t1", model.ScanRun{
+		Scanner:      "aws-security-hub",
+		Format:       "asff",
+		ArtifactType: "cloud",
+		Target:       "aws:eu-west-1",
+		Environment:  "prod",
+	}, []model.ScanFinding{
+		{
+			Fingerprint:      "fp-asff-rds",
+			Scanner:          "aws-security-hub",
+			Category:         model.FindingCategoryMisconfig,
+			RuleID:           "RDS.2",
+			Title:            "RDS DB instance should prohibit public access",
+			Severity:         "critical",
+			CodeSnippet:      "publicly_accessible = true",
+			SnippetStartLine: 28,
+			EndpointURL:      "https://rds.eu-west-1.amazonaws.com",
+			ResourceID:       "arn:aws:rds:eu-west-1:123456789012:db:twig-prod",
+			Remediation:      "Set publicly_accessible = false on RDS DB instance.",
+		},
+		{
+			Fingerprint: "fp-asff-s3",
+			Scanner:     "aws-security-hub",
+			Category:    model.FindingCategoryMisconfig,
+			RuleID:      "S3.1",
+			Title:       "S3 Block Public Access should be enabled",
+			Severity:    "high",
+			ResourceID:  "arn:aws:s3:::twig-backups",
+		},
+		{
+			Fingerprint: "fp-asff-keep",
+			Scanner:     "aws-security-hub",
+			Category:    model.FindingCategoryMisconfig,
+			RuleID:      "IAM.1",
+			Title:       "Unrelated open IAM finding",
+			Severity:    "medium",
+			ResourceID:  "arn:aws:iam::123456789012:policy/legacy",
+		},
+	}, false, nil)
+	if err != nil {
+		t.Fatalf("RecordScanRunWithGate (1): %v", err)
+	}
+	if res1.Run.ArtifactType != "cloud" || len(res1.Findings) != 3 {
+		t.Fatalf("unexpected run 1 result: %+v", res1)
+	}
+
+	got, err := st.GetScanFinding(ctx, "t1", res1.Findings[0].ID)
+	if err != nil {
+		t.Fatalf("GetScanFinding: %v", err)
+	}
+	if got.CodeSnippet != "publicly_accessible = true" ||
+		got.SnippetStartLine != 28 ||
+		got.EndpointURL != "https://rds.eu-west-1.amazonaws.com" ||
+		got.ResourceID != "arn:aws:rds:eu-west-1:123456789012:db:twig-prod" ||
+		got.Remediation != "Set publicly_accessible = false on RDS DB instance." {
+		t.Fatalf("new finding columns did not round-trip: %+v", got)
+	}
+
+	// Second incremental ASFF upload with reconcile=false:
+	// - fp-asff-rds carries native IncomingStatus=resolved (ARCHIVED / PASSED)
+	// - fp-asff-s3 carries native IncomingStatus=false_positive (SUPPRESSED)
+	// - fp-asff-keep is omitted and must stay open because reconcile=false
+	res2, err := st.RecordScanRunWithGate(ctx, "t1", model.ScanRun{
+		Scanner:      "aws-security-hub",
+		Format:       "asff",
+		ArtifactType: "cloud",
+		Target:       "aws:eu-west-1",
+		Environment:  "prod",
+	}, []model.ScanFinding{
+		{
+			Fingerprint:    "fp-asff-rds",
+			Scanner:        "aws-security-hub",
+			Category:       model.FindingCategoryMisconfig,
+			RuleID:         "RDS.2",
+			Title:          "RDS DB instance should prohibit public access",
+			Severity:       "critical",
+			IncomingStatus: model.FindingStatusResolved,
+		},
+		{
+			Fingerprint:    "fp-asff-s3",
+			Scanner:        "aws-security-hub",
+			Category:       model.FindingCategoryMisconfig,
+			RuleID:         "S3.1",
+			Title:          "S3 Block Public Access should be enabled",
+			Severity:       "high",
+			IncomingStatus: model.FindingStatusFalsePositive,
+		},
+	}, false, nil)
+	if err != nil {
+		t.Fatalf("RecordScanRunWithGate (2): %v", err)
+	}
+	if res2.Run.ResolvedFindings != 1 {
+		t.Fatalf("expected ResolvedFindings=1 from native ASFF resolution, got %d", res2.Run.ResolvedFindings)
+	}
+
+	all, err := st.ListScanFindings(ctx, "t1", model.FindingFilter{Status: "all"})
+	if err != nil {
+		t.Fatalf("ListScanFindings: %v", err)
+	}
+	byFP := make(map[string]model.ScanFinding, len(all))
+	for _, f := range all {
+		byFP[f.Fingerprint] = f
+	}
+	if byFP["fp-asff-rds"].Status != model.FindingStatusResolved || byFP["fp-asff-rds"].ResolvedAt == 0 {
+		t.Fatalf("expected fp-asff-rds resolved with resolved_at, got %+v", byFP["fp-asff-rds"])
+	}
+	if byFP["fp-asff-s3"].Status != model.FindingStatusFalsePositive {
+		t.Fatalf("expected fp-asff-s3 false_positive, got %+v", byFP["fp-asff-s3"])
+	}
+	if byFP["fp-asff-keep"].Status != model.FindingStatusOpen {
+		t.Fatalf("expected unrelated fp-asff-keep to stay open, got %+v", byFP["fp-asff-keep"])
+	}
+}
+
+func TestNonRepoNucleiScopedReconciliation(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	// Seed prod Nuclei (2 findings), staging Nuclei (1 finding), and prod Prowler (1 finding) — all with repo="".
+	if _, err := st.RecordScanRunWithGate(ctx, "t1", model.ScanRun{
+		Scanner:      "nuclei",
+		Format:       "nuclei",
+		ArtifactType: "dast",
+		Target:       "https://api.acme.test",
+		Environment:  "prod",
+	}, []model.ScanFinding{
+		{Fingerprint: "fp-nuc-prod-1", Scanner: "nuclei", Category: model.FindingCategoryDAST, RuleID: "sqli-orders", Title: "SQLi", Severity: "critical", EndpointURL: "https://api.acme.test/v1/orders"},
+		{Fingerprint: "fp-nuc-prod-2", Scanner: "nuclei", Category: model.FindingCategoryDAST, RuleID: "cors-wild", Title: "CORS", Severity: "medium", EndpointURL: "https://api.acme.test/v1/health"},
+	}, false, nil); err != nil {
+		t.Fatalf("seed prod nuclei: %v", err)
+	}
+	if _, err := st.RecordScanRunWithGate(ctx, "t1", model.ScanRun{
+		Scanner:      "nuclei",
+		Format:       "nuclei",
+		ArtifactType: "dast",
+		Target:       "https://api.acme.test",
+		Environment:  "staging",
+	}, []model.ScanFinding{
+		{Fingerprint: "fp-nuc-stg-1", Scanner: "nuclei", Category: model.FindingCategoryDAST, RuleID: "sqli-orders", Title: "SQLi", Severity: "critical", EndpointURL: "https://api.acme.test/v1/orders"},
+	}, false, nil); err != nil {
+		t.Fatalf("seed staging nuclei: %v", err)
+	}
+	if _, err := st.RecordScanRunWithGate(ctx, "t1", model.ScanRun{
+		Scanner:      "prowler",
+		Format:       "prowler",
+		ArtifactType: "cloud",
+		Target:       "https://api.acme.test",
+		Environment:  "prod",
+	}, []model.ScanFinding{
+		{Fingerprint: "fp-prowler-prod-1", Scanner: "prowler", Category: model.FindingCategoryMisconfig, RuleID: "rds-public", Title: "RDS Public", Severity: "high"},
+	}, false, nil); err != nil {
+		t.Fatalf("seed prod prowler: %v", err)
+	}
+
+	// Partial sweep with reconcile=false keeps fp-nuc-prod-1 open even though omitted.
+	if _, err := st.RecordScanRunWithGate(ctx, "t1", model.ScanRun{
+		Scanner:      "nuclei",
+		Format:       "nuclei",
+		ArtifactType: "dast",
+		Target:       "https://api.acme.test",
+		Environment:  "prod",
+	}, []model.ScanFinding{
+		{Fingerprint: "fp-nuc-prod-2", Scanner: "nuclei", Category: model.FindingCategoryDAST, RuleID: "cors-wild", Title: "CORS", Severity: "medium"},
+	}, false, nil); err != nil {
+		t.Fatalf("partial nuclei sweep: %v", err)
+	}
+	openProd, err := st.ListScanFindings(ctx, "t1", model.FindingFilter{Status: "open", Scanner: "nuclei"})
+	if err != nil || len(openProd) != 3 {
+		t.Fatalf("expected 3 open nuclei findings after reconcile=false, got %d (err=%v)", len(openProd), err)
+	}
+
+	// Full sweep with reconcile=true resolves ONLY absent (nuclei, https://api.acme.test, prod) findings.
+	resFull, err := st.RecordScanRunWithGate(ctx, "t1", model.ScanRun{
+		Scanner:      "nuclei",
+		Format:       "nuclei",
+		ArtifactType: "dast",
+		Target:       "https://api.acme.test",
+		Environment:  "prod",
+	}, []model.ScanFinding{
+		{Fingerprint: "fp-nuc-prod-2", Scanner: "nuclei", Category: model.FindingCategoryDAST, RuleID: "cors-wild", Title: "CORS", Severity: "medium"},
+	}, true, nil)
+	if err != nil {
+		t.Fatalf("full nuclei sweep: %v", err)
+	}
+	if resFull.Run.ResolvedFindings != 1 {
+		t.Fatalf("expected ResolvedFindings=1, got %d", resFull.Run.ResolvedFindings)
+	}
+
+	all, err := st.ListScanFindings(ctx, "t1", model.FindingFilter{Status: "all"})
+	if err != nil {
+		t.Fatalf("ListScanFindings: %v", err)
+	}
+	byFP := make(map[string]model.ScanFinding, len(all))
+	for _, f := range all {
+		byFP[f.Fingerprint] = f
+	}
+	if byFP["fp-nuc-prod-1"].Status != model.FindingStatusResolved {
+		t.Fatalf("expected fp-nuc-prod-1 resolved, got %s", byFP["fp-nuc-prod-1"].Status)
+	}
+	if byFP["fp-nuc-prod-2"].Status != model.FindingStatusOpen {
+		t.Fatalf("expected fp-nuc-prod-2 open, got %s", byFP["fp-nuc-prod-2"].Status)
+	}
+	if byFP["fp-nuc-stg-1"].Status != model.FindingStatusOpen {
+		t.Fatalf("expected staging finding to remain open, got %s", byFP["fp-nuc-stg-1"].Status)
+	}
+	if byFP["fp-prowler-prod-1"].Status != model.FindingStatusOpen {
+		t.Fatalf("expected prowler finding to remain open, got %s", byFP["fp-prowler-prod-1"].Status)
+	}
+}

@@ -11,8 +11,10 @@ const (
 const (
 	FindingCategorySCA       = "sca"
 	FindingCategorySAST      = "sast"
+	FindingCategoryDAST      = "dast"
 	FindingCategorySecret    = "secret"
 	FindingCategoryIaC       = "iac"
+	FindingCategoryMisconfig = "misconfig"
 	FindingCategoryContainer = "container"
 	FindingCategoryLicense   = "license"
 )
@@ -63,6 +65,7 @@ type ScanRun struct {
 	Environment      string            `json:"environment,omitempty"`
 	Target           string            `json:"target,omitempty"`
 	ImageDigest      string            `json:"image_digest,omitempty"`
+	ArtifactType     string            `json:"artifact_type,omitempty"`
 	TotalFindings    int               `json:"total_findings"`
 	NewFindings      int               `json:"new_findings"`
 	ResolvedFindings int               `json:"resolved_findings"`
@@ -99,6 +102,12 @@ type ScanFinding struct {
 	FilePath           string            `json:"file_path,omitempty"`
 	StartLine          int               `json:"start_line,omitempty"`
 	EndLine            int               `json:"end_line,omitempty"`
+	CodeSnippet        string            `json:"code_snippet,omitempty"`
+	SnippetStartLine   int               `json:"snippet_start_line,omitempty"`
+	EndpointURL        string            `json:"endpoint_url,omitempty"`
+	ResourceID         string            `json:"resource_id,omitempty"`
+	Remediation        string            `json:"remediation,omitempty"`
+	IncomingStatus     string            `json:"-"`
 	Repo               string            `json:"repo,omitempty"`
 	Branch             string            `json:"branch,omitempty"`
 	CommitSHA          string            `json:"commit_sha,omitempty"`
