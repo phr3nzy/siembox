@@ -83,7 +83,7 @@ func ValidateBaseURL(rawURL string, allowPrivate bool) error {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return fmt.Errorf("integrations: unsupported URL scheme %q (expected http or https)", u.Scheme)
 	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
 	if host == "" {
 		return errors.New("integrations: URL missing hostname")
 	}
@@ -100,9 +100,43 @@ func ValidateBaseURL(rawURL string, allowPrivate bool) error {
 			if isBlockedIP(ip) {
 				return fmt.Errorf("%w: %s", ErrBlockedURL, host)
 			}
+		} else if isObfuscatedNumericIP(host) {
+			return fmt.Errorf("%w: %s", ErrBlockedURL, host)
 		}
 	}
 	return nil
+}
+
+// isObfuscatedNumericIP catches non-canonical IPv4 encodings accepted by OS resolvers
+// (e.g., decimal 2130706433, hex 0x7f000001, octal 0177.0.0.1, or shorthand 127.1).
+func isObfuscatedNumericIP(host string) bool {
+	parts := strings.Split(host, ".")
+	if len(parts) == 0 || len(parts) > 4 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		if strings.HasPrefix(part, "0x") {
+			if len(part) == 2 {
+				return false
+			}
+			for i := 2; i < len(part); i++ {
+				c := part[i]
+				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+					return false
+				}
+			}
+			continue
+		}
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // Discoverer enumerates external repositories, cloud services, datastores, WAFs, R2 buckets,
@@ -539,7 +573,7 @@ func (d *Discoverer) discoverAWSElastiCache(ctx context.Context, cfg map[string]
 	if err := ValidateBaseURL(ep, d.allowPrivate); err != nil {
 		return nil, err
 	}
-	reqURL := ep + "/?Action=DescribeCacheClusters&Version=2015-02-02"
+	reqURL := ep + "/?Action=DescribeCacheClusters&ShowCacheNodeInfo=true&Version=2015-02-02"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, err
@@ -555,9 +589,17 @@ func (d *Discoverer) discoverAWSElastiCache(ctx context.Context, cfg map[string]
 
 	var parsed struct {
 		Clusters []struct {
-			ID     string `xml:"CacheClusterId"`
-			ARN    string `xml:"ARN"`
-			Engine string `xml:"Engine"`
+			ID                    string `xml:"CacheClusterId"`
+			ARN                   string `xml:"ARN"`
+			Engine                string `xml:"Engine"`
+			ConfigurationEndpoint struct {
+				Address string `xml:"Address"`
+			} `xml:"ConfigurationEndpoint"`
+			CacheNodes []struct {
+				Endpoint struct {
+					Address string `xml:"Address"`
+				} `xml:"Endpoint"`
+			} `xml:"CacheNodes>CacheNode"`
 		} `xml:"DescribeCacheClustersResult>CacheClusters>CacheCluster"`
 	}
 	if err := xml.Unmarshal(raw, &parsed); err != nil {
@@ -565,13 +607,23 @@ func (d *Discoverer) discoverAWSElastiCache(ctx context.Context, cfg map[string]
 	}
 	out := make([]model.DiscoveredResource, 0, len(parsed.Clusters))
 	for _, cl := range parsed.Clusters {
+		addr := strings.TrimSpace(cl.ConfigurationEndpoint.Address)
+		if addr == "" {
+			for _, node := range cl.CacheNodes {
+				if a := strings.TrimSpace(node.Endpoint.Address); a != "" {
+					addr = a
+					break
+				}
+			}
+		}
 		out = append(out, model.DiscoveredResource{
-			ID:     firstNonEmpty(cl.ARN, cl.ID),
-			Kind:   "elasticache",
-			Name:   cl.ID,
-			Region: region,
-			ARN:    cl.ARN,
-			Meta:   map[string]string{"engine": cl.Engine},
+			ID:       firstNonEmpty(cl.ARN, cl.ID),
+			Kind:     "elasticache",
+			Name:     cl.ID,
+			Region:   region,
+			ARN:      cl.ARN,
+			Endpoint: addr,
+			Meta:     map[string]string{"engine": cl.Engine},
 		})
 	}
 	return out, nil
@@ -639,13 +691,19 @@ func signAWSRequest(req *http.Request, service, region, accessKey, secretKey, se
 		req.Header.Set("X-Amz-Security-Token", sessionToken)
 	}
 
-	host := req.URL.Host
-	req.Header.Set("Host", host)
+	host := req.Host
+	if host == "" {
+		host = req.URL.Host
+		req.Host = host
+	}
 
 	signedHeaderMap := map[string]string{
 		"host":                 host,
 		"x-amz-content-sha256": payloadHash,
 		"x-amz-date":           amzDate,
+	}
+	if ct := req.Header.Get("Content-Type"); ct != "" {
+		signedHeaderMap["content-type"] = strings.TrimSpace(ct)
 	}
 	if t := req.Header.Get("X-Amz-Target"); t != "" {
 		signedHeaderMap["x-amz-target"] = strings.TrimSpace(t)
@@ -669,7 +727,7 @@ func signAWSRequest(req *http.Request, service, region, accessKey, secretKey, se
 	}
 	signedHeaders := strings.Join(keys, ";")
 
-	canonURI := req.URL.EscapedPath()
+	canonURI := awsURIEncode(req.URL.Path, false)
 	if canonURI == "" {
 		canonURI = "/"
 	}
@@ -730,7 +788,30 @@ func canonicalAWSQuery(q url.Values) string {
 }
 
 func awsPercentEncode(s string) string {
-	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
+	return awsURIEncode(s, true)
+}
+
+// awsURIEncode performs strict RFC 3986 percent-encoding required by AWS Signature Version 4
+// (keeping A-Z, a-z, 0-9, '-', '_', '.', and '~' unencoded).
+func awsURIEncode(s string, encodeSlash bool) string {
+	const hexChars = "0123456789ABCDEF"
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~' ||
+			(!encodeSlash && c == '/') {
+			sb.WriteByte(c)
+			continue
+		}
+		sb.WriteByte('%')
+		sb.WriteByte(hexChars[c>>4])
+		sb.WriteByte(hexChars[c&0x0F])
+	}
+	return sb.String()
 }
 
 // --- Cloudflare Discovery (Zones, R2 Buckets, K2 Streams) ---

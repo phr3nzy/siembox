@@ -155,38 +155,73 @@ func (c *Coordinator) startConfiguredK2(ctx context.Context) error {
 	if c == nil || c.cfg == nil {
 		return nil
 	}
-	if strings.TrimSpace(c.cfg.K2StreamID) == "" && strings.TrimSpace(c.cfg.K2Endpoint) == "" {
-		return nil
-	}
 
-	if c.cfg.K2ProduceEnabled {
-		if err := c.ConfigureK2Producer(ingest.K2Config{
-			StreamID:      c.cfg.K2StreamID,
-			Endpoint:      c.cfg.K2Endpoint,
-			Token:         c.cfg.K2Token,
-			MirrorSignals: c.cfg.K2MirrorSignals,
-		}); err != nil {
-			return err
+	envProducerStarted := false
+	if strings.TrimSpace(c.cfg.K2StreamID) != "" || strings.TrimSpace(c.cfg.K2Endpoint) != "" {
+		if c.cfg.K2ProduceEnabled {
+			if err := c.ConfigureK2Producer(ingest.K2Config{
+				StreamID:      c.cfg.K2StreamID,
+				Endpoint:      c.cfg.K2Endpoint,
+				Token:         c.cfg.K2Token,
+				MirrorSignals: c.cfg.K2MirrorSignals,
+			}); err != nil {
+				return err
+			}
+			envProducerStarted = true
+		}
+
+		if c.cfg.K2ConsumeEnabled {
+			slug := strings.TrimSpace(c.cfg.K2TenantSlug)
+			if slug == "" && c.cfg.SingleOrg {
+				slug = "default"
+			}
+			if slug != "" {
+				ten, err := c.meta.GetTenantBySlug(ctx, slug)
+				if err == nil && ten != nil {
+					if err := c.StartK2Consumer("env:"+ten.ID+":"+c.cfg.K2StreamID, ingest.K2Config{
+						StreamID:         c.cfg.K2StreamID,
+						Endpoint:         c.cfg.K2Endpoint,
+						Token:            c.cfg.K2Token,
+						TenantID:         ten.ID,
+						SubscriptionName: c.cfg.K2Subscription,
+						StartAt:          c.cfg.K2StartAt,
+					}); err != nil {
+						return err
+					}
+				}
+			}
 		}
 	}
 
-	if c.cfg.K2ConsumeEnabled {
-		slug := strings.TrimSpace(c.cfg.K2TenantSlug)
-		if slug == "" && c.cfg.SingleOrg {
-			slug = "default"
-		}
-		if slug != "" {
-			ten, err := c.meta.GetTenantBySlug(ctx, slug)
-			if err == nil && ten != nil {
-				if err := c.StartK2Consumer("env:"+ten.ID+":"+c.cfg.K2StreamID, ingest.K2Config{
-					StreamID:         c.cfg.K2StreamID,
-					Endpoint:         c.cfg.K2Endpoint,
-					Token:            c.cfg.K2Token,
-					TenantID:         ten.ID,
-					SubscriptionName: c.cfg.K2Subscription,
-					StartAt:          c.cfg.K2StartAt,
-				}); err != nil {
-					return err
+	// Restore persisted per-tenant K2 Streams consumers (and single-org mirror producer) across restarts.
+	if c.meta != nil {
+		if persisted, err := c.meta.ListEnabledK2TenantSettings(ctx); err == nil {
+			for _, ts := range persisted {
+				if ts.TenantID == "" || ts.TenantID == "demo" {
+					continue
+				}
+				if strings.TrimSpace(ts.K2StreamID) == "" && strings.TrimSpace(ts.K2Endpoint) == "" {
+					continue
+				}
+				if ts.K2ConsumeEnabled && strings.TrimSpace(ts.K2Token) != "" {
+					_ = c.StartK2Consumer("tenant:"+ts.TenantID+":"+ts.K2StreamID, ingest.K2Config{
+						StreamID:         ts.K2StreamID,
+						Endpoint:         ts.K2Endpoint,
+						Token:            ts.K2Token,
+						TenantID:         ts.TenantID,
+						SubscriptionName: ts.K2Subscription,
+						StartAt:          ts.K2StartAt,
+					})
+				}
+				if c.cfg.SingleOrg && !envProducerStarted && ts.K2ProduceEnabled && strings.TrimSpace(ts.K2Token) != "" {
+					if err := c.ConfigureK2Producer(ingest.K2Config{
+						StreamID:      ts.K2StreamID,
+						Endpoint:      ts.K2Endpoint,
+						Token:         ts.K2Token,
+						MirrorSignals: ts.K2MirrorSignals,
+					}); err == nil {
+						envProducerStarted = true
+					}
 				}
 			}
 		}

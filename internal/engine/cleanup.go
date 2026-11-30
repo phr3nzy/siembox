@@ -142,11 +142,13 @@ func (c *Coordinator) RunTenantCleanup(ctx context.Context, tenantID, actorID st
 		return nil, err
 	}
 
-	compacted, err := c.storage.CompactOnce(ctx, tenantID)
+	// Enforce retention BEFORE compaction so expired L0 segments are deleted outright
+	// rather than merged with fresh L0 segments into a newer L1 segment that escapes retention.
+	deletedSegs, freedBytes, err := c.storage.EnforceRetentionWithBytes(ctx, tenantID, now)
 	if err != nil {
 		return nil, err
 	}
-	deletedSegs, freedBytes, err := c.storage.EnforceRetentionWithBytes(ctx, tenantID, now)
+	compacted, err := c.storage.CompactOnce(ctx, tenantID)
 	if err != nil {
 		return nil, err
 	}

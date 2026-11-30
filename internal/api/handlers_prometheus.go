@@ -114,21 +114,21 @@ func (s *Server) writePrometheusMetrics(w http.ResponseWriter, r *http.Request) 
 				fmt.Fprintln(&sb, "# TYPE siembox_tenant_storage_bytes gauge")
 				for _, t := range tenants {
 					bytesUsed, _ := s.coord.Meta().TenantStorageBytes(ctx, t.ID)
-					fmt.Fprintf(&sb, "siembox_tenant_storage_bytes{tenant=%q} %d\n", escapePromLabel(t.Slug), bytesUsed)
+					fmt.Fprintf(&sb, "siembox_tenant_storage_bytes{tenant=\"%s\"} %d\n", escapePromLabel(t.Slug), bytesUsed)
 				}
 
 				fmt.Fprintln(&sb, "# HELP siembox_tenant_segments_total Cold segment count per tenant.")
 				fmt.Fprintln(&sb, "# TYPE siembox_tenant_segments_total gauge")
 				for _, t := range tenants {
 					segCnt, _ := s.coord.Meta().CountTenantSegments(ctx, t.ID)
-					fmt.Fprintf(&sb, "siembox_tenant_segments_total{tenant=%q} %d\n", escapePromLabel(t.Slug), segCnt)
+					fmt.Fprintf(&sb, "siembox_tenant_segments_total{tenant=\"%s\"} %d\n", escapePromLabel(t.Slug), segCnt)
 				}
 
 				fmt.Fprintln(&sb, "# HELP siembox_tenant_hot_ring_bytes HotRing memory bytes per tenant.")
 				fmt.Fprintln(&sb, "# TYPE siembox_tenant_hot_ring_bytes gauge")
 				for _, t := range tenants {
 					_, _, _, _, rs := s.coord.TenantActiveInventory(t.ID)
-					fmt.Fprintf(&sb, "siembox_tenant_hot_ring_bytes{tenant=%q} %d\n", escapePromLabel(t.Slug), rs.Bytes)
+					fmt.Fprintf(&sb, "siembox_tenant_hot_ring_bytes{tenant=\"%s\"} %d\n", escapePromLabel(t.Slug), rs.Bytes)
 				}
 
 				fmt.Fprintln(&sb, "# HELP siembox_tenant_ingest_eps Trailing 10s ingestion events per second per tenant.")
@@ -136,17 +136,17 @@ func (s *Server) writePrometheusMetrics(w http.ResponseWriter, r *http.Request) 
 				for _, t := range tenants {
 					rates := s.coord.IngestRateBreakdown(t.ID)
 					lbl := escapePromLabel(t.Slug)
-					fmt.Fprintf(&sb, "siembox_tenant_ingest_eps{tenant=%q,signal=\"total\"} %.3f\n", lbl, rates.EPS)
-					fmt.Fprintf(&sb, "siembox_tenant_ingest_eps{tenant=%q,signal=\"logs\"} %.3f\n", lbl, rates.LogsEPS)
-					fmt.Fprintf(&sb, "siembox_tenant_ingest_eps{tenant=%q,signal=\"spans\"} %.3f\n", lbl, rates.SpansEPS)
-					fmt.Fprintf(&sb, "siembox_tenant_ingest_eps{tenant=%q,signal=\"metrics\"} %.3f\n", lbl, rates.MetricsEPS)
+					fmt.Fprintf(&sb, "siembox_tenant_ingest_eps{tenant=\"%s\",signal=\"total\"} %.3f\n", lbl, rates.EPS)
+					fmt.Fprintf(&sb, "siembox_tenant_ingest_eps{tenant=\"%s\",signal=\"logs\"} %.3f\n", lbl, rates.LogsEPS)
+					fmt.Fprintf(&sb, "siembox_tenant_ingest_eps{tenant=\"%s\",signal=\"spans\"} %.3f\n", lbl, rates.SpansEPS)
+					fmt.Fprintf(&sb, "siembox_tenant_ingest_eps{tenant=\"%s\",signal=\"metrics\"} %.3f\n", lbl, rates.MetricsEPS)
 				}
 
 				fmt.Fprintln(&sb, "# HELP siembox_tenant_ingest_bytes_per_sec Trailing 10s ingestion bytes per second per tenant.")
 				fmt.Fprintln(&sb, "# TYPE siembox_tenant_ingest_bytes_per_sec gauge")
 				for _, t := range tenants {
 					rates := s.coord.IngestRateBreakdown(t.ID)
-					fmt.Fprintf(&sb, "siembox_tenant_ingest_bytes_per_sec{tenant=%q} %.3f\n", escapePromLabel(t.Slug), rates.BytesPerSec)
+					fmt.Fprintf(&sb, "siembox_tenant_ingest_bytes_per_sec{tenant=\"%s\"} %.3f\n", escapePromLabel(t.Slug), rates.BytesPerSec)
 				}
 			}
 		}

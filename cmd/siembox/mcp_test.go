@@ -176,3 +176,82 @@ func TestCLIMCPStdioBridgeRoundTrip(t *testing.T) {
 		t.Fatalf("expected valid audit chain after CLI MCP bridge, got %+v (err=%v)", ver, err)
 	}
 }
+
+func TestCLIUsersCreateOfflineAndOnline(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.SingleOrg = true
+	cfg.DemoWorkspace = false
+	cfg.FlushInterval = time.Hour
+
+	coord, err := engine.NewCoordinator(cfg)
+	if err != nil {
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+	ctx := context.Background()
+	if err := coord.Start(ctx); err != nil {
+		t.Fatalf("coord.Start: %v", err)
+	}
+	boot := coord.BootstrapResult()
+	srv := api.NewServer(coord, cfg)
+	ts := httptest.NewServer(srv.Handler())
+
+	// 1. Online mode: siembox users create --url <url>/ --token <bootstrapAdminKey> --role owner
+	var onlineOut bytes.Buffer
+	rootOnline := newRootCmd()
+	rootOnline.SetOut(&onlineOut)
+	rootOnline.SetErr(&onlineOut)
+	rootOnline.SetArgs([]string{
+		"users", "create",
+		"--url", ts.URL + "/",
+		"--token", boot.AdminAPIKey,
+		"--email", "cli-owner@acme.example",
+		"--password", "CliOwnerPass123!",
+		"--role", "owner",
+	})
+	if err := rootOnline.ExecuteContext(ctx); err != nil {
+		t.Fatalf("siembox users create online failed: %v (out=%s)", err, onlineOut.String())
+	}
+	if !strings.Contains(onlineOut.String(), "cli-owner@acme.example") {
+		t.Fatalf("expected cli-owner@acme.example in online output, got %s", onlineOut.String())
+	}
+	if _, _, err := coord.Tenants().AuthenticateUserInTenant(ctx, "default", "cli-owner@acme.example", "CliOwnerPass123!"); err != nil {
+		t.Fatalf("online-created user failed to authenticate: %v", err)
+	}
+
+	ts.Close()
+	_ = coord.Close()
+
+	// 2. Offline mode: siembox users create --data-dir <dir> --tenant default --role analyst
+	t.Setenv("SIEMBOX_TOKEN", "")
+	t.Setenv("SIEMBOX_API_KEY", "")
+	var offlineOut bytes.Buffer
+	rootOffline := newRootCmd()
+	rootOffline.SetOut(&offlineOut)
+	rootOffline.SetErr(&offlineOut)
+	rootOffline.SetArgs([]string{
+		"users", "create",
+		"--data-dir", dir,
+		"--tenant", "default",
+		"--email", "cli-analyst@acme.example",
+		"--password", "CliAnalystPass123!",
+		"--role", "analyst",
+	})
+	if err := rootOffline.ExecuteContext(ctx); err != nil {
+		t.Fatalf("siembox users create offline failed: %v (out=%s)", err, offlineOut.String())
+	}
+	if !strings.Contains(offlineOut.String(), "cli-analyst@acme.example") {
+		t.Fatalf("expected cli-analyst@acme.example in offline output, got %s", offlineOut.String())
+	}
+
+	store, svc, err := openLocalTenantService(dir)
+	if err != nil {
+		t.Fatalf("openLocalTenantService: %v", err)
+	}
+	defer store.Close()
+	u, _, err := svc.AuthenticateUserInTenant(ctx, "default", "cli-analyst@acme.example", "CliAnalystPass123!")
+	if err != nil || u.Role != model.RoleAnalyst {
+		t.Fatalf("offline-created analyst failed auth: u=%+v err=%v", u, err)
+	}
+}

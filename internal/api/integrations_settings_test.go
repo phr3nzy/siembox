@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/phr3nzy/siembox/internal/crypto"
+	"github.com/phr3nzy/siembox/internal/engine"
 	"github.com/phr3nzy/siembox/internal/integrations"
 	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/tenant"
@@ -455,5 +456,159 @@ func TestSettingsRetentionQuotaClampAndRepoMappingSync(t *testing.T) {
 	ver, err := coord.Meta().VerifyAuditChain(ctx, tenID)
 	if err != nil || !ver.Valid {
 		t.Fatalf("expected valid audit hash chain after cleanup, got %+v (%v)", ver, err)
+	}
+}
+
+func TestCleanupRetentionBeforeCompactionAtomicSettingsAndK2Restart(t *testing.T) {
+	dir := t.TempDir()
+	cfg := newTestConfig(dir)
+	cfg.SingleOrg = true
+	cfg.AllowPrivateWebhooks = true
+	cfg.TenantDiskQuotaBytes = 50_000_000
+	coord, _, ts := startTestServer(t, cfg)
+
+	ctx := context.Background()
+	boot := coord.BootstrapResult()
+	tenID := boot.Tenant.ID
+
+	_, _ = coord.Tenants().CreateUser(ctx, tenID, "owner@acme.io", "OwnerPass123!", model.RoleOwner)
+	_, _ = coord.Tenants().CreateUser(ctx, tenID, "admin@acme.io", "AdminPass123!", model.RoleAdmin)
+
+	login := func(email, pw string) string {
+		r, b := doJSON(t, http.MethodPost, ts.URL+"/api/v1/auth/login", "", map[string]string{"email": email, "password": pw})
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("login %s failed: %d %s", email, r.StatusCode, b)
+		}
+		var out struct{ Token string `json:"token"` }
+		_ = json.Unmarshal(b, &out)
+		return out.Token
+	}
+	ownerTok := login("owner@acme.io", "OwnerPass123!")
+	adminTok := login("admin@acme.io", "AdminPass123!")
+
+	// 1. Atomic PATCH /api/v1/settings: admin attempting storage switch alongside workspace_name & quota_bytes
+	// MUST receive 403 and leave BOTH workspace_name and quota_bytes untouched!
+	origTen, _ := coord.Meta().GetTenant(ctx, tenID)
+	rMixed, _ := doJSON(t, http.MethodPatch, ts.URL+"/api/v1/settings", adminTok, map[string]any{
+		"workspace_name":  "MutatedByRejectedReq",
+		"quota_bytes":     int64(12345),
+		"storage_backend": "r2",
+		"s3_bucket":       "evil-bucket",
+	})
+	if rMixed.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for admin mixed storage PATCH, got %d", rMixed.StatusCode)
+	}
+	afterTen, _ := coord.Meta().GetTenant(ctx, tenID)
+	if afterTen.Name != origTen.Name || afterTen.QuotaBytes != origTen.QuotaBytes {
+		t.Fatalf("SECURITY BUG: rejected 403 PATCH /settings partially mutated tenant: before=(%q,%d) after=(%q,%d)",
+			origTen.Name, origTen.QuotaBytes, afterTen.Name, afterTen.QuotaBytes)
+	}
+
+	// 2. Cleanup ordering regression: 1 EXPIRED L0 log segment (45d old) + 1 FRESH L0 log segment (1m old).
+	// Retention MUST run BEFORE compaction so expired segment is deleted (deleted_segments=1) and NOT merged into fresh L1!
+	now := time.Now().UTC()
+	if _, err := coord.Storage().WriteLogSegment(ctx, tenID, 0, []model.LogRecord{{
+		TenantID: tenID, Seq: 1, Timestamp: now.Add(-45 * 24 * time.Hour).UnixNano(), Severity: "INFO", Service: "checkout-api", Body: "expired-l0-log",
+	}}); err != nil {
+		t.Fatalf("WriteLogSegment expired: %v", err)
+	}
+	if _, err := coord.Storage().WriteLogSegment(ctx, tenID, 0, []model.LogRecord{{
+		TenantID: tenID, Seq: 2, Timestamp: now.Add(-1 * time.Minute).UnixNano(), Severity: "INFO", Service: "checkout-api", Body: "fresh-l0-log",
+	}}); err != nil {
+		t.Fatalf("WriteLogSegment fresh: %v", err)
+	}
+
+	rDry, bDry := doJSON(t, http.MethodPost, ts.URL+"/api/v1/settings/cleanup", ownerTok, map[string]any{"dry_run": true})
+	if rDry.StatusCode != http.StatusOK {
+		t.Fatalf("cleanup dry_run: %d %s", rDry.StatusCode, bDry)
+	}
+	var dryRes model.CleanupResult
+	_ = json.Unmarshal(bDry, &dryRes)
+	if dryRes.Plan.ExpiredSegments != 1 {
+		t.Fatalf("expected 1 expired segment in dry_run plan, got %+v", dryRes.Plan)
+	}
+	rExec, bExec := doJSON(t, http.MethodPost, ts.URL+"/api/v1/settings/cleanup", ownerTok, map[string]any{
+		"dry_run":       false,
+		"confirm_token": dryRes.Plan.ConfirmToken,
+	})
+	if rExec.StatusCode != http.StatusOK {
+		t.Fatalf("cleanup execute: %d %s", rExec.StatusCode, bExec)
+	}
+	var execRes model.CleanupResult
+	_ = json.Unmarshal(bExec, &execRes)
+	if execRes.DeletedSegments != 1 || execRes.FreedBytes <= 0 {
+		t.Fatalf("BUG: expired L0 segment was NOT deleted (likely merged into L1 before retention!): %+v", execRes)
+	}
+	segsLeft, _ := coord.Meta().ListSegments(ctx, tenID, model.SignalLogs, 0, now.Add(time.Hour).UnixNano())
+	if len(segsLeft) != 1 || segsLeft[0].MinTS < now.Add(-1*time.Hour).UnixNano() {
+		t.Fatalf("expected exactly 1 fresh log segment surviving, got %+v", segsLeft)
+	}
+
+	// 3. Monorepo finding attribution consistency: repo mapped to checkout-api MUST NOT capture
+	// findings explicitly tagged with service="billing-worker".
+	_, _ = coord.Meta().UpsertAssetMapping(ctx, model.AssetMapping{
+		TenantID: tenID, MatchKind: model.MappingKindRepo, Pattern: "acme/commerce-mono",
+		TargetAssetType: model.AssetTypeService, TargetAssetID: "checkout-api",
+	})
+	_, err := coord.IngestScan(ctx, tenID, model.ScanIngestMetadata{
+		Format:  "trivy",
+		Repo:    "acme/commerce-mono",
+		Service: "billing-worker",
+		Branch:  "main",
+	}, []byte(`{"SchemaVersion":2,"Results":[{"Target":"worker/go.mod","Class":"lang-pkgs","Vulnerabilities":[{"VulnerabilityID":"CVE-2026-9999","PkgName":"queue","InstalledVersion":"1.0","FixedVersion":"1.1","Severity":"HIGH","Title":"Worker-only bug"}]}]}`))
+	if err != nil {
+		t.Fatalf("IngestScan billing-worker: %v", err)
+	}
+	rDos, bDos := doJSON(t, http.MethodGet, ts.URL+"/api/v1/command/assets/service/checkout-api", ownerTok, nil)
+	if rDos.StatusCode != http.StatusOK {
+		t.Fatalf("GET checkout-api dossier: %d %s", rDos.StatusCode, bDos)
+	}
+	if strings.Contains(string(bDos), "CVE-2026-9999") {
+		t.Fatalf("finding explicitly owned by billing-worker leaked into checkout-api dossier via repo mapping: %s", bDos)
+	}
+
+	// 4. Persisted K2 consumer survival across Coordinator restart + clean stream switchover.
+	k2Mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/subscriptions") {
+			_, _ = w.Write([]byte(`{"id":"sub-1"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"batch_id":null,"records":[]}`))
+	}))
+	defer k2Mock.Close()
+
+	rK2, bK2 := doJSON(t, http.MethodPatch, ts.URL+"/api/v1/settings", ownerTok, map[string]any{
+		"k2_consume_enabled": true,
+		"k2_stream_id":       "stream-persist-1",
+		"k2_endpoint":        k2Mock.URL,
+		"k2_token":           "cf-k2-secret-token",
+	})
+	if rK2.StatusCode != http.StatusOK {
+		t.Fatalf("configure K2 consumer: %d %s", rK2.StatusCode, bK2)
+	}
+	if _, active := coord.K2ConsumerStats("tenant:" + tenID + ":stream-persist-1"); !active {
+		t.Fatalf("expected stream-persist-1 K2 consumer active")
+	}
+
+	// Shut down first coordinator and restart a fresh Coordinator on the same DataDir without K2 env flags.
+	ts.Close()
+	if err := coord.Close(); err != nil {
+		t.Fatalf("close coord 1: %v", err)
+	}
+
+	cfg2 := newTestConfig(dir)
+	cfg2.SingleOrg = true
+	cfg2.AllowPrivateWebhooks = true
+	coord2, err := engine.NewCoordinator(cfg2)
+	if err != nil {
+		t.Fatalf("NewCoordinator 2: %v", err)
+	}
+	defer func() { _ = coord2.Close() }()
+	if err := coord2.Start(ctx); err != nil {
+		t.Fatalf("coord2.Start: %v", err)
+	}
+	if _, active := coord2.K2ConsumerStats("tenant:" + tenID + ":stream-persist-1"); !active {
+		t.Fatalf("expected persisted K2 consumer stream-persist-1 automatically restored on daemon restart")
 	}
 }

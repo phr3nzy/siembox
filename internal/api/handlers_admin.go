@@ -43,6 +43,15 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	// Reject ScopeAgent keys even if supplied via Authorization header on /api/v1/auth/login.
+	if hdrTok := extractBearerToken(r); strings.HasPrefix(hdrTok, "sbx_agt_") {
+		if p, err := s.coord.Tenants().VerifyAPIKey(r.Context(), hdrTok); err == nil && p != nil && p.Scope == model.ScopeAgent {
+			s.recordAudit(r, p, "auth.login", "session", p.KeyID, "denied", nil, map[string]any{"reason": "agent_key_disallowed_on_login"})
+			writeJSONError(w, http.StatusForbidden, "agent keys are restricted to /mcp")
+			return
+		}
+	}
+
 	var body struct {
 		TenantSlug string `json:"tenant_slug"`
 		Email      string `json:"email"`
@@ -178,9 +187,14 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		writeDecodeJSONError(w, "", err)
 		return
 	}
+	body.Scope = model.KeyScope(strings.ToLower(strings.TrimSpace(string(body.Scope))))
 	if body.Scope == model.ScopeAdmin && !p.CanManageOwners() {
 		s.recordAudit(r, p, "api_key.create", "api_key", body.Name, "denied", nil, map[string]any{"scope": body.Scope})
 		writeJSONError(w, http.StatusForbidden, "owner role required to mint admin keys")
+		return
+	}
+	if body.ExpiresAt < 0 || body.ExpiresInDays < 0 {
+		writeJSONError(w, http.StatusBadRequest, "expires_at and expires_in_days must not be negative")
 		return
 	}
 	expiresAt := body.ExpiresAt
@@ -216,6 +230,20 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRevokeKey(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	id := strings.TrimSpace(chi.URLParam(r, "id"))
+	target, err := s.coord.Meta().GetAPIKey(r.Context(), p.TenantID, id)
+	if err != nil {
+		if errors.Is(err, meta.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "api key not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if target.Scope == model.ScopeAdmin && !p.CanManageOwners() {
+		s.recordAudit(r, p, "api_key.revoke", "api_key", target.ID, "denied", map[string]any{"scope": target.Scope}, nil)
+		writeJSONError(w, http.StatusForbidden, "owner role required to revoke admin keys")
+		return
+	}
 	if err := s.coord.Meta().RevokeAPIKey(r.Context(), p.TenantID, id); err != nil {
 		if errors.Is(err, meta.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "api key not found")
@@ -224,7 +252,7 @@ func (s *Server) handleRevokeKey(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.recordAudit(r, p, "api_key.revoke", "api_key", id, "ok", nil, nil)
+	s.recordAudit(r, p, "api_key.revoke", "api_key", id, "ok", map[string]any{"scope": target.Scope, "name": target.Name}, nil)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

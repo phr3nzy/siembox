@@ -1,17 +1,20 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/phr3nzy/siembox/internal/config"
@@ -25,8 +28,10 @@ import (
 
 const (
 	// ProtocolVersion is the MCP Streamable HTTP specification version advertised by Siembox.
-	ProtocolVersion = "2025-03-26"
-	maxMCPBodyBytes = 4 << 20
+	ProtocolVersion        = "2025-03-26"
+	maxMCPBodyBytes        = 4 << 20
+	maxMCPBatchSize        = 32
+	rateAuditDebounceWin   = 10 * time.Second
 )
 
 // PostureProvider supplies live Sitrep and Asset Inspector dossiers (implemented by api.Server).
@@ -37,9 +42,11 @@ type PostureProvider interface {
 
 // Server implements the native Siembox Model Context Protocol (MCP) Streamable HTTP JSON-RPC 2.0 server.
 type Server struct {
-	coord   *engine.Coordinator
-	cfg     *config.Config
-	posture PostureProvider
+	coord         *engine.Coordinator
+	cfg           *config.Config
+	posture       PostureProvider
+	rateAuditMu   sync.Mutex
+	rateAuditLast map[string]time.Time
 }
 
 // NewServer constructs an MCP Server wired to the Siembox Coordinator and optional PostureProvider.
@@ -51,9 +58,10 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config, posture PosturePro
 		cfg = config.Default()
 	}
 	return &Server{
-		coord:   coord,
-		cfg:     cfg,
-		posture: posture,
+		coord:         coord,
+		cfg:           cfg,
+		posture:       posture,
+		rateAuditLast: make(map[string]time.Time),
 	}
 }
 
@@ -152,23 +160,109 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Per-key token-bucket RPM rate limit for AI-agent keys.
+	r.Body = http.MaxBytesReader(w, r.Body, maxMCPBodyBytes)
+	defer r.Body.Close()
+
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeHTTPError(w, http.StatusRequestEntityTooLarge, "request body exceeds 4 MiB limit")
+			return
+		}
+		writeRPC(w, jsonRPCResponse{
+			JSONRPC: "2.0",
+			Error:   &jsonRPCError{Code: -32700, Message: "parse error: " + err.Error()},
+		})
+		return
+	}
+	trimmed := bytes.TrimSpace(rawBody)
+	if len(trimmed) == 0 {
+		writeRPC(w, jsonRPCResponse{
+			JSONRPC: "2.0",
+			Error:   &jsonRPCError{Code: -32700, Message: "parse error: empty request body"},
+		})
+		return
+	}
+
+	// Support JSON-RPC 2.0 batch arrays (MCP 2025-03-26 Streamable HTTP).
+	if trimmed[0] == '[' {
+		var batch []jsonRPCRequest
+		if err := json.Unmarshal(trimmed, &batch); err != nil {
+			writeRPC(w, jsonRPCResponse{
+				JSONRPC: "2.0",
+				Error:   &jsonRPCError{Code: -32700, Message: "parse error: " + err.Error()},
+			})
+			return
+		}
+		if len(batch) == 0 {
+			writeRPC(w, jsonRPCResponse{
+				JSONRPC: "2.0",
+				Error:   &jsonRPCError{Code: -32600, Message: "invalid request: empty batch"},
+			})
+			return
+		}
+		if len(batch) > maxMCPBatchSize {
+			writeRPC(w, jsonRPCResponse{
+				JSONRPC: "2.0",
+				Error:   &jsonRPCError{Code: -32600, Message: fmt.Sprintf("invalid request: batch exceeds max size %d", maxMCPBatchSize)},
+			})
+			return
+		}
+
+		// Consume one token per request in the batch so batching cannot bypass per-key RPM limits.
+		if p.Scope == model.ScopeAgent {
+			for range batch {
+				if !s.coord.Tenants().AllowAPIKeyRequest(p.KeyID, p.RateLimitRPM) {
+					s.recordRateLimitedAudit(r, p)
+					w.Header().Set("Retry-After", "1")
+					writeHTTPError(w, http.StatusTooManyRequests, "agent key rate limit exceeded")
+					return
+				}
+			}
+		}
+
+		sessionID := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
+		for _, item := range batch {
+			if sessionID == "" && item.Method == "initialize" {
+				sessionID = newSessionID()
+				break
+			}
+		}
+		if sessionID != "" {
+			w.Header().Set("Mcp-Session-Id", sessionID)
+		}
+
+		responses := make([]jsonRPCResponse, 0, len(batch))
+		for _, item := range batch {
+			if item.JSONRPC == "" {
+				item.JSONRPC = "2.0"
+			}
+			if isJSONRPCNotification(item) {
+				continue
+			}
+			responses = append(responses, s.dispatchRPC(r, p, item))
+		}
+		if len(responses) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		writeRPCBatch(w, responses)
+		return
+	}
+
+	// Single JSON-RPC 2.0 object request.
 	if p.Scope == model.ScopeAgent {
 		if !s.coord.Tenants().AllowAPIKeyRequest(p.KeyID, p.RateLimitRPM) {
-			s.recordAudit(r, p, "mcp.rate_limited", "mcp", p.KeyID, "denied", nil, map[string]any{
-				"rate_limit_rpm": p.RateLimitRPM,
-			})
+			s.recordRateLimitedAudit(r, p)
 			w.Header().Set("Retry-After", "1")
 			writeHTTPError(w, http.StatusTooManyRequests, "agent key rate limit exceeded")
 			return
 		}
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, maxMCPBodyBytes)
-	defer r.Body.Close()
-
 	var req jsonRPCRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.Unmarshal(trimmed, &req); err != nil {
 		writeRPC(w, jsonRPCResponse{
 			JSONRPC: "2.0",
 			Error:   &jsonRPCError{Code: -32700, Message: "parse error: " + err.Error()},
@@ -187,14 +281,42 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Mcp-Session-Id", sessionID)
 	}
 
-	// JSON-RPC notifications (no id) require no response body.
-	if len(req.ID) == 0 && strings.HasPrefix(req.Method, "notifications/") {
+	// JSON-RPC notifications (omitted id) require no response body.
+	if isJSONRPCNotification(req) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 
 	resp := s.dispatchRPC(r, p, req)
 	writeRPC(w, resp)
+}
+
+func isJSONRPCNotification(req jsonRPCRequest) bool {
+	return len(bytes.TrimSpace(req.ID)) == 0
+}
+
+func (s *Server) recordRateLimitedAudit(r *http.Request, p *tenant.Principal) {
+	if s == nil || p == nil || p.KeyID == "" {
+		return
+	}
+	now := time.Now().UTC()
+	s.rateAuditMu.Lock()
+	if s.rateAuditLast == nil {
+		s.rateAuditLast = make(map[string]time.Time)
+	}
+	if last, ok := s.rateAuditLast[p.KeyID]; ok && now.Sub(last) < rateAuditDebounceWin {
+		s.rateAuditMu.Unlock()
+		return
+	}
+	if len(s.rateAuditLast) >= 4096 {
+		clear(s.rateAuditLast)
+	}
+	s.rateAuditLast[p.KeyID] = now
+	s.rateAuditMu.Unlock()
+
+	s.recordAudit(r, p, "mcp.rate_limited", "mcp", p.KeyID, "denied", nil, map[string]any{
+		"rate_limit_rpm": p.RateLimitRPM,
+	})
 }
 
 func (s *Server) dispatchRPC(r *http.Request, p *tenant.Principal, req jsonRPCRequest) jsonRPCResponse {
@@ -470,19 +592,19 @@ func (s *Server) executeTool(ctx context.Context, p *tenant.Principal, name stri
 		if pErr != nil {
 			return "siql", "", nil, nil, pErr
 		}
-		effectiveQuery := args.Query
-		// Scope `audit` SiQL queries strictly to own actor_id for read-only agent keys BEFORE any
-		// downstream `where`/`stats`/`fields` stages run (prevents aggregate cross-actor leakage).
+		execCtx := ctx
+		// Enforce actor_id scoping directly at the SQLite query boundary for read-only agent keys
+		// before any downstream SiQL stage runs (unbypassable by comments, Unicode whitespace, or aggregates).
 		if ast.Source == model.SignalAudit && isReadOnlyAgent(p) {
-			effectiveQuery = scopeAuditQueryToActor(args.Query, p.KeyID)
+			execCtx = siql.WithAuditActorScope(ctx, p.KeyID)
 		}
-		req := model.QueryRequest{Query: effectiveQuery}
+		req := model.QueryRequest{Query: args.Query}
 		if d := parseOptionalRange(args.Range); d > 0 {
 			now := time.Now().UTC()
 			req.EndNS = now.UnixNano()
 			req.StartNS = now.Add(-d).UnixNano()
 		}
-		res, qErr := s.coord.SIQL().Execute(ctx, p.TenantID, req)
+		res, qErr := s.coord.SIQL().Execute(execCtx, p.TenantID, req)
 		if qErr != nil {
 			return "siql", "", nil, nil, qErr
 		}
@@ -492,7 +614,9 @@ func (s *Server) executeTool(ctx context.Context, p *tenant.Principal, name stri
 		var args struct {
 			Range string `json:"range"`
 		}
-		_ = json.Unmarshal(rawArgs, &args)
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "posture", "", nil, nil, err
+		}
 		rng := firstNonEmpty(args.Range, "24h")
 		sitrep, sErr := s.getSitrep(ctx, p.TenantID, rng)
 		return "posture", "range:" + rng, nil, sitrep, sErr
@@ -538,7 +662,9 @@ func (s *Server) executeTool(ctx context.Context, p *tenant.Principal, name stri
 			Action    string `json:"action"`
 			Limit     int    `json:"limit"`
 		}
-		_ = json.Unmarshal(rawArgs, &args)
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "audit_log", p.TenantID, nil, nil, err
+		}
 		limit := args.Limit
 		if limit <= 0 {
 			limit = 100
@@ -598,13 +724,17 @@ func (s *Server) executeTool(ctx context.Context, p *tenant.Principal, name stri
 		if sid == "" {
 			return "attack_story", "", nil, nil, errors.New("story_id is required")
 		}
+		var prev any
+		if prevStory, _ := s.coord.Meta().GetAttackStory(ctx, p.TenantID, sid); prevStory != nil {
+			prev = map[string]any{"status": prevStory.Status, "case_id": prevStory.CaseID}
+		}
 		assignee := firstNonEmpty(args.Assignee, p.AgentName, p.Email, p.KeyID)
 		c, cErr := s.coord.Stories().PromoteToCase(ctx, p.TenantID, sid, assignee)
 		if cErr != nil {
-			return "attack_story", sid, nil, nil, cErr
+			return "attack_story", sid, prev, nil, cErr
 		}
 		s.coord.BumpCommandEpoch(p.TenantID)
-		return "attack_story", sid, nil, map[string]any{"case": c}, nil
+		return "attack_story", sid, prev, map[string]any{"case": c}, nil
 
 	case "siembox_triage_finding":
 		var args struct {
@@ -618,11 +748,15 @@ func (s *Server) executeTool(ctx context.Context, p *tenant.Principal, name stri
 		if fid == "" || strings.TrimSpace(args.Status) == "" {
 			return "scan_finding", fid, nil, nil, errors.New("finding_id and status are required")
 		}
+		var prev any
+		if prevFinding, _ := s.coord.Meta().GetScanFinding(ctx, p.TenantID, fid); prevFinding != nil {
+			prev = map[string]any{"status": prevFinding.Status}
+		}
 		if uErr := s.coord.Meta().UpdateFindingStatus(ctx, p.TenantID, fid, args.Status); uErr != nil {
-			return "scan_finding", fid, nil, nil, uErr
+			return "scan_finding", fid, prev, nil, uErr
 		}
 		s.coord.BumpCommandEpoch(p.TenantID)
-		return "scan_finding", fid, nil, map[string]any{"finding_id": fid, "status": args.Status, "ok": true}, nil
+		return "scan_finding", fid, prev, map[string]any{"finding_id": fid, "status": args.Status, "ok": true}, nil
 
 	case "siembox_trust_baseline":
 		var args struct {
@@ -725,37 +859,72 @@ func (s *Server) executeTool(ctx context.Context, p *tenant.Principal, name stri
 			return "integration", nameStr, prev, nil, err
 		}
 
-		// Auto-sync repo/ARN/WAF mappings from selected_resources.
+		// Auto-sync repo/ARN/WAF/DB mappings from selected_resources (reusing discovered ARNs/endpoints when present).
+		discoveredByID := make(map[string]model.DiscoveredResource, len(saved.Discovered))
+		for _, d := range saved.Discovered {
+			discoveredByID[d.ID] = d
+			if d.Name != "" {
+				discoveredByID[d.Name] = d
+			}
+		}
 		synced := 0
 		for _, sel := range args.SelectedResources {
 			if strings.TrimSpace(sel.TargetAssetID) == "" {
 				continue
 			}
 			kind := strings.ToLower(strings.TrimSpace(sel.Kind))
+			disc, hasDisc := discoveredByID[sel.ID]
+			if !hasDisc && sel.Name != "" {
+				disc, hasDisc = discoveredByID[sel.Name]
+			}
 			targetType := firstNonEmpty(sel.TargetAssetType, model.AssetTypeService)
-			var mk, pat string
+			var toUpsert []model.AssetMapping
 			switch kind {
 			case "repo", "":
-				mk = model.MappingKindRepo
-				pat = firstNonEmpty(sel.Name, sel.ID)
+				if pat := firstNonEmpty(sel.Name, disc.Name, sel.ID); pat != "" {
+					toUpsert = append(toUpsert, model.AssetMapping{
+						TenantID:        p.TenantID,
+						MatchKind:       model.MappingKindRepo,
+						Pattern:         pat,
+						TargetAssetType: targetType,
+						TargetAssetID:   sel.TargetAssetID,
+					})
+				}
 			case "waf_webacl":
-				mk = model.MappingKindWAFWebACL
-				pat = firstNonEmpty(sel.ID, sel.Name)
+				if pat := firstNonEmpty(disc.ARN, sel.ID, sel.Name); pat != "" {
+					toUpsert = append(toUpsert, model.AssetMapping{
+						TenantID:        p.TenantID,
+						MatchKind:       model.MappingKindWAFWebACL,
+						Pattern:         pat,
+						TargetAssetType: targetType,
+						TargetAssetID:   sel.TargetAssetID,
+					})
+				}
 			case "ecs_service", "rds_instance", "elasticache":
-				mk = model.MappingKindCloudARNPrefix
-				pat = firstNonEmpty(sel.ID, sel.Name)
 				if kind != "ecs_service" && sel.TargetAssetType == "" {
 					targetType = model.AssetTypeDatastore
 				}
+				if arn := firstNonEmpty(disc.ARN, sel.ID); strings.HasPrefix(strings.ToLower(arn), "arn:") {
+					toUpsert = append(toUpsert, model.AssetMapping{
+						TenantID:        p.TenantID,
+						MatchKind:       model.MappingKindCloudARNPrefix,
+						Pattern:         arn,
+						TargetAssetType: targetType,
+						TargetAssetID:   sel.TargetAssetID,
+					})
+				}
+				if disc.Endpoint != "" && (kind == "rds_instance" || kind == "elasticache") {
+					toUpsert = append(toUpsert, model.AssetMapping{
+						TenantID:        p.TenantID,
+						MatchKind:       model.MappingKindDBHost,
+						Pattern:         disc.Endpoint,
+						TargetAssetType: model.AssetTypeDatastore,
+						TargetAssetID:   sel.TargetAssetID,
+					})
+				}
 			}
-			if mk != "" && pat != "" {
-				if _, uErr := s.coord.Meta().UpsertAssetMapping(ctx, model.AssetMapping{
-					TenantID:        p.TenantID,
-					MatchKind:       mk,
-					Pattern:         pat,
-					TargetAssetType: targetType,
-					TargetAssetID:   sel.TargetAssetID,
-				}); uErr == nil {
+			for _, m := range toUpsert {
+				if _, uErr := s.coord.Meta().UpsertAssetMapping(ctx, m); uErr == nil {
 					synced++
 				}
 			}
@@ -971,7 +1140,8 @@ func auditSummaryAfter(toolName string, rawArgs json.RawMessage, out any) map[st
 	summary := map[string]any{
 		"arguments": rawOrEmptyJSON(rawArgs),
 	}
-	if toolName == "siembox_run_cleanup" {
+	switch toolName {
+	case "siembox_run_cleanup":
 		if cr, ok := out.(*model.CleanupResult); ok && cr != nil {
 			summary["dry_run"] = cr.DryRun
 			summary["deleted_segments"] = cr.DeletedSegments
@@ -979,6 +1149,37 @@ func auditSummaryAfter(toolName string, rawArgs json.RawMessage, out any) map[st
 			summary["freed_bytes"] = cr.FreedBytes
 			summary["reclaimable_bytes"] = cr.Plan.ReclaimableBytes
 			summary["audit_logs_preserved"] = cr.AuditLogsPreserved
+		}
+	case "siembox_update_retention":
+		if m, ok := out.(map[string]any); ok {
+			if ts, ok := m["tenant_settings"].(*model.TenantSettings); ok && ts != nil {
+				summary["logs_days"] = ts.RetentionLogsDays
+				summary["spans_days"] = ts.RetentionSpansDays
+				summary["metrics_days"] = ts.RetentionMetricsDays
+				summary["quota_bytes"] = ts.QuotaBytes
+			}
+			if clamped, ok := m["quota_clamped"].(bool); ok {
+				summary["quota_clamped"] = clamped
+			}
+		}
+	case "siembox_promote_story_to_case":
+		if m, ok := out.(map[string]any); ok {
+			if c, ok := m["case"].(*model.Case); ok && c != nil {
+				summary["case_id"] = c.ID
+				summary["assignee"] = c.Assignee
+			}
+		}
+	case "siembox_triage_story":
+		if m, ok := out.(map[string]any); ok {
+			if st, ok := m["story"].(*model.AttackStory); ok && st != nil {
+				summary["status"] = st.Status
+			}
+		}
+	case "siembox_configure_integration":
+		if m, ok := out.(map[string]any); ok {
+			if synced, ok := m["synced_mappings"].(int); ok {
+				summary["synced_mappings"] = synced
+			}
 		}
 	}
 	return summary
@@ -1104,6 +1305,12 @@ func writeRPC(w http.ResponseWriter, resp jsonRPCResponse) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func writeRPCBatch(w http.ResponseWriter, resps []jsonRPCResponse) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(resps)
 }
 
 func writeHTTPError(w http.ResponseWriter, code int, msg string) {
@@ -1287,33 +1494,4 @@ func allToolDefinitions() []toolDefinition {
 			},
 		},
 	}
-}
-
-func scopeAuditQueryToActor(rawQuery, actorID string) string {
-	i := 0
-	n := len(rawQuery)
-	for i < n {
-		if rawQuery[i] == '#' {
-			for i < n && rawQuery[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		if rawQuery[i] == ' ' || rawQuery[i] == '\t' || rawQuery[i] == '\r' || rawQuery[i] == '\n' {
-			i++
-			continue
-		}
-		break
-	}
-	for i < n && (rawQuery[i] == '_' ||
-		(rawQuery[i] >= 'a' && rawQuery[i] <= 'z') ||
-		(rawQuery[i] >= 'A' && rawQuery[i] <= 'Z') ||
-		(rawQuery[i] >= '0' && rawQuery[i] <= '9')) {
-		i++
-	}
-	rest := strings.TrimSpace(rawQuery[i:])
-	if rest == "" {
-		return fmt.Sprintf("audit | where actor_id == %q", actorID)
-	}
-	return fmt.Sprintf("audit | where actor_id == %q\n%s", actorID, rest)
 }

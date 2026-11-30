@@ -23,6 +23,21 @@ import (
 	"github.com/phr3nzy/siembox/internal/store/meta"
 )
 
+type auditActorScopeKey struct{}
+
+type auditActorScope struct {
+	actorID string
+}
+
+// WithAuditActorScope restricts SiQL `audit` source scans on ctx strictly to rows
+// matching actorID at the SQLite query layer before any downstream SiQL stage executes.
+func WithAuditActorScope(ctx context.Context, actorID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, auditActorScopeKey{}, auditActorScope{actorID: strings.TrimSpace(actorID)})
+}
+
 // Engine executes SiQL queries across cold Parquet segments, SQLite signals, and hotring memory.
 type Engine struct {
 	meta    *meta.Store
@@ -931,11 +946,19 @@ func (e *Engine) scanAuditLogs(
 	if plan.Impossible || e.meta == nil {
 		return nil
 	}
-	rows, err := e.meta.ListAuditLogs(ctx, tenantID, model.AuditFilter{
+	filter := model.AuditFilter{
 		MinTS: plan.MinTS,
 		MaxTS: plan.MaxTS,
 		Limit: 10000,
-	})
+	}
+	scopedActor, hasScope := ctx.Value(auditActorScopeKey{}).(auditActorScope)
+	if hasScope {
+		if scopedActor.actorID == "" {
+			return nil
+		}
+		filter.ActorID = scopedActor.actorID
+	}
+	rows, err := e.meta.ListAuditLogs(ctx, tenantID, filter)
 	if err != nil {
 		return err
 	}
@@ -943,6 +966,9 @@ func (e *Engine) scanAuditLogs(
 	for i := range rows {
 		rec := &rows[i]
 		if rec.TenantID != tenantID {
+			continue
+		}
+		if hasScope && rec.ActorID != scopedActor.actorID {
 			continue
 		}
 		if !emit(auditToEvalRow(rec)) {

@@ -322,8 +322,14 @@ func (s *Server) applyIntegrationSelections(ctx context.Context, integ *model.In
 			}
 			if streamID != "" && cfToken != "" {
 				endpoint := strings.TrimSpace(disc.Endpoint)
+				if endpoint != "" {
+					if vErr := integrations.ValidateBaseURL(endpoint, s.cfg.AllowPrivateWebhooks); vErr != nil {
+						return syncedMappings, k2Attached, vErr
+					}
+				}
 				startAt := firstNonEmptyAPI(sel.K2StartAt, "latest")
 				ts := s.loadEffectiveTenantSettings(ctx, integ.TenantID)
+				prevStreamID := ts.K2StreamID
 				ts.K2ConsumeEnabled = true
 				ts.K2StreamID = streamID
 				ts.K2Endpoint = endpoint
@@ -331,6 +337,9 @@ func (s *Server) applyIntegrationSelections(ctx context.Context, integ *model.In
 				ts.K2Token = cfToken
 				if _, uErr := s.coord.Meta().UpsertTenantSettings(ctx, *ts); uErr != nil {
 					return syncedMappings, k2Attached, uErr
+				}
+				if prevStreamID != "" && prevStreamID != streamID {
+					s.coord.StopK2Consumer("tenant:" + integ.TenantID + ":" + prevStreamID)
 				}
 				_ = s.coord.StartK2Consumer("tenant:"+integ.TenantID+":"+streamID, ingest.K2Config{
 					StreamID:         streamID,
@@ -557,13 +566,16 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		"storage_backend":        is.StorageBackend,
 	}
 
-	// Validate & apply tenant settings.
+	// Phase 1: Authorize & validate ALL requested changes BEFORE executing any persistence write.
+	var (
+		newWorkspaceName string
+		newQuotaBytes    int64
+		quotaChanged     bool
+		quotaClamped     bool
+	)
 	if body.WorkspaceName != nil && strings.TrimSpace(*body.WorkspaceName) != "" {
-		if err := s.coord.Meta().UpdateTenantName(r.Context(), p.TenantID, strings.TrimSpace(*body.WorkspaceName)); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		ts.WorkspaceName = strings.TrimSpace(*body.WorkspaceName)
+		newWorkspaceName = strings.TrimSpace(*body.WorkspaceName)
+		ts.WorkspaceName = newWorkspaceName
 	}
 	if body.RetentionLogsDays != nil {
 		if *body.RetentionLogsDays < 1 || *body.RetentionLogsDays > 3650 {
@@ -586,7 +598,6 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		ts.RetentionMetricsDays = *body.RetentionMetricsDays
 	}
-	quotaClamped := false
 	if body.QuotaBytes != nil {
 		if *body.QuotaBytes <= 0 {
 			writeJSONError(w, http.StatusBadRequest, "quota_bytes must be > 0")
@@ -597,10 +608,8 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 			q = ts.PlatformQuotaBytes
 			quotaClamped = true
 		}
-		if err := s.coord.Meta().UpdateTenantQuota(r.Context(), p.TenantID, q); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
+		newQuotaBytes = q
+		quotaChanged = true
 		ts.QuotaBytes = q
 	}
 	if body.OnboardingCompleted != nil {
@@ -702,8 +711,13 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 			is.ObjectCacheBytes = *body.ObjectCacheBytes
 		}
 
+		effectiveS3Endpoint := is.S3Endpoint
+		if is.StorageBackend == "s3" && effectiveS3Endpoint == "" && is.S3Region != "" && !strings.EqualFold(is.S3Region, "auto") {
+			effectiveS3Endpoint = "https://s3." + is.S3Region + ".amazonaws.com"
+			is.S3Endpoint = effectiveS3Endpoint
+		}
 		if err := s.coord.SwitchStorageBackend(is.StorageBackend, storage.S3Config{
-			Endpoint:     is.S3Endpoint,
+			Endpoint:     effectiveS3Endpoint,
 			Region:       is.S3Region,
 			Bucket:       is.S3Bucket,
 			Prefix:       is.S3Prefix,
@@ -715,11 +729,27 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("switch storage backend: %v", err))
 			return
 		}
+	}
+
+	// Phase 2: All validation & backend switches succeeded — commit persistence changes cleanly.
+	if storageTouch {
 		if savedIS, err := s.coord.Meta().UpsertInstanceSettings(r.Context(), *is); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		} else {
 			is = savedIS
+		}
+	}
+	if newWorkspaceName != "" {
+		if err := s.coord.Meta().UpdateTenantName(r.Context(), p.TenantID, newWorkspaceName); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if quotaChanged {
+		if err := s.coord.Meta().UpdateTenantQuota(r.Context(), p.TenantID, newQuotaBytes); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
 		}
 	}
 

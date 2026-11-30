@@ -323,7 +323,7 @@ func newUsersCmd(opts *cliOpts) *cobra.Command {
 			}
 
 			if opts.token != "" {
-				respBody, err := doAPIRequest(cmd.Context(), http.MethodPost, opts.url+"/api/v1/admin/users", opts.token, map[string]string{
+				respBody, err := doAPIRequest(cmd.Context(), http.MethodPost, strings.TrimRight(opts.url, "/")+"/api/v1/admin/users", opts.token, map[string]string{
 					"email":    email,
 					"password": password,
 					"role":     role,
@@ -331,7 +331,7 @@ func newUsersCmd(opts *cliOpts) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				fmt.Println(string(respBody))
+				fmt.Fprintln(cmd.OutOrStdout(), string(respBody))
 				return nil
 			}
 
@@ -352,7 +352,7 @@ func newUsersCmd(opts *cliOpts) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			enc := json.NewEncoder(os.Stdout)
+			enc := json.NewEncoder(cmd.OutOrStdout())
 			enc.SetIndent("", "  ")
 			return enc.Encode(map[string]any{"user": u})
 		},

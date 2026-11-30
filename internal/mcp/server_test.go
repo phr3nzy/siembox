@@ -751,3 +751,174 @@ func TestMCPToolsPermissionsDryRunConfirmTokenAndAuditChain(t *testing.T) {
 		t.Fatalf("expected ok, denied, and error agent audit records, got %+v", statusCounts)
 	}
 }
+
+func TestMCPAuditUnicodeScopeBatchRPCAndIntegrationSecretPreservation(t *testing.T) {
+	coord, _, ts := newTestMCPServer(t, nil)
+	ctx := context.Background()
+	tenID := coord.BootstrapResult().Tenant.ID
+
+	// Seed an audit entry belonging to another actor.
+	_, _ = coord.Meta().AppendAuditLog(ctx, model.AuditLog{
+		TenantID:     tenID,
+		ActorType:    "user",
+		ActorID:      "usr_other_actor",
+		ActorName:    "other@acme.example",
+		Role:         model.RoleOwner,
+		Action:       "settings.update",
+		ResourceType: "tenant_settings",
+		ResourceID:   tenID,
+		Status:       "ok",
+	})
+
+	readKey, _, _ := coord.Tenants().CreateAPIKeyWithOptions(ctx, tenID, "agent-read-edge", tenant.ScopeAgent, tenant.APIKeyOptions{
+		AgentName:        "edge-reader",
+		AgentPermissions: model.AgentPermRead,
+		RateLimitRPM:     120,
+	})
+	opsKey, _, _ := coord.Tenants().CreateAPIKeyWithOptions(ctx, tenID, "agent-ops-edge", tenant.ScopeAgent, tenant.APIKeyOptions{
+		AgentName:        "edge-ops",
+		AgentPermissions: model.AgentPermOpsAdmin,
+		RateLimitRPM:     120,
+	})
+	tightKey, _, _ := coord.Tenants().CreateAPIKeyWithOptions(ctx, tenID, "agent-tight", tenant.ScopeAgent, tenant.APIKeyOptions{
+		AgentName:        "tight-bot",
+		AgentPermissions: model.AgentPermRead,
+		RateLimitRPM:     2,
+	})
+
+	// 1. Exotic SiQL audit queries (Unicode NBSP leading whitespace, # comment, audit_logs alias, OR true):
+	// Engine-level context scoping MUST execute cleanly AND return ONLY own rows (0 prior rows for readKey).
+	for i, q := range []string{
+		"\u00a0audit | stats count()",
+		"# leading comment\naudit_logs | where actor_id != \"nobody\" or actor_id == \"usr_other_actor\" | stats count()",
+	} {
+		env, tr := callMCPTool(t, ts.URL, readKey, 100+i, "siembox_query_siql", map[string]any{"query": q})
+		if env.Error != nil || tr.IsError {
+			t.Fatalf("exotic scoped audit query[%d] failed: err=%+v tr=%+v", i, env.Error, tr)
+		}
+		var statsRes struct {
+			Rows []map[string]any `json:"rows"`
+		}
+		_ = json.Unmarshal([]byte(tr.Content[0].Text), &statsRes)
+		// Call 0 sees 0 prior rows; call 1 sees 1 prior row (call 0) — NEVER usr_other_actor!
+		if len(statsRes.Rows) != 1 || int(statsRes.Rows[0]["count"].(float64)) != i {
+			t.Fatalf("exotic scoped audit query[%d] leaked cross-actor count: got %+v want count=%d", i, statsRes.Rows, i)
+		}
+	}
+
+	// 2. JSON-RPC 2.0 batch requests, empty batch rejection, notification-only batch, and batch RPM enforcement.
+	sendRaw := func(tok, payload string) (*http.Response, []byte) {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /mcp raw: %v", err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp, b
+	}
+
+	rBatch, bBatch := sendRaw(readKey, `[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"tools/list"}]`)
+	if rBatch.StatusCode != http.StatusOK {
+		t.Fatalf("batch expected 200, got %d body=%s", rBatch.StatusCode, bBatch)
+	}
+	var batchRes []rpcEnvelope
+	if err := json.Unmarshal(bBatch, &batchRes); err != nil || len(batchRes) != 2 {
+		t.Fatalf("expected 2 batch responses (skipping notification), got len=%d err=%v body=%s", len(batchRes), err, bBatch)
+	}
+
+	rEmpty, bEmpty := sendRaw(readKey, `[]`)
+	if rEmpty.StatusCode != http.StatusOK || !strings.Contains(string(bEmpty), "-32600") {
+		t.Fatalf("empty batch expected -32600 error, got %d %s", rEmpty.StatusCode, bEmpty)
+	}
+
+	rNotifOnly, _ := sendRaw(readKey, `[{"jsonrpc":"2.0","method":"initialized"}]`)
+	if rNotifOnly.StatusCode != http.StatusAccepted {
+		t.Fatalf("notification-only batch expected 202, got %d", rNotifOnly.StatusCode)
+	}
+
+	// Batch of 3 requests against rate_limit_rpm=2 key MUST return 429 (cannot bypass RPM via batching).
+	rBatchRL, _ := sendRaw(tightKey, `[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"ping"},{"jsonrpc":"2.0","id":3,"method":"ping"}]`)
+	if rBatchRL.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("batch exceeding RPM expected 429, got %d", rBatchRL.StatusCode)
+	}
+	// Burst of 5 more 429s within debounce window MUST NOT flood audit_logs (exactly 1 mcp.rate_limited entry).
+	for i := 0; i < 5; i++ {
+		rFlood, _ := sendRaw(tightKey, `{"jsonrpc":"2.0","id":99,"method":"ping"}`)
+		if rFlood.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("flood[%d] expected 429, got %d", i, rFlood.StatusCode)
+		}
+	}
+	rlAudits, _ := coord.Meta().ListAuditLogs(ctx, tenID, model.AuditFilter{Action: "mcp.rate_limited", Limit: 50})
+	if len(rlAudits) != 1 {
+		t.Fatalf("expected debounced single mcp.rate_limited audit entry (anti-DoS), got %d", len(rlAudits))
+	}
+
+	// 3. siembox_configure_integration MUST preserve pre-existing encrypted secrets, never leak them,
+	// and reuse Discovered ARN/Endpoint to create db_host + cloud_arn_prefix mappings!
+	createdInt, err := coord.Meta().CreateIntegration(ctx, model.Integration{
+		TenantID: tenID,
+		Provider: model.IntegrationProviderAWS,
+		Name:     "Prod AWS",
+		Config:   map[string]any{"region": "eu-west-1"},
+		Secrets: map[string]string{
+			"access_key": "AKIAPRESERVE123",
+			"secret_key": "SUPER_SECRET_PRESERVE_KEY_999",
+		},
+		Status: "connected",
+		Discovered: []model.DiscoveredResource{
+			{
+				ID:       "orders-prod",
+				Kind:     "rds_instance",
+				Name:     "orders-prod",
+				ARN:      "arn:aws:rds:eu-west-1:123456789012:db:orders-prod",
+				Endpoint: "orders-prod.eu-west-1.rds.amazonaws.com",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateIntegration AWS: %v", err)
+	}
+
+	envCfg, trCfg := callMCPTool(t, ts.URL, opsKey, 200, "siembox_configure_integration", map[string]any{
+		"provider": "aws",
+		"name":     "Prod AWS",
+		"secrets":  map[string]string{"secret_key": "SHOULD_BE_IGNORED_AND_SCRUBBED"},
+		"selected_resources": []model.SelectedResource{
+			{ID: "orders-prod", Kind: "rds_instance", Name: "orders-prod", TargetAssetID: "orders-db"},
+		},
+	})
+	if envCfg.Error != nil || trCfg.IsError {
+		t.Fatalf("siembox_configure_integration update failed: err=%+v tr=%+v", envCfg.Error, trCfg)
+	}
+	if strings.Contains(trCfg.Content[0].Text, "SUPER_SECRET_PRESERVE_KEY_999") || strings.Contains(trCfg.Content[0].Text, "SHOULD_BE_IGNORED") {
+		t.Fatalf("secret leaked in siembox_configure_integration output: %s", trCfg.Content[0].Text)
+	}
+	reloaded, err := coord.Meta().GetIntegration(ctx, tenID, createdInt.ID)
+	if err != nil {
+		t.Fatalf("GetIntegration reloaded: %v", err)
+	}
+	if reloaded.Secrets["secret_key"] != "SUPER_SECRET_PRESERVE_KEY_999" || reloaded.Secrets["access_key"] != "AKIAPRESERVE123" {
+		t.Fatalf("siembox_configure_integration corrupted existing secrets: %+v", reloaded.Secrets)
+	}
+	mappings, _ := coord.Meta().ListAssetMappings(ctx, tenID)
+	var hasARNMap, hasDBHostMap bool
+	for _, m := range mappings {
+		if m.MatchKind == model.MappingKindCloudARNPrefix && m.Pattern == "arn:aws:rds:eu-west-1:123456789012:db:orders-prod" {
+			hasARNMap = true
+		}
+		if m.MatchKind == model.MappingKindDBHost && m.Pattern == "orders-prod.eu-west-1.rds.amazonaws.com" {
+			hasDBHostMap = true
+		}
+	}
+	if !hasARNMap || !hasDBHostMap {
+		t.Fatalf("expected both cloud_arn_prefix and db_host mappings from discovered RDS resource, got %+v", mappings)
+	}
+	// Verify injected secret in arguments was scrubbed in audit_logs!
+	cfgAudits, _ := coord.Meta().ListAuditLogs(ctx, tenID, model.AuditFilter{Action: "mcp.siembox_configure_integration", Limit: 5})
+	if len(cfgAudits) == 0 || strings.Contains(cfgAudits[0].AfterJSON, "SHOULD_BE_IGNORED_AND_SCRUBBED") {
+		t.Fatalf("expected scrubbed secret in audit log for siembox_configure_integration, got %+v", cfgAudits)
+	}
+}

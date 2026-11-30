@@ -233,17 +233,31 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		"disabled_at": target.DisabledAt,
 	}
 
-	if err := s.coord.Meta().UpdateUser(r.Context(), p.TenantID, target.ID, newRole, newDisabledAt); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
+	// Hash optional password update before mutating user state so invalid input never leaves partial updates.
+	var newPasswordHash string
 	if strings.TrimSpace(body.Password) != "" {
 		hash, err := tenant.HashPassword(body.Password)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := s.coord.Meta().UpdateUserPassword(r.Context(), p.TenantID, target.ID, hash); err != nil {
+		newPasswordHash = hash
+	}
+
+	if err := s.coord.Meta().UpdateUser(r.Context(), p.TenantID, target.ID, newRole, newDisabledAt); err != nil {
+		if errors.Is(err, meta.ErrLastActiveOwner) {
+			writeJSONError(w, http.StatusConflict, "cannot demote or disable the last active owner")
+			return
+		}
+		if errors.Is(err, meta.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if newPasswordHash != "" {
+		if err := s.coord.Meta().UpdateUserPassword(r.Context(), p.TenantID, target.ID, newPasswordHash); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -301,6 +315,10 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.coord.Meta().DeleteUser(r.Context(), p.TenantID, target.ID); err != nil {
+		if errors.Is(err, meta.ErrLastActiveOwner) {
+			writeJSONError(w, http.StatusConflict, "cannot delete the last active owner")
+			return
+		}
 		if errors.Is(err, meta.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "user not found")
 			return

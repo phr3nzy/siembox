@@ -396,6 +396,60 @@ func (s *Store) UpsertTenantSettings(ctx context.Context, ts model.TenantSetting
 	return &ts, nil
 }
 
+// ListEnabledK2TenantSettings returns all persisted tenant_settings rows that have K2 consume or produce enabled.
+func (s *Store) ListEnabledK2TenantSettings(ctx context.Context) ([]model.TenantSettings, error) {
+	rows, err := s.queryRead(ctx, `
+		SELECT tenant_id, retention_logs_days, retention_spans_days, retention_metrics_days,
+		       onboarding_completed, k2_consume_enabled, k2_stream_id, k2_endpoint,
+		       k2_subscription, k2_start_at, k2_token_enc, k2_produce_enabled,
+		       k2_mirror_signals_json, updated_at
+		FROM tenant_settings
+		WHERE k2_consume_enabled != 0 OR k2_produce_enabled != 0
+		ORDER BY tenant_id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []model.TenantSettings
+	for rows.Next() {
+		var (
+			ts           model.TenantSettings
+			onboardInt   int
+			k2ConsumeInt int
+			k2ProduceInt int
+			k2TokenEnc   string
+			k2MirrorJSON string
+		)
+		if err := rows.Scan(
+			&ts.TenantID, &ts.RetentionLogsDays, &ts.RetentionSpansDays, &ts.RetentionMetricsDays,
+			&onboardInt, &k2ConsumeInt, &ts.K2StreamID, &ts.K2Endpoint,
+			&ts.K2Subscription, &ts.K2StartAt, &k2TokenEnc, &k2ProduceInt,
+			&k2MirrorJSON, &ts.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		k2Tok, err := s.decryptField(k2TokenEnc)
+		if err != nil {
+			return nil, err
+		}
+		ts.OnboardingCompleted = onboardInt != 0
+		ts.K2ConsumeEnabled = k2ConsumeInt != 0
+		ts.K2ProduceEnabled = k2ProduceInt != 0
+		ts.K2Token = k2Tok
+		ts.HasK2Token = k2Tok != ""
+		if k2MirrorJSON != "" {
+			_ = json.Unmarshal([]byte(k2MirrorJSON), &ts.K2MirrorSignals)
+		}
+		if len(ts.K2MirrorSignals) == 0 {
+			ts.K2MirrorSignals = []string{"signals", "stories"}
+		}
+		out = append(out, ts)
+	}
+	return out, rows.Err()
+}
+
 // --- Instance Settings ---
 
 // GetInstanceSettings returns persisted instance-wide storage settings or ErrNotFound if unset.

@@ -206,24 +206,32 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 	effectiveCacheBytes := cfg.ObjectCacheBytes
 	if effectiveBackend == "local" && strings.TrimSpace(effectiveS3Cfg.Endpoint) == "" && strings.TrimSpace(effectiveS3Cfg.Bucket) == "" {
 		if savedIS, sErr := metaStore.GetInstanceSettings(context.Background()); sErr == nil && savedIS != nil {
-			if (savedIS.StorageBackend == "s3" || savedIS.StorageBackend == "r2") &&
-				strings.TrimSpace(savedIS.S3Endpoint) != "" && strings.TrimSpace(savedIS.S3Bucket) != "" {
-				effectiveBackend = savedIS.StorageBackend
-				effectiveS3Cfg = storage.S3Config{
-					Endpoint:     savedIS.S3Endpoint,
-					Region:       savedIS.S3Region,
-					Bucket:       savedIS.S3Bucket,
-					Prefix:       savedIS.S3Prefix,
-					AccessKey:    savedIS.S3AccessKey,
-					SecretKey:    savedIS.S3SecretKey,
-					SessionToken: savedIS.S3SessionToken,
-					UsePathStyle: savedIS.S3PathStyle,
+			if (savedIS.StorageBackend == "s3" || savedIS.StorageBackend == "r2") && strings.TrimSpace(savedIS.S3Bucket) != "" {
+				ep := strings.TrimSpace(savedIS.S3Endpoint)
+				if ep == "" && savedIS.StorageBackend == "s3" && strings.TrimSpace(savedIS.S3Region) != "" && !strings.EqualFold(strings.TrimSpace(savedIS.S3Region), "auto") {
+					ep = "https://s3." + strings.TrimSpace(savedIS.S3Region) + ".amazonaws.com"
 				}
-				if savedIS.ObjectCacheBytes > 0 {
-					effectiveCacheBytes = savedIS.ObjectCacheBytes
+				if ep != "" {
+					effectiveBackend = savedIS.StorageBackend
+					effectiveS3Cfg = storage.S3Config{
+						Endpoint:     ep,
+						Region:       savedIS.S3Region,
+						Bucket:       savedIS.S3Bucket,
+						Prefix:       savedIS.S3Prefix,
+						AccessKey:    savedIS.S3AccessKey,
+						SecretKey:    savedIS.S3SecretKey,
+						SessionToken: savedIS.S3SessionToken,
+						UsePathStyle: savedIS.S3PathStyle,
+					}
+					if savedIS.ObjectCacheBytes > 0 {
+						effectiveCacheBytes = savedIS.ObjectCacheBytes
+					}
 				}
 			}
 		}
+	}
+	if effectiveBackend == "s3" && strings.TrimSpace(effectiveS3Cfg.Endpoint) == "" && strings.TrimSpace(effectiveS3Cfg.Region) != "" && !strings.EqualFold(strings.TrimSpace(effectiveS3Cfg.Region), "auto") {
+		effectiveS3Cfg.Endpoint = "https://s3." + strings.TrimSpace(effectiveS3Cfg.Region) + ".amazonaws.com"
 	}
 	if (effectiveBackend == "s3" || effectiveBackend == "r2") &&
 		strings.TrimSpace(effectiveS3Cfg.Endpoint) != "" && strings.TrimSpace(effectiveS3Cfg.Bucket) != "" {
@@ -1584,8 +1592,8 @@ func (c *Coordinator) maintenanceLoop(ctx context.Context) {
 		case <-commandTicker.C:
 			_ = c.FlushCommandBuffers(ctx)
 		case <-compactTicker.C:
-			_, _ = c.storage.CompactOnce(ctx, "")
 			_, _ = c.storage.EnforceRetention(ctx, "", time.Now().UTC())
+			_, _ = c.storage.CompactOnce(ctx, "")
 			_ = c.meta.PruneCommandState(ctx, time.Now().UTC().UnixNano())
 		case <-checkpointTicker.C:
 			_ = c.siem.CheckpointAll(ctx)

@@ -145,6 +145,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		metricSeries         int
 		metricNames          int
 		retentionLogsDays    int
+		retentionSpansDays   int
 		retentionMetricsDays int
 		serviceEdges         int
 	)
@@ -177,6 +178,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		if retentionLogsDays <= 0 {
 			retentionLogsDays = 30
 		}
+		retentionSpansDays = retentionLogsDays
 		retentionMetricsDays = s.cfg.RetentionMetricsDays
 		if retentionMetricsDays <= 0 {
 			retentionMetricsDays = 90
@@ -184,6 +186,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		if ts, tErr := s.coord.Meta().GetTenantSettings(ctx, p.TenantID); tErr == nil && ts != nil {
 			if ts.RetentionLogsDays > 0 {
 				retentionLogsDays = ts.RetentionLogsDays
+			}
+			if ts.RetentionSpansDays > 0 {
+				retentionSpansDays = ts.RetentionSpansDays
 			}
 			if ts.RetentionMetricsDays > 0 {
 				retentionMetricsDays = ts.RetentionMetricsDays
@@ -230,7 +235,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			retDay     int
 		}{
 			{sig: model.SignalLogs, eps: logsEPS, l0Rows: l0St.LogsRows, l0RawBytes: l0St.LogsRawBytes, retDay: retentionLogsDays},
-			{sig: model.SignalSpans, eps: spansEPS, l0Rows: l0St.SpansRows, l0RawBytes: l0St.SpansRawBytes, retDay: retentionLogsDays},
+			{sig: model.SignalSpans, eps: spansEPS, l0Rows: l0St.SpansRows, l0RawBytes: l0St.SpansRawBytes, retDay: retentionSpansDays},
 			{sig: model.SignalMetrics, eps: metricsEPS, l0Rows: l0St.MetricsRows, l0RawBytes: l0St.MetricsRawBytes, retDay: retentionMetricsDays},
 		}
 		streams = make([]overviewStreamDTO, 0, len(streamDefs))

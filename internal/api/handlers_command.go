@@ -1526,7 +1526,7 @@ func (s *Server) buildAssetDossier(ctx context.Context, tenantID, assetType, raw
 		case model.AssetTypeService:
 			if strings.EqualFold(f.Service, effectiveID) {
 				matched = true
-			} else if f.Repo != "" {
+			} else if f.Service == "" && f.Repo != "" {
 				if mt, mid, ok := meta.MatchAssetMapping(snap.mappings, model.MappingKindRepo, f.Repo); ok && mt == model.AssetTypeService && strings.EqualFold(mid, effectiveID) {
 					matched = true
 				}

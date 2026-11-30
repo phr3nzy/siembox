@@ -22,6 +22,9 @@ import (
 // ErrNotFound is returned when a requested control-plane or SIEM record does not exist.
 var ErrNotFound = errors.New("meta: record not found")
 
+// ErrLastActiveOwner is returned when an operation would demote, disable, or delete the sole active owner of a tenant.
+var ErrLastActiveOwner = errors.New("meta: cannot demote, disable, or delete the last active owner")
+
 // SignalFilter aliases model.SignalFilter for ergonomic callers in either package.
 type SignalFilter = model.SignalFilter
 
@@ -1052,6 +1055,29 @@ func (s *Store) UpdateUser(ctx context.Context, tenantID, userID, role string, d
 		return fmt.Errorf("meta: invalid role %q", role)
 	}
 	err := s.withWriteTxPost(ctx, func(tx *sql.Tx) error {
+		var curRole string
+		var curDisabled int64
+		if err := tx.QueryRowContext(ctx,
+			`SELECT role, disabled_at FROM users WHERE tenant_id = ? AND id = ?`,
+			tenantID, userID,
+		).Scan(&curRole, &curDisabled); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if model.NormalizeRole(curRole) == model.RoleOwner && curDisabled == 0 && (role != model.RoleOwner || disabledAt > 0) {
+			var activeOwners int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM users WHERE tenant_id = ? AND role = ? AND disabled_at = 0`,
+				tenantID, model.RoleOwner,
+			).Scan(&activeOwners); err != nil {
+				return err
+			}
+			if activeOwners <= 1 {
+				return ErrLastActiveOwner
+			}
+		}
 		res, err := tx.ExecContext(ctx,
 			`UPDATE users SET role = ?, disabled_at = ? WHERE tenant_id = ? AND id = ?`,
 			role, disabledAt, tenantID, userID,
@@ -1118,6 +1144,29 @@ func (s *Store) UpdateUserLastLogin(ctx context.Context, tenantID, userID string
 
 func (s *Store) DeleteUser(ctx context.Context, tenantID, userID string) error {
 	return s.withWriteTxPost(ctx, func(tx *sql.Tx) error {
+		var curRole string
+		var curDisabled int64
+		if err := tx.QueryRowContext(ctx,
+			`SELECT role, disabled_at FROM users WHERE tenant_id = ? AND id = ?`,
+			tenantID, userID,
+		).Scan(&curRole, &curDisabled); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if model.NormalizeRole(curRole) == model.RoleOwner && curDisabled == 0 {
+			var activeOwners int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM users WHERE tenant_id = ? AND role = ? AND disabled_at = 0`,
+				tenantID, model.RoleOwner,
+			).Scan(&activeOwners); err != nil {
+				return err
+			}
+			if activeOwners <= 1 {
+				return ErrLastActiveOwner
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE tenant_id = ? AND user_id = ?`, tenantID, userID); err != nil {
 			return err
 		}
@@ -1310,6 +1359,30 @@ func (s *Store) ListAPIKeyRecordsByPrefix(ctx context.Context, prefix string) ([
 	}
 	defer rows.Close()
 	return scanAPIKeys(rows)
+}
+
+func (s *Store) GetAPIKey(ctx context.Context, tenantID, keyID string) (*model.APIKey, error) {
+	var k model.APIKey
+	var scope string
+	err := s.queryRowRead(ctx,
+		`SELECT id, tenant_id, name, prefix, key_hash, scope,
+		        agent_name, agent_permissions, expires_at, rate_limit_rpm, created_by_user_id,
+		        created_at, revoked_at, last_used_at
+		 FROM api_keys WHERE tenant_id = ? AND id = ?`,
+		tenantID, keyID,
+	).Scan(
+		&k.ID, &k.TenantID, &k.Name, &k.Prefix, &k.KeyHash, &scope,
+		&k.AgentName, &k.AgentPermissions, &k.ExpiresAt, &k.RateLimitRPM, &k.CreatedByUserID,
+		&k.CreatedAt, &k.RevokedAt, &k.LastUsedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	k.Scope = model.KeyScope(scope)
+	return &k, nil
 }
 
 func (s *Store) RevokeAPIKey(ctx context.Context, tenantID, keyID string) error {

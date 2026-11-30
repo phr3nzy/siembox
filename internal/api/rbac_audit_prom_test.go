@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -518,5 +519,127 @@ func TestPrometheusListenerDoesNotCollideWithMetricsSPA(t *testing.T) {
 	rTok, bTok := doJSON(t, http.MethodGet, ts.URL+"/api/v1/prometheus/metrics", cfg.MetricsToken, nil)
 	if rTok.StatusCode != http.StatusOK || !strings.Contains(string(bTok), "siembox_up 1") {
 		t.Fatalf("MetricsToken /api/v1/prometheus/metrics expected 200, got %d", rTok.StatusCode)
+	}
+}
+
+func TestRBACAdminKeyRevokeGuardAuditAPITamperAndConcurrentLastOwner(t *testing.T) {
+	dir := t.TempDir()
+	cfg := newTestConfig(dir)
+	cfg.SingleOrg = true
+	cfg.AdminEmail = "env-owner@acme.io"
+	cfg.AdminPassword = "EnvOwnerPass123!"
+	coord, _, ts := startTestServer(t, cfg)
+	defer func() {
+		ts.Close()
+		_ = coord.Close()
+	}()
+
+	ctx := context.Background()
+	tenID := coord.BootstrapResult().Tenant.ID
+
+	// 1. SIEMBOX_ADMIN_EMAIL / SIEMBOX_ADMIN_PASSWORD auto-bootstrapped owner account can log in immediately.
+	rEnvLogin, bEnvLogin := doJSON(t, http.MethodPost, ts.URL+"/api/v1/auth/login", "", map[string]string{
+		"email":    "env-owner@acme.io",
+		"password": "EnvOwnerPass123!",
+	})
+	if rEnvLogin.StatusCode != http.StatusOK {
+		t.Fatalf("env-bootstrapped owner login failed: %d %s", rEnvLogin.StatusCode, bEnvLogin)
+	}
+	var envLogin struct {
+		Token     string           `json:"token"`
+		Principal tenant.Principal `json:"principal"`
+	}
+	_ = json.Unmarshal(bEnvLogin, &envLogin)
+	if envLogin.Principal.Role != model.RoleOwner {
+		t.Fatalf("expected env-bootstrapped user role=owner, got %q", envLogin.Principal.Role)
+	}
+	ownerTok := envLogin.Token
+
+	// Create a second owner and an admin user.
+	owner2, err := coord.Tenants().CreateUser(ctx, tenID, "owner2@acme.io", "Owner2Pass123!", model.RoleOwner)
+	if err != nil {
+		t.Fatalf("CreateUser owner2: %v", err)
+	}
+	_, err = coord.Tenants().CreateUser(ctx, tenID, "admin-sub@acme.io", "AdminSubPass123!", model.RoleAdmin)
+	if err != nil {
+		t.Fatalf("CreateUser admin-sub: %v", err)
+	}
+	rAdmL, bAdmL := doJSON(t, http.MethodPost, ts.URL+"/api/v1/auth/login", "", map[string]string{
+		"email":    "admin-sub@acme.io",
+		"password": "AdminSubPass123!",
+	})
+	if rAdmL.StatusCode != http.StatusOK {
+		t.Fatalf("admin-sub login failed: %d %s", rAdmL.StatusCode, bAdmL)
+	}
+	var admLogin struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(bAdmL, &admLogin)
+	adminTok := admLogin.Token
+
+	// 2. Non-owner admin MUST get 403 attempting to revoke an owner-minted ScopeAdmin key!
+	_, adminKeyRec, err := coord.Tenants().CreateAPIKey(ctx, tenID, "owner-admin-key", tenant.ScopeAdmin)
+	if err != nil {
+		t.Fatalf("CreateAPIKey admin: %v", err)
+	}
+	rRevDeny, _ := doJSON(t, http.MethodDelete, ts.URL+"/api/v1/admin/keys/"+adminKeyRec.ID, adminTok, nil)
+	if rRevDeny.StatusCode != http.StatusForbidden {
+		t.Fatalf("admin revoking ScopeAdmin key expected 403, got %d", rRevDeny.StatusCode)
+	}
+
+	// 3. ScopeAgent key sent via Authorization header on POST /api/v1/auth/login MUST return 403!
+	agtKey, _, err := coord.Tenants().CreateAPIKey(ctx, tenID, "hdr-agent", tenant.ScopeAgent)
+	if err != nil {
+		t.Fatalf("CreateAPIKey agent: %v", err)
+	}
+	rHdrLogin, bHdrLogin := doJSON(t, http.MethodPost, ts.URL+"/api/v1/auth/login", agtKey, map[string]string{})
+	if rHdrLogin.StatusCode != http.StatusForbidden {
+		t.Fatalf("ScopeAgent Bearer header on POST /api/v1/auth/login expected 403, got %d body=%s", rHdrLogin.StatusCode, bHdrLogin)
+	}
+
+	// 4. Concurrent last-active-owner guard: racing deletion of both owners MUST leave exactly 1 active owner!
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = coord.Meta().DeleteUser(ctx, tenID, envLogin.Principal.UserID)
+	}()
+	go func() {
+		defer wg.Done()
+		_ = coord.Meta().DeleteUser(ctx, tenID, owner2.ID)
+	}()
+	wg.Wait()
+	remainingOwners, err := coord.Meta().CountActiveOwners(ctx, tenID)
+	if err != nil || remainingOwners != 1 {
+		t.Fatalf("atomic last-active-owner guard failed: remaining active owners=%d err=%v", remainingOwners, err)
+	}
+
+	// Log in as whichever owner survived for API tamper verification.
+	survivingTok := ownerTok
+	rCheck, _ := doJSON(t, http.MethodGet, ts.URL+"/api/v1/auth/me", survivingTok, nil)
+	if rCheck.StatusCode != http.StatusOK {
+		_, bL2 := doJSON(t, http.MethodPost, ts.URL+"/api/v1/auth/login", "", map[string]string{
+			"email":    "owner2@acme.io",
+			"password": "Owner2Pass123!",
+		})
+		var l2 struct{ Token string `json:"token"` }
+		_ = json.Unmarshal(bL2, &l2)
+		survivingTok = l2.Token
+	}
+
+	// 5. Direct SQLite tamper detection via GET /api/v1/admin/audit/verify!
+	rawDB, err := sql.Open("sqlite", filepath.Join(dir, "meta.db"))
+	if err != nil {
+		t.Fatalf("open raw meta.db: %v", err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.Exec(`UPDATE audit_logs SET action = 'tampered.action' WHERE tenant_id = ? AND seq = 1`, tenID); err != nil {
+		t.Fatalf("tamper audit_logs seq=1: %v", err)
+	}
+	rVer, bVer := doJSON(t, http.MethodGet, ts.URL+"/api/v1/admin/audit/verify", survivingTok, nil)
+	if rVer.StatusCode != http.StatusOK {
+		t.Fatalf("GET /admin/audit/verify expected 200, got %d body=%s", rVer.StatusCode, bVer)
+	}
+	var verRes model.AuditVerifyResult
+	if err := json.Unmarshal(bVer, &verRes); err != nil || verRes.Valid || verRes.BrokenAtSeq != 1 {
+		t.Fatalf("expected /admin/audit/verify to detect tamper at seq=1, got %+v (%v)", verRes, err)
 	}
 }

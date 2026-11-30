@@ -21,7 +21,7 @@ const GenesisAuditHash = "000000000000000000000000000000000000000000000000000000
 
 var (
 	reQueryToken   = regexp.MustCompile(`(?i)([?&](?:token|api_key|apikey|access_token|secret|password|key)=)([^&\s"'` + "`" + `]+)`)
-	reSiemboxToken = regexp.MustCompile(`\bsbx_(?:adm|ing|qry|agt|dem|ses)_[A-Za-z0-9_-]{8,}\b`)
+	reSiemboxToken = regexp.MustCompile(`\bsbx_(?:adm|ing|qry|agt|dem|ses|cfm)_[A-Za-z0-9_-]{8,}\b`)
 	reCloudToken   = regexp.MustCompile(`\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b`)
 	reBearerToken  = regexp.MustCompile(`(?i)\b(Bearer\s+)([A-Za-z0-9._~+/-]{12,}=*)`)
 	reSlackHook    = regexp.MustCompile(`(https?://hooks\.slack\.com/services/[^/\s"']+/[^/\s"']+/)([^/\s"'?]+)`)
@@ -124,6 +124,7 @@ func isSensitiveAuditKey(key string) bool {
 	}
 	return strings.Contains(low, "password") ||
 		strings.Contains(low, "secret") ||
+		strings.Contains(low, "access_key") ||
 		strings.HasSuffix(low, "_token") ||
 		strings.HasSuffix(low, "_api_key")
 }
