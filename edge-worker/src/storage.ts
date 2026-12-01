@@ -258,6 +258,21 @@ export class BlobStorage {
     return { deleted_count: rows.length, freed_bytes: freed };
   }
 
+  async deleteTenantBlobs(tenantId: string): Promise<void> {
+    const rows = this.sql.exec<{ key: string; backend: string }>(
+      `SELECT key, backend FROM blob_store WHERE tenant_id = ?`,
+      tenantId
+    );
+    if (rows.length === 0) return;
+    if (this.r2) {
+      const r2Keys = rows.filter((r) => r.backend === 'r2').map((r) => r.key);
+      if (r2Keys.length > 0) {
+        await this.r2.delete(r2Keys);
+      }
+    }
+    this.sql.exec(`DELETE FROM blob_store WHERE tenant_id = ?`, tenantId);
+  }
+
   stats(tenantId: string): BlobStats {
     const rows = this.sql.exec<{ cnt: number; raw_sum: number; stored_sum: number }>(
       `SELECT COUNT(*) AS cnt, COALESCE(SUM(raw_bytes), 0) AS raw_sum, COALESCE(SUM(stored_bytes), 0) AS stored_sum

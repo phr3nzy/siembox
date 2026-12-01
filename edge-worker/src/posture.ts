@@ -1,5 +1,10 @@
 import { randomId } from './crypto';
-import { listScanFindings, severityRank } from './scans';
+import {
+  extractHostFromEndpoint,
+  listScanFindings,
+  matchAssetMapping,
+  severityRank,
+} from './scans';
 import {
   asNum,
   asStr,
@@ -47,28 +52,6 @@ function isDatastoreName(name: string): boolean {
     ln.includes('sqlite') ||
     ln.includes('r2-')
   );
-}
-
-function matchAssetMapping(
-  mappings: AssetMapping[],
-  kind: string,
-  value: string
-): { target_asset_type: string; target_asset_id: string } | null {
-  const valLow = value.trim().toLowerCase();
-  if (!valLow) return null;
-  for (const m of mappings) {
-    if (m.match_kind.toLowerCase() !== kind.toLowerCase()) continue;
-    const patLow = m.pattern.trim().toLowerCase();
-    if (!patLow) continue;
-    if (kind === 'cloud_arn_prefix') {
-      if (valLow.startsWith(patLow)) {
-        return { target_asset_type: m.target_asset_type, target_asset_id: m.target_asset_id };
-      }
-    } else if (valLow === patLow) {
-      return { target_asset_type: m.target_asset_type, target_asset_id: m.target_asset_id };
-    }
-  }
-  return null;
 }
 
 function rowToRuntimeAsset(r: Record<string, unknown>): RuntimeAsset {
@@ -366,6 +349,7 @@ interface FleetSnapshot {
   mappings: AssetMapping[];
   openFinds: ScanFinding[];
   findingsBySvc: Map<string, ScanFinding[]>;
+  findingsByDS: Map<string, ScanFinding[]>;
   stories: AttackStory[];
   signals24h: SecuritySignal[];
   baselines: TenantBaseline[];
@@ -478,7 +462,20 @@ function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string
     rec.durs.push(asNum(sp.duration_ns) / 1e6);
   }
 
-  // Also include services seen in recent logs!
+  // Exclude WAF edge emitters and host OS daemons from being promoted as unscanned microservices via logs-only.
+  const wafDeviceIds = new Set<string>(['aws-waf', 'cloudflare-edge']);
+  const explicitSvcIds = new Set<string>();
+  for (const a of assets) {
+    const low = a.asset_id.toLowerCase();
+    if (a.asset_type === 'waf') wafDeviceIds.add(low);
+    else if (a.asset_type === 'service') explicitSvcIds.add(low);
+  }
+  for (const ws of wafStats) {
+    if (ws.waf_id) wafDeviceIds.add(ws.waf_id.toLowerCase());
+  }
+  const ignoredLogDaemonSvcs = new Set(['sshd', 'systemd', 'kernel', 'cron', 'ci-scanner', 'ndjson', 'unknown']);
+
+  // Also include application services seen in recent logs!
   const logSvcRows = sql.exec<{ service: string; total: number; errs: number }>(
     `SELECT service, COUNT(*) AS total,
             SUM(CASE WHEN UPPER(severity) IN ('ERROR', 'FATAL', 'CRITICAL') THEN 1 ELSE 0 END) AS errs
@@ -489,7 +486,10 @@ function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string
   );
   for (const lr of logSvcRows) {
     const low = lr.service.toLowerCase();
-    if (!svcDurations.has(low)) {
+    if (
+      !svcDurations.has(low) &&
+      (explicitSvcIds.has(low) || (!wafDeviceIds.has(low) && !ignoredLogDaemonSvcs.has(low)))
+    ) {
       svcDurations.set(low, {
         name: lr.service,
         calls: asNum(lr.total),
@@ -592,7 +592,22 @@ function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string
     if (ws.service) wafProtected.add(ws.service.toLowerCase());
   }
 
-  // 7-pillar posture counts + findings per service
+  // 7-pillar posture counts + findings per service & datastore
+  const hostToService = new Map<string, string>();
+  for (const [lowSvc, a] of serviceAssets) {
+    for (const h of a.observed_hosts ?? []) {
+      hostToService.set(h.toLowerCase(), lowSvc);
+    }
+  }
+  for (const m of mappings) {
+    if (
+      m.target_asset_type === 'service' &&
+      (m.match_kind === 'dast_host' || m.match_kind === 'waf_host')
+    ) {
+      hostToService.set(m.pattern.toLowerCase(), m.target_asset_id.toLowerCase());
+    }
+  }
+
   const posture: Record<string, number> = {
     sast: 0,
     dast: 0,
@@ -605,6 +620,7 @@ function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string
     waf_allows: totalWAFAllows,
   };
   const findingsBySvc = new Map<string, ScanFinding[]>();
+  const findingsByDS = new Map<string, ScanFinding[]>();
   for (const f of openFinds) {
     const cat = f.category.toLowerCase();
     if (cat in posture) posture[cat]++;
@@ -613,10 +629,36 @@ function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string
       const m = matchAssetMapping(mappings, 'repo', f.repo);
       if (m && m.target_asset_type === 'service') svcKey = m.target_asset_id.toLowerCase();
     }
+    if (!svcKey && f.endpoint_url) {
+      const h = extractHostFromEndpoint(f.endpoint_url);
+      if (h) {
+        const m = matchAssetMapping(mappings, 'dast_host', h);
+        if (m && m.target_asset_type === 'service') {
+          svcKey = m.target_asset_id.toLowerCase();
+        } else {
+          svcKey = hostToService.get(h) ?? '';
+        }
+      }
+    }
     if (svcKey) {
       const arr = findingsBySvc.get(svcKey) ?? [];
       arr.push(f);
       findingsBySvc.set(svcKey, arr);
+    }
+    if (f.resource_id) {
+      const m = matchAssetMapping(mappings, 'cloud_arn_prefix', f.resource_id);
+      if (m) {
+        const tgtLow = m.target_asset_id.toLowerCase();
+        if (m.target_asset_type === 'datastore') {
+          const arr = findingsByDS.get(tgtLow) ?? [];
+          arr.push(f);
+          findingsByDS.set(tgtLow, arr);
+        } else if (m.target_asset_type === 'service' && !svcKey) {
+          const arr = findingsBySvc.get(tgtLow) ?? [];
+          arr.push(f);
+          findingsBySvc.set(tgtLow, arr);
+        }
+      }
     }
   }
 
@@ -651,16 +693,20 @@ function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string
     }
   }
 
-  // Latest scanned digests per service for drift verdict
-  const latestScanBySvc = new Map<string, { id: string; digest: string; ts: number }>();
+  // Latest scanned digests per service for drift verdict (keep container digest scans separate from SAST/IaC scans)
+  const latestAnyScanBySvc = new Map<string, { id: string; digest: string; ts: number }>();
+  const latestImageScanBySvc = new Map<string, { id: string; digest: string; ts: number }>();
   for (const r of sql.exec<{ id: string; service: string; image_digest: string; timestamp: number }>(
     `SELECT id, service, image_digest, timestamp FROM scan_runs
      WHERE tenant_id = ? AND service != '' ORDER BY timestamp DESC LIMIT 200`,
     tenantId
   )) {
     const sk = r.service.toLowerCase();
-    if (!latestScanBySvc.has(sk)) {
-      latestScanBySvc.set(sk, { id: r.id, digest: r.image_digest, ts: asNum(r.timestamp) });
+    if (!latestAnyScanBySvc.has(sk)) {
+      latestAnyScanBySvc.set(sk, { id: r.id, digest: r.image_digest, ts: asNum(r.timestamp) });
+    }
+    if (r.image_digest && !latestImageScanBySvc.has(sk)) {
+      latestImageScanBySvc.set(sk, { id: r.id, digest: r.image_digest, ts: asNum(r.timestamp) });
     }
   }
 
@@ -725,12 +771,14 @@ function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string
   for (const [lowSvc, asset] of serviceAssets) {
     if (datastores.has(lowSvc)) continue;
     const svcName = asset.asset_id;
-    const scanInfo = latestScanBySvc.get(lowSvc);
+    const anyScan = latestAnyScanBySvc.get(lowSvc);
+    const imgScan = latestImageScanBySvc.get(lowSvc);
+    const scanInfo = asset.image_digest ? imgScan : anyScan;
 
     let driftStatus = 'unknown';
     let reason = '';
-    if (asset.image_digest && scanInfo?.digest) {
-      if (asset.image_digest === scanInfo.digest) {
+    if (asset.image_digest && imgScan?.digest) {
+      if (asset.image_digest === imgScan.digest) {
         driftStatus = 'verified';
         verifiedServices++;
       } else {
@@ -738,7 +786,11 @@ function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string
         driftedServices++;
         reason = `Running digest differs from last scanned image`;
       }
-    } else if (scanInfo) {
+    } else if (asset.image_digest) {
+      driftStatus = 'unscanned';
+      unscannedServices++;
+      reason = 'Running container image digest has no linked container scan';
+    } else if (anyScan) {
       driftStatus = 'verified';
       verifiedServices++;
     } else if (redBySvc.has(lowSvc)) {
@@ -893,6 +945,7 @@ function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string
     mappings,
     openFinds,
     findingsBySvc,
+    findingsByDS,
     stories,
     signals24h,
     baselines,
@@ -917,6 +970,14 @@ function buildGraphFromSnapshot(snap: FleetSnapshot): CommandGraphResponse {
       counts[f.category] = (counts[f.category] ?? 0) + 1;
     }
     postureBySvc.set(sk, counts);
+  }
+  const postureByDS = new Map<string, Record<string, number>>();
+  for (const [dk, finds] of snap.findingsByDS) {
+    const counts: Record<string, number> = {};
+    for (const f of finds) {
+      counts[f.category] = (counts[f.category] ?? 0) + 1;
+    }
+    postureByDS.set(dk, counts);
   }
 
   // Layer 1: WAF / Edge nodes
@@ -945,7 +1006,9 @@ function buildGraphFromSnapshot(snap: FleetSnapshot): CommandGraphResponse {
       });
     } else {
       existing.calls += ws.blocked + ws.allowed;
+      existing.errors += ws.blocked;
       existing.waf_blocks = (existing.waf_blocks ?? 0) + ws.blocked;
+      existing.error_rate = existing.calls > 0 ? (existing.errors * 100) / existing.calls : 0;
       if ((existing.waf_blocks ?? 0) > 0) existing.status = 'warn';
     }
     if (ws.service) {
@@ -1088,6 +1151,8 @@ function buildGraphFromSnapshot(snap: FleetSnapshot): CommandGraphResponse {
     const errRate = calls > 0 ? (errors * 100) / calls : 0;
     const drift = snap.driftBySvc.get(low);
     const tc = snap.toxicBySvc.get(low);
+    const dsFinds = isDS ? (snap.findingsByDS.get(low) ?? []) : [];
+    const dsCritHigh = dsFinds.some((f) => f.severity === 'critical' || f.severity === 'high');
     let status = 'ok';
     if ((tc?.score ?? 0) >= 80 || (tc?.active_stories ?? 0) > 0 || errRate >= 10) {
       status = 'critical';
@@ -1097,6 +1162,7 @@ function buildGraphFromSnapshot(snap: FleetSnapshot): CommandGraphResponse {
       drift?.status === 'unscanned' ||
       (tc?.critical_findings ?? 0) > 0 ||
       (tc?.high_findings ?? 0) > 0 ||
+      dsCritHigh ||
       errRate > 0
     ) {
       status = 'warn';
@@ -1117,7 +1183,7 @@ function buildGraphFromSnapshot(snap: FleetSnapshot): CommandGraphResponse {
       error_rate: Math.round(errRate * 100) / 100,
       p95_ms: red?.p95_ms ?? 0,
       p99_ms: red?.p99_ms ?? 0,
-      posture_counts: postureBySvc.get(low),
+      posture_counts: isDS ? postureByDS.get(low) : postureBySvc.get(low),
       active_stories: tc?.active_stories ?? 0,
       anomaly_count: tc?.anomaly_count ?? 0,
       toxic_score: tc?.score ?? 0,
@@ -1281,11 +1347,12 @@ export function getCommandAssetDossier(
     .map((m) => m.pattern);
 
   const redStats = snap.redBySvc.get(effectiveId.toLowerCase());
-  const calls = redStats?.calls ?? 0;
-  const errors = redStats?.errors ?? 0;
+  let calls = redStats?.calls ?? 0;
+  let errors = redStats?.errors ?? 0;
 
   let wafBlocked = 0;
   let wafAllowed = 0;
+  const wafProtectedSvcs = new Set<string>();
   for (const ws of snap.wafStats) {
     if (
       (effectiveType === 'waf' && ws.waf_id.toLowerCase() === effectiveId.toLowerCase()) ||
@@ -1293,25 +1360,92 @@ export function getCommandAssetDossier(
     ) {
       wafBlocked += ws.blocked;
       wafAllowed += ws.allowed;
+      if (effectiveType === 'waf' && ws.service) {
+        wafProtectedSvcs.add(ws.service.toLowerCase());
+      }
     }
   }
+  if (effectiveType === 'waf' && calls === 0 && wafBlocked + wafAllowed > 0) {
+    calls = wafBlocked + wafAllowed;
+    errors = wafBlocked;
+  }
 
-  const findings = snap.openFinds.filter((f) => {
-    if (effectiveType === 'repo') {
-      return (f.repo ?? '').toLowerCase() === effectiveId.toLowerCase();
+  let observedEgress: ObservedDestination[] = asset?.observed_egress ?? [];
+  let observedTLSIssuers: ObservedTLSIssuer[] = asset?.observed_tls_issuers ?? [];
+  const egressCallers = new Set<string>();
+  if (effectiveType === 'egress') {
+    const egressList: ObservedDestination[] = [];
+    const tlsList: ObservedTLSIssuer[] = [];
+    let totalHits = 0;
+    const targetLow = effectiveId.toLowerCase();
+    for (const a of snap.assets) {
+      if (a.asset_type !== 'service') continue;
+      for (const eg of a.observed_egress ?? []) {
+        if (eg.host.toLowerCase() !== targetLow) continue;
+        egressCallers.add(a.asset_id.toLowerCase());
+        egressList.push({ ...eg, scope_key: eg.scope_key || a.asset_id });
+        totalHits += (eg.hit_count ?? 0) > 0 ? (eg.hit_count ?? 1) : 1;
+      }
+      for (const tls of a.observed_tls_issuers ?? []) {
+        if (tls.upstream_host.toLowerCase() !== targetLow) continue;
+        egressCallers.add(a.asset_id.toLowerCase());
+        tlsList.push({ ...tls, scope_key: tls.scope_key || a.asset_id });
+        if (egressList.length === 0) {
+          totalHits += (tls.hit_count ?? 0) > 0 ? (tls.hit_count ?? 1) : 1;
+        }
+      }
     }
-    const findingSvc = (f.service ?? '').trim().toLowerCase();
-    if (findingSvc === effectiveId.toLowerCase()) return true;
-    if (
-      !findingSvc &&
-      f.repo &&
-      linkedRepos.some((lr) => lr.toLowerCase() === f.repo?.toLowerCase())
-    ) {
-      return true;
+    observedEgress = egressList;
+    observedTLSIssuers = tlsList;
+    if (calls === 0 && totalHits > 0) calls = totalHits;
+  }
+
+  let findings: ScanFinding[] = [];
+  if (effectiveType === 'repo') {
+    findings = snap.openFinds.filter(
+      (f) => (f.repo ?? '').toLowerCase() === effectiveId.toLowerCase()
+    );
+  } else if (effectiveType === 'datastore') {
+    const seen = new Set<string>();
+    for (const f of snap.findingsByDS.get(effectiveId.toLowerCase()) ?? []) {
+      seen.add(f.id);
+      findings.push(f);
     }
-    if (f.resource_id && f.resource_id.toLowerCase() === effectiveId.toLowerCase()) return true;
-    return false;
-  });
+    for (const f of snap.openFinds) {
+      if (seen.has(f.id)) continue;
+      if (
+        (f.service ?? '').trim().toLowerCase() === effectiveId.toLowerCase() ||
+        (f.resource_id && f.resource_id.toLowerCase() === effectiveId.toLowerCase())
+      ) {
+        seen.add(f.id);
+        findings.push(f);
+      }
+    }
+  } else {
+    const seen = new Set<string>();
+    for (const f of snap.findingsBySvc.get(effectiveId.toLowerCase()) ?? []) {
+      seen.add(f.id);
+      findings.push(f);
+    }
+    for (const f of snap.openFinds) {
+      if (seen.has(f.id)) continue;
+      const findingSvc = (f.service ?? '').trim().toLowerCase();
+      if (findingSvc === effectiveId.toLowerCase()) {
+        seen.add(f.id);
+        findings.push(f);
+      } else if (
+        !findingSvc &&
+        f.repo &&
+        linkedRepos.some((lr) => lr.toLowerCase() === f.repo?.toLowerCase())
+      ) {
+        seen.add(f.id);
+        findings.push(f);
+      } else if (f.resource_id && f.resource_id.toLowerCase() === effectiveId.toLowerCase()) {
+        seen.add(f.id);
+        findings.push(f);
+      }
+    }
+  }
 
   const findingsByCategory: Record<string, ScanFinding[]> = {};
   for (const f of findings) {
@@ -1319,21 +1453,62 @@ export function getCommandAssetDossier(
     findingsByCategory[f.category].push(f);
   }
 
+  const actorNoPrefix = effectiveType === 'actor' ? assetId.replace(/^ip:/i, '').toLowerCase() : '';
+  const egressSignalIDs = new Set<string>();
+  const recentSignals = snap.signals24h
+    .filter((sig) => {
+      const effLow = effectiveId.toLowerCase();
+      const sigSvc = (sig.attrs?.service ?? sig.attrs?.baseline_scope ?? '').toLowerCase();
+      if (
+        sigSvc === effLow ||
+        (sig.entity_id ?? '').toLowerCase() === effLow ||
+        (actorNoPrefix !== '' &&
+          ((sig.entity_id ?? '').toLowerCase() === actorNoPrefix ||
+            (sig.attrs?.src_ip ?? '').toLowerCase() === actorNoPrefix ||
+            (sig.attrs?.client_ip ?? '').toLowerCase() === actorNoPrefix))
+      ) {
+        return true;
+      }
+      if (
+        effectiveType === 'waf' &&
+        ((sig.dedup_key ?? '').toLowerCase().startsWith(`waf:${effLow}:`) ||
+          wafProtectedSvcs.has((sig.attrs?.service ?? '').toLowerCase()))
+      ) {
+        return true;
+      }
+      if (effectiveType === 'egress') {
+        const dstHost = (sig.attrs?.dst_host ?? '').trim().toLowerCase();
+        const upHost = (sig.attrs?.upstream_host ?? '').trim().toLowerCase();
+        const bVal = (sig.attrs?.baseline_value ?? '').trim().toLowerCase();
+        if (
+          dstHost === effLow ||
+          upHost === effLow ||
+          bVal === effLow ||
+          bVal.startsWith(`${effLow}|`)
+        ) {
+          egressSignalIDs.add(sig.id);
+          return true;
+        }
+      }
+      return false;
+    })
+    .slice(0, 15);
+
   const stories = snap.stories.filter(
     (st) =>
       (effectiveType === 'actor' &&
         (st.primary_actor ?? '').toLowerCase() === assetId.toLowerCase()) ||
-      st.affected_services.some((s) => s.toLowerCase() === effectiveId.toLowerCase()) ||
+      st.affected_services.some((s) => {
+        const low = s.toLowerCase();
+        return (
+          low === effectiveId.toLowerCase() ||
+          (effectiveType === 'egress' && egressCallers.has(low)) ||
+          (effectiveType === 'waf' && wafProtectedSvcs.has(low))
+        );
+      }) ||
+      (effectiveType === 'egress' && st.signal_ids.some((sid) => egressSignalIDs.has(sid))) ||
       st.affected_assets.some((a) => a.toLowerCase() === `${effectiveType}:${effectiveId}`.toLowerCase())
   );
-
-  const recentSignals = snap.signals24h
-    .filter(
-      (sig) =>
-        (sig.attrs?.service ?? '').toLowerCase() === effectiveId.toLowerCase() ||
-        (sig.entity_id ?? '').toLowerCase() === effectiveId.toLowerCase()
-    )
-    .slice(0, 15);
 
   const recentTraces: CommandTraceSummary[] = sql
     .exec<{
@@ -1385,8 +1560,8 @@ export function getCommandAssetDossier(
       range: snap.rangeLabel,
     },
     containers,
-    observed_egress: asset?.observed_egress ?? [],
-    observed_tls_issuers: asset?.observed_tls_issuers ?? [],
+    observed_egress: observedEgress,
+    observed_tls_issuers: observedTLSIssuers,
     findings,
     findings_by_category: findingsByCategory,
     stories,

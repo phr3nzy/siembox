@@ -6,6 +6,7 @@ import {
   firstNonEmpty,
   nowNs,
   safeJsonParse,
+  type AssetMapping,
   type ScanFinding,
   type ScanIngestMetadata,
   type ScanRun,
@@ -335,9 +336,17 @@ function detectFormat(parsed: unknown, scannerHint = ''): string {
       const fObj = first as Record<string, unknown>;
       if (hasKeyFold(fObj, 'template-id') || hasKeyFold(fObj, 'matched-at')) return 'nuclei';
       if (hasKeyFold(fObj, 'check_type') && hasKeyFold(fObj, 'results')) return 'checkov';
+      if (
+        (hasKeyFold(fObj, 'CheckID') && hasKeyFold(fObj, 'CheckTitle')) ||
+        hasKeyFold(fObj, 'finding_info') ||
+        (hasKeyFold(fObj, 'status_code') && hasKeyFold(fObj, 'unmapped'))
+      ) {
+        return 'prowler';
+      }
     }
     if (hint.includes('nuclei')) return 'nuclei';
     if (hint.includes('checkov')) return 'checkov';
+    if (hint.includes('prowler')) return 'prowler';
     return 'gitleaks';
   }
   if (!parsed || typeof parsed !== 'object') {
@@ -349,6 +358,13 @@ function detectFormat(parsed: unknown, scannerHint = ''): string {
     if (ver.startsWith('2.1') || hasKeyFold(probe, 'runs')) return 'sarif';
   }
   if (hasKeyFold(probe, 'check_type')) return 'checkov';
+  if (hasKeyFold(probe, 'template-id') || hasKeyFold(probe, 'matched-at')) return 'nuclei';
+  if (
+    (hasKeyFold(probe, 'CheckID') && hasKeyFold(probe, 'CheckTitle')) ||
+    hasKeyFold(probe, 'finding_info')
+  ) {
+    return 'prowler';
+  }
   if (
     hasKeyFold(probe, 'SchemaVersion') ||
     hasKeyFold(probe, 'ArtifactType') ||
@@ -363,11 +379,13 @@ function detectFormat(parsed: unknown, scannerHint = ''): string {
   if (hint.includes('trivy')) return 'trivy';
   if (hint.includes('semgrep')) return 'semgrep';
   if (hint.includes('gitleaks')) return 'gitleaks';
+  if (hint.includes('nuclei')) return 'nuclei';
+  if (hint.includes('prowler')) return 'prowler';
   if (hint.includes('sarif') || hint.includes('govulncheck') || hint.includes('codeql')) {
     return 'sarif';
   }
   throw new Error(
-    'scans: unable to auto-detect report format (specify format=sarif|trivy|semgrep|gitleaks)'
+    'scans: unable to auto-detect report format (specify format=sarif|trivy|semgrep|gitleaks|checkov|nuclei|prowler)'
   );
 }
 
@@ -1104,6 +1122,60 @@ async function parseSARIF(
   return { run, findings };
 }
 
+function extractCheckovCodeBlock(
+  rows: unknown,
+  fallbackStart: number
+): { snippet: string; startLine: number } {
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return { snippet: '', startLine: 0 };
+  }
+  const lines: string[] = [];
+  let startLine = fallbackStart;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (!Array.isArray(row) || row.length < 2) continue;
+    if (i === 0) {
+      const n = asNum(row[0]);
+      if (n > 0) startLine = n;
+    }
+    if (typeof row[1] === 'string') {
+      lines.push(row[1].replace(/[\r\n]+$/, ''));
+    }
+  }
+  if (lines.length === 0) return { snippet: '', startLine: 0 };
+  return { snippet: lines.join('\n'), startLine };
+}
+
+function hostFromUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/^[A-Z]+\s+/, '');
+  if (!trimmed) return '';
+  try {
+    const withProto = trimmed.includes('://') ? trimmed : `https://${trimmed}`;
+    return new URL(withProto).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function parseJsonOrJsonl(rawText: string): unknown {
+  const trimmed = rawText.trim();
+  try {
+    return JSON.parse(trimmed);
+  } catch (e) {
+    if (!trimmed.startsWith('{')) {
+      throw e;
+    }
+    const records: unknown[] = [];
+    for (const rawLine of trimmed.split('\n')) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      records.push(JSON.parse(line));
+    }
+    if (records.length === 0) throw e;
+    return records;
+  }
+}
+
 async function parseCheckov(
   meta: ScanIngestMetadata,
   parsed: unknown,
@@ -1135,19 +1207,26 @@ async function parseCheckov(
   const findings: ScanFinding[] = [];
 
   for (const doc of docs) {
+    const ct = asStr(doc.check_type).trim().toLowerCase();
+    const cat =
+      ct === 'aws' || ct === 'gcp' || ct === 'azure' || ct.includes('cloud') ? 'misconfig' : 'iac';
     const res = (doc.results as Record<string, unknown> | undefined) ?? {};
     const failed = Array.isArray(res.failed_checks)
       ? (res.failed_checks as Record<string, unknown>[])
       : [];
     for (const c of failed) {
-      const ruleId = firstNonEmpty(asStr(c.check_id), 'checkov-check');
-      const filePath = asStr(c.file_path).replace(/^\/+/, '');
+      const ruleId = firstNonEmpty(asStr(c.check_id), asStr(c.bc_check_id), 'checkov-check');
+      const filePath = firstNonEmpty(asStr(c.repo_file_path), asStr(c.file_path)).replace(
+        /^\/+/,
+        ''
+      );
       const range = Array.isArray(c.file_line_range) ? (c.file_line_range as number[]) : [];
       const startLine = asNum(range[0]);
       const endLine = asNum(range[1]);
+      const cb = extractCheckovCodeBlock(c.code_block, startLine);
       const fp = await buildFingerprint(
         'checkov',
-        'iac',
+        cat,
         ruleId,
         effRepo,
         effBranch,
@@ -1156,27 +1235,265 @@ async function parseCheckov(
         asStr(c.resource),
         String(startLine)
       );
+      const checkName = firstNonEmpty(asStr(c.check_name), ruleId);
+      const guideline = asStr(c.guideline).trim();
       findings.push({
         id: '',
         tenant_id: '',
         fingerprint: fp,
         scanner: 'checkov',
-        category: 'iac',
+        category: cat,
         rule_id: ruleId,
-        title: truncateText(firstNonEmpty(asStr(c.check_name), ruleId), 280),
-        description: truncateText(asStr(c.guideline), 1200),
+        title: truncateText(checkName, 280),
+        description: truncateText(
+          guideline || `${checkName} on ${firstNonEmpty(asStr(c.resource), filePath)}`,
+          1200
+        ),
         severity: normalizeSeverity(firstNonEmpty(asStr(c.severity), 'MEDIUM')),
         status: 'open',
         file_path: filePath,
         start_line: startLine,
         end_line: endLine,
-        resource_id: asStr(c.resource),
+        code_snippet: redactCodeSnippet(cb.snippet, 1024),
+        snippet_start_line: cb.startLine,
+        resource_id: asStr(c.resource).trim(),
+        remediation: truncateText(guideline, 1024),
         occurrences: 1,
         first_seen_ts: tsNs,
         last_seen_ts: tsNs,
       });
     }
   }
+  return { run, findings };
+}
+
+async function parseNuclei(
+  meta: ScanIngestMetadata,
+  parsed: unknown,
+  tsNs: number
+): Promise<{ run: ScanRun; findings: ScanFinding[] }> {
+  const docs = Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>[])
+    : [parsed as Record<string, unknown>];
+  const run: ScanRun = {
+    id: '',
+    tenant_id: '',
+    timestamp: tsNs,
+    scanner: firstNonEmpty(meta.scanner, 'nuclei'),
+    format: 'nuclei',
+    artifact_type: 'dast',
+    target: '',
+    total_findings: 0,
+    new_findings: 0,
+    resolved_findings: 0,
+    critical_count: 0,
+    high_count: 0,
+    medium_count: 0,
+    low_count: 0,
+    secret_count: 0,
+    gate_failed: false,
+  };
+  let firstHost = '';
+  const effEnv = firstNonEmpty(meta.environment, run.environment);
+  const findings: ScanFinding[] = [];
+
+  for (const it of docs) {
+    if (!it || typeof it !== 'object') continue;
+    const templateId = asStr(it['template-id']);
+    const matchedAt = asStr(it['matched-at']);
+    const info = (it.info as Record<string, unknown> | undefined) ?? {};
+    const infoName = asStr(info.name);
+    if (!templateId && !matchedAt && !infoName) continue;
+
+    const endpoint = firstNonEmpty(matchedAt, asStr(it.url), asStr(it.host));
+    if (!firstHost) firstHost = firstNonEmpty(asStr(it.host), endpoint);
+    const ruleId = firstNonEmpty(templateId, asStr(it.template), 'nuclei-finding');
+    const title = firstNonEmpty(infoName, ruleId);
+    const cls = (info.classification as Record<string, unknown> | undefined) ?? {};
+    const cve = extractCodePrefix(anyToStringArray(cls['cve-id']), 'CVE-');
+    const cwe = extractCodePrefix(anyToStringArray(cls['cwe-id']), 'CWE-');
+    const cvss = asNum(cls['cvss-score']);
+    const sev = normalizeSeverity(asStr(info.severity), cvss);
+    const effTarget = firstNonEmpty(meta.target, firstHost, 'dast');
+    const matcherName = asStr(it['matcher-name']);
+
+    const attrs: Record<string, string> = {};
+    const h = hostFromUrl(endpoint);
+    if (h) attrs['dast.host'] = h;
+    if (asStr(it.ip)) attrs['dast.ip'] = asStr(it.ip);
+    if (matcherName) attrs['dast.matcher'] = matcherName;
+    if (asStr(it['curl-command'])) attrs.curl_hint = redactCodeSnippet(asStr(it['curl-command']), 512);
+
+    const fp = await buildFingerprint(
+      'nuclei',
+      'dast',
+      ruleId,
+      effTarget,
+      effEnv,
+      endpoint,
+      matcherName
+    );
+    findings.push({
+      id: '',
+      tenant_id: '',
+      fingerprint: fp,
+      scanner: 'nuclei',
+      category: 'dast',
+      rule_id: ruleId,
+      title: truncateText(title, 280),
+      description: truncateText(asStr(info.description).trim(), 1200),
+      severity: sev,
+      status: 'open',
+      cve,
+      cwe,
+      cvss_score: cvss,
+      endpoint_url: endpoint,
+      remediation: truncateText(asStr(info.remediation).trim(), 1024),
+      target: effTarget,
+      occurrences: 1,
+      first_seen_ts: tsNs,
+      last_seen_ts: tsNs,
+      attrs: Object.keys(attrs).length ? attrs : undefined,
+    });
+  }
+
+  run.target = firstNonEmpty(meta.target, firstHost, 'dast');
+  return { run, findings };
+}
+
+async function parseProwler(
+  meta: ScanIngestMetadata,
+  parsed: unknown,
+  tsNs: number
+): Promise<{ run: ScanRun; findings: ScanFinding[] }> {
+  const docs = Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>[])
+    : [parsed as Record<string, unknown>];
+  const run: ScanRun = {
+    id: '',
+    tenant_id: '',
+    timestamp: tsNs,
+    scanner: firstNonEmpty(meta.scanner, 'prowler'),
+    format: 'prowler',
+    artifact_type: 'cloud',
+    target: '',
+    total_findings: 0,
+    new_findings: 0,
+    resolved_findings: 0,
+    critical_count: 0,
+    high_count: 0,
+    medium_count: 0,
+    low_count: 0,
+    secret_count: 0,
+    gate_failed: false,
+  };
+  let firstScope = '';
+  const findings: ScanFinding[] = [];
+
+  for (const it of docs) {
+    if (!it || typeof it !== 'object') continue;
+    let ruleId = '';
+    let title = '';
+    let desc = '';
+    let sev = 'medium';
+    let statusRaw = '';
+    let resourceId = '';
+    let region = '';
+    let accountId = '';
+    let remediation = '';
+    let complianceObj: Record<string, unknown> | undefined;
+
+    if ('finding_info' in it || hasKeyFold(it, 'status_code')) {
+      const fi = (it.finding_info as Record<string, unknown> | undefined) ?? {};
+      const unmapped = (it.unmapped as Record<string, unknown> | undefined) ?? {};
+      const cloud = (it.cloud as Record<string, unknown> | undefined) ?? {};
+      const resources = Array.isArray(it.resources)
+        ? (it.resources as Record<string, unknown>[])
+        : [];
+      const rem = (it.remediation as Record<string, unknown> | undefined) ?? {};
+
+      ruleId = firstNonEmpty(asStr(unmapped.check_id), asStr(fi.uid), 'prowler-check');
+      title = firstNonEmpty(asStr(fi.title), ruleId);
+      desc = firstNonEmpty(asStr(it.status_detail), asStr(fi.desc));
+      sev = normalizeSeverity(asStr(it.severity));
+      statusRaw = asStr(it.status_code).trim().toUpperCase();
+      accountId = asStr((cloud.account as Record<string, unknown> | undefined)?.uid).trim();
+      region = asStr(cloud.region).trim();
+      if (resources.length > 0) {
+        resourceId = firstNonEmpty(asStr(resources[0].uid), asStr(resources[0].name));
+        if (!region) region = asStr(resources[0].region).trim();
+      }
+      remediation = asStr(rem.desc).trim();
+      complianceObj = unmapped.compliance as Record<string, unknown> | undefined;
+    } else {
+      const checkId = asStr(it.CheckID);
+      const checkTitle = asStr(it.CheckTitle);
+      if (!checkId && !checkTitle) continue;
+      ruleId = firstNonEmpty(checkId, 'prowler-check');
+      title = firstNonEmpty(checkTitle, ruleId);
+      desc = firstNonEmpty(asStr(it.StatusExtended), checkTitle);
+      sev = normalizeSeverity(asStr(it.Severity));
+      statusRaw = asStr(it.Status).trim().toUpperCase();
+      resourceId = firstNonEmpty(asStr(it.ResourceArn), asStr(it.ResourceId));
+      region = asStr(it.Region).trim();
+      accountId = asStr(it.AccountId).trim();
+      const rec =
+        ((it.Remediation as Record<string, unknown> | undefined)?.Recommendation as
+          | Record<string, unknown>
+          | undefined) ?? {};
+      remediation = firstNonEmpty(asStr(rec.Text), asStr(rec.Url));
+      complianceObj = it.Compliance as Record<string, unknown> | undefined;
+    }
+
+    if (!firstScope && (accountId || region)) {
+      firstScope = ['cloud', accountId, region].filter(Boolean).join(':');
+    }
+
+    let incomingStatus = '';
+    if (statusRaw === 'PASS' || statusRaw === 'PASSED' || statusRaw === 'RESOLVED') {
+      incomingStatus = 'resolved';
+    } else if (statusRaw === 'MUTED' || statusRaw === 'SUPPRESSED') {
+      incomingStatus = 'false_positive';
+    }
+
+    const attrs: Record<string, string> = {};
+    if (region) attrs['cloud.region'] = region;
+    if (accountId) attrs['cloud.account_id'] = accountId;
+    if (complianceObj && typeof complianceObj === 'object') {
+      const keys = Object.keys(complianceObj).sort();
+      if (keys.length > 0) attrs.compliance = keys.join(', ');
+    }
+
+    const fp = await buildFingerprint(
+      'prowler',
+      'misconfig',
+      ruleId,
+      accountId,
+      region,
+      resourceId
+    );
+    findings.push({
+      id: '',
+      tenant_id: '',
+      fingerprint: fp,
+      scanner: 'prowler',
+      category: 'misconfig',
+      rule_id: ruleId,
+      title: truncateText(title, 280),
+      description: truncateText(desc, 1200),
+      severity: sev,
+      status: incomingStatus || 'open',
+      incoming_status: incomingStatus || undefined,
+      resource_id: resourceId,
+      remediation: truncateText(remediation, 1024),
+      occurrences: 1,
+      first_seen_ts: tsNs,
+      last_seen_ts: tsNs,
+      attrs: Object.keys(attrs).length ? attrs : undefined,
+    });
+  }
+
+  run.target = firstNonEmpty(meta.target, firstScope, 'cloud');
   return { run, findings };
 }
 
@@ -1207,7 +1524,7 @@ export async function parseScanReport(
     }
   } else {
     try {
-      parsed = JSON.parse(trimmed);
+      parsed = parseJsonOrJsonl(trimmed);
     } catch (e) {
       throw new Error(`scans: invalid JSON report: ${(e as Error).message}`);
     }
@@ -1253,7 +1570,7 @@ export async function parseScanReport(
             throw new Error('scans: empty report content');
           }
         } else {
-          parsed = JSON.parse(innerStr);
+          parsed = parseJsonOrJsonl(innerStr);
         }
       } else {
         parsed = innerRaw;
@@ -1297,9 +1614,15 @@ export async function parseScanReport(
     case 'checkov':
       result = await parseCheckov(meta, parsed, tsNs);
       break;
+    case 'nuclei':
+      result = await parseNuclei(meta, parsed, tsNs);
+      break;
+    case 'prowler':
+      result = await parseProwler(meta, parsed, tsNs);
+      break;
     default:
       throw new Error(
-        `scans: unsupported scan format "${format}" (expected auto, sarif, trivy, semgrep, gitleaks, or checkov)`
+        `scans: unsupported scan format "${format}" (expected auto, sarif, trivy, semgrep, gitleaks, checkov, nuclei, or prowler)`
       );
   }
 
@@ -1440,9 +1763,10 @@ export async function ingestScanReport(
   blobs: BlobStorage,
   tenantId: string,
   meta: ScanIngestMetadata,
-  rawText: string
+  rawText: string,
+  tsNsOverride?: number
 ): Promise<ScanUploadResponse> {
-  const tsNs = nowNs();
+  const tsNs = tsNsOverride && tsNsOverride > 0 ? tsNsOverride : nowNs();
   const parsed = await parseScanReport(meta, rawText, tsNs);
   const run = parsed.run;
   run.id = randomId();
@@ -1517,9 +1841,9 @@ export async function ingestScanReport(
     if (!existing) {
       inc.id = randomId();
       inc.first_seen_ts = tsNs;
-      inc.status = 'open';
-      inc.resolved_at = 0;
-      newCount++;
+      inc.status = inc.incoming_status || 'open';
+      inc.resolved_at = inc.status === 'resolved' ? tsNs : 0;
+      if (inc.status === 'open') newCount++;
 
       sql.exec(
         `INSERT INTO scan_findings (
@@ -1584,7 +1908,18 @@ export async function ingestScanReport(
       if (!inc.resource_id && existing.resource_id) inc.resource_id = existing.resource_id;
       if (!inc.remediation && existing.remediation) inc.remediation = existing.remediation;
 
-      if (existing.status === 'resolved') {
+      const incStatus = (inc.incoming_status ?? '').trim().toLowerCase();
+      if (incStatus === 'resolved') {
+        inc.status = 'resolved';
+        inc.resolved_at = tsNs;
+        if (existing.status === 'open' || existing.status === 'triaging') {
+          resolvedCount++;
+        }
+      } else if (incStatus === 'false_positive') {
+        inc.status =
+          existing.status === 'accepted_risk' ? existing.status : 'false_positive';
+        inc.resolved_at = 0;
+      } else if (existing.status === 'resolved') {
         inc.status = 'open';
         inc.resolved_at = 0;
         newCount++;
@@ -1863,12 +2198,100 @@ export function rowToScanFinding(r: Record<string, unknown>): ScanFinding {
   return f;
 }
 
+export function matchAssetMapping(
+  mappings: AssetMapping[],
+  kind: string,
+  value: string
+): { target_asset_type: string; target_asset_id: string } | null {
+  const valLow = value.trim().toLowerCase();
+  if (!valLow) return null;
+  for (const m of mappings) {
+    if (m.match_kind.toLowerCase() !== kind.toLowerCase()) continue;
+    const patLow = m.pattern.trim().toLowerCase();
+    if (!patLow) continue;
+    if (kind === 'cloud_arn_prefix') {
+      if (valLow.startsWith(patLow)) {
+        return { target_asset_type: m.target_asset_type, target_asset_id: m.target_asset_id };
+      }
+    } else if (valLow === patLow) {
+      return { target_asset_type: m.target_asset_type, target_asset_id: m.target_asset_id };
+    }
+  }
+  return null;
+}
+
+export function extractHostFromEndpoint(endpoint: string): string {
+  const trimmed = endpoint.trim().replace(/^[A-Z]+\s+/, '');
+  if (!trimmed) return '';
+  try {
+    const withProto = trimmed.includes('://') ? trimmed : `https://${trimmed}`;
+    return new URL(withProto).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+export interface RuntimeExposureIndex {
+  activeServices: Set<string>;
+  signalsByService: Map<string, number>;
+  mappings: AssetMapping[];
+  hostToService: Map<string, string>;
+}
+
+export function resolveFindingRuntimeTarget(
+  finding: {
+    service?: string;
+    repo?: string;
+    endpoint_url?: string;
+    resource_id?: string;
+  },
+  index: RuntimeExposureIndex
+): string {
+  const explicit = (finding.service ?? '').trim().toLowerCase();
+  if (explicit && index.activeServices.has(explicit)) return explicit;
+
+  if (finding.endpoint_url) {
+    const host = extractHostFromEndpoint(finding.endpoint_url);
+    if (host) {
+      const mDast = matchAssetMapping(index.mappings, 'dast_host', host);
+      if (mDast && index.activeServices.has(mDast.target_asset_id.toLowerCase())) {
+        return mDast.target_asset_id.toLowerCase();
+      }
+      const mWaf = matchAssetMapping(index.mappings, 'waf_host', host);
+      if (mWaf && index.activeServices.has(mWaf.target_asset_id.toLowerCase())) {
+        return mWaf.target_asset_id.toLowerCase();
+      }
+      const obsTarget = index.hostToService.get(host);
+      if (obsTarget && index.activeServices.has(obsTarget)) return obsTarget;
+    }
+  }
+
+  if (finding.resource_id) {
+    const mArn = matchAssetMapping(index.mappings, 'cloud_arn_prefix', finding.resource_id);
+    if (mArn && index.activeServices.has(mArn.target_asset_id.toLowerCase())) {
+      return mArn.target_asset_id.toLowerCase();
+    }
+    const resLow = finding.resource_id.trim().toLowerCase();
+    if (index.activeServices.has(resLow)) return resLow;
+  }
+
+  if (!explicit && finding.repo) {
+    const mRepo = matchAssetMapping(index.mappings, 'repo', finding.repo);
+    if (mRepo && index.activeServices.has(mRepo.target_asset_id.toLowerCase())) {
+      return mRepo.target_asset_id.toLowerCase();
+    }
+  }
+
+  return '';
+}
+
 export function buildRuntimeExposureIndex(
   sql: SqlAdapter,
   tenantId: string
-): { activeServices: Set<string>; signalsByService: Map<string, number> } {
+): RuntimeExposureIndex {
   const activeServices = new Set<string>();
   const signalsByService = new Map<string, number>();
+  const hostToService = new Map<string, string>();
 
   for (const r of sql.exec<{ service: string }>(
     `SELECT DISTINCT service FROM logs WHERE tenant_id = ? AND service != '' AND service != 'ci-scanner' LIMIT 500`,
@@ -1882,6 +2305,36 @@ export function buildRuntimeExposureIndex(
   )) {
     activeServices.add(r.service.toLowerCase());
   }
+  for (const r of sql.exec<{ asset_type: string; asset_id: string; observed_hosts: string }>(
+    `SELECT asset_type, asset_id, observed_hosts FROM runtime_assets
+     WHERE tenant_id = ? AND asset_type IN ('service', 'datastore') LIMIT 500`,
+    tenantId
+  )) {
+    const k = r.asset_id.trim().toLowerCase();
+    if (k) activeServices.add(k);
+    if (r.asset_type === 'service') {
+      for (const h of safeJsonParse<string[]>(r.observed_hosts, [])) {
+        const hl = h.trim().toLowerCase();
+        if (hl) hostToService.set(hl, k);
+      }
+    }
+  }
+  const mappings: AssetMapping[] = sql
+    .exec(
+      `SELECT id, tenant_id, match_kind, pattern, target_asset_type, target_asset_id, created_at
+       FROM asset_mappings WHERE tenant_id = ?`,
+      tenantId
+    )
+    .map((r) => ({
+      id: asStr(r.id),
+      tenant_id: asStr(r.tenant_id),
+      match_kind: asStr(r.match_kind),
+      pattern: asStr(r.pattern),
+      target_asset_type: asStr(r.target_asset_type),
+      target_asset_id: asStr(r.target_asset_id),
+      created_at: asNum(r.created_at),
+    }));
+
   for (const r of sql.exec<{ entity_type: string; entity_id: string; attrs: string }>(
     `SELECT entity_type, entity_id, attrs FROM security_signals
      WHERE tenant_id = ? AND status != 'benign' LIMIT 500`,
@@ -1901,7 +2354,7 @@ export function buildRuntimeExposureIndex(
       }
     }
   }
-  return { activeServices, signalsByService };
+  return { activeServices, signalsByService, mappings, hostToService };
 }
 
 export function listScanRuns(
@@ -1998,12 +2451,12 @@ export function listScanFindings(
     )
     .map(rowToScanFinding);
 
-  const { activeServices, signalsByService } = buildRuntimeExposureIndex(sql, tenantId);
+  const exposureIndex = buildRuntimeExposureIndex(sql, tenantId);
   for (const f of findings) {
-    const svc = (f.service ?? '').trim().toLowerCase();
-    if (svc && activeServices.has(svc)) {
+    const resolved = resolveFindingRuntimeTarget(f, exposureIndex);
+    if (resolved) {
       f.runtime_exposed = true;
-      f.runtime_signal_count = signalsByService.get(svc) ?? 0;
+      f.runtime_signal_count = exposureIndex.signalsByService.get(resolved) ?? 0;
     }
   }
   return findings;
@@ -2012,11 +2465,11 @@ export function listScanFindings(
 export function getScanSummary(sql: SqlAdapter, tenantId: string): ScanSummaryResponse {
   const all = sql
     .exec(
-      `SELECT status, severity, category, scanner, fixed_version, repo, service
+      `SELECT status, severity, category, scanner, fixed_version, repo, service, endpoint_url, resource_id
        FROM scan_findings WHERE tenant_id = ?`,
       tenantId
     );
-  const { activeServices } = buildRuntimeExposureIndex(sql, tenantId);
+  const exposureIndex = buildRuntimeExposureIndex(sql, tenantId);
 
   let openFindings = 0;
   let critOpen = 0;
@@ -2055,8 +2508,16 @@ export function getScanSummary(sql: SqlAdapter, tenantId: string): ScanSummaryRe
     if (scanner) byScanner[scanner] = (byScanner[scanner] ?? 0) + 1;
     if (cat) byCategory[cat] = (byCategory[cat] ?? 0) + 1;
 
-    const svc = asStr(r.service).trim().toLowerCase();
-    if (svc && activeServices.has(svc)) runtimeExposedCount++;
+    const resolvedTarget = resolveFindingRuntimeTarget(
+      {
+        service: asStr(r.service),
+        repo,
+        endpoint_url: asStr(r.endpoint_url),
+        resource_id: asStr(r.resource_id),
+      },
+      exposureIndex
+    );
+    if (resolvedTarget) runtimeExposedCount++;
   }
 
   for (const r of sql.exec<{ repo: string }>(
