@@ -1,5 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SiemboxApiClient } from '../api/client';
+import {
+  guardAgentChange,
+  recordAgentTelemetry,
+  updateConsoleAgentContext,
+} from '../agent/consoleAgent';
 import type {
   FindingStatus,
   ScanFinding,
@@ -21,9 +26,60 @@ import { toast } from '../components/ToastHost';
 import { IconCheck, IconClose, IconCopy, IconPlay, IconRefresh } from '../components/Icons';
 import { Select } from '../components/Select';
 import { SiqlEditor } from '../components/SiqlEditor';
-import { Modal } from '../components/Dialog';
+import {
+  AlertDialog,
+  AlertDialogBackdrop,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+  Modal,
+} from '../components/Dialog';
 import { Tooltip } from '../components/Tooltip';
-import { SectionSpinner, SkeletonBar, TableSkeleton } from '../components/Skeleton';
+import {
+  DataGrid,
+  DataGridBody,
+  DataGridCell,
+  DataGridCheckbox,
+  DataGridColumn,
+  DataGridEmpty,
+  DataGridHeader,
+  DataGridHeaderRow,
+  DataGridRow,
+  HoverCard,
+  HoverCardArrow,
+  HoverCardContent,
+  HoverCardTrigger,
+  Menu,
+  MenuContent,
+  MenuContextTrigger,
+  MenuGroup,
+  MenuGroupLabel,
+  MenuItem,
+  MenuSeparator,
+  MenuShortcut,
+  MenuTrigger,
+  Popover,
+  PopoverArrow,
+  PopoverClose,
+  PopoverContent,
+  PopoverDescription,
+  PopoverTitle,
+  PopoverTrigger,
+  Resizable,
+  ResizableHandle,
+  ResizablePanel,
+  Tabs,
+  TabsIndicator,
+  TabsList,
+  TabsPanel,
+  TabsTab,
+  useSelection,
+  useVirtualList,
+  type DataGridSortDirection,
+} from '../components/ui';
+import { ListSkeleton, SectionSpinner, SkeletonBar } from '../components/Skeleton';
+import '../styles/views-m3a.css';
 
 export interface ScansRouteSync {
   tab?: ScansTabId;
@@ -56,6 +112,14 @@ interface ScansViewProps {
 }
 
 type CiSnippetTab = ScansCiSnippetTab;
+type FindingSortKey = 'severity' | 'scanner' | 'title' | 'location' | 'runtime' | 'status';
+
+const SEVERITY_ORDER: Record<string, number> = {
+  critical: 4,
+  high: 3,
+  medium: 2,
+  low: 1,
+};
 
 const STATUS_BADGE_CLASS: Record<string, string> = {
   open: 'sbx-badge-critical',
@@ -64,6 +128,25 @@ const STATUS_BADGE_CLASS: Record<string, string> = {
   accepted_risk: 'sbx-badge-medium',
   false_positive: 'sbx-badge-low',
 };
+
+function findingLocationLabel(f: ScanFinding): string {
+  if (f.package) {
+    return `${f.package}${f.installed_version ? `@${f.installed_version}` : ''}${
+      f.fixed_version ? ` -> ${f.fixed_version}` : ''
+    }`;
+  }
+  if (f.file_path) {
+    return `${f.file_path}${f.start_line ? `:${f.start_line}` : ''}`;
+  }
+  return f.target ?? '—';
+}
+
+function copyText(value: string, label: string): void {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    void navigator.clipboard.writeText(value);
+  }
+  toast.success(`${label} copied`);
+}
 
 export function ScansView({
   api,
@@ -84,7 +167,6 @@ export function ScansView({
   const [tab, setTab] = useState<ScansTabId>(initialTab);
   const [tabInstant, setTabInstant] = useState(false);
 
-  // 3 independent progressive section states (runs lazy-loaded when Scan runs tab is visited)
   const [summary, setSummary] = useState<ScanSummaryResponse | null>(null);
   const [summaryLoading, setSummaryLoading] = useState(true);
 
@@ -101,13 +183,15 @@ export function ScansView({
 
   const [error, setError] = useState<string | null>(null);
 
-  // Filters
+  // Filters & sorting
   const [statusFilter, setStatusFilter] = useState(initialStatus);
   const [severityFilter, setSeverityFilter] = useState(initialSeverity);
   const [scannerFilter, setScannerFilter] = useState(initialScanner);
   const [categoryFilter, setCategoryFilter] = useState(initialCategory);
   const [runtimeOnly, setRuntimeOnly] = useState(initialRuntime);
   const [findingSiqlFilter, setFindingSiqlFilter] = useState(initialFilter);
+  const [sortKey, setSortKey] = useState<FindingSortKey | null>('severity');
+  const [sortDir, setSortDir] = useState<DataGridSortDirection>('descending');
 
   // Inspector & Promote-to-Case modal
   const [selectedFindingId, setSelectedFindingId] = useState<string | null>(
@@ -118,11 +202,31 @@ export function ScansView({
   const [caseDesc, setCaseDesc] = useState('');
   const [caseAssignee, setCaseAssignee] = useState('appsec@siembox.com');
 
+  // Bulk status mutation confirmation
+  const [pendingBulkStatus, setPendingBulkStatus] = useState<{
+    ids: string[];
+    status: FindingStatus;
+    label: string;
+  } | null>(null);
+
   // CI snippet tab & clipboard state
   const [ciTab, setCiTab] = useState<CiSnippetTab>(initialSnippet);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [isCompactSplit, setIsCompactSplit] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 1100px)').matches
+      : false
+  );
 
-  // Sync external URL route changes (Back/Forward or deep-link)
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 1100px)');
+    const onChange = (e: MediaQueryListEvent) => setIsCompactSplit(e.matches);
+    setIsCompactSplit(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
@@ -159,7 +263,6 @@ export function ScansView({
     setCiTab(initialSnippet || 'cli');
   }, [initialSnippet]);
 
-  // Section 1: Scan Posture Summary (independent)
   const loadSummary = useCallback(async () => {
     setSummaryLoading(true);
     try {
@@ -172,7 +275,6 @@ export function ScansView({
     }
   }, [api]);
 
-  // Section 2: Deduplicated Findings (re-runs only when finding filters change, with AbortController)
   const loadFindings = useCallback(async () => {
     findingsAbortRef.current?.abort();
     const ctrl = new AbortController();
@@ -202,7 +304,6 @@ export function ScansView({
     }
   }, [api, statusFilter, severityFilter, scannerFilter, categoryFilter]);
 
-  // Section 3: CI Scan Runs (lazy-loaded when Scan runs tab is viewed)
   const loadRuns = useCallback(async () => {
     runsAbortRef.current?.abort();
     const ctrl = new AbortController();
@@ -261,6 +362,7 @@ export function ScansView({
     if (tab === 'runs' || runsFetchedRef.current) {
       void loadRuns();
     }
+    recordAgentTelemetry({ kind: 'action', name: 'scans:refresh_all', detail: { tab } });
   };
 
   const findingList = findings ?? [];
@@ -298,12 +400,74 @@ export function ScansView({
 
   const visibleFindings = findingFilterState.rows;
 
+  const sortedFindings = useMemo(() => {
+    if (!sortKey || sortDir === 'none') return visibleFindings;
+    const dir = sortDir === 'ascending' ? 1 : -1;
+    return [...visibleFindings].sort((a, b) => {
+      switch (sortKey) {
+        case 'severity': {
+          const sevDiff =
+            (SEVERITY_ORDER[a.severity.toLowerCase()] ?? 0) -
+            (SEVERITY_ORDER[b.severity.toLowerCase()] ?? 0);
+          if (sevDiff !== 0) return sevDiff * dir;
+          return ((a.cvss_score ?? 0) - (b.cvss_score ?? 0)) * dir;
+        }
+        case 'scanner':
+          return a.scanner.localeCompare(b.scanner) * dir;
+        case 'title':
+          return a.title.localeCompare(b.title) * dir;
+        case 'location':
+          return findingLocationLabel(a).localeCompare(findingLocationLabel(b)) * dir;
+        case 'runtime':
+          return (
+            ((a.runtime_exposed ? 1 : 0) - (b.runtime_exposed ? 1 : 0)) * dir ||
+            ((a.runtime_signal_count ?? 0) - (b.runtime_signal_count ?? 0)) * dir
+          );
+        case 'status':
+          return String(a.status).localeCompare(String(b.status)) * dir;
+        default:
+          return 0;
+      }
+    });
+  }, [visibleFindings, sortKey, sortDir]);
+
+  const sortedFindingIds = useMemo(() => sortedFindings.map((f) => f.id), [sortedFindings]);
+  const findingSelection = useSelection({
+    order: sortedFindingIds,
+    multiple: true,
+  });
+
+  const findingVirtual = useVirtualList({
+    count: () => sortedFindings.length,
+    estimate: () => 78,
+    key: (idx) => sortedFindings[idx]?.id ?? idx,
+    overscan: 10,
+    keep: () =>
+      sortedFindings.reduce<number[]>((acc, f, idx) => {
+        if (findingSelection.isSelected(f.id) || selectedFindingId === f.id) acc.push(idx);
+        return acc;
+      }, []),
+  });
+
+  useEffect(() => {
+    findingVirtual.refresh();
+  }, [sortedFindings, findingVirtual.refresh]);
+
   const selectedFinding = useMemo(
     () => visibleFindings.find((f) => f.id === selectedFindingId) ?? null,
     [visibleFindings, selectedFindingId]
   );
 
-  // Optimistic <50ms status update with rollback on error
+  const exposedServices = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const f of findingList) {
+      if (f.runtime_exposed && f.service) {
+        counts.set(f.service, (counts.get(f.service) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+  }, [findingList]);
+
   const handleStatusChange = async (findingId: string, nextStatus: FindingStatus) => {
     setError(null);
     const prevFindings = findings;
@@ -313,6 +477,11 @@ export function ScansView({
     try {
       await api.updateScanFindingStatus(findingId, nextStatus);
       toast.success(`Finding marked ${nextStatus}`);
+      recordAgentTelemetry({
+        kind: 'action',
+        name: 'scans:finding_status',
+        detail: { findingId, status: nextStatus },
+      });
       api
         .getScanSummary()
         .then((s) => setSummary(s))
@@ -325,12 +494,39 @@ export function ScansView({
     }
   };
 
+  const handleBulkStatusChange = async (ids: string[], nextStatus: FindingStatus) => {
+    if (ids.length === 0) return;
+    setError(null);
+    const prevFindings = findings;
+    const idSet = new Set(ids);
+    setFindings((prev) =>
+      (prev ?? []).map((f) => (idSet.has(f.id) ? { ...f, status: nextStatus } : f))
+    );
+    try {
+      await Promise.all(ids.map((id) => api.updateScanFindingStatus(id, nextStatus)));
+      findingSelection.setSelected([]);
+      toast.success(
+        `Updated ${ids.length} finding${ids.length === 1 ? '' : 's'} to ${nextStatus}`
+      );
+      recordAgentTelemetry({
+        kind: 'action',
+        name: 'scans:bulk_finding_status',
+        detail: { count: ids.length, status: nextStatus },
+      });
+      api
+        .getScanSummary()
+        .then((s) => setSummary(s))
+        .catch(() => undefined);
+    } catch (err) {
+      setFindings(prevFindings);
+      const msg = err instanceof Error ? err.message : 'Unable to bulk-update findings.';
+      setError(msg);
+      toast.error(msg);
+    }
+  };
+
   const openPromoteModal = (f: ScanFinding) => {
-    const loc = f.package
-      ? `${f.package}@${f.installed_version ?? 'unknown'}`
-      : f.file_path
-      ? `${f.file_path}${f.start_line ? `:${f.start_line}` : ''}`
-      : f.target ?? f.repo ?? f.scanner;
+    const loc = findingLocationLabel(f);
     setPromoteFinding(f);
     setCaseTitle(`[${f.scanner.toUpperCase()}] ${f.cve || f.rule_id}: ${f.title}`);
     setCaseDesc(
@@ -360,6 +556,11 @@ export function ScansView({
       });
       setPromoteFinding(null);
       toast.success('Created investigation case');
+      recordAgentTelemetry({
+        kind: 'action',
+        name: 'scans:promote_to_case',
+        detail: { findingId: promoteFinding.id, caseId: created.case?.id },
+      });
       onJumpToSiem({ tab: 'cases', caseId: created.case?.id });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to create investigation case.';
@@ -470,7 +671,644 @@ siembox --url https://ingest.siembox.com scan upload \\
     setTabInstant(instant);
     setTab(nextTab);
     onSyncRoute?.({ tab: nextTab, replace: false });
+    updateConsoleAgentContext({
+      view: 'scans',
+      routePath: `${window.location.pathname}${window.location.search}`,
+    });
+    recordAgentTelemetry({ kind: 'action', name: `scans:tab:${nextTab}` });
   };
+
+  const allFindingsSelected =
+    sortedFindings.length > 0 && findingSelection.selected.length === sortedFindings.length;
+  const virtualRows = findingVirtual.items;
+
+  const scannerEntries = Object.entries(summary?.by_scanner ?? {}).sort((a, b) => b[1] - a[1]);
+  const categoryEntries = Object.entries(summary?.by_category ?? {}).sort((a, b) => b[1] - a[1]);
+  const recentRuns = summary?.recent_runs ?? [];
+  const passedRuns = recentRuns.filter((r) => !r.gate_failed).length;
+
+  const renderFindingsGrid = () => (
+    <div
+      className="sbx-panel sbx-section-dim"
+      data-refreshing={findingsLoading && findings !== null ? 'true' : 'false'}
+    >
+      <div
+        className="sbx-panel-header"
+        style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-start', gap: 8, flexWrap: 'wrap' }}
+      >
+        <Select
+          ariaLabel="Filter Finding Status"
+          value={statusFilter}
+          options={[
+            { value: 'all', label: 'All statuses' },
+            { value: 'open', label: 'open' },
+            { value: 'triaging', label: 'triaging' },
+            { value: 'resolved', label: 'resolved' },
+            { value: 'accepted_risk', label: 'accepted_risk' },
+            { value: 'false_positive', label: 'false_positive' },
+          ]}
+          onChange={(val) => {
+            setStatusFilter(val);
+            onSyncRoute?.({ status: val, replace: true });
+          }}
+        />
+        <Select
+          ariaLabel="Filter Finding Severity"
+          value={severityFilter}
+          options={[
+            { value: 'all', label: 'All severities' },
+            { value: 'critical', label: 'critical' },
+            { value: 'high', label: 'high' },
+            { value: 'medium', label: 'medium' },
+            { value: 'low', label: 'low' },
+          ]}
+          onChange={(val) => {
+            setSeverityFilter(val);
+            onSyncRoute?.({ severity: val, replace: true });
+          }}
+        />
+        <Select
+          ariaLabel="Filter Scanner"
+          mono
+          value={scannerFilter}
+          options={[
+            { value: 'all', label: 'All scanners' },
+            { value: 'trivy', label: 'trivy' },
+            { value: 'semgrep', label: 'semgrep' },
+            { value: 'gitleaks', label: 'gitleaks' },
+            { value: 'codeql', label: 'codeql' },
+          ]}
+          onChange={(val) => {
+            setScannerFilter(val);
+            onSyncRoute?.({ scanner: val, replace: true });
+          }}
+        />
+        <Select
+          ariaLabel="Filter Category"
+          mono
+          value={categoryFilter}
+          options={[
+            { value: 'all', label: 'All categories' },
+            { value: 'sca', label: 'sca' },
+            { value: 'sast', label: 'sast' },
+            { value: 'secret', label: 'secret' },
+            { value: 'container', label: 'container' },
+            { value: 'iac', label: 'iac' },
+            { value: 'license', label: 'license' },
+          ]}
+          onChange={(val) => {
+            setCategoryFilter(val);
+            onSyncRoute?.({ category: val, replace: true });
+          }}
+        />
+
+        <SiqlEditor
+          ariaLabel="Filter Findings SiQL"
+          mode="filter"
+          compact
+          defaultSignal="findings"
+          value={findingSiqlFilter}
+          onChange={(val) => {
+            setFindingSiqlFilter(val);
+            onSyncRoute?.({ filter: val, replace: true });
+          }}
+          onSubmit={() => onPivotExplorer(explorerPivotQuery)}
+          observedFields={observedSchema.fields}
+          observedValues={observedSchema.values}
+          invalid={!findingFilterState.valid}
+          placeholder='Filter findings via SiQL, e.g. scanner == "trivy" and fixed_version != ""'
+          style={{ minWidth: 'min(220px, 100%)', flex: '1 1 220px' }}
+        />
+
+        {(runtimeOnly ||
+          findingSiqlFilter.trim() !== '' ||
+          severityFilter !== 'all' ||
+          scannerFilter !== 'all' ||
+          categoryFilter !== 'all') && (
+          <button
+            type="button"
+            className="sbx-btn sbx-btn-xs"
+            onClick={() => {
+              setRuntimeOnly(false);
+              setFindingSiqlFilter('');
+              setSeverityFilter('all');
+              setScannerFilter('all');
+              setCategoryFilter('all');
+              onSyncRoute?.({
+                runtime: false,
+                filter: '',
+                severity: 'all',
+                scanner: 'all',
+                category: 'all',
+                replace: true,
+              });
+            }}
+          >
+            <IconClose size={11} /> Reset filters
+          </button>
+        )}
+      </div>
+
+      {findingSelection.selected.length > 0 && (
+        <div className="sbx-m3a-bulk-bar" role="region" aria-label="Bulk finding actions">
+          <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
+            {findingSelection.selected.length} finding
+            {findingSelection.selected.length === 1 ? '' : 's'} selected
+          </span>
+          <div className="sbx-m3a-bulk-actions">
+            {(
+              [
+                { status: 'open', label: 'Open' },
+                { status: 'triaging', label: 'In-Progress (Triaging)' },
+                { status: 'resolved', label: 'Resolved' },
+                { status: 'false_positive', label: 'False-Positive' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.status}
+                type="button"
+                className="sbx-btn sbx-btn-xs"
+                onClick={() =>
+                  setPendingBulkStatus({
+                    ids: [...findingSelection.selected],
+                    status: opt.status,
+                    label: opt.label,
+                  })
+                }
+              >
+                Mark {opt.label}
+              </button>
+            ))}
+            <button
+              type="button"
+              className="sbx-btn sbx-btn-xs"
+              onClick={() => findingSelection.setSelected([])}
+            >
+              Clear selection
+            </button>
+          </div>
+        </div>
+      )}
+
+      <DataGrid
+        aria-label="Deduplicated scan findings grid"
+        className="sbx-m3a-data-grid"
+        multiple
+        value={findingSelection.selected}
+        order={sortedFindingIds}
+        onValueChange={(next, details) => {
+          if (!guardAgentChange(details, { allowAgent: true, label: 'Select findings' })) {
+            return;
+          }
+          findingSelection.setSelected(next);
+        }}
+        sortKey={sortKey}
+        sortDir={sortDir}
+        onSortChange={(sort) => {
+          setSortKey((sort.key as FindingSortKey | null) ?? null);
+          setSortDir(sort.direction);
+        }}
+      >
+        <div ref={findingVirtual.scrollerRef} className="sbx-m3a-grid-scroll sbx-scroll-x">
+          <div className="sbx-m3a-grid-inner">
+            <DataGridHeader>
+              <DataGridHeaderRow className="sbx-m3a-findings-cols">
+                <DataGridColumn value="select">
+                  <div className="sbx-m3a-header-check-wrap">
+                    <input
+                      type="checkbox"
+                      className="sbx-checkbox"
+                      aria-label="Select all visible findings"
+                      checked={allFindingsSelected}
+                      onChange={() => findingSelection.toggleAll()}
+                    />
+                  </div>
+                </DataGridColumn>
+                <DataGridColumn value="severity" sortable>
+                  Severity
+                </DataGridColumn>
+                <DataGridColumn value="scanner" sortable>
+                  Scanner
+                </DataGridColumn>
+                <DataGridColumn value="title" sortable>
+                  Finding
+                </DataGridColumn>
+                <DataGridColumn value="location" sortable>
+                  Package / Path
+                </DataGridColumn>
+                <DataGridColumn value="runtime" sortable>
+                  Runtime
+                </DataGridColumn>
+                <DataGridColumn value="status" sortable>
+                  Status
+                </DataGridColumn>
+                <DataGridColumn value="actions">Actions</DataGridColumn>
+              </DataGridHeaderRow>
+            </DataGridHeader>
+
+            {findings === null && findingsLoading ? (
+              <div style={{ padding: 12 }}>
+                <ListSkeleton rows={5} />
+              </div>
+            ) : sortedFindings.length === 0 ? (
+              <DataGridEmpty>No scan findings match active filters.</DataGridEmpty>
+            ) : (
+              <DataGridBody
+                className="sbx-m3a-grid-virtual-body"
+                style={{ height: `${findingVirtual.totalSize}px` }}
+              >
+                {(virtualRows.length > 0
+                  ? virtualRows
+                  : sortedFindings.slice(0, 14).map((f, index) => ({
+                      index,
+                      key: f.id,
+                      start: index * 78,
+                      size: 78,
+                    }))
+                ).map((item) => {
+                  const f = sortedFindings[item.index];
+                  if (!f) return null;
+                  const isInspected = selectedFindingId === f.id;
+                  const locLabel = findingLocationLabel(f);
+                  const toggleInspect = () => {
+                    const nextId = isInspected ? null : f.id;
+                    setSelectedFindingId(nextId);
+                    onSyncRoute?.({ findingId: nextId, replace: false });
+                  };
+
+                  return (
+                    <Menu key={f.id}>
+                      <MenuContextTrigger
+                        render={
+                          <DataGridRow
+                            value={f.id}
+                            ref={findingVirtual.measureRow(item.index)}
+                            data-finding-id={f.id}
+                            className={`sbx-m3a-virtual-row sbx-m3a-findings-cols clickable ${
+                              isInspected ? 'selected' : ''
+                            }`}
+                            style={{ transform: `translateY(${item.start}px)` }}
+                            onClick={(e) => {
+                              const target = e.target as HTMLElement | null;
+                              if (!target || target.closest('button, a, input, select')) return;
+                              toggleInspect();
+                            }}
+                          >
+                            <DataGridCell>
+                              <DataGridCheckbox
+                                value={f.id}
+                                aria-label={`Select finding ${f.title} (${f.id})`}
+                                onClick={() => findingSelection.toggle(f.id)}
+                              />
+                            </DataGridCell>
+                            <DataGridCell>
+                              <span className={`sbx-badge sbx-badge-${severityRank(f.severity)}`}>
+                                {f.severity}
+                              </span>
+                            </DataGridCell>
+                            <DataGridCell>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                                <span className="mono" style={{ fontWeight: 600, fontSize: 11.5 }}>
+                                  {f.scanner}
+                                </span>
+                                <span className="sbx-badge sbx-badge-low">{f.category}</span>
+                              </div>
+                            </DataGridCell>
+                            <DataGridCell>
+                              <div className="sbx-m3a-grid-cell-stack">
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                                  <HoverCard>
+                                    <HoverCardTrigger
+                                      render={
+                                        <button
+                                          type="button"
+                                          className="sbx-row-trigger-btn"
+                                          aria-label={`${f.title} (${f.id})`}
+                                          aria-expanded={isInspected}
+                                          title={f.title}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            toggleInspect();
+                                          }}
+                                        />
+                                      }
+                                    >
+                                      {f.title}
+                                    </HoverCardTrigger>
+                                    <HoverCardContent stopPropagation side="bottom" align="start">
+                                      <HoverCardArrow />
+                                      <div className="sbx-ui-card-meta">
+                                        <div className="sbx-ui-card-title">{f.title}</div>
+                                        <div className="sbx-m3a-kv-grid">
+                                          <span className="sbx-m3a-kv-key">Identifier</span>
+                                          <span className="sbx-m3a-kv-val">{f.cve || f.rule_id}</span>
+                                          <span className="sbx-m3a-kv-key">CWE / OWASP</span>
+                                          <span className="sbx-m3a-kv-val">
+                                            {[f.cwe, f.owasp].filter(Boolean).join(' · ') || '—'}
+                                          </span>
+                                          <span className="sbx-m3a-kv-key">CVSS</span>
+                                          <span className="sbx-m3a-kv-val">
+                                            {typeof f.cvss_score === 'number' && f.cvss_score > 0
+                                              ? f.cvss_score.toFixed(1)
+                                              : '—'}
+                                          </span>
+                                          <span className="sbx-m3a-kv-key">Location</span>
+                                          <span className="sbx-m3a-kv-val">{locLabel}</span>
+                                          <span className="sbx-m3a-kv-key">Occurrences</span>
+                                          <span className="sbx-m3a-kv-val">{f.occurrences} runs</span>
+                                        </div>
+                                      </div>
+                                    </HoverCardContent>
+                                  </HoverCard>
+
+                                  <Popover>
+                                    <PopoverTrigger
+                                      stopPropagation
+                                      render={
+                                        <button
+                                          type="button"
+                                          className="sbx-m3a-info-chip-btn"
+                                          aria-label={`Fix — Remediation details for finding ${f.id}`}
+                                        />
+                                      }
+                                    >
+                                      Fix
+                                    </PopoverTrigger>
+                                    <PopoverContent stopPropagation side="bottom" align="start">
+                                      <PopoverArrow />
+                                      <div className="sbx-m3a-popup-head">
+                                        <PopoverTitle>{f.cve || f.rule_id}</PopoverTitle>
+                                        <PopoverClose aria-label={`Close remediation for ${f.id}`}>
+                                          <IconClose size={11} />
+                                        </PopoverClose>
+                                      </div>
+                                      <PopoverDescription>
+                                        {f.remediation ||
+                                          (f.fixed_version
+                                            ? `Upgrade ${f.package ?? 'dependency'} from ${
+                                                f.installed_version ?? 'current'
+                                              } to ${f.fixed_version}.`
+                                            : f.description || 'Review source location and apply defense-in-depth controls.')}
+                                      </PopoverDescription>
+                                      <div className="sbx-m3a-kv-grid">
+                                        <span className="sbx-m3a-kv-key">Path / PURL</span>
+                                        <span className="sbx-m3a-kv-val">{f.purl || locLabel}</span>
+                                        <span className="sbx-m3a-kv-key">Repo</span>
+                                        <span className="sbx-m3a-kv-val">
+                                          {f.repo ?? '—'}@{f.commit_sha ? f.commit_sha.slice(0, 7) : 'head'}
+                                        </span>
+                                      </div>
+                                      {f.code_snippet && (
+                                        <pre
+                                          className="sbx-pre"
+                                          style={{ marginTop: 8, maxHeight: 110, fontSize: 10.5 }}
+                                        >
+                                          {f.code_snippet}
+                                        </pre>
+                                      )}
+                                      <div className="sbx-m3a-popup-actions">
+                                        <button
+                                          type="button"
+                                          className="sbx-btn sbx-btn-xs"
+                                          onClick={() => copyText(locLabel, 'Location')}
+                                        >
+                                          Copy LoC
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="sbx-btn sbx-btn-xs"
+                                          onClick={() => copyText(f.cve || f.rule_id, 'CVE/Rule')}
+                                        >
+                                          Copy CVE
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="sbx-btn sbx-btn-primary sbx-btn-xs"
+                                          onClick={() => openPromoteModal(f)}
+                                        >
+                                          Promote to Case
+                                        </button>
+                                      </div>
+                                    </PopoverContent>
+                                  </Popover>
+                                </div>
+
+                                <div
+                                  className="mono"
+                                  style={{
+                                    fontSize: 11,
+                                    color: 'var(--text-muted)',
+                                    display: 'flex',
+                                    gap: 8,
+                                    flexWrap: 'wrap',
+                                  }}
+                                >
+                                  <span>{f.cve || f.rule_id}</span>
+                                  {f.cwe && <span>{f.cwe}</span>}
+                                  {typeof f.cvss_score === 'number' && f.cvss_score > 0 && (
+                                    <span>CVSS {f.cvss_score.toFixed(1)}</span>
+                                  )}
+                                </div>
+                              </div>
+                            </DataGridCell>
+                            <DataGridCell className="mono" style={{ fontSize: 11.5 }}>
+                              <span
+                                title={locLabel}
+                                style={{
+                                  display: 'block',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                {locLabel}
+                              </span>
+                              {f.repo && (
+                                <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                                  {f.repo}
+                                  {f.commit_sha ? `@${f.commit_sha.slice(0, 7)}` : ''}
+                                </span>
+                              )}
+                            </DataGridCell>
+                            <DataGridCell>
+                              {f.runtime_exposed && f.service ? (
+                                <Tooltip content={`Inspect live traces for ${f.service}`}>
+                                  <button
+                                    type="button"
+                                    className="sbx-badge sbx-badge-critical"
+                                    style={{ cursor: 'pointer' }}
+                                    aria-label={`LIVE: ${f.service}${f.runtime_signal_count ? ` (${formatCompactCount(f.runtime_signal_count)})` : ''} — Inspect live traces for ${f.id}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onJumpToTraces(f.service, 'waterfall');
+                                    }}
+                                  >
+                                    LIVE: {f.service}
+                                    {f.runtime_signal_count
+                                      ? ` (${formatCompactCount(f.runtime_signal_count)})`
+                                      : ''}
+                                  </button>
+                                </Tooltip>
+                              ) : f.service ? (
+                                <span
+                                  className="mono"
+                                  style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}
+                                >
+                                  {f.service}
+                                </span>
+                              ) : (
+                                <span style={{ color: 'var(--text-muted)' }}>—</span>
+                              )}
+                            </DataGridCell>
+                            <DataGridCell>
+                              <span
+                                className={`sbx-badge ${
+                                  STATUS_BADGE_CLASS[f.status] ?? 'sbx-badge-low'
+                                }`}
+                              >
+                                {f.status}
+                              </span>
+                            </DataGridCell>
+                            <DataGridCell>
+                              <div className="sbx-m3a-grid-actions">
+                                {f.status !== 'triaging' && f.status !== 'resolved' && (
+                                  <button
+                                    type="button"
+                                    className="sbx-btn sbx-btn-xs"
+                                    aria-label={`Triage finding ${f.id} (${f.cve || f.rule_id})`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleStatusChange(f.id, 'triaging');
+                                    }}
+                                  >
+                                    Triage
+                                  </button>
+                                )}
+                                {f.status !== 'resolved' ? (
+                                  <button
+                                    type="button"
+                                    className="sbx-btn sbx-btn-xs"
+                                    aria-label={`Resolve finding ${f.id} (${f.cve || f.rule_id})`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleStatusChange(f.id, 'resolved');
+                                    }}
+                                  >
+                                    Resolve
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="sbx-btn sbx-btn-xs"
+                                    aria-label={`Reopen finding ${f.id} (${f.cve || f.rule_id})`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleStatusChange(f.id, 'open');
+                                    }}
+                                  >
+                                    Reopen
+                                  </button>
+                                )}
+                                {f.status !== 'accepted_risk' && (
+                                  <button
+                                    type="button"
+                                    className="sbx-btn sbx-btn-xs"
+                                    aria-label={`Accept risk for finding ${f.id} (${f.cve || f.rule_id})`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleStatusChange(f.id, 'accepted_risk');
+                                    }}
+                                  >
+                                    Accept risk
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="sbx-btn sbx-btn-primary sbx-btn-xs"
+                                  aria-label={`Case from finding ${f.id} (${f.cve || f.rule_id})`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openPromoteModal(f);
+                                  }}
+                                >
+                                  Case
+                                </button>
+                                <MenuTrigger
+                                  stopPropagation
+                                  render={
+                                    <button
+                                      type="button"
+                                      className="sbx-btn sbx-btn-xs"
+                                      aria-label={`Actions menu for finding ${f.id}`}
+                                    />
+                                  }
+                                >
+                                  ⋮
+                                </MenuTrigger>
+                              </div>
+                            </DataGridCell>
+                          </DataGridRow>
+                        }
+                      />
+                      <MenuContent stopPropagation>
+                        <MenuGroup>
+                          <MenuGroupLabel>Finding Actions</MenuGroupLabel>
+                          <MenuItem onSelect={() => openPromoteModal(f)}>
+                            Promote to Case
+                          </MenuItem>
+                          <MenuItem onSelect={() => copyText(locLabel, 'Location')}>
+                            Copy LoC / Package
+                            <MenuShortcut>LoC</MenuShortcut>
+                          </MenuItem>
+                          <MenuItem onSelect={() => copyText(f.cve || f.rule_id, 'CVE / Rule ID')}>
+                            Copy CVE / Rule ID
+                            <MenuShortcut>CVE</MenuShortcut>
+                          </MenuItem>
+                        </MenuGroup>
+                        <MenuSeparator />
+                        <MenuGroup>
+                          <MenuGroupLabel>Status &amp; Suppress</MenuGroupLabel>
+                          <MenuItem onSelect={() => void handleStatusChange(f.id, 'triaging')}>
+                            Mark In-Progress (Triaging)
+                          </MenuItem>
+                          <MenuItem onSelect={() => void handleStatusChange(f.id, 'resolved')}>
+                            Mark Resolved
+                          </MenuItem>
+                          <MenuItem onSelect={() => void handleStatusChange(f.id, 'false_positive')}>
+                            Suppress (False Positive)
+                          </MenuItem>
+                        </MenuGroup>
+                        {f.service && (
+                          <>
+                            <MenuSeparator />
+                            <MenuGroup>
+                              <MenuGroupLabel>Runtime Telemetry</MenuGroupLabel>
+                              <MenuItem
+                                onSelect={() =>
+                                  onPivotExplorer(
+                                    `logs | where service == "${f.service}" | sort by timestamp desc | limit 200`
+                                  )
+                                }
+                              >
+                                Open Service Logs
+                              </MenuItem>
+                              <MenuItem onSelect={() => onJumpToTraces(f.service, 'waterfall')}>
+                                Inspect Service Traces
+                              </MenuItem>
+                            </MenuGroup>
+                          </>
+                        )}
+                      </MenuContent>
+                    </Menu>
+                  );
+                })}
+              </DataGridBody>
+            )}
+          </div>
+        </div>
+      </DataGrid>
+    </div>
+  );
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
@@ -497,13 +1335,91 @@ siembox --url https://ingest.siembox.com scan upload \\
         </div>
       )}
 
-      {/* Section 1: Asymmetric Focal Posture Strip */}
+      {/* Section 1: Asymmetric Focal Posture Strip with HoverCard & Popover Breakdown */}
       <div
         className="sbx-posture-strip sbx-section-dim"
         data-refreshing={summaryLoading && summary !== null ? 'true' : 'false'}
       >
         <div className="sbx-posture-primary" style={{ minHeight: 112 }}>
-          <span className="sbx-kpi-label">Open findings</span>
+          <div className="sbx-m3a-kpi-head-row">
+            <HoverCard>
+              <HoverCardTrigger
+                render={
+                  <button
+                    type="button"
+                    className="sbx-m3a-kpi-hover-trigger"
+                    aria-label="Open findings summary breakdown"
+                  />
+                }
+              >
+                <span className="sbx-kpi-label">Open findings</span>
+              </HoverCardTrigger>
+              <HoverCardContent side="bottom" align="start">
+                <HoverCardArrow />
+                <div className="sbx-ui-card-meta">
+                  <div className="sbx-ui-card-title">Open Findings by Scanner &amp; Category</div>
+                  <div className="sbx-m3a-kv-grid">
+                    {scannerEntries.slice(0, 4).map(([sc, cnt]) => (
+                      <React.Fragment key={sc}>
+                        <span className="sbx-m3a-kv-key">{sc}</span>
+                        <span className="sbx-m3a-kv-val">{formatNumber(cnt, 0)}</span>
+                      </React.Fragment>
+                    ))}
+                    {categoryEntries.slice(0, 3).map(([cat, cnt]) => (
+                      <React.Fragment key={cat}>
+                        <span className="sbx-m3a-kv-key">cat:{cat}</span>
+                        <span className="sbx-m3a-kv-val">{formatNumber(cnt, 0)}</span>
+                      </React.Fragment>
+                    ))}
+                  </div>
+                </div>
+              </HoverCardContent>
+            </HoverCard>
+
+            <Popover>
+              <PopoverTrigger
+                stopPropagation
+                render={
+                  <button
+                    type="button"
+                    className="sbx-m3a-info-chip-btn"
+                    aria-label="Inspect open findings breakdown"
+                  />
+                }
+              >
+                Breakdown
+              </PopoverTrigger>
+              <PopoverContent stopPropagation side="bottom" align="start">
+                <PopoverArrow />
+                <div className="sbx-m3a-popup-head">
+                  <PopoverTitle>Open Findings Breakdown</PopoverTitle>
+                  <PopoverClose aria-label="Close open findings breakdown">
+                    <IconClose size={11} />
+                  </PopoverClose>
+                </div>
+                <PopoverDescription>
+                  Click any scanner below to filter the findings queue.
+                </PopoverDescription>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
+                  {scannerEntries.map(([sc, cnt]) => (
+                    <button
+                      key={sc}
+                      type="button"
+                      className="sbx-chip"
+                      onClick={() => {
+                        setTab('findings');
+                        setScannerFilter(sc);
+                        onSyncRoute?.({ tab: 'findings', scanner: sc, replace: true });
+                      }}
+                    >
+                      {sc}: {cnt}
+                    </button>
+                  ))}
+                </div>
+              </PopoverContent>
+            </Popover>
+          </div>
+
           {summary === null && summaryLoading ? (
             <>
               <SkeletonBar width={64} height={30} radius={5} />
@@ -516,21 +1432,29 @@ siembox --url https://ingest.siembox.com scan upload \\
             </>
           ) : (
             <>
-              <div
-                className="sbx-kpi-hero-value sbx-fade-in"
-                data-testid="scans-open-hero"
-                title={`${formatNumber(openTotal, 0)} open findings`}
-                style={{
-                  color:
-                    critOpen > 0
-                      ? 'var(--sev-critical-text)'
-                      : openTotal > 0
-                      ? 'var(--sev-high)'
-                      : 'var(--sev-ok)',
-                }}
-              >
-                {formatCompactCount(openTotal)}
-              </div>
+              <Tooltip content={`${formatNumber(openTotal, 0)} open findings`}>
+                <button
+                  type="button"
+                  className="sbx-kpi-hero-value sbx-fade-in"
+                  data-testid="scans-open-hero"
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    padding: 0,
+                    textAlign: 'left',
+                    width: 'fit-content',
+                    cursor: 'default',
+                    color:
+                      critOpen > 0
+                        ? 'var(--sev-critical-text)'
+                        : openTotal > 0
+                        ? 'var(--sev-high)'
+                        : 'var(--sev-ok)',
+                  }}
+                >
+                  {formatCompactCount(openTotal)}
+                </button>
+              </Tooltip>
               <div className="sbx-pill-row">
                 {(
                   [
@@ -540,31 +1464,31 @@ siembox --url https://ingest.siembox.com scan upload \\
                     { id: 'low', count: summary?.low_open ?? 0 },
                   ] as const
                 ).map((s) => (
-                  <button
-                    key={s.id}
-                    type="button"
-                    className={`sbx-badge sbx-badge-${severityRank(s.id)}`}
-                    title={`${formatNumber(s.count, 0)} ${s.id} findings`}
-                    style={{
-                      cursor: 'pointer',
-                      outline:
-                        severityFilter === s.id ? '1px solid var(--text-primary)' : undefined,
-                    }}
-                    onClick={() => {
-                      const nextSev = severityFilter === s.id ? 'all' : s.id;
-                      setTab('findings');
-                      setStatusFilter('open');
-                      setSeverityFilter(nextSev);
-                      onSyncRoute?.({
-                        tab: 'findings',
-                        status: 'open',
-                        severity: nextSev,
-                        replace: true,
-                      });
-                    }}
-                  >
-                    {s.id[0].toUpperCase()} {formatCompactCount(s.count)}
-                  </button>
+                  <Tooltip key={s.id} content={`${formatNumber(s.count, 0)} ${s.id} findings`}>
+                    <button
+                      type="button"
+                      className={`sbx-badge sbx-badge-${severityRank(s.id)}`}
+                      style={{
+                        cursor: 'pointer',
+                        outline:
+                          severityFilter === s.id ? '1px solid var(--text-primary)' : undefined,
+                      }}
+                      onClick={() => {
+                        const nextSev = severityFilter === s.id ? 'all' : s.id;
+                        setTab('findings');
+                        setStatusFilter('open');
+                        setSeverityFilter(nextSev);
+                        onSyncRoute?.({
+                          tab: 'findings',
+                          status: 'open',
+                          severity: nextSev,
+                          replace: true,
+                        });
+                      }}
+                    >
+                      {s.id[0].toUpperCase()} {formatCompactCount(s.count)}
+                    </button>
+                  </Tooltip>
                 ))}
               </div>
             </>
@@ -572,7 +1496,80 @@ siembox --url https://ingest.siembox.com scan upload \\
         </div>
 
         <div className="sbx-posture-cell" style={{ minHeight: 112 }}>
-          <span className="sbx-kpi-label">Runtime exposed</span>
+          <div className="sbx-m3a-kpi-head-row">
+            <HoverCard>
+              <HoverCardTrigger
+                render={
+                  <button
+                    type="button"
+                    className="sbx-m3a-kpi-hover-trigger"
+                    aria-label="Runtime exposed findings telemetry"
+                  />
+                }
+              >
+                <span className="sbx-kpi-label">Runtime exposed</span>
+              </HoverCardTrigger>
+              <HoverCardContent side="bottom" align="start">
+                <HoverCardArrow />
+                <div className="sbx-ui-card-meta">
+                  <div className="sbx-ui-card-title">Live Workload Exposure</div>
+                  <div className="sbx-m3a-kv-grid">
+                    <span className="sbx-m3a-kv-key">Exposed Findings</span>
+                    <span className="sbx-m3a-kv-val">
+                      {summary ? formatNumber(summary.runtime_exposed_count, 0) : '0'}
+                    </span>
+                    <span className="sbx-m3a-kv-key">Live Services</span>
+                    <span className="sbx-m3a-kv-val">{exposedServices.length}</span>
+                  </div>
+                </div>
+              </HoverCardContent>
+            </HoverCard>
+
+            <Popover>
+              <PopoverTrigger
+                stopPropagation
+                render={
+                  <button
+                    type="button"
+                    className="sbx-m3a-info-chip-btn"
+                    aria-label="Inspect runtime exposed services"
+                  />
+                }
+              >
+                Services
+              </PopoverTrigger>
+              <PopoverContent stopPropagation side="bottom" align="start">
+                <PopoverArrow />
+                <div className="sbx-m3a-popup-head">
+                  <PopoverTitle>Runtime-Exposed Services</PopoverTitle>
+                  <PopoverClose aria-label="Close runtime exposed services">
+                    <IconClose size={11} />
+                  </PopoverClose>
+                </div>
+                <PopoverDescription>
+                  Vulnerabilities correlated to active services receiving live traffic.
+                </PopoverDescription>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
+                  {exposedServices.slice(0, 5).map(([svc, cnt]) => (
+                    <button
+                      key={svc}
+                      type="button"
+                      className="sbx-chip"
+                      onClick={() => onJumpToTraces(svc, 'waterfall')}
+                    >
+                      {svc} ({cnt})
+                    </button>
+                  ))}
+                  {exposedServices.length === 0 && (
+                    <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      No exposed services in current view
+                    </span>
+                  )}
+                </div>
+              </PopoverContent>
+            </Popover>
+          </div>
+
           {summary === null && summaryLoading ? (
             <>
               <SkeletonBar width={48} height={22} radius={5} />
@@ -611,7 +1608,86 @@ siembox --url https://ingest.siembox.com scan upload \\
         </div>
 
         <div className="sbx-posture-cell" style={{ minHeight: 112 }}>
-          <span className="sbx-kpi-label">Fixable &amp; secrets</span>
+          <div className="sbx-m3a-kpi-head-row">
+            <HoverCard>
+              <HoverCardTrigger
+                render={
+                  <button
+                    type="button"
+                    className="sbx-m3a-kpi-hover-trigger"
+                    aria-label="Fixable & secrets — dependencies and secrets telemetry"
+                  />
+                }
+              >
+                <span className="sbx-kpi-label">Fixable &amp; secrets</span>
+              </HoverCardTrigger>
+              <HoverCardContent side="bottom" align="start">
+                <HoverCardArrow />
+                <div className="sbx-ui-card-meta">
+                  <div className="sbx-ui-card-title">Remediation Velocity</div>
+                  <div className="sbx-m3a-kv-grid">
+                    <span className="sbx-m3a-kv-key">Patchable Open</span>
+                    <span className="sbx-m3a-kv-val">{summary?.fixable_open ?? 0}</span>
+                    <span className="sbx-m3a-kv-key">Open Secrets</span>
+                    <span className="sbx-m3a-kv-val">{summary?.secrets_open ?? 0}</span>
+                  </div>
+                </div>
+              </HoverCardContent>
+            </HoverCard>
+
+            <Popover>
+              <PopoverTrigger
+                stopPropagation
+                render={
+                  <button
+                    type="button"
+                    className="sbx-m3a-info-chip-btn"
+                    aria-label="Filter — Inspect fixable findings options"
+                  />
+                }
+              >
+                Filter
+              </PopoverTrigger>
+              <PopoverContent stopPropagation side="bottom" align="start">
+                <PopoverArrow />
+                <div className="sbx-m3a-popup-head">
+                  <PopoverTitle>Fixable &amp; Secret Quick Filters</PopoverTitle>
+                  <PopoverClose aria-label="Close fixable filter popover">
+                    <IconClose size={11} />
+                  </PopoverClose>
+                </div>
+                <div className="sbx-m3a-popup-actions" style={{ marginTop: 6 }}>
+                  <button
+                    type="button"
+                    className="sbx-btn sbx-btn-xs"
+                    onClick={() => {
+                      setTab('findings');
+                      setFindingSiqlFilter('fixed_version != ""');
+                      onSyncRoute?.({
+                        tab: 'findings',
+                        filter: 'fixed_version != ""',
+                        replace: true,
+                      });
+                    }}
+                  >
+                    Has upstream fix
+                  </button>
+                  <button
+                    type="button"
+                    className="sbx-btn sbx-btn-xs"
+                    onClick={() => {
+                      setTab('findings');
+                      setCategoryFilter('secret');
+                      onSyncRoute?.({ tab: 'findings', category: 'secret', replace: true });
+                    }}
+                  >
+                    Only secrets
+                  </button>
+                </div>
+              </PopoverContent>
+            </Popover>
+          </div>
+
           {summary === null && summaryLoading ? (
             <>
               <SkeletonBar width={88} height={22} radius={5} />
@@ -650,7 +1726,38 @@ siembox --url https://ingest.siembox.com scan upload \\
         </div>
 
         <div className="sbx-posture-cell" style={{ minHeight: 112 }}>
-          <span className="sbx-kpi-label">Resolved</span>
+          <div className="sbx-m3a-kpi-head-row">
+            <HoverCard>
+              <HoverCardTrigger
+                render={
+                  <button
+                    type="button"
+                    className="sbx-m3a-kpi-hover-trigger"
+                    aria-label="Resolved findings and CI gate pass rate"
+                  />
+                }
+              >
+                <span className="sbx-kpi-label">Resolved</span>
+              </HoverCardTrigger>
+              <HoverCardContent side="bottom" align="end">
+                <HoverCardArrow />
+                <div className="sbx-ui-card-meta">
+                  <div className="sbx-ui-card-title">Repository Posture</div>
+                  <div className="sbx-m3a-kv-grid">
+                    <span className="sbx-m3a-kv-key">Resolved Total</span>
+                    <span className="sbx-m3a-kv-val">{summary?.resolved_total ?? 0}</span>
+                    <span className="sbx-m3a-kv-key">Repos Monitored</span>
+                    <span className="sbx-m3a-kv-val">{summary?.repos_monitored ?? 0}</span>
+                    <span className="sbx-m3a-kv-key">Recent Gate Pass</span>
+                    <span className="sbx-m3a-kv-val">
+                      {recentRuns.length > 0 ? `${passedRuns}/${recentRuns.length} runs` : '—'}
+                    </span>
+                  </div>
+                </div>
+              </HoverCardContent>
+            </HoverCard>
+          </div>
+
           {summary === null && summaryLoading ? (
             <>
               <SkeletonBar width={48} height={22} radius={5} />
@@ -682,734 +1789,421 @@ siembox --url https://ingest.siembox.com scan upload \\
       </div>
 
       {/* Sub-navigation Tabs */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          flexWrap: 'wrap',
-          gap: 8,
+      <Tabs<ScansTabId>
+        value={tab}
+        onValueChange={(nextTab, details) => {
+          if (!nextTab) return;
+          if (!guardAgentChange(details, { allowAgent: true, label: `Scans tab ${nextTab}` })) {
+            return;
+          }
+          switchTab(nextTab, details.reason === 'list-navigation');
         }}
       >
-        <div className="sbx-tabs">
-          {(
-            [
-              {
-                id: 'findings',
-                label: `Findings (${findings === null && findingsLoading ? '…' : visibleFindings.length})`,
-              },
-              {
-                id: 'runs',
-                label: `Scan runs${runs !== null ? ` (${runList.length})` : runsLoading ? ' (…)' : ''}`,
-              },
-              { id: 'ci', label: 'CI integration' },
-            ] as Array<{ id: ScansTabId; label: string }>
-          ).map((t, idx, arr) => (
-            <button
-              key={t.id}
-              type="button"
-              className={`sbx-tab ${tab === t.id ? 'active' : ''}`}
-              aria-pressed={tab === t.id}
-              onClick={() => switchTab(t.id, false)}
-              onKeyDown={(e) => {
-                if (e.key === 'ArrowRight') {
-                  e.preventDefault();
-                  const next = arr[(idx + 1) % arr.length];
-                  switchTab(next.id, true);
-                  (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
-                } else if (e.key === 'ArrowLeft') {
-                  e.preventDefault();
-                  const prev = arr[(idx - 1 + arr.length) % arr.length];
-                  switchTab(prev.id, true);
-                  (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
-                }
-              }}
-            >
-              {t.label}
-            </button>
-          ))}
+        <div className="sbx-m3a-tabs-bar">
+          <TabsList aria-label="Scans workspace sections" className="sbx-tabs">
+            <TabsTab value="findings" className={`sbx-tab ${tab === 'findings' ? 'active' : ''}`}>
+              Findings ({findings === null && findingsLoading ? '…' : visibleFindings.length})
+            </TabsTab>
+            <TabsTab value="runs" className={`sbx-tab ${tab === 'runs' ? 'active' : ''}`}>
+              Scan runs{runs !== null ? ` (${runList.length})` : runsLoading ? ' (…)' : ''}
+            </TabsTab>
+            <TabsTab value="ci" className={`sbx-tab ${tab === 'ci' ? 'active' : ''}`}>
+              CI integration
+            </TabsTab>
+            <TabsIndicator />
+          </TabsList>
+
+          <button
+            type="button"
+            className="sbx-btn sbx-btn-xs"
+            onClick={() => onPivotExplorer(explorerPivotQuery)}
+          >
+            <IconPlay size={11} /> Open in Explorer
+          </button>
         </div>
 
-        <button
-          type="button"
-          className="sbx-btn sbx-btn-xs"
-          onClick={() => onPivotExplorer(explorerPivotQuery)}
-        >
-          <IconPlay size={11} /> Open in Explorer
-        </button>
-      </div>
-
-      {/* TAB 1: Deduplicated Findings */}
-      {tab === 'findings' && (
-        <div
-          key="findings"
-          className="sbx-tab-stage"
-          data-instant={tabInstant ? 'true' : 'false'}
-          style={{ display: 'grid', gap: 12, minWidth: 0 }}
-        >
-          <div
-            className="sbx-panel sbx-section-dim"
-            data-refreshing={findingsLoading && findings !== null ? 'true' : 'false'}
-          >
+        {/* TAB 1: Deduplicated Findings (with Resizable Inspector Split) */}
+        <TabsPanel value="findings">
+          {tab === 'findings' && (
             <div
-              className="sbx-panel-header"
-              style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-start', gap: 8, flexWrap: 'wrap' }}
+              key="findings"
+              className="sbx-tab-stage"
+              data-instant={tabInstant ? 'true' : 'false'}
+              style={{ display: 'grid', gap: 12, minWidth: 0 }}
             >
-              <Select
-                ariaLabel="Filter Finding Status"
-                value={statusFilter}
-                options={[
-                  { value: 'all', label: 'All statuses' },
-                  { value: 'open', label: 'open' },
-                  { value: 'triaging', label: 'triaging' },
-                  { value: 'resolved', label: 'resolved' },
-                  { value: 'accepted_risk', label: 'accepted_risk' },
-                  { value: 'false_positive', label: 'false_positive' },
-                ]}
-                onChange={(val) => {
-                  setStatusFilter(val);
-                  onSyncRoute?.({ status: val, replace: true });
-                }}
-              />
-              <Select
-                ariaLabel="Filter Finding Severity"
-                value={severityFilter}
-                options={[
-                  { value: 'all', label: 'All severities' },
-                  { value: 'critical', label: 'critical' },
-                  { value: 'high', label: 'high' },
-                  { value: 'medium', label: 'medium' },
-                  { value: 'low', label: 'low' },
-                ]}
-                onChange={(val) => {
-                  setSeverityFilter(val);
-                  onSyncRoute?.({ severity: val, replace: true });
-                }}
-              />
-              <Select
-                ariaLabel="Filter Scanner"
-                mono
-                value={scannerFilter}
-                options={[
-                  { value: 'all', label: 'All scanners' },
-                  { value: 'trivy', label: 'trivy' },
-                  { value: 'semgrep', label: 'semgrep' },
-                  { value: 'gitleaks', label: 'gitleaks' },
-                  { value: 'codeql', label: 'codeql' },
-                ]}
-                onChange={(val) => {
-                  setScannerFilter(val);
-                  onSyncRoute?.({ scanner: val, replace: true });
-                }}
-              />
-              <Select
-                ariaLabel="Filter Category"
-                mono
-                value={categoryFilter}
-                options={[
-                  { value: 'all', label: 'All categories' },
-                  { value: 'sca', label: 'sca' },
-                  { value: 'sast', label: 'sast' },
-                  { value: 'secret', label: 'secret' },
-                  { value: 'container', label: 'container' },
-                  { value: 'iac', label: 'iac' },
-                  { value: 'license', label: 'license' },
-                ]}
-                onChange={(val) => {
-                  setCategoryFilter(val);
-                  onSyncRoute?.({ category: val, replace: true });
-                }}
-              />
+              <Resizable
+                orientation={isCompactSplit ? 'vertical' : 'horizontal'}
+                autoSaveId="siembox:scans-findings-split"
+                className="sbx-m3a-scans-split"
+              >
+                <ResizablePanel id="scans-findings-list" defaultSize={62} minSize={35}>
+                  {renderFindingsGrid()}
+                </ResizablePanel>
 
-              <SiqlEditor
-                ariaLabel="Filter Findings SiQL"
-                mode="filter"
-                compact
-                defaultSignal="findings"
-                value={findingSiqlFilter}
-                onChange={(val) => {
-                  setFindingSiqlFilter(val);
-                  onSyncRoute?.({ filter: val, replace: true });
-                }}
-                onSubmit={() => onPivotExplorer(explorerPivotQuery)}
-                observedFields={observedSchema.fields}
-                observedValues={observedSchema.values}
-                invalid={!findingFilterState.valid}
-                placeholder='Filter findings via SiQL, e.g. scanner == "trivy" and fixed_version != ""'
-                style={{ minWidth: 'min(220px, 100%)', flex: '1 1 220px' }}
-              />
+                {selectedFinding && (
+                  <>
+                    <ResizableHandle aria-label="Resize findings grid and finding inspector" />
 
-              {(runtimeOnly ||
-                findingSiqlFilter.trim() !== '' ||
-                severityFilter !== 'all' ||
-                scannerFilter !== 'all' ||
-                categoryFilter !== 'all') && (
-                <button
-                  type="button"
-                  className="sbx-btn sbx-btn-xs"
-                  onClick={() => {
-                    setRuntimeOnly(false);
-                    setFindingSiqlFilter('');
-                    setSeverityFilter('all');
-                    setScannerFilter('all');
-                    setCategoryFilter('all');
-                    onSyncRoute?.({
-                      runtime: false,
-                      filter: '',
-                      severity: 'all',
-                      scanner: 'all',
-                      category: 'all',
-                      replace: true,
-                    });
-                  }}
-                >
-                  <IconClose size={11} /> Reset filters
-                </button>
-              )}
-            </div>
-
-            <div className="sbx-table-wrap sbx-table-scroll" style={{ minHeight: 200 }}>
-              <table className="sbx-table">
-                <thead>
-                  <tr>
-                    <th>Severity</th>
-                    <th>Scanner</th>
-                    <th>Finding</th>
-                    <th>Package / Path</th>
-                    <th>Repo @ Commit</th>
-                    <th>Runtime</th>
-                    <th>Status</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody
-                  onClick={(e) => {
-                    if (window.getSelection()?.toString()) return;
-                    const target = e.target as HTMLElement | null;
-                    if (!target || target.closest('button, a, input, select')) return;
-                    const rowEl = target.closest('tr[data-finding-id]') as HTMLElement | null;
-                    const fid = rowEl?.dataset.findingId;
-                    if (!fid) return;
-                    const nextId = selectedFindingId === fid ? null : fid;
-                    setSelectedFindingId(nextId);
-                    onSyncRoute?.({ findingId: nextId, replace: false });
-                  }}
-                >
-                  {findings === null && findingsLoading ? (
-                    <TableSkeleton columns={8} rows={5} />
-                  ) : visibleFindings.length === 0 ? (
-                    <tr>
-                      <td
-                        colSpan={8}
-                        style={{ textAlign: 'center', padding: 24, color: 'var(--text-muted)' }}
+                    <ResizablePanel
+                      id="scans-finding-inspector"
+                      defaultSize={38}
+                      minSize={24}
+                      collapsible
+                    >
+                      <div
+                        key={selectedFinding.id}
+                        className="sbx-panel sbx-inspector-enter"
+                        data-testid="finding-detail-drawer"
+                        style={{ height: '100%', display: 'flex', flexDirection: 'column' }}
                       >
-                        No scan findings match active filters.
-                      </td>
-                    </tr>
-                  ) : (
-                    visibleFindings.map((f) => {
-                      const isSelected = selectedFindingId === f.id;
-                      const locationLabel = f.package
-                        ? `${f.package}${f.installed_version ? `@${f.installed_version}` : ''}${
-                            f.fixed_version ? ` -> ${f.fixed_version}` : ''
-                          }`
-                        : f.file_path
-                        ? `${f.file_path}${f.start_line ? `:${f.start_line}` : ''}`
-                        : f.target ?? '—';
-
-                      const toggleSelect = () => {
-                        const nextId = isSelected ? null : f.id;
-                        setSelectedFindingId(nextId);
-                        onSyncRoute?.({ findingId: nextId, replace: false });
-                      };
-
-                      return (
-                        <tr
-                          key={f.id}
-                          data-finding-id={f.id}
-                          className={`clickable ${isSelected ? 'selected' : ''}`}
-                        >
-                          <td>
-                            <span className={`sbx-badge sbx-badge-${severityRank(f.severity)}`}>
-                              {f.severity}
+                        <div className="sbx-panel-header">
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <span className="sbx-panel-title">Finding inspector</span>
+                            <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                              {selectedFinding.cve || selectedFinding.rule_id}
                             </span>
-                          </td>
-                          <td>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                              <span className="mono" style={{ fontWeight: 600, fontSize: 11.5 }}>
-                                {f.scanner}
-                              </span>
-                              <span className="sbx-badge sbx-badge-low">{f.category}</span>
-                            </div>
-                          </td>
-                          <td style={{ maxWidth: 300 }}>
+                            {selectedFinding.service && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="sbx-btn sbx-btn-xs"
+                                  onClick={() =>
+                                    onPivotExplorer(
+                                      `logs | where service == "${selectedFinding.service}" | sort by timestamp desc | limit 200`
+                                    )
+                                  }
+                                >
+                                  Service logs
+                                </button>
+                                <button
+                                  type="button"
+                                  className="sbx-btn sbx-btn-xs"
+                                  onClick={() => onJumpToTraces(selectedFinding.service, 'waterfall')}
+                                >
+                                  Service traces
+                                </button>
+                              </>
+                            )}
+                          </div>
+
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            {selectedFinding.status !== 'false_positive' && (
+                              <button
+                                type="button"
+                                className="sbx-btn sbx-btn-xs"
+                                onClick={() => void handleStatusChange(selectedFinding.id, 'false_positive')}
+                              >
+                                Mark false positive
+                              </button>
+                            )}
                             <button
                               type="button"
-                              className="sbx-row-trigger-btn"
-                              aria-expanded={isSelected}
-                              title={f.title}
-                              onClick={toggleSelect}
-                              onKeyDown={(e) => {
-                                if (e.key === 'ArrowDown') {
-                                  const nextTr = e.currentTarget.closest('tr')?.nextElementSibling;
-                                  const nextBtn = nextTr?.querySelector('.sbx-row-trigger-btn') as HTMLElement | null;
-                                  if (nextBtn) {
-                                    e.preventDefault();
-                                    nextBtn.focus();
-                                  }
-                                } else if (e.key === 'ArrowUp') {
-                                  const prevTr = e.currentTarget.closest('tr')?.previousElementSibling;
-                                  const prevBtn = prevTr?.querySelector('.sbx-row-trigger-btn') as HTMLElement | null;
-                                  if (prevBtn) {
-                                    e.preventDefault();
-                                    prevBtn.focus();
-                                  }
-                                }
+                              className="sbx-btn sbx-btn-xs"
+                              onClick={() => {
+                                setSelectedFindingId(null);
+                                onSyncRoute?.({ findingId: null, replace: true });
                               }}
                             >
-                              {f.title}
+                              <IconClose size={12} /> Close
                             </button>
+                          </div>
+                        </div>
+
+                        <div className="sbx-panel-body sbx-split-scroll" style={{ display: 'grid', gap: 12 }}>
+                          <div
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns: 'repeat(auto-fit, minmax(min(170px, 100%), 1fr))',
+                              gap: 10,
+                            }}
+                          >
+                            <div>
+                              <div className="sbx-kpi-label">Scanner / category</div>
+                              <div className="mono" style={{ marginTop: 2 }}>
+                                {selectedFinding.scanner} / {selectedFinding.category}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="sbx-kpi-label">Repository &amp; ref</div>
+                              <div className="mono" style={{ marginTop: 2 }}>
+                                {selectedFinding.repo ?? '—'} ({selectedFinding.branch ?? 'main'}@
+                                {(selectedFinding.commit_sha ?? '').slice(0, 8) || 'head'})
+                              </div>
+                            </div>
+                            <div>
+                              <div className="sbx-kpi-label">First / last seen</div>
+                              <div className="mono" style={{ marginTop: 2, fontSize: 11.5 }}>
+                                {formatNsTimestamp(selectedFinding.first_seen_ts)} /{' '}
+                                {formatNsTimestamp(selectedFinding.last_seen_ts)}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="sbx-kpi-label">Occurrences</div>
+                              <div className="mono" style={{ marginTop: 2 }}>
+                                {selectedFinding.occurrences} scan runs
+                              </div>
+                            </div>
+                            {selectedFinding.package && (
+                              <div>
+                                <div className="sbx-kpi-label">Remediation</div>
+                                <div className="mono" style={{ marginTop: 2 }}>
+                                  {selectedFinding.package} {selectedFinding.installed_version ?? ''}
+                                  {selectedFinding.fixed_version
+                                    ? ` -> upgrade to ${selectedFinding.fixed_version}`
+                                    : ' (no upstream fix)'}
+                                </div>
+                              </div>
+                            )}
+                            {selectedFinding.file_path && (
+                              <div>
+                                <div className="sbx-kpi-label">Source path</div>
+                                <div className="mono" style={{ marginTop: 2 }}>
+                                  {selectedFinding.file_path}
+                                  {selectedFinding.start_line ? `:${selectedFinding.start_line}` : ''}
+                                </div>
+                              </div>
+                            )}
+                            {selectedFinding.purl && (
+                              <div>
+                                <div className="sbx-kpi-label">Dependency PURL</div>
+                                <div className="mono sbx-wrap-anywhere" style={{ marginTop: 2, fontSize: 11 }}>
+                                  {selectedFinding.purl}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+
+                          {selectedFinding.description && (
                             <div
                               className="mono"
                               style={{
-                                fontSize: 11,
-                                color: 'var(--text-muted)',
-                                display: 'flex',
-                                gap: 8,
+                                padding: '8px 10px',
+                                borderRadius: 6,
+                                background: 'var(--bg-canvas)',
+                                border: '1px solid var(--border-hairline)',
+                                fontSize: 12,
+                                color: 'var(--text-secondary)',
+                                whiteSpace: 'pre-wrap',
                               }}
                             >
-                              <span>{f.cve || f.rule_id}</span>
-                              {f.cwe && <span>{f.cwe}</span>}
-                              {typeof f.cvss_score === 'number' && f.cvss_score > 0 && (
-                                <span>CVSS {f.cvss_score.toFixed(1)}</span>
-                              )}
+                              {selectedFinding.description}
                             </div>
-                          </td>
-                          <td
-                            className="mono"
-                            style={{
-                              maxWidth: 220,
-                              fontSize: 11.5,
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                            }}
-                          >
-                            {locationLabel}
-                          </td>
+                          )}
+                        </div>
+                      </div>
+                    </ResizablePanel>
+                  </>
+                )}
+              </Resizable>
+            </div>
+          )}
+        </TabsPanel>
+
+        {/* TAB 2: CI Scan Runs */}
+        <TabsPanel value="runs">
+          {tab === 'runs' && (
+            <div
+              key="runs"
+              className="sbx-panel sbx-tab-stage sbx-section-dim"
+              data-instant={tabInstant ? 'true' : 'false'}
+              data-refreshing={runsLoading && runs !== null ? 'true' : 'false'}
+            >
+              <div className="sbx-table-wrap sbx-table-scroll" style={{ minHeight: 180 }}>
+                <table className="sbx-table">
+                  <thead>
+                    <tr>
+                      <th>Timestamp</th>
+                      <th>Scanner</th>
+                      <th>Format</th>
+                      <th>Repository / Branch</th>
+                      <th>Commit</th>
+                      <th>Service</th>
+                      <th>Delta</th>
+                      <th>C / H / M / L</th>
+                      <th>Gate</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {runs === null && runsLoading ? (
+                      <tr>
+                        <td colSpan={9}>
+                          <ListSkeleton rows={4} />
+                        </td>
+                      </tr>
+                    ) : runList.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={9}
+                          style={{ textAlign: 'center', padding: 24, color: 'var(--text-muted)' }}
+                        >
+                          No CI scan runs ingested yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      runList.map((r) => (
+                        <tr key={r.id}>
                           <td className="mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
-                            {f.repo ? (
-                              <span>
-                                {f.repo}
-                                {f.commit_sha ? (
-                                  <span style={{ color: 'var(--text-muted)' }}>
-                                    @{f.commit_sha.slice(0, 7)}
-                                  </span>
-                                ) : null}
-                              </span>
-                            ) : (
-                              '—'
-                            )}
+                            {formatNsTimestamp(r.timestamp)}
+                          </td>
+                          <td className="mono" style={{ fontWeight: 600 }}>
+                            <HoverCard>
+                              <HoverCardTrigger
+                                render={
+                                  <button
+                                    type="button"
+                                    className="sbx-m3a-title-btn"
+                                    aria-label={`${r.scanner} — Scan run ${r.id} summary`}
+                                  />
+                                }
+                              >
+                                {r.scanner}
+                              </HoverCardTrigger>
+                              <HoverCardContent side="bottom" align="start">
+                                <HoverCardArrow />
+                                <div className="sbx-ui-card-meta">
+                                  <div className="sbx-ui-card-title">Run {r.id}</div>
+                                  <div className="sbx-m3a-kv-grid">
+                                    <span className="sbx-m3a-kv-key">Pipeline</span>
+                                    <span className="sbx-m3a-kv-val">{r.pipeline_id || '—'}</span>
+                                    <span className="sbx-m3a-kv-key">Environment</span>
+                                    <span className="sbx-m3a-kv-val">{r.environment || '—'}</span>
+                                    <span className="sbx-m3a-kv-key">Artifact</span>
+                                    <span className="sbx-m3a-kv-val">{r.artifact_type || '—'}</span>
+                                    <span className="sbx-m3a-kv-key">Secrets</span>
+                                    <span className="sbx-m3a-kv-val">{r.secret_count}</span>
+                                    <span className="sbx-m3a-kv-key">Total</span>
+                                    <span className="sbx-m3a-kv-val">{r.total_findings}</span>
+                                  </div>
+                                </div>
+                              </HoverCardContent>
+                            </HoverCard>
                           </td>
                           <td>
-                            {f.runtime_exposed && f.service ? (
-                              <Tooltip content={`Inspect live traces for ${f.service}`}>
-                                <button
-                                  type="button"
-                                  className="sbx-badge sbx-badge-critical"
-                                  style={{ cursor: 'pointer' }}
-                                  onClick={() => onJumpToTraces(f.service, 'waterfall')}
-                                >
-                                  LIVE: {f.service}
-                                  {f.runtime_signal_count
-                                    ? ` (${formatCompactCount(f.runtime_signal_count)})`
-                                    : ''}
-                                </button>
-                              </Tooltip>
-                            ) : f.service ? (
-                              <span
-                                className="mono"
-                                style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}
-                              >
-                                {f.service}
-                              </span>
-                            ) : (
-                              <span style={{ color: 'var(--text-muted)' }}>—</span>
-                            )}
+                            <span className="sbx-badge sbx-badge-low">{r.format}</span>
+                          </td>
+                          <td className="mono" style={{ fontSize: 11.5 }}>
+                            {r.repo || '—'}
+                            {r.branch ? (
+                              <span style={{ color: 'var(--text-muted)' }}> ({r.branch})</span>
+                            ) : null}
+                          </td>
+                          <td className="mono" style={{ fontSize: 11.5 }}>
+                            {r.commit_sha ? r.commit_sha.slice(0, 8) : '—'}
+                          </td>
+                          <td className="mono" style={{ fontSize: 11.5 }}>
+                            {r.service || r.target || '—'}
+                          </td>
+                          <td className="mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
+                            <span
+                              style={{
+                                color: r.new_findings > 0 ? 'var(--sev-high)' : 'var(--text-muted)',
+                              }}
+                            >
+                              +{r.new_findings} new
+                            </span>{' '}
+                            /{' '}
+                            <span
+                              style={{
+                                color:
+                                  r.resolved_findings > 0 ? 'var(--sev-ok)' : 'var(--text-muted)',
+                              }}
+                            >
+                              -{r.resolved_findings} fixed
+                            </span>
+                          </td>
+                          <td className="mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
+                            {r.critical_count} / {r.high_count} / {r.medium_count} / {r.low_count}
                           </td>
                           <td>
                             <span
                               className={`sbx-badge ${
-                                STATUS_BADGE_CLASS[f.status] ?? 'sbx-badge-low'
+                                r.gate_failed ? 'sbx-badge-critical' : 'sbx-badge-ok'
                               }`}
                             >
-                              {f.status}
+                              {r.gate_failed ? 'FAILED' : 'PASSED'}
                             </span>
                           </td>
-                          <td>
-                            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                              {f.status !== 'triaging' && f.status !== 'resolved' && (
-                                <button
-                                  type="button"
-                                  className="sbx-btn sbx-btn-xs"
-                                  onClick={() => void handleStatusChange(f.id, 'triaging')}
-                                >
-                                  Triage
-                                </button>
-                              )}
-                              {f.status !== 'resolved' ? (
-                                <button
-                                  type="button"
-                                  className="sbx-btn sbx-btn-xs"
-                                  onClick={() => void handleStatusChange(f.id, 'resolved')}
-                                >
-                                  Resolve
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="sbx-btn sbx-btn-xs"
-                                  onClick={() => void handleStatusChange(f.id, 'open')}
-                                >
-                                  Reopen
-                                </button>
-                              )}
-                              {f.status !== 'accepted_risk' && (
-                                <button
-                                  type="button"
-                                  className="sbx-btn sbx-btn-xs"
-                                  onClick={() => void handleStatusChange(f.id, 'accepted_risk')}
-                                >
-                                  Accept risk
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                className="sbx-btn sbx-btn-primary sbx-btn-xs"
-                                onClick={() => openPromoteModal(f)}
-                              >
-                                Case
-                              </button>
-                            </div>
-                          </td>
                         </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          {/* Expandable Finding Inspector Drawer */}
-          {selectedFinding && (
-            <div
-              key={selectedFinding.id}
-              className="sbx-panel sbx-inspector-enter"
-              data-testid="finding-detail-drawer"
-            >
-              <div className="sbx-panel-header">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <span className="sbx-panel-title">Finding inspector</span>
-                  <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                    {selectedFinding.cve || selectedFinding.rule_id}
-                  </span>
-                  {selectedFinding.service && (
-                    <>
-                      <button
-                        type="button"
-                        className="sbx-btn sbx-btn-xs"
-                        onClick={() =>
-                          onPivotExplorer(
-                            `logs | where service == "${selectedFinding.service}" | sort by timestamp desc | limit 200`
-                          )
-                        }
-                      >
-                        Service logs
-                      </button>
-                      <button
-                        type="button"
-                        className="sbx-btn sbx-btn-xs"
-                        onClick={() => onJumpToTraces(selectedFinding.service, 'waterfall')}
-                      >
-                        Service traces
-                      </button>
-                    </>
-                  )}
-                </div>
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  {selectedFinding.status !== 'false_positive' && (
-                    <button
-                      type="button"
-                      className="sbx-btn sbx-btn-xs"
-                      onClick={() => void handleStatusChange(selectedFinding.id, 'false_positive')}
-                    >
-                      Mark false positive
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="sbx-btn sbx-btn-xs"
-                    onClick={() => {
-                      setSelectedFindingId(null);
-                      onSyncRoute?.({ findingId: null, replace: true });
-                    }}
-                  >
-                    <IconClose size={12} /> Close
-                  </button>
-                </div>
-              </div>
-
-              <div className="sbx-panel-body" style={{ display: 'grid', gap: 12 }}>
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(min(190px, 100%), 1fr))',
-                    gap: 10,
-                  }}
-                >
-                  <div>
-                    <div className="sbx-kpi-label">Scanner / category</div>
-                    <div className="mono" style={{ marginTop: 2 }}>
-                      {selectedFinding.scanner} / {selectedFinding.category}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="sbx-kpi-label">Repository &amp; ref</div>
-                    <div className="mono" style={{ marginTop: 2 }}>
-                      {selectedFinding.repo ?? '—'} ({selectedFinding.branch ?? 'main'}@
-                      {(selectedFinding.commit_sha ?? '').slice(0, 8) || 'head'})
-                    </div>
-                  </div>
-                  <div>
-                    <div className="sbx-kpi-label">First / last seen</div>
-                    <div className="mono" style={{ marginTop: 2, fontSize: 11.5 }}>
-                      {formatNsTimestamp(selectedFinding.first_seen_ts)} /{' '}
-                      {formatNsTimestamp(selectedFinding.last_seen_ts)}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="sbx-kpi-label">Occurrences</div>
-                    <div className="mono" style={{ marginTop: 2 }}>
-                      {selectedFinding.occurrences} scan runs
-                    </div>
-                  </div>
-                  {selectedFinding.package && (
-                    <div>
-                      <div className="sbx-kpi-label">Remediation</div>
-                      <div className="mono" style={{ marginTop: 2 }}>
-                        {selectedFinding.package} {selectedFinding.installed_version ?? ''}
-                        {selectedFinding.fixed_version
-                          ? ` -> upgrade to ${selectedFinding.fixed_version}`
-                          : ' (no upstream fix)'}
-                      </div>
-                    </div>
-                  )}
-                  {selectedFinding.file_path && (
-                    <div>
-                      <div className="sbx-kpi-label">Source path</div>
-                      <div className="mono" style={{ marginTop: 2 }}>
-                        {selectedFinding.file_path}
-                        {selectedFinding.start_line ? `:${selectedFinding.start_line}` : ''}
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {selectedFinding.description && (
-                  <div
-                    className="mono"
-                    style={{
-                      padding: '8px 10px',
-                      borderRadius: 6,
-                      background: 'var(--bg-canvas)',
-                      border: '1px solid var(--border-hairline)',
-                      fontSize: 12,
-                      color: 'var(--text-secondary)',
-                      whiteSpace: 'pre-wrap',
-                    }}
-                  >
-                    {selectedFinding.description}
-                  </div>
-                )}
+                      ))
+                    )}
+                  </tbody>
+                </table>
               </div>
             </div>
           )}
-        </div>
-      )}
+        </TabsPanel>
 
-      {/* TAB 2: CI Scan Runs */}
-      {tab === 'runs' && (
-        <div
-          key="runs"
-          className="sbx-panel sbx-tab-stage sbx-section-dim"
-          data-instant={tabInstant ? 'true' : 'false'}
-          data-refreshing={runsLoading && runs !== null ? 'true' : 'false'}
-        >
-          <div className="sbx-table-wrap sbx-table-scroll" style={{ minHeight: 180 }}>
-            <table className="sbx-table">
-              <thead>
-                <tr>
-                  <th>Timestamp</th>
-                  <th>Scanner</th>
-                  <th>Format</th>
-                  <th>Repository / Branch</th>
-                  <th>Commit</th>
-                  <th>Service</th>
-                  <th>Delta</th>
-                  <th>C / H / M / L</th>
-                  <th>Gate</th>
-                </tr>
-              </thead>
-              <tbody>
-                {runs === null && runsLoading ? (
-                  <TableSkeleton columns={9} rows={4} />
-                ) : runList.length === 0 ? (
-                  <tr>
-                    <td
-                      colSpan={9}
-                      style={{ textAlign: 'center', padding: 24, color: 'var(--text-muted)' }}
-                    >
-                      No CI scan runs ingested yet.
-                    </td>
-                  </tr>
-                ) : (
-                  runList.map((r) => (
-                    <tr key={r.id}>
-                      <td className="mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
-                        {formatNsTimestamp(r.timestamp)}
-                      </td>
-                      <td className="mono" style={{ fontWeight: 600 }}>
-                        {r.scanner}
-                      </td>
-                      <td>
-                        <span className="sbx-badge sbx-badge-low">{r.format}</span>
-                      </td>
-                      <td className="mono" style={{ fontSize: 11.5 }}>
-                        {r.repo || '—'}
-                        {r.branch ? (
-                          <span style={{ color: 'var(--text-muted)' }}> ({r.branch})</span>
-                        ) : null}
-                      </td>
-                      <td className="mono" style={{ fontSize: 11.5 }}>
-                        {r.commit_sha ? r.commit_sha.slice(0, 8) : '—'}
-                      </td>
-                      <td className="mono" style={{ fontSize: 11.5 }}>
-                        {r.service || r.target || '—'}
-                      </td>
-                      <td className="mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
-                        <span
-                          style={{
-                            color: r.new_findings > 0 ? 'var(--sev-high)' : 'var(--text-muted)',
-                          }}
-                        >
-                          +{r.new_findings} new
-                        </span>{' '}
-                        /{' '}
-                        <span
-                          style={{
-                            color:
-                              r.resolved_findings > 0 ? 'var(--sev-ok)' : 'var(--text-muted)',
-                          }}
-                        >
-                          -{r.resolved_findings} fixed
-                        </span>
-                      </td>
-                      <td className="mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
-                        {r.critical_count} / {r.high_count} / {r.medium_count} / {r.low_count}
-                      </td>
-                      <td>
-                        <span
-                          className={`sbx-badge ${
-                            r.gate_failed ? 'sbx-badge-critical' : 'sbx-badge-ok'
-                          }`}
-                        >
-                          {r.gate_failed ? 'FAILED' : 'PASSED'}
-                        </span>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 3: CI Integration Snippets */}
-      {tab === 'ci' && (
-        <div
-          key="ci"
-          className="sbx-panel sbx-tab-stage"
-          data-instant={tabInstant ? 'true' : 'false'}
-        >
-          <div className="sbx-panel-header">
-            <div className="sbx-tabs">
-              {(
-                [
-                  { id: 'cli', label: 'siembox CLI' },
-                  { id: 'gitlab', label: 'GitLab CI' },
-                  { id: 'github', label: 'GitHub Actions' },
-                  { id: 'curl', label: 'cURL / SARIF' },
-                ] as Array<{ id: CiSnippetTab; label: string }>
-              ).map((t, idx, arr) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  className={`sbx-tab ${ciTab === t.id ? 'active' : ''}`}
-                  aria-pressed={ciTab === t.id}
-                  onClick={() => {
-                    setCiTab(t.id);
-                    onSyncRoute?.({ tab: 'ci', snippet: t.id, replace: true });
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'ArrowRight') {
-                      e.preventDefault();
-                      const next = arr[(idx + 1) % arr.length];
-                      setCiTab(next.id);
-                      onSyncRoute?.({ tab: 'ci', snippet: next.id, replace: true });
-                      (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
-                    } else if (e.key === 'ArrowLeft') {
-                      e.preventDefault();
-                      const prev = arr[(idx - 1 + arr.length) % arr.length];
-                      setCiTab(prev.id);
-                      onSyncRoute?.({ tab: 'ci', snippet: prev.id, replace: true });
-                      (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
-                    }
-                  }}
-                >
-                  {t.label}
-                </button>
-              ))}
-            </div>
-
-            <button
-              type="button"
-              className="sbx-btn sbx-btn-xs"
-              onClick={() => copySnippet(ciTab, ciSnippets[ciTab].code)}
-            >
-              {copiedId === ciTab ? <IconCheck size={12} /> : <IconCopy size={12} />}
-              {copiedId === ciTab ? 'Copied' : 'Copy snippet'}
-            </button>
-          </div>
-
-          <div className="sbx-panel-body">
+        {/* TAB 3: CI Integration Snippets */}
+        <TabsPanel value="ci">
+          {tab === 'ci' && (
             <div
-              className="mono"
-              style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginBottom: 8 }}
+              key="ci"
+              className="sbx-panel sbx-tab-stage"
+              data-instant={tabInstant ? 'true' : 'false'}
             >
-              {ciSnippets[ciTab].title}
+              <Tabs<CiSnippetTab>
+                value={ciTab}
+                onValueChange={(next) => {
+                  if (!next) return;
+                  setCiTab(next);
+                  onSyncRoute?.({ tab: 'ci', snippet: next, replace: true });
+                }}
+              >
+                <div className="sbx-panel-header">
+                  <TabsList aria-label="CI integration platforms" className="sbx-tabs">
+                    <TabsTab value="cli" className={`sbx-tab ${ciTab === 'cli' ? 'active' : ''}`}>
+                      siembox CLI
+                    </TabsTab>
+                    <TabsTab value="gitlab" className={`sbx-tab ${ciTab === 'gitlab' ? 'active' : ''}`}>
+                      GitLab CI
+                    </TabsTab>
+                    <TabsTab value="github" className={`sbx-tab ${ciTab === 'github' ? 'active' : ''}`}>
+                      GitHub Actions
+                    </TabsTab>
+                    <TabsTab value="curl" className={`sbx-tab ${ciTab === 'curl' ? 'active' : ''}`}>
+                      cURL / SARIF
+                    </TabsTab>
+                    <TabsIndicator />
+                  </TabsList>
+
+                  <button
+                    type="button"
+                    className="sbx-btn sbx-btn-xs"
+                    onClick={() => copySnippet(ciTab, ciSnippets[ciTab].code)}
+                  >
+                    {copiedId === ciTab ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                    {copiedId === ciTab ? 'Copied' : 'Copy snippet'}
+                  </button>
+                </div>
+
+                {(['cli', 'gitlab', 'github', 'curl'] as const).map((snippetKey) => (
+                  <TabsPanel key={snippetKey} value={snippetKey}>
+                    {ciTab === snippetKey && (
+                      <div className="sbx-panel-body">
+                        <div
+                          className="mono"
+                          style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginBottom: 8 }}
+                        >
+                          {ciSnippets[snippetKey].title}
+                        </div>
+                        <pre
+                          className="sbx-pre"
+                          dangerouslySetInnerHTML={{
+                            __html: highlightCode(
+                              ciSnippets[snippetKey].lang,
+                              ciSnippets[snippetKey].code
+                            ),
+                          }}
+                        />
+                      </div>
+                    )}
+                  </TabsPanel>
+                ))}
+              </Tabs>
             </div>
-            <pre
-              className="sbx-pre"
-              dangerouslySetInnerHTML={{
-                __html: highlightCode(ciSnippets[ciTab].lang, ciSnippets[ciTab].code),
-              }}
-            />
-          </div>
-        </div>
-      )}
+          )}
+        </TabsPanel>
+      </Tabs>
 
       {/* Promote Finding to Case Modal */}
       <Modal
@@ -1417,6 +2211,7 @@ siembox --url https://ingest.siembox.com scan upload \\
         onClose={() => setPromoteFinding(null)}
         ariaLabel="Promote Scan Finding to Case"
         width="min(500px, 100%)"
+        container={typeof document !== 'undefined' ? document.body : undefined}
       >
         {promoteFinding && (
           <>
@@ -1478,6 +2273,45 @@ siembox --url https://ingest.siembox.com scan upload \\
           </>
         )}
       </Modal>
+
+      {/* Guarded Bulk Finding Status Update Confirmation */}
+      <AlertDialog
+        open={Boolean(pendingBulkStatus)}
+        onOpenChange={(nextOpen, details) => {
+          if (!nextOpen) {
+            if (details.returnValue === 'confirm' && pendingBulkStatus) {
+              const allowed = guardAgentChange(details, {
+                requireConfirm: true,
+                confirmed: true,
+                label: `Bulk update ${pendingBulkStatus.ids.length} findings to ${pendingBulkStatus.status}`,
+              });
+              if (allowed) {
+                void handleBulkStatusChange(pendingBulkStatus.ids, pendingBulkStatus.status);
+              }
+            }
+            setPendingBulkStatus(null);
+          }
+        }}
+      >
+        <AlertDialogBackdrop />
+        <AlertDialogContent>
+          <AlertDialogTitle>Confirm bulk finding status update</AlertDialogTitle>
+          <AlertDialogDescription>
+            Update {pendingBulkStatus?.ids.length ?? 0} selected scan finding
+            {(pendingBulkStatus?.ids.length ?? 0) === 1 ? '' : 's'} to{' '}
+            <strong>{pendingBulkStatus?.label}</strong>?
+          </AlertDialogDescription>
+          <div>
+            <AlertDialogClose value="cancel">Cancel</AlertDialogClose>
+            <AlertDialogClose
+              value="confirm"
+              data-agent-confirm={`Update ${pendingBulkStatus?.ids.length ?? 0} findings to ${pendingBulkStatus?.status ?? ''}`}
+            >
+              Apply Status Update
+            </AlertDialogClose>
+          </div>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

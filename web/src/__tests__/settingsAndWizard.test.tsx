@@ -660,7 +660,7 @@ describe('SettingsModal (Ctrl+,), SetupWizardModal, and Multi-Tenant AuthModal',
     expect(await within(dialog).findByTestId('audit-verify-result')).toHaveTextContent(
       /SHA-256 hash chain verified · 2 entries intact/i
     );
-    fireEvent.click(within(dialog).getByRole('button', { name: /CLI Stdio/i }));
+    fireEvent.click(within(dialog).getByRole('tab', { name: /CLI Stdio/i }));
     const mcpPre = dialog.querySelector('pre.sbx-pre');
     expect(mcpPre?.textContent).toContain('"command": "siembox"');
     expect(mcpPre?.textContent).toContain('"mcp"');
@@ -676,7 +676,7 @@ describe('SettingsModal (Ctrl+,), SetupWizardModal, and Multi-Tenant AuthModal',
     expect(mock.calls.some((c) => c.path === '/api/v1/admin/keys')).toBe(false);
 
     // Escape closes modal cleanly
-    fireEvent.keyDown(window, { key: 'Escape' });
+    fireEvent.keyDown(document, { key: 'Escape' });
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: /Workspace Settings/i })).not.toBeInTheDocument();
     });
@@ -734,7 +734,7 @@ describe('SettingsModal (Ctrl+,), SetupWizardModal, and Multi-Tenant AuthModal',
     // Alerts & Webhooks CRUD (test + create)
     fireEvent.click(within(dialog).getByTestId('settings-tab-alerts'));
     expect(await within(dialog).findByText('SOC Slack')).toBeInTheDocument();
-    fireEvent.click(within(dialog).getByRole('button', { name: /^Test$/i }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /^Test/i }));
     expect(await within(dialog).findByText(/HTTP 200/i)).toBeInTheDocument();
 
     fireEvent.change(within(dialog).getByLabelText('Settings Webhook Name'), {
@@ -974,7 +974,7 @@ describe('SettingsModal (Ctrl+,), SetupWizardModal, and Multi-Tenant AuthModal',
 
     // Revoke existing API key -> switch away -> switch back -> revoked key must stay filtered out
     expect(await within(dialog).findByText('prod-otel-collector')).toBeInTheDocument();
-    fireEvent.click(within(dialog).getByRole('button', { name: /^Revoke$/i }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /^Revoke/i }));
     await waitFor(() => {
       expect(within(dialog).queryByText('prod-otel-collector')).not.toBeInTheDocument();
     });
@@ -1095,8 +1095,10 @@ describe('SettingsModal (Ctrl+,), SetupWizardModal, and Multi-Tenant AuthModal',
     const wizard = await screen.findByRole('dialog', { name: /Guided Setup Wizard/i });
 
     // Step 1: Select AWS S3 -> verify Region field defaults to us-east-1 and can be edited
-    fireEvent.click(within(wizard).getByRole('combobox', { name: /Wizard Storage Engine/i }));
-    fireEvent.click(await screen.findByRole('option', { name: /AWS S3/i }));
+    const storageCombo = within(wizard).getByRole('combobox', { name: /Wizard Storage Engine/i });
+    await waitFor(() => expect(storageCombo).not.toBeDisabled(), { timeout: 2500 });
+    fireEvent.click(storageCombo);
+    fireEvent.click(await screen.findByRole('option', { name: /AWS S3/i }, { timeout: 2500 }));
     const regionInput = within(wizard).getByLabelText('Wizard Storage Region');
     expect(regionInput).toHaveValue('us-east-1');
     fireEvent.change(regionInput, { target: { value: 'eu-west-1' } });
@@ -1145,5 +1147,98 @@ describe('SettingsModal (Ctrl+,), SetupWizardModal, and Multi-Tenant AuthModal',
     ) as HTMLElement;
     fireEvent.click(within(cfRow).getByRole('button', { name: /Discover/i }));
     expect(await within(cfRow).findByRole('button', { name: /Attach K2/i })).toBeInTheDocument();
+  });
+
+  it('qualifies repeated Revoke and Disable action buttons with unique accessible names across multiple keys and users', async () => {
+    const baseMock = createV2Mock({ mode: 'owner', onboardingCompleted: true });
+    const multiFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const rawUrl =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url = new URL(rawUrl, 'http://localhost');
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.pathname === '/api/v1/admin/keys' && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            keys: [
+              {
+                id: 'key-1',
+                tenant_id: 'acme',
+                name: 'prod-otel-collector',
+                prefix: 'sbx_ing_a1b2',
+                scope: 'ingest',
+                created_at: 1764350000000000000,
+              },
+              {
+                id: 'key-2',
+                tenant_id: 'acme',
+                name: 'staging-ci-key',
+                prefix: 'sbx_ing_c3d4',
+                scope: 'query',
+                created_at: 1764350000000000000,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/api/v1/admin/users' && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            users: [
+              {
+                id: 'u-1',
+                tenant_id: 'acme',
+                email: 'owner@acme.dev',
+                role: 'owner',
+                created_at: 1764350000000000000,
+              },
+              {
+                id: 'u-2',
+                tenant_id: 'acme',
+                email: 'admin@acme.dev',
+                role: 'admin',
+                created_at: 1764350000000000000,
+              },
+              {
+                id: 'u-3',
+                tenant_id: 'acme',
+                email: 'analyst@acme.dev',
+                role: 'analyst',
+                created_at: 1764350000000000000,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return baseMock.fetchImpl(input, init);
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(multiFetch);
+
+    window.history.replaceState(null, '', '/settings/keys');
+    render(<App />);
+    const dialog = await screen.findByRole('dialog', { name: /Workspace Settings/i });
+
+    await within(dialog).findByText('prod-otel-collector');
+    const revokeBtns = within(dialog).getAllByRole('button', { name: /^Revoke/i });
+    expect(revokeBtns).toHaveLength(2);
+    const revokeNames = revokeBtns.map((b) => b.getAttribute('aria-label') || b.textContent?.trim());
+    expect(new Set(revokeNames).size).toBe(2);
+    expect(revokeNames).toEqual(
+      expect.arrayContaining([
+        'Revoke API key prod-otel-collector',
+        'Revoke API key staging-ci-key',
+      ]),
+    );
+
+    fireEvent.click(within(dialog).getByTestId('settings-tab-users'));
+    await within(dialog).findByText('analyst@acme.dev');
+    const disableBtns = within(dialog).getAllByRole('button', { name: /^Disable/i });
+    expect(disableBtns.length).toBeGreaterThanOrEqual(2);
+    const disableNames = disableBtns.map((b) => b.getAttribute('aria-label') || b.textContent?.trim());
+    expect(new Set(disableNames).size).toBe(disableNames.length);
+    expect(disableNames).toEqual(
+      expect.arrayContaining(['Disable user admin@acme.dev', 'Disable user analyst@acme.dev']),
+    );
   });
 });

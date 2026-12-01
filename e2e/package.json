@@ -1,0 +1,16 @@
+{
+  "name": "@siembox/e2e",
+  "version": "2.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Requirement-driven opaque-box 4-tier E2E test suite for SIEMbox v2.1.0 using pure Node 24 and headless Chrome CDP",
+  "scripts": {
+    "test": "node run.mjs --tier all",
+    "test:tier1": "node run.mjs --tier 1",
+    "test:tier2": "node run.mjs --tier 2",
+    "test:tier3": "node run.mjs --tier 3",
+    "test:tier4": "node run.mjs --tier 4",
+    "test:smoke": "node run.mjs --smoke",
+    "test:live": "node run.mjs --tier 4 --url https://app.siembox.com --read-only"
+  }
+}

@@ -1,4 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Collapsible,
+  CollapsiblePanel,
+  CollapsibleTrigger,
+} from '@ui-sdk/react/collapsible';
+import {
+  Timeline,
+  TimelineConnector,
+  TimelineDescription,
+  TimelineItem,
+  TimelineMarker,
+  TimelineTime,
+  TimelineTitle,
+} from '@ui-sdk/react/timeline';
 import type { SiemboxApiClient } from '../api/client';
 import type {
   AssetMapping,
@@ -22,9 +36,46 @@ import {
   formatRelativeAge,
 } from '../utils/format';
 import { highlightCode } from '../utils/highlight';
+import {
+  guardAgentChange,
+  recordAgentTelemetry,
+  updateConsoleAgentContext,
+} from '../agent/consoleAgent';
 import { IconClose, IconRefresh } from '../components/Icons';
-import { Modal } from '../components/Dialog';
+import {
+  AlertDialog,
+  AlertDialogBackdrop,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+  Modal,
+} from '../components/Dialog';
 import { Select } from '../components/Select';
+import { Tooltip } from '../components/Tooltip';
+import {
+  HoverCard,
+  HoverCardArrow,
+  HoverCardContent,
+  HoverCardTrigger,
+  Popover,
+  PopoverArrow,
+  PopoverClose,
+  PopoverContent,
+  PopoverDescription,
+  PopoverTitle,
+  PopoverTrigger,
+  Resizable,
+  ResizableHandle,
+  ResizablePanel,
+  Tabs,
+  TabsIndicator,
+  TabsList,
+  TabsPanel,
+  TabsTab,
+  useRovingFocus,
+  useSelection,
+} from '../components/ui';
 import {
   ChartSkeleton,
   CommandSitrepSkeleton,
@@ -34,6 +85,7 @@ import {
 } from '../components/Skeleton';
 import { TacticalGraph } from '../components/TacticalGraph';
 import { toast } from '../components/ToastHost';
+import '../styles/views-m2a.css';
 
 export interface PostureRouteSync {
   asset?: string | null;
@@ -72,14 +124,28 @@ export interface PostureViewProps {
   }) => void;
 }
 
-const POSTURE_PILLARS: Array<{ key: string; label: string }> = [
-  { key: 'sast', label: 'SAST' },
-  { key: 'dast', label: 'DAST' },
-  { key: 'sca', label: 'SCA' },
-  { key: 'secret', label: 'Secret' },
-  { key: 'iac', label: 'IaC' },
-  { key: 'misconfig', label: 'Misconfig' },
-  { key: 'container', label: 'Container' },
+type DossierTabId = 'all' | 'findings' | 'runtime' | 'activity';
+
+type PendingBaselineConfirm =
+  | {
+      kind: 'trust_all_anomalies';
+      assetLabel: string;
+      items: Array<{ scopeKey: string; baselineKind: string; value: string; display: string }>;
+    }
+  | {
+      kind: 'delete_mapping';
+      id: string;
+      pattern: string;
+    };
+
+const POSTURE_PILLARS: Array<{ key: string; label: string; summary: string }> = [
+  { key: 'sast', label: 'SAST', summary: 'Static source-code vulnerability & taint analysis findings.' },
+  { key: 'dast', label: 'DAST', summary: 'Dynamic endpoint probing & live HTTP exploitability checks.' },
+  { key: 'sca', label: 'SCA', summary: 'Software composition dependencies, CVEs, and upgrade paths.' },
+  { key: 'secret', label: 'Secret', summary: 'Hardcoded credentials, tokens, and key material exposed in repos.' },
+  { key: 'iac', label: 'IaC', summary: 'Terraform, Kubernetes, and cloud template misconfigurations.' },
+  { key: 'misconfig', label: 'Misconfig', summary: 'Runtime and service security posture configuration drift.' },
+  { key: 'container', label: 'Container', summary: 'Container image CVEs, base-layer risk, and digest verification.' },
 ];
 
 const STORY_STATUS_OPTIONS: Array<{ id: StoryStatus; label: string }> = [
@@ -154,10 +220,27 @@ function shortDigest(digest?: string): string {
   return `${digest.slice(0, 19)}…`;
 }
 
+function buildGraphNodeSiql(node: CommandGraphNode): string {
+  const esc = (v: string) => v.replace(/"/g, '\\"');
+  if (node.asset_type === 'service') {
+    return `logs | where service == "${esc(node.asset_id)}" | sort by timestamp desc | limit 200`;
+  }
+  if (node.asset_type === 'actor') {
+    if (node.asset_id.startsWith('ip:')) {
+      return `logs | where attrs.src_ip == "${esc(node.asset_id.slice(3))}" | sort by timestamp desc | limit 200`;
+    }
+    if (node.asset_id.startsWith('user:')) {
+      return `logs | where attrs.user.name == "${esc(node.asset_id.slice(5))}" | sort by timestamp desc | limit 200`;
+    }
+  }
+  return `logs | search "${esc(node.asset_id)}" | sort by timestamp desc | limit 200`;
+}
+
 interface InspectorCardProps {
   id: string;
   label: string;
   badge?: React.ReactNode;
+  hoverContent?: React.ReactNode;
   summary: React.ReactNode;
   expandedContent: React.ReactNode;
   actionLabel?: string;
@@ -165,14 +248,15 @@ interface InspectorCardProps {
 }
 
 /**
- * Equal-height Asset Inspector card:
+ * Equal-height Asset Inspector card backed by `@ui-sdk/react/collapsible` + `HoverCard`:
  * - Default collapsed state clamps summary cleanly to 2 lines so sibling grid cells keep identical height.
- * - Expand / Collapse toggle (`aria-expanded`) reveals full wrapped details strictly within card bounds.
+ * - Expand / Collapse trigger (`aria-expanded`) reveals full wrapped details strictly within card bounds.
  */
 function InspectorCard({
   id,
   label,
   badge,
+  hoverContent,
   summary,
   expandedContent,
   actionLabel,
@@ -181,30 +265,55 @@ function InspectorCard({
   const [expanded, setExpanded] = useState(false);
 
   return (
-    <div
+    <Collapsible
+      open={expanded}
+      onOpenChange={(next) => setExpanded(next)}
       data-testid={`inspector-card-${id}`}
       className="sbx-inspector-card"
       data-expanded={expanded ? 'true' : 'false'}
     >
       <div className="sbx-inspector-card-head">
-        <span className="sbx-inspector-card-label">{label}</span>
+        {hoverContent ? (
+          <HoverCard>
+            <HoverCardTrigger
+              render={
+                <button
+                  type="button"
+                  className="sbx-m2a-label-trigger sbx-inspector-card-label"
+                  aria-label={`Inspect ${label} details`}
+                >
+                  <span>{label}</span>
+                  <span className="sbx-m2a-label-dot" aria-hidden="true" />
+                </button>
+              }
+            />
+            <HoverCardContent side="top" align="start" className="sbx-m2a-card">
+              <HoverCardArrow />
+              {hoverContent}
+            </HoverCardContent>
+          </HoverCard>
+        ) : (
+          <span className="sbx-inspector-card-label">{label}</span>
+        )}
         {badge}
       </div>
 
       <div className={`sbx-inspector-card-body ${expanded ? 'is-expanded' : 'sbx-clamp-2'}`}>
-        {expanded ? expandedContent : summary}
+        {expanded ? (
+          <CollapsiblePanel>{expandedContent}</CollapsiblePanel>
+        ) : (
+          summary
+        )}
       </div>
 
       <div className="sbx-inspector-card-foot">
-        <button
+        <CollapsibleTrigger
           type="button"
           className="sbx-inspector-expand-btn"
-          aria-expanded={expanded}
           aria-label={`${expanded ? 'Collapse' : 'Expand'} ${label}`}
-          onClick={() => setExpanded((prev) => !prev)}
         >
           {expanded ? 'Collapse' : 'Expand'}
-        </button>
+        </CollapsibleTrigger>
         {actionLabel && onAction && (
           <button
             type="button"
@@ -216,16 +325,18 @@ function InspectorCard({
           </button>
         )}
       </div>
-    </div>
+    </Collapsible>
   );
 }
 
 function FindingLocCard({
   finding,
   defaultExpanded,
+  onOpenScans,
 }: {
   finding: ScanFinding;
   defaultExpanded: boolean;
+  onOpenScans?: () => void;
 }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const lang = useMemo(() => detectSnippetLang(finding.file_path), [finding.file_path]);
@@ -241,109 +352,170 @@ function FindingLocCard({
       : 1;
 
   return (
-    <div className="sbx-dossier-finding">
-      <button
-        type="button"
-        className="sbx-dossier-finding-head"
-        onClick={() => setExpanded((prev) => !prev)}
-        aria-expanded={expanded}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
-          <span className={`sbx-badge ${sevBadgeClass(finding.severity)}`}>
-            {finding.severity.toUpperCase()}
+    <Collapsible
+      open={expanded}
+      onOpenChange={(next) => setExpanded(next)}
+      className="sbx-dossier-finding"
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 4, paddingRight: 8, minWidth: 0 }}>
+        <CollapsibleTrigger
+          type="button"
+          className="sbx-dossier-finding-head"
+          style={{ flex: 1, minWidth: 0 }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+            <span className={`sbx-badge ${sevBadgeClass(finding.severity)}`}>
+              {finding.severity.toUpperCase()}
+            </span>
+            <span className="sbx-badge sbx-badge-low">{finding.category.toUpperCase()}</span>
+            <span className="sbx-dossier-finding-title">{finding.title}</span>
+          </div>
+          <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', flexShrink: 0 }}>
+            {finding.scanner}
           </span>
-          <span className="sbx-badge sbx-badge-low">{finding.category.toUpperCase()}</span>
-          <span className="sbx-dossier-finding-title" title={finding.title}>
-            {finding.title}
-          </span>
-        </div>
-        <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', flexShrink: 0 }}>
-          {finding.scanner}
-        </span>
-      </button>
+        </CollapsibleTrigger>
 
-      {expanded && (
-        <div className="sbx-dossier-finding-body">
-          {finding.file_path && (
-            <div
-              className="mono sbx-wrap-anywhere"
-              style={{
-                fontSize: 11,
-                color: 'var(--text-secondary)',
-                display: 'flex',
-                justifyContent: 'space-between',
-                gap: 8,
-                flexWrap: 'wrap',
-              }}
-            >
-              <span>
-                {finding.file_path}
-                {finding.start_line ? `:${finding.start_line}` : ''}
-              </span>
-              {finding.commit_sha && (
-                <span style={{ color: 'var(--text-muted)' }}>
-                  commit {finding.commit_sha.slice(0, 10)}
+        <Popover>
+          <PopoverTrigger
+            type="button"
+            stopPropagation
+            className="sbx-m2a-info-chip"
+            aria-label={`Info — Finding context for ${finding.title}`}
+          >
+            Info
+          </PopoverTrigger>
+          <PopoverContent align="end" side="bottom" stopPropagation className="sbx-m2a-card">
+            <PopoverArrow />
+            <div className="sbx-m2a-card-head">
+              <PopoverTitle>{finding.title}</PopoverTitle>
+              <PopoverClose aria-label={`Close ${finding.title} details`}>Close</PopoverClose>
+            </div>
+            {finding.description && (
+              <PopoverDescription>{finding.description}</PopoverDescription>
+            )}
+            <div className="sbx-m2a-kv-grid">
+              <div className="sbx-m2a-kv">
+                <span className="sbx-m2a-kv-k">Rule / Scanner</span>
+                <span className="sbx-m2a-kv-v">
+                  {finding.rule_id} ({finding.scanner})
                 </span>
-              )}
+              </div>
+              <div className="sbx-m2a-kv">
+                <span className="sbx-m2a-kv-k">CWE / CVE / CVSS</span>
+                <span className="sbx-m2a-kv-v">
+                  {[finding.cwe, finding.cve, finding.cvss_score ? `CVSS ${finding.cvss_score}` : '']
+                    .filter(Boolean)
+                    .join(' · ') || '—'}
+                </span>
+              </div>
+              <div className="sbx-m2a-kv">
+                <span className="sbx-m2a-kv-k">Occurrences</span>
+                <span className="sbx-m2a-kv-v tabular">{finding.occurrences}</span>
+              </div>
+              <div className="sbx-m2a-kv">
+                <span className="sbx-m2a-kv-k">Runtime Exposure</span>
+                <span className="sbx-m2a-kv-v">
+                  {finding.runtime_exposed
+                    ? `Exposed (${finding.runtime_signal_count ?? 0} sig)`
+                    : 'Not observed in runtime'}
+                </span>
+              </div>
             </div>
-          )}
+            {onOpenScans && (
+              <div className="sbx-m2a-card-actions">
+                <button
+                  type="button"
+                  className="sbx-btn sbx-btn-xs sbx-btn-primary"
+                  onClick={onOpenScans}
+                >
+                  Inspect in Scans
+                </button>
+              </div>
+            )}
+          </PopoverContent>
+        </Popover>
+      </div>
 
-          {finding.code_snippet && snippetLines.length > 0 && (
-            <div className="sbx-loc-block mono" data-testid={`dossier-loc-${finding.id}`}>
-              {snippetLines.map((line, idx) => {
-                const lineNum = startLineNum + idx;
-                const isOffending = Boolean(finding.start_line && lineNum === finding.start_line);
-                return (
-                  <div
-                    key={lineNum}
-                    data-testid={`loc-line-${lineNum}`}
-                    data-highlighted={isOffending ? 'true' : 'false'}
-                    className="sbx-loc-line"
-                  >
-                    <span className="sbx-loc-gutter">{lineNum}</span>
-                    <span
-                      className="sbx-loc-code"
-                      dangerouslySetInnerHTML={{
-                        __html: line ? highlightCode(lang, line) : '&nbsp;',
-                      }}
-                    />
-                  </div>
-                );
-              })}
-            </div>
-          )}
+      <CollapsiblePanel className="sbx-dossier-finding-body">
+        {finding.file_path && (
+          <div
+            className="mono sbx-wrap-anywhere"
+            style={{
+              fontSize: 11,
+              color: 'var(--text-secondary)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              gap: 8,
+              flexWrap: 'wrap',
+            }}
+          >
+            <span>
+              {finding.file_path}
+              {finding.start_line ? `:${finding.start_line}` : ''}
+            </span>
+            {finding.commit_sha && (
+              <span style={{ color: 'var(--text-muted)' }}>
+                commit {finding.commit_sha.slice(0, 10)}
+              </span>
+            )}
+          </div>
+        )}
 
-          {finding.endpoint_url && (
-            <div className="sbx-dossier-proof mono">
-              <span className="sbx-dossier-proof-label">DAST Endpoint</span>
-              <span>{finding.endpoint_url}</span>
-            </div>
-          )}
+        {finding.code_snippet && snippetLines.length > 0 && (
+          <div className="sbx-loc-block mono" data-testid={`dossier-loc-${finding.id}`}>
+            {snippetLines.map((line, idx) => {
+              const lineNum = startLineNum + idx;
+              const isOffending = Boolean(finding.start_line && lineNum === finding.start_line);
+              return (
+                <div
+                  key={lineNum}
+                  data-testid={`loc-line-${lineNum}`}
+                  data-highlighted={isOffending ? 'true' : 'false'}
+                  className="sbx-loc-line"
+                >
+                  <span className="sbx-loc-gutter">{lineNum}</span>
+                  <span
+                    className="sbx-loc-code"
+                    dangerouslySetInnerHTML={{
+                      __html: line ? highlightCode(lang, line) : '&nbsp;',
+                    }}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        )}
 
-          {finding.resource_id && (
-            <div className="sbx-dossier-proof mono">
-              <span className="sbx-dossier-proof-label">Cloud Resource</span>
-              <span>{finding.resource_id}</span>
-            </div>
-          )}
+        {finding.endpoint_url && (
+          <div className="sbx-dossier-proof mono">
+            <span className="sbx-dossier-proof-label">DAST Endpoint</span>
+            <span>{finding.endpoint_url}</span>
+          </div>
+        )}
 
-          {finding.package && (
-            <div className="mono sbx-wrap-anywhere" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-              {finding.package} {finding.installed_version ?? ''}
-              {finding.fixed_version ? ` -> fix ${finding.fixed_version}` : ''}
-              {finding.cve ? ` (${finding.cve})` : ''}
-            </div>
-          )}
+        {finding.resource_id && (
+          <div className="sbx-dossier-proof mono">
+            <span className="sbx-dossier-proof-label">Cloud Resource</span>
+            <span>{finding.resource_id}</span>
+          </div>
+        )}
 
-          {finding.remediation && (
-            <div className="sbx-wrap-anywhere" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-              <strong style={{ color: 'var(--text-primary)' }}>Remediation: </strong>
-              {finding.remediation}
-            </div>
-          )}
-        </div>
-      )}
-    </div>
+        {finding.package && (
+          <div className="mono sbx-wrap-anywhere" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+            {finding.package} {finding.installed_version ?? ''}
+            {finding.fixed_version ? ` -> fix ${finding.fixed_version}` : ''}
+            {finding.cve ? ` (${finding.cve})` : ''}
+          </div>
+        )}
+
+        {finding.remediation && (
+          <div className="sbx-wrap-anywhere" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+            <strong style={{ color: 'var(--text-primary)' }}>Remediation: </strong>
+            {finding.remediation}
+          </div>
+        )}
+      </CollapsiblePanel>
+    </Collapsible>
   );
 }
 
@@ -365,6 +537,12 @@ export function PostureView({
   const [selectedAsset, setSelectedAsset] = useState<string | null>(initialAsset ?? null);
   const [selectedStoryId, setSelectedStoryId] = useState<string | null>(initialStoryId ?? null);
   const [focus, setFocus] = useState<CommandFocus | undefined>(initialFocus);
+  const [dossierTab, setDossierTab] = useState<DossierTabId>('all');
+  const [isCompactSplit, setIsCompactSplit] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 1100px)').matches
+      : false
+  );
 
   // Independent progressive data slices
   const [sitrep, setSitrep] = useState<CommandSitrepResponse | null>(null);
@@ -385,7 +563,7 @@ export function PostureView({
   const [fetchedStory, setFetchedStory] = useState<AttackStory | null>(null);
   const [storyLoading, setStoryLoading] = useState(false);
 
-  // Asset Mappings modal state
+  // Asset Mappings modal & AlertDialog state
   const [mappingsOpen, setMappingsOpen] = useState(false);
   const [mappings, setMappings] = useState<AssetMapping[] | null>(null);
   const [mappingsLoading, setMappingsLoading] = useState(false);
@@ -395,6 +573,16 @@ export function PostureView({
   const [newTargetId, setNewTargetId] = useState('');
   const [mutating, setMutating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingBaselineConfirm | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 1100px)');
+    const onChange = (e: MediaQueryListEvent) => setIsCompactSplit(e.matches);
+    setIsCompactSplit(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
 
   useEffect(() => {
     setRange(initialRange ?? '24h');
@@ -402,6 +590,7 @@ export function PostureView({
 
   useEffect(() => {
     setSelectedAsset(initialAsset ?? null);
+    setDossierTab('all');
   }, [initialAsset]);
 
   useEffect(() => {
@@ -411,6 +600,13 @@ export function PostureView({
   useEffect(() => {
     setFocus(initialFocus);
   }, [initialFocus]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    updateConsoleAgentContext({
+      routePath: `${window.location.pathname}${window.location.search}`,
+    });
+  }, [range, selectedAsset, selectedStoryId, focus]);
 
   const loadSitrep = useCallback(
     async (targetRange: CommandRange) => {
@@ -515,6 +711,24 @@ export function PostureView({
   const toxicList: ToxicCombination[] = sitrep?.toxic_combinations ?? [];
   const summary = sitrep?.summary;
 
+  const storyOrder = useMemo(() => stories.map((s) => s.id), [stories]);
+  const storySelection = useSelection({
+    order: storyOrder,
+    multiple: true,
+  });
+  const storiesRoving = useRovingFocus({
+    orientation: 'vertical',
+    loop: true,
+    remember: true,
+    defaultStop: selectedStoryId ?? stories[0]?.id ?? null,
+  });
+  const toxicRoving = useRovingFocus({
+    orientation: 'vertical',
+    loop: true,
+    remember: true,
+    defaultStop: toxicList[0]?.service ?? null,
+  });
+
   const activeStory = useMemo(() => {
     if (!selectedStoryId) return null;
     const fromSitrep = stories.find((s) => s.id === selectedStoryId);
@@ -553,7 +767,13 @@ export function PostureView({
     (assetKey: string) => {
       setSelectedStoryId(null);
       setSelectedAsset(assetKey);
+      setDossierTab('all');
       onSyncRoute?.({ asset: assetKey, storyId: null, replace: false });
+      recordAgentTelemetry({
+        kind: 'action',
+        name: 'posture.select_asset',
+        detail: { assetKey },
+      });
     },
     [onSyncRoute]
   );
@@ -563,6 +783,11 @@ export function PostureView({
       setSelectedAsset(null);
       setSelectedStoryId(storyId);
       onSyncRoute?.({ storyId, asset: null, replace: false });
+      recordAgentTelemetry({
+        kind: 'action',
+        name: 'posture.select_story',
+        detail: { storyId },
+      });
     },
     [onSyncRoute]
   );
@@ -571,17 +796,29 @@ export function PostureView({
     setSelectedAsset(null);
     setSelectedStoryId(null);
     onSyncRoute?.({ asset: null, storyId: null, replace: false });
+    recordAgentTelemetry({
+      kind: 'action',
+      name: 'posture.clear_selection',
+    });
   }, [onSyncRoute]);
 
   const handleRangeChange = (nextRange: string) => {
     const r = (nextRange === '1h' || nextRange === '7d' ? nextRange : '24h') as CommandRange;
     setRange(r);
     onSyncRoute?.({ range: r, replace: true });
+    recordAgentTelemetry({
+      kind: 'action',
+      name: 'posture.range_change',
+      detail: { range: r },
+    });
   };
 
   const handleTrustBaseline = async (scopeKey: string, kind: string, value: string) => {
     if (isDemo) {
       toast.info('Read-only demo mode: sign in as analyst or admin to update baselines.');
+      return;
+    }
+    if (!guardAgentChange({ source: 'ui' }, { isDemo, label: `Trust ${kind}` })) {
       return;
     }
     setMutating(true);
@@ -608,6 +845,11 @@ export function PostureView({
         return prev;
       });
       toast.success('Baseline updated to trusted');
+      recordAgentTelemetry({
+        kind: 'action',
+        name: 'posture.trust_baseline',
+        detail: { scopeKey, kind, value },
+      });
       void loadGraph(range);
       void loadSitrep(range);
       if (selectedAsset) void loadDossier(selectedAsset, range);
@@ -615,6 +857,51 @@ export function PostureView({
       toast.error(err instanceof Error ? err.message : 'Failed to trust baseline.');
     } finally {
       setMutating(false);
+    }
+  };
+
+  const executeConfirmedBaselineAction = async (action: PendingBaselineConfirm) => {
+    if (
+      !guardAgentChange(
+        { source: 'ui' },
+        { requireConfirm: true, confirmed: true, isDemo, label: action.kind }
+      )
+    ) {
+      return;
+    }
+    if (action.kind === 'trust_all_anomalies') {
+      if (isDemo) {
+        toast.info('Read-only demo mode: sign in as analyst or admin to update baselines.');
+        return;
+      }
+      setMutating(true);
+      try {
+        for (const item of action.items) {
+          await api.trustCommandBaseline({
+            scope_key: item.scopeKey,
+            kind: item.baselineKind,
+            value: item.value,
+          });
+        }
+        toast.success(`Trusted ${action.items.length} baseline entries`);
+        recordAgentTelemetry({
+          kind: 'action',
+          name: 'posture.trust_all_anomalies',
+          detail: { count: action.items.length, asset: action.assetLabel },
+        });
+        void loadGraph(range);
+        void loadSitrep(range);
+        if (selectedAsset) void loadDossier(selectedAsset, range);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Failed to trust all anomalies.');
+      } finally {
+        setMutating(false);
+      }
+      return;
+    }
+
+    if (action.kind === 'delete_mapping') {
+      await handleDeleteMapping(action.id);
     }
   };
 
@@ -636,6 +923,11 @@ export function PostureView({
           : prev
       );
       toast.success(`Story marked ${status.replace('_', ' ')}`);
+      recordAgentTelemetry({
+        kind: 'action',
+        name: 'posture.story_status',
+        detail: { storyId, status },
+      });
       void loadSitrep(range);
       void loadGraph(range);
       if (selectedAsset) void loadDossier(selectedAsset, range);
@@ -664,6 +956,11 @@ export function PostureView({
           : prev
       );
       toast.success(`Promoted to case ${res.case.id}`);
+      recordAgentTelemetry({
+        kind: 'action',
+        name: 'posture.promote_story',
+        detail: { storyId, caseId: res.case.id },
+      });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to promote story.');
     } finally {
@@ -674,6 +971,10 @@ export function PostureView({
   const openMappingsModal = async () => {
     setMappingsOpen(true);
     setMappingsLoading(true);
+    recordAgentTelemetry({
+      kind: 'action',
+      name: 'posture.open_mappings',
+    });
     try {
       const res = await api.listCommandMappings();
       setMappings(res.mappings ?? []);
@@ -704,6 +1005,11 @@ export function PostureView({
       setNewPattern('');
       setNewTargetId('');
       toast.success('Asset mapping saved');
+      recordAgentTelemetry({
+        kind: 'action',
+        name: 'posture.create_mapping',
+        detail: { kind: newMatchKind, target: `${newTargetType}:${newTargetId.trim()}` },
+      });
       void loadGraph(range);
       void loadSitrep(range);
       if (selectedAsset) void loadDossier(selectedAsset, range);
@@ -721,6 +1027,11 @@ export function PostureView({
       await api.deleteCommandMapping(id);
       setMappings((prev) => (prev ?? []).filter((m) => m.id !== id));
       toast.info('Asset mapping removed');
+      recordAgentTelemetry({
+        kind: 'action',
+        name: 'posture.delete_mapping',
+        detail: { id },
+      });
       void loadGraph(range);
       void loadSitrep(range);
       if (selectedAsset) void loadDossier(selectedAsset, range);
@@ -786,6 +1097,49 @@ export function PostureView({
     return parts;
   }, [summary?.posture]);
 
+  const anomalousBaselineItems = useMemo(() => {
+    if (!dossier) return [];
+    const items: Array<{
+      scopeKey: string;
+      baselineKind: string;
+      value: string;
+      display: string;
+    }> = [];
+    for (const eg of dossier.observed_egress ?? []) {
+      if (eg.state === 'anomalous') {
+        items.push({
+          scopeKey: eg.scope_key || dossierServiceScope,
+          baselineKind: 'egress_dest',
+          value: eg.host,
+          display: `Egress ${eg.host}`,
+        });
+      }
+    }
+    for (const tls of dossier.observed_tls_issuers ?? []) {
+      if (tls.state === 'anomalous') {
+        items.push({
+          scopeKey: tls.scope_key || dossierServiceScope,
+          baselineKind: 'tls_issuer',
+          value: `${tls.upstream_host}|${tls.issuer}`,
+          display: `TLS CA ${tls.issuer} (${tls.upstream_host})`,
+        });
+      }
+    }
+    return items;
+  }, [dossier, dossierServiceScope]);
+
+  const dossierRuntimeCount =
+    (dossier?.observed_egress ?? []).length + (dossier?.observed_tls_issuers ?? []).length;
+  const dossierActivityCount =
+    (dossier?.stories ?? []).length +
+    (dossier?.recent_signals ?? []).length +
+    (dossier?.recent_traces ?? []).length;
+
+  const showOverviewCards = dossierTab === 'all';
+  const showFindingsSection = dossierTab === 'all' || dossierTab === 'findings';
+  const showRuntimeSection = dossierTab === 'all' || dossierTab === 'runtime';
+  const showActivitySection = dossierTab === 'all' || dossierTab === 'activity';
+
   return (
     <div
       data-testid="command-center-root"
@@ -812,25 +1166,35 @@ export function PostureView({
             ]}
             onChange={handleRangeChange}
           />
-          <button
-            type="button"
-            className="sbx-btn"
-            onClick={() => void openMappingsModal()}
-          >
-            Asset Mappings
-          </button>
-          <button
-            type="button"
-            className="sbx-btn"
-            disabled={sitrepLoading || graphLoading}
-            onClick={() => {
-              void loadSitrep(range);
-              void loadGraph(range);
-              if (selectedAsset) void loadDossier(selectedAsset, range);
-            }}
-          >
-            <IconRefresh size={13} /> Refresh
-          </button>
+          <Tooltip content="Manage explicit repo, WAF, DAST, cloud ARN, and DB asset mappings">
+            <button
+              type="button"
+              className="sbx-btn"
+              onClick={() => void openMappingsModal()}
+            >
+              Asset Mappings
+            </button>
+          </Tooltip>
+          <Tooltip content="Reload sitrep, service threat map, and active dossier">
+            <button
+              type="button"
+              className="sbx-btn"
+              aria-disabled={sitrepLoading || graphLoading || undefined}
+              onClick={() => {
+                if (sitrepLoading || graphLoading) return;
+                recordAgentTelemetry({
+                  kind: 'action',
+                  name: 'posture.refresh',
+                  detail: { range },
+                });
+                void loadSitrep(range);
+                void loadGraph(range);
+                if (selectedAsset) void loadDossier(selectedAsset, range);
+              }}
+            >
+              <IconRefresh size={13} /> Refresh
+            </button>
+          </Tooltip>
         </div>
       </div>
 
@@ -843,7 +1207,58 @@ export function PostureView({
         <div className="sbx-posture-strip" data-testid="command-sitrep-strip">
           {/* Focal Cell 1: Active Attack Stories */}
           <div className="sbx-posture-primary">
-            <div className="sbx-posture-label">Active Attack Stories</div>
+            <HoverCard>
+              <HoverCardTrigger
+                render={
+                  <button
+                    type="button"
+                    className="sbx-m2a-label-trigger sbx-posture-label"
+                    aria-label="Active attack stories correlation details"
+                  >
+                    <span>Active Attack Stories</span>
+                    <span className="sbx-m2a-label-dot" aria-hidden="true" />
+                  </button>
+                }
+              />
+              <HoverCardContent side="bottom" align="start" className="sbx-m2a-card">
+                <HoverCardArrow />
+                <div className="sbx-m2a-card-head">
+                  <span className="sbx-m2a-card-title">Correlated Kill Chains</span>
+                  <span className="sbx-badge sbx-badge-low tabular">
+                    {formatCompactCount(summary?.active_stories ?? stories.length)} active
+                  </span>
+                </div>
+                <div className="sbx-m2a-card-sub">
+                  Clusters WAF blocks, runtime SIEM signals, trace spans, and vulnerable code
+                  assets into unified actor-to-target kill chains.
+                </div>
+                <div className="sbx-m2a-kv-grid">
+                  <div className="sbx-m2a-kv">
+                    <span className="sbx-m2a-kv-k">Critical / High</span>
+                    <span className="sbx-m2a-kv-v tabular">
+                      {summary?.critical_stories ?? 0} crit · {summary?.high_stories ?? 0} high
+                    </span>
+                  </div>
+                  <div className="sbx-m2a-kv">
+                    <span className="sbx-m2a-kv-k">Lead Actor</span>
+                    <span className="sbx-m2a-kv-v">
+                      {stories[0]?.primary_actor || 'None active'}
+                    </span>
+                  </div>
+                </div>
+                {stories[0] && (
+                  <div className="sbx-m2a-card-actions">
+                    <button
+                      type="button"
+                      className="sbx-btn sbx-btn-xs sbx-btn-primary"
+                      onClick={() => selectStory(stories[0].id)}
+                    >
+                      Inspect Lead Story
+                    </button>
+                  </div>
+                )}
+              </HoverCardContent>
+            </HoverCard>
             <div style={{ display: 'flex', alignItems: 'baseline', gap: 10 }}>
               <span className="sbx-posture-hero tabular" data-testid="command-stories-hero">
                 {formatCompactCount(summary?.active_stories ?? stories.length)}
@@ -878,7 +1293,51 @@ export function PostureView({
 
           {/* Cell 2: Toxic Combinations */}
           <div className="sbx-posture-cell">
-            <div className="sbx-posture-label">Toxic Combinations</div>
+            <HoverCard>
+              <HoverCardTrigger
+                render={
+                  <button
+                    type="button"
+                    className="sbx-m2a-label-trigger sbx-posture-label"
+                    aria-label="Toxic combinations scoring details"
+                  >
+                    <span>Toxic Combinations</span>
+                    <span className="sbx-m2a-label-dot" aria-hidden="true" />
+                  </button>
+                }
+              />
+              <HoverCardContent side="bottom" align="start" className="sbx-m2a-card">
+                <HoverCardArrow />
+                <div className="sbx-m2a-card-head">
+                  <span className="sbx-m2a-card-title">2-Hop Code-to-Runtime Risk</span>
+                  <span className="sbx-badge sbx-badge-critical tabular">
+                    {summary?.toxic_count ?? toxicList.length} paths
+                  </span>
+                </div>
+                <div className="sbx-m2a-card-sub">
+                  Compounds internet exposure, image drift, critical/high findings, active kill
+                  chains, and anomalous egress/TLS into a 0–100 score.
+                </div>
+                {toxicList.slice(0, 3).length > 0 && (
+                  <div className="sbx-m2a-factor-list">
+                    {toxicList.slice(0, 3).map((tc) => (
+                      <div key={tc.service} className="sbx-m2a-factor-item">
+                        <button
+                          type="button"
+                          className="sbx-link-btn mono"
+                          style={{ fontSize: 11 }}
+                          aria-label={`${tc.service} — Toxic combination summary`}
+                          onClick={() => selectAsset(`service:${tc.service}`)}
+                        >
+                          {tc.service}
+                        </button>
+                        <span className="mono tabular">{tc.score}/100</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </HoverCardContent>
+            </HoverCard>
             <div className="sbx-posture-value tabular">
               {formatCompactCount(summary?.toxic_count ?? toxicList.length)}
             </div>
@@ -888,6 +1347,7 @@ export function PostureView({
                   type="button"
                   className="sbx-link-btn mono"
                   style={{ fontSize: 11.5 }}
+                  aria-label={`${summary.top_toxic_service} — Top toxic service`}
                   onClick={() => selectAsset(`service:${summary.top_toxic_service}`)}
                 >
                   {summary.top_toxic_service}
@@ -905,7 +1365,63 @@ export function PostureView({
 
           {/* Cell 3: Runtime Integrity & Behavioral Anomalies */}
           <div className="sbx-posture-cell">
-            <div className="sbx-posture-label">Runtime Integrity</div>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+              <span className="sbx-posture-label">Runtime Integrity</span>
+              <Popover>
+                <PopoverTrigger
+                  type="button"
+                  className="sbx-m2a-info-chip"
+                  aria-label="Inspect runtime integrity breakdown"
+                >
+                  Breakdown
+                </PopoverTrigger>
+                <PopoverContent side="bottom" align="end" className="sbx-m2a-card">
+                  <PopoverArrow />
+                  <div className="sbx-m2a-card-head">
+                    <PopoverTitle>Runtime Integrity &amp; Drift</PopoverTitle>
+                    <PopoverClose aria-label="Close integrity breakdown">Close</PopoverClose>
+                  </div>
+                  <PopoverDescription>
+                    Compares running container image digests against scanned CI builds and monitors
+                    outbound egress / TLS issuers against learned baselines.
+                  </PopoverDescription>
+                  <div className="sbx-m2a-kv-grid">
+                    <div className="sbx-m2a-kv">
+                      <span className="sbx-m2a-kv-k">Verified Services</span>
+                      <span className="sbx-m2a-kv-v tabular">{summary?.verified_services ?? 0}</span>
+                    </div>
+                    <div className="sbx-m2a-kv">
+                      <span className="sbx-m2a-kv-k">Drifted Services</span>
+                      <span className="sbx-m2a-kv-v tabular">{summary?.drifted_services ?? 0}</span>
+                    </div>
+                    <div className="sbx-m2a-kv">
+                      <span className="sbx-m2a-kv-k">Unscanned</span>
+                      <span className="sbx-m2a-kv-v tabular">{summary?.unscanned_services ?? 0}</span>
+                    </div>
+                    <div className="sbx-m2a-kv">
+                      <span className="sbx-m2a-kv-k">Anomalies (24h)</span>
+                      <span className="sbx-m2a-kv-v tabular">{summary?.anomalies_24h ?? 0}</span>
+                    </div>
+                  </div>
+                  <div className="sbx-m2a-card-actions">
+                    <button
+                      type="button"
+                      className="sbx-btn sbx-btn-xs"
+                      onClick={() => onJumpToScans({ tab: 'runs' })}
+                    >
+                      View Scan Runs
+                    </button>
+                    <button
+                      type="button"
+                      className="sbx-btn sbx-btn-xs"
+                      onClick={() => onJumpToSiem({ tab: 'signals' })}
+                    >
+                      Open SIEM Signals
+                    </button>
+                  </div>
+                </PopoverContent>
+              </Popover>
+            </div>
             {(summary?.drifted_services ?? 0) === 0 &&
             (summary?.unscanned_services ?? 0) === 0 &&
             (summary?.anomalies_24h ?? 0) === 0 ? (
@@ -957,15 +1473,45 @@ export function PostureView({
               {POSTURE_PILLARS.map((pillar) => {
                 const count = summary?.posture?.[pillar.key] ?? 0;
                 return (
-                  <button
-                    key={pillar.key}
-                    type="button"
-                    className={`sbx-pillar-chip tabular ${count > 0 ? 'has-findings' : ''}`}
-                    onClick={() => onJumpToScans({ tab: 'findings', category: pillar.key })}
-                  >
-                    <span>{pillar.label}</span>
-                    <span className="mono">{formatCompactCount(count)}</span>
-                  </button>
+                  <HoverCard key={pillar.key} delay={250} closeDelay={120}>
+                    <HoverCardTrigger
+                      render={
+                        <button
+                          type="button"
+                          className={`sbx-pillar-chip tabular ${count > 0 ? 'has-findings' : ''}`}
+                          onClick={() => onJumpToScans({ tab: 'findings', category: pillar.key })}
+                        >
+                          <span>{pillar.label}</span>
+                          <span className="mono">{formatCompactCount(count)}</span>
+                        </button>
+                      }
+                    />
+                    <HoverCardContent side="bottom" align="end" className="sbx-m2a-card">
+                      <HoverCardArrow />
+                      <div className="sbx-m2a-card-head">
+                        <span className="sbx-m2a-card-title">{pillar.label} Pillar</span>
+                        <span
+                          className={`sbx-badge ${
+                            count > 0 ? 'sbx-badge-high' : 'sbx-badge-ok'
+                          } tabular`}
+                        >
+                          {formatCompactCount(count)} open
+                        </span>
+                      </div>
+                      <div className="sbx-m2a-card-sub">{pillar.summary}</div>
+                      <div className="sbx-m2a-card-actions">
+                        <button
+                          type="button"
+                          className="sbx-btn sbx-btn-xs sbx-btn-primary"
+                          onClick={() =>
+                            onJumpToScans({ tab: 'findings', category: pillar.key })
+                          }
+                        >
+                          Filter {pillar.label} Findings
+                        </button>
+                      </div>
+                    </HoverCardContent>
+                  </HoverCard>
                 );
               })}
             </div>
@@ -973,942 +1519,1405 @@ export function PostureView({
         </div>
       )}
 
-      {/* Band 2: Interactive Service & Threat Map + Pinned Asset Inspector */}
-      <div className="sbx-command-split">
-        <div className="sbx-panel sbx-command-map-panel">
-          <div className="sbx-panel-header">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flexWrap: 'wrap' }}>
-              <span className="sbx-panel-title">Service &amp; Threat Map</span>
-              {graph && (
-                <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  {(graph.nodes ?? []).length} assets · {(graph.edges ?? []).length} paths
-                </span>
+      {/* Band 2: Interactive Service & Threat Map + Pinned Asset Inspector (Resizable) */}
+      <Resizable
+        autoSaveId="siembox:posture-split"
+        orientation={isCompactSplit ? 'vertical' : 'horizontal'}
+        className="sbx-command-split sbx-command-resizable"
+      >
+        <ResizablePanel id="posture-map" defaultSize={58} minSize={30}>
+          <div className="sbx-panel sbx-command-map-panel">
+            <div className="sbx-panel-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flexWrap: 'wrap' }}>
+                <span className="sbx-panel-title">Service &amp; Threat Map</span>
+                {graph && (
+                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    {(graph.nodes ?? []).length} assets · {(graph.edges ?? []).length} paths
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className="sbx-panel-body sbx-command-map-body">
+              {graph === null && graphLoading ? (
+                <ChartSkeleton height={360} variant="topology" />
+              ) : (
+                <TacticalGraph
+                  nodes={graph?.nodes ?? []}
+                  edges={graph?.edges ?? []}
+                  selectedNodeId={selectedGraphNodeId}
+                  onSelectNode={handleGraphSelect}
+                  onPivotExplorer={(node) => onPivotExplorer(buildGraphNodeSiql(node))}
+                  onPivotTraces={(node) =>
+                    onJumpToTracesByService(
+                      node.asset_type === 'service' ? node.asset_id : undefined,
+                      'waterfall'
+                    )
+                  }
+                  onPivotScans={() => onJumpToScans({ tab: 'findings' })}
+                />
               )}
             </div>
           </div>
-          <div className="sbx-panel-body sbx-command-map-body">
-            {graph === null && graphLoading ? (
-              <ChartSkeleton height={360} variant="topology" />
-            ) : (
-              <TacticalGraph
-                nodes={graph?.nodes ?? []}
-                edges={graph?.edges ?? []}
-                selectedNodeId={selectedGraphNodeId}
-                onSelectNode={handleGraphSelect}
-              />
-            )}
-          </div>
-        </div>
+        </ResizablePanel>
+
+        <ResizableHandle
+          aria-label="Resize Service & Threat Map and Asset Inspector panes"
+          className="sbx-command-resize-handle"
+        />
 
         {/* Right Pane: Pinned Asset Inspector OR Attack Story Kill-Chain Inspector */}
-        <div className="sbx-panel sbx-command-dossier-panel">
-          {selectedAsset ? (
-            <div data-testid="command-tactical-dossier" className="sbx-command-dossier">
-              <div className="sbx-panel-header">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                  <span
-                    className="sbx-panel-title"
-                    style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                    title={dossier?.asset_id ?? splitAssetKey(selectedAsset).assetId}
-                  >
-                    Asset Inspector · {dossier?.asset_id ?? splitAssetKey(selectedAsset).assetId}
-                  </span>
-                  {driftBadge && (
-                    <span className={`sbx-badge ${driftBadge.cls}`}>{driftBadge.label}</span>
-                  )}
+        <ResizablePanel id="posture-inspector" defaultSize={42} minSize={26}>
+          <div className="sbx-panel sbx-command-dossier-panel">
+            {selectedAsset ? (
+              <div data-testid="command-tactical-dossier" className="sbx-command-dossier">
+                <div className="sbx-panel-header">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                    <HoverCard>
+                      <HoverCardTrigger
+                        render={
+                          <button
+                            type="button"
+                            className="sbx-m2a-inline-trigger sbx-panel-title"
+                            style={{
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                            aria-label={`Asset Inspector details for ${
+                              dossier?.asset_id ?? splitAssetKey(selectedAsset).assetId
+                            }`}
+                          >
+                            Asset Inspector ·{' '}
+                            {dossier?.asset_id ?? splitAssetKey(selectedAsset).assetId}
+                          </button>
+                        }
+                      />
+                      <HoverCardContent side="bottom" align="start" className="sbx-m2a-card">
+                        <HoverCardArrow />
+                        <div className="sbx-m2a-card-head">
+                          <span className="sbx-m2a-card-title">
+                            {dossier?.asset_type ?? splitAssetKey(selectedAsset).assetType}:
+                            {dossier?.asset_id ?? splitAssetKey(selectedAsset).assetId}
+                          </span>
+                          {driftBadge && (
+                            <span className={`sbx-badge ${driftBadge.cls}`}>
+                              {driftBadge.label}
+                            </span>
+                          )}
+                        </div>
+                        <div className="sbx-m2a-kv-grid">
+                          <div className="sbx-m2a-kv">
+                            <span className="sbx-m2a-kv-k">Resolved Target</span>
+                            <span className="sbx-m2a-kv-v">
+                              {dossier?.resolved_target ?? selectedAsset}
+                            </span>
+                          </div>
+                          <div className="sbx-m2a-kv">
+                            <span className="sbx-m2a-kv-k">Environment / Region</span>
+                            <span className="sbx-m2a-kv-v">
+                              {[dossier?.asset?.environment, dossier?.asset?.region]
+                                .filter(Boolean)
+                                .join(' · ') || '—'}
+                            </span>
+                          </div>
+                          <div className="sbx-m2a-kv">
+                            <span className="sbx-m2a-kv-k">Host</span>
+                            <span className="sbx-m2a-kv-v">{dossier?.asset?.host || '—'}</span>
+                          </div>
+                          <div className="sbx-m2a-kv">
+                            <span className="sbx-m2a-kv-k">Last Seen</span>
+                            <span className="sbx-m2a-kv-v">
+                              {dossier?.asset?.last_seen_ts
+                                ? formatRelativeAge(dossier.asset.last_seen_ts)
+                                : '—'}
+                            </span>
+                          </div>
+                        </div>
+                      </HoverCardContent>
+                    </HoverCard>
+                    {driftBadge && (
+                      <span className={`sbx-badge ${driftBadge.cls}`}>{driftBadge.label}</span>
+                    )}
+                  </div>
+                  <Tooltip content="Close asset inspector">
+                    <button
+                      type="button"
+                      className="sbx-btn sbx-btn-xs"
+                      aria-label="Close inspector"
+                      onClick={clearSelection}
+                    >
+                      <IconClose size={12} />
+                    </button>
+                  </Tooltip>
                 </div>
-                <button
-                  type="button"
-                  className="sbx-btn sbx-btn-xs"
-                  aria-label="Close inspector"
-                  onClick={clearSelection}
-                >
-                  <IconClose size={12} />
-                </button>
-              </div>
 
-              {dossierLoading && !dossier ? (
-                <DossierSkeleton />
-              ) : !dossier ? (
-                <div className="sbx-panel-body sbx-dossier-body" style={{ color: 'var(--text-muted)' }}>
-                  No telemetry or posture records found for {selectedAsset}.
-                </div>
-              ) : (
-                <div className="sbx-panel-body sbx-dossier-body">
-                  {/* Asset Identity & Cross-View Pivots */}
-                  <div
-                    style={{
-                      display: 'flex',
-                      flexWrap: 'wrap',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 8,
-                      minWidth: 0,
-                    }}
-                  >
+                {dossierLoading && !dossier ? (
+                  <DossierSkeleton />
+                ) : !dossier ? (
+                  <div className="sbx-panel-body sbx-dossier-body" style={{ color: 'var(--text-muted)' }}>
+                    No telemetry or posture records found for {selectedAsset}.
+                  </div>
+                ) : (
+                  <div className="sbx-panel-body sbx-dossier-body">
+                    {/* Asset Identity & Cross-View Pivots */}
                     <div
                       style={{
                         display: 'flex',
-                        gap: 6,
                         flexWrap: 'wrap',
                         alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
                         minWidth: 0,
                       }}
                     >
-                      <span className="sbx-badge sbx-badge-low">
-                        {dossier.asset_type.toUpperCase()}
-                      </span>
-                      {dossier.resolved_target && (
-                        <span
-                          className="mono sbx-wrap-anywhere"
-                          style={{ fontSize: 11, color: 'var(--accent-cyan)' }}
-                        >
-                          Mapped to {dossier.resolved_target}
+                      <div
+                        style={{
+                          display: 'flex',
+                          gap: 6,
+                          flexWrap: 'wrap',
+                          alignItems: 'center',
+                          minWidth: 0,
+                        }}
+                      >
+                        <span className="sbx-badge sbx-badge-low">
+                          {dossier.asset_type.toUpperCase()}
                         </span>
+                        {dossier.resolved_target && (
+                          <span
+                            className="mono sbx-wrap-anywhere"
+                            style={{ fontSize: 11, color: 'var(--accent-cyan)' }}
+                          >
+                            Mapped to {dossier.resolved_target}
+                          </span>
+                        )}
+                        {dossier.asset?.environment && (
+                          <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                            {dossier.asset.environment}
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <Tooltip content="Inspect service traces waterfall">
+                          <button
+                            type="button"
+                            className="sbx-btn sbx-btn-xs"
+                            onClick={() => onJumpToTracesByService(dossierServiceScope, 'waterfall')}
+                          >
+                            Traces
+                          </button>
+                        </Tooltip>
+                        <Tooltip content="Query asset logs in Explorer">
+                          <button
+                            type="button"
+                            className="sbx-btn sbx-btn-xs"
+                            onClick={() => onPivotExplorer(dossierLogsSiql)}
+                          >
+                            Logs
+                          </button>
+                        </Tooltip>
+                        <Tooltip content="View all open posture scan findings">
+                          <button
+                            type="button"
+                            className="sbx-btn sbx-btn-xs"
+                            onClick={() => onJumpToScans({ tab: 'findings' })}
+                          >
+                            Scans
+                          </button>
+                        </Tooltip>
+                      </div>
+                    </div>
+
+                    {/* Dossier Sub-View Tabs (Roving Focus; "All" default keeps all slices visible) */}
+                    <Tabs<DossierTabId>
+                      value={dossierTab}
+                      onValueChange={(val) => {
+                        if (!val) return;
+                        setDossierTab(val);
+                        recordAgentTelemetry({
+                          kind: 'action',
+                          name: 'posture.dossier_tab',
+                          detail: { tab: val, asset: selectedAsset },
+                        });
+                      }}
+                    >
+                      <TabsList aria-label="Asset dossier sections" className="sbx-m2a-tabs-list">
+                        <TabsTab value="all">Overview</TabsTab>
+                        <TabsTab value="findings">
+                          Findings ({(dossier.findings ?? []).length})
+                        </TabsTab>
+                        <TabsTab value="runtime">Runtime ({dossierRuntimeCount})</TabsTab>
+                        <TabsTab value="activity">Activity ({dossierActivityCount})</TabsTab>
+                        <TabsIndicator />
+                      </TabsList>
+                      <TabsPanel value="all" />
+                      <TabsPanel value="findings" />
+                      <TabsPanel value="runtime" />
+                      <TabsPanel value="activity" />
+                    </Tabs>
+
+                    {/* Equal-Height Expandable Asset Metadata Cards */}
+                    {showOverviewCards && (
+                      <div
+                        className="sbx-inspector-card-grid"
+                        data-testid="asset-inspector-cards"
+                      >
+                        <InspectorCard
+                          id="runtime-telemetry"
+                          label="Runtime Telemetry"
+                          badge={
+                            <span className="sbx-badge sbx-badge-low mono tabular">
+                              {formatCompactCount(Number(dossier.red?.calls ?? 0))} req
+                            </span>
+                          }
+                          hoverContent={
+                            <>
+                              <div className="sbx-m2a-card-head">
+                                <span className="sbx-m2a-card-title">RED &amp; WAF Telemetry</span>
+                              </div>
+                              <div className="sbx-m2a-card-sub">
+                                Request rate, error percentage, tail latency percentiles, and edge
+                                WAF block volume over the selected window.
+                              </div>
+                            </>
+                          }
+                          summary={
+                            <span className="mono tabular">
+                              Err {Number(dossier.red?.error_rate ?? 0).toFixed(1)}% · p95{' '}
+                              {Number(dossier.red?.p95_ms ?? 0).toFixed(0)}ms
+                              {Number(dossier.waf?.blocked_count ?? 0) > 0
+                                ? ` · WAF ${formatCompactCount(Number(dossier.waf?.blocked_count ?? 0))} blk`
+                                : ''}
+                            </span>
+                          }
+                          expandedContent={
+                            <div className="mono tabular" style={{ display: 'grid', gap: 4 }}>
+                              <div>
+                                Calls: {formatCompactCount(Number(dossier.red?.calls ?? 0))} · Errors:{' '}
+                                {formatCompactCount(Number(dossier.red?.errors ?? 0))} (
+                                {Number(dossier.red?.error_rate ?? 0).toFixed(1)}%)
+                              </div>
+                              <div>
+                                Latency: p95 {Number(dossier.red?.p95_ms ?? 0).toFixed(1)}ms · p99{' '}
+                                {Number(dossier.red?.p99_ms ?? 0).toFixed(1)}ms
+                              </div>
+                              <div>
+                                WAF: {formatCompactCount(Number(dossier.waf?.blocked_count ?? 0))}{' '}
+                                blocked / {formatCompactCount(Number(dossier.waf?.allowed_count ?? 0))}{' '}
+                                allowed
+                              </div>
+                              <div>Containers: {(dossier.containers ?? []).length}</div>
+                            </div>
+                          }
+                        />
+
+                        <InspectorCard
+                          id="image-integrity"
+                          label="Image & Integrity"
+                          badge={
+                            <span className="sbx-badge sbx-badge-low mono tabular">
+                              {dossier.drift?.active_containers ?? (dossier.containers ?? []).length}{' '}
+                              {(dossier.drift?.active_containers ?? (dossier.containers ?? []).length) === 1
+                                ? 'ctr'
+                                : 'ctrs'}
+                            </span>
+                          }
+                          hoverContent={
+                            <>
+                              <div className="sbx-m2a-card-head">
+                                <span className="sbx-m2a-card-title">Digest Drift Verification</span>
+                              </div>
+                              <div className="sbx-m2a-card-sub">
+                                Verifies live container SHA-256 digests against the latest CI image
+                                scan to detect unverified or drifted deployments.
+                              </div>
+                            </>
+                          }
+                          summary={
+                            <span className="mono">
+                              {dossier.drift?.reason
+                                ? `${shortDigest(dossier.drift.running_digest) || 'no digest'}: ${dossier.drift.reason}`
+                                : shortDigest(dossier.drift?.running_digest || dossier.asset?.image_digest) ||
+                                  'No container image digest observed.'}
+                            </span>
+                          }
+                          expandedContent={
+                            <div className="mono" style={{ display: 'grid', gap: 4 }}>
+                              <div>
+                                Running: {dossier.drift?.running_digest || dossier.asset?.image_digest || 'none'}
+                              </div>
+                              {dossier.drift?.expected_digest && (
+                                <div style={{ color: 'var(--sev-ok)' }}>
+                                  Expected: {dossier.drift.expected_digest}
+                                </div>
+                              )}
+                              {dossier.asset?.commit_sha && (
+                                <div>Commit: {dossier.asset.commit_sha}</div>
+                              )}
+                              {dossier.drift?.reason && (
+                                <div style={{ color: 'var(--text-secondary)' }}>
+                                  {dossier.drift.reason}
+                                </div>
+                              )}
+                            </div>
+                          }
+                        />
+
+                        {dossier.toxic && (dossier.toxic.factors ?? []).length > 0 && (
+                          <InspectorCard
+                            id="toxic-risk"
+                            label="Toxic Risk Score"
+                            badge={
+                              <span
+                                className={`sbx-badge ${sevBadgeClass(dossier.toxic.severity)} tabular`}
+                              >
+                                {dossier.toxic.score}/100
+                              </span>
+                            }
+                            hoverContent={
+                              <>
+                                <div className="sbx-m2a-card-head">
+                                  <span className="sbx-m2a-card-title">Toxic Score Drivers</span>
+                                  <span
+                                    className={`sbx-badge ${sevBadgeClass(dossier.toxic.severity)} tabular`}
+                                  >
+                                    {dossier.toxic.score}/100
+                                  </span>
+                                </div>
+                                <div className="sbx-m2a-factor-list">
+                                  {(dossier.toxic.factors ?? []).map((f) => (
+                                    <div key={`hc-${f.kind}-${f.label}`} className="sbx-m2a-factor-item">
+                                      <span>{f.label}</span>
+                                      <span className="mono tabular">+{f.points} pts</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </>
+                            }
+                            summary={
+                              <span>
+                                {(dossier.toxic.factors ?? [])
+                                  .map((f) => `${f.label} +${f.points}`)
+                                  .join(' · ')}
+                              </span>
+                            }
+                            expandedContent={
+                              <div style={{ display: 'grid', gap: 6 }}>
+                                <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                                  {(dossier.toxic.factors ?? []).map((f) => (
+                                    <HoverCard key={`${f.kind}-${f.label}`}>
+                                      <HoverCardTrigger
+                                        render={
+                                          <button
+                                            type="button"
+                                            className={`sbx-badge ${
+                                              f.points >= 20 ? 'sbx-badge-critical' : 'sbx-badge-high'
+                                            } tabular`}
+                                          >
+                                            {f.label} +{f.points}
+                                          </button>
+                                        }
+                                      />
+                                      <HoverCardContent side="top" align="start" className="sbx-m2a-card">
+                                        <HoverCardArrow />
+                                        <div className="sbx-m2a-card-head">
+                                          <span className="sbx-m2a-card-title">{f.label}</span>
+                                          <span className="sbx-badge sbx-badge-critical tabular">
+                                            +{f.points} pts
+                                          </span>
+                                        </div>
+                                        <div className="sbx-m2a-card-sub">
+                                          {f.detail ?? `Factor category: ${f.kind}`}
+                                        </div>
+                                      </HoverCardContent>
+                                    </HoverCard>
+                                  ))}
+                                </div>
+                                {(dossier.toxic.factors ?? []).some((f) => f.detail) && (
+                                  <div style={{ display: 'grid', gap: 3, fontSize: 11 }}>
+                                    {(dossier.toxic.factors ?? [])
+                                      .filter((f) => f.detail)
+                                      .map((f) => (
+                                        <div key={`det-${f.kind}-${f.label}`}>
+                                          {f.label}: {f.detail}
+                                        </div>
+                                      ))}
+                                  </div>
+                                )}
+                              </div>
+                            }
+                          />
+                        )}
+
+                        <InspectorCard
+                          id="asset-context"
+                          label="Identity & Mappings"
+                          badge={
+                            <span className="sbx-badge sbx-badge-low mono tabular">
+                              {(dossier.mappings ?? []).length} linked
+                            </span>
+                          }
+                          hoverContent={
+                            <>
+                              <div className="sbx-m2a-card-head">
+                                <span className="sbx-m2a-card-title">Asset Correlation Keys</span>
+                              </div>
+                              <div className="sbx-m2a-card-sub">
+                                Links repositories, WAF hosts, DAST targets, cloud ARNs, and DB
+                                hosts to this runtime entity.
+                              </div>
+                            </>
+                          }
+                          summary={
+                            <span className="mono">
+                              {dossier.asset_type}:{dossier.asset_id}
+                              {(dossier.mappings ?? []).length > 0
+                                ? ` · ${(dossier.mappings ?? [])
+                                    .map((m) => `${m.match_kind}:${m.pattern}`)
+                                    .join(', ')}`
+                                : ''}
+                            </span>
+                          }
+                          expandedContent={
+                            <div className="mono" style={{ display: 'grid', gap: 4 }}>
+                              <div>
+                                Asset: {dossier.asset_type}:{dossier.asset_id}
+                              </div>
+                              {dossier.resolved_target && (
+                                <div>Resolved target: {dossier.resolved_target}</div>
+                              )}
+                              {dossier.asset?.region && <div>Region: {dossier.asset.region}</div>}
+                              {(dossier.mappings ?? []).length > 0 ? (
+                                (dossier.mappings ?? []).map((m) => (
+                                  <div key={m.id}>
+                                    {m.match_kind}: {m.pattern}
+                                  </div>
+                                ))
+                              ) : (
+                                <div style={{ color: 'var(--text-muted)' }}>
+                                  No explicit asset mappings linked.
+                                </div>
+                              )}
+                            </div>
+                          }
+                        />
+                      </div>
+                    )}
+
+                    {/* Code-to-Runtime Findings (7 Pillars + LoC Viewer) */}
+                    {showFindingsSection && (
+                      <div style={{ display: 'grid', gap: 8, minWidth: 0 }}>
+                        <div className="sbx-dossier-section-title">
+                          Findings ({(dossier.findings ?? []).length})
+                        </div>
+                        {(dossier.findings ?? []).length === 0 ? (
+                          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                            No open findings linked to this asset.
+                          </div>
+                        ) : (
+                          <div style={{ display: 'grid', gap: 8, minWidth: 0 }}>
+                            {(dossier.findings ?? []).map((f, idx) => (
+                              <FindingLocCard
+                                key={f.id}
+                                finding={f}
+                                defaultExpanded={
+                                  idx < 2 || Boolean(f.code_snippet || f.endpoint_url || f.resource_id)
+                                }
+                                onOpenScans={() =>
+                                  onJumpToScans({
+                                    tab: 'findings',
+                                    category: f.category,
+                                    scanner: f.scanner,
+                                  })
+                                }
+                              />
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Runtime Context: Egress & TLS Issuers with 1-Click Trust & AlertDialog Bulk Trust */}
+                    {showRuntimeSection &&
+                      ((dossier.observed_egress ?? []).length > 0 ||
+                        (dossier.observed_tls_issuers ?? []).length > 0) && (
+                        <div style={{ display: 'grid', gap: 8, minWidth: 0 }}>
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              flexWrap: 'wrap',
+                              gap: 8,
+                            }}
+                          >
+                            <div className="sbx-dossier-section-title">
+                              Runtime Egress &amp; TLS Issuers
+                            </div>
+                            {anomalousBaselineItems.length > 0 && (
+                              <button
+                                type="button"
+                                className="sbx-btn sbx-btn-xs"
+                                disabled={isDemo || mutating}
+                                aria-label={`Trust All Anomalies (${anomalousBaselineItems.length}) — for ${dossier.asset_id}`}
+                                onClick={() =>
+                                  setPendingConfirm({
+                                    kind: 'trust_all_anomalies',
+                                    assetLabel: dossier.asset_id,
+                                    items: anomalousBaselineItems,
+                                  })
+                                }
+                              >
+                                Trust All Anomalies ({anomalousBaselineItems.length})
+                              </button>
+                            )}
+                          </div>
+
+                          {(dossier.observed_egress ?? []).map((eg, idx) => {
+                            const scope = eg.scope_key || dossierServiceScope;
+                            return (
+                              <div
+                                key={`eg-${scope}-${eg.host}-${idx}`}
+                                className="sbx-dossier-baseline-row"
+                              >
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                    minWidth: 0,
+                                    flexWrap: 'wrap',
+                                  }}
+                                >
+                                  <HoverCard>
+                                    <HoverCardTrigger
+                                      render={
+                                        <button
+                                          type="button"
+                                          className="sbx-m2a-inline-trigger mono sbx-wrap-anywhere"
+                                          style={{ fontSize: 11.5 }}
+                                        >
+                                          {eg.host}
+                                        </button>
+                                      }
+                                    />
+                                    <HoverCardContent side="top" align="start" className="sbx-m2a-card">
+                                      <HoverCardArrow />
+                                      <div className="sbx-m2a-card-head">
+                                        <span className="sbx-m2a-card-title">Observed Egress Destination</span>
+                                        <span className="sbx-badge sbx-badge-low">{eg.state ?? 'observed'}</span>
+                                      </div>
+                                      <div className="sbx-m2a-kv-grid">
+                                        <div className="sbx-m2a-kv">
+                                          <span className="sbx-m2a-kv-k">Scope</span>
+                                          <span className="sbx-m2a-kv-v">{scope}</span>
+                                        </div>
+                                        <div className="sbx-m2a-kv">
+                                          <span className="sbx-m2a-kv-k">Hits</span>
+                                          <span className="sbx-m2a-kv-v tabular">{eg.hit_count ?? 1}</span>
+                                        </div>
+                                        <div className="sbx-m2a-kv">
+                                          <span className="sbx-m2a-kv-k">First Seen</span>
+                                          <span className="sbx-m2a-kv-v">{formatRelativeAge(eg.first_seen_ts)}</span>
+                                        </div>
+                                        <div className="sbx-m2a-kv">
+                                          <span className="sbx-m2a-kv-k">Last Seen</span>
+                                          <span className="sbx-m2a-kv-v">{formatRelativeAge(eg.last_seen_ts)}</span>
+                                        </div>
+                                      </div>
+                                    </HoverCardContent>
+                                  </HoverCard>
+                                  {eg.scope_key && dossier.asset_type === 'egress' && (
+                                    <span
+                                      className="mono"
+                                      style={{ fontSize: 10.5, color: 'var(--text-muted)' }}
+                                    >
+                                      from {eg.scope_key}
+                                    </span>
+                                  )}
+                                  {eg.state === 'anomalous' && (
+                                    <span className="sbx-badge sbx-badge-critical">NEW</span>
+                                  )}
+                                  {eg.state === 'trusted' && (
+                                    <span className="sbx-badge sbx-badge-ok">TRUSTED</span>
+                                  )}
+                                </div>
+                                {eg.state === 'anomalous' && (
+                                  <button
+                                    type="button"
+                                    className="sbx-btn sbx-btn-xs"
+                                    style={{ flexShrink: 0 }}
+                                    disabled={isDemo || mutating}
+                                    aria-label={`Trust in Baseline — ${eg.host}`}
+                                    onClick={() =>
+                                      void handleTrustBaseline(scope, 'egress_dest', eg.host)
+                                    }
+                                  >
+                                    Trust in Baseline
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+
+                          {(dossier.observed_tls_issuers ?? []).map((tls, idx) => {
+                            const keyVal = `${tls.upstream_host}|${tls.issuer}`;
+                            const scope = tls.scope_key || dossierServiceScope;
+                            return (
+                              <div
+                                key={`tls-${scope}-${keyVal}-${idx}`}
+                                className="sbx-dossier-baseline-row"
+                              >
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                    minWidth: 0,
+                                    flexWrap: 'wrap',
+                                  }}
+                                >
+                                  <span
+                                    className="mono sbx-wrap-anywhere"
+                                    style={{ fontSize: 11, color: 'var(--text-secondary)' }}
+                                  >
+                                    {tls.upstream_host}
+                                  </span>
+                                  <HoverCard>
+                                    <HoverCardTrigger
+                                      render={
+                                        <button
+                                          type="button"
+                                          className="sbx-m2a-inline-trigger mono sbx-wrap-anywhere"
+                                          style={{ fontSize: 11 }}
+                                          aria-label={`TLS issuer ${tls.issuer} for ${tls.upstream_host}`}
+                                        >
+                                          {tls.issuer}
+                                        </button>
+                                      }
+                                    />
+                                    <HoverCardContent side="top" align="start" className="sbx-m2a-card">
+                                      <HoverCardArrow />
+                                      <div className="sbx-m2a-card-head">
+                                        <span className="sbx-m2a-card-title">Observed TLS Certificate CA</span>
+                                        <span className="sbx-badge sbx-badge-low">{tls.state ?? 'observed'}</span>
+                                      </div>
+                                      <div className="sbx-m2a-kv-grid">
+                                        <div className="sbx-m2a-kv">
+                                          <span className="sbx-m2a-kv-k">Upstream</span>
+                                          <span className="sbx-m2a-kv-v">{tls.upstream_host}</span>
+                                        </div>
+                                        <div className="sbx-m2a-kv">
+                                          <span className="sbx-m2a-kv-k">Hits</span>
+                                          <span className="sbx-m2a-kv-v tabular">{tls.hit_count ?? 1}</span>
+                                        </div>
+                                        <div className="sbx-m2a-kv">
+                                          <span className="sbx-m2a-kv-k">First Seen</span>
+                                          <span className="sbx-m2a-kv-v">{formatRelativeAge(tls.first_seen_ts)}</span>
+                                        </div>
+                                        <div className="sbx-m2a-kv">
+                                          <span className="sbx-m2a-kv-k">Last Seen</span>
+                                          <span className="sbx-m2a-kv-v">{formatRelativeAge(tls.last_seen_ts)}</span>
+                                        </div>
+                                      </div>
+                                    </HoverCardContent>
+                                  </HoverCard>
+                                  {tls.scope_key && dossier.asset_type === 'egress' && (
+                                    <span
+                                      className="mono"
+                                      style={{ fontSize: 10.5, color: 'var(--text-muted)' }}
+                                    >
+                                      ({tls.scope_key})
+                                    </span>
+                                  )}
+                                  {tls.state === 'anomalous' && (
+                                    <span className="sbx-badge sbx-badge-critical">NEW TLS CA</span>
+                                  )}
+                                  {tls.state === 'trusted' && (
+                                    <span className="sbx-badge sbx-badge-ok">TRUSTED</span>
+                                  )}
+                                </div>
+                                {tls.state === 'anomalous' && (
+                                  <button
+                                    type="button"
+                                    className="sbx-btn sbx-btn-xs"
+                                    style={{ flexShrink: 0 }}
+                                    disabled={isDemo || mutating}
+                                    aria-label={`Trust in Baseline — ${tls.issuer} for ${tls.upstream_host}`}
+                                    onClick={() =>
+                                      void handleTrustBaseline(scope, 'tls_issuer', keyVal)
+                                    }
+                                  >
+                                    Trust in Baseline
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
                       )}
-                      {dossier.asset?.environment && (
-                        <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                          {dossier.asset.environment}
+
+                    {/* Linked Attack Stories */}
+                    {showActivitySection && (dossier.stories ?? []).length > 0 && (
+                      <div
+                        style={{ display: 'grid', gap: 6, minWidth: 0 }}
+                        data-testid="dossier-linked-stories"
+                      >
+                        <div className="sbx-dossier-section-title">
+                          Linked Attack Stories ({(dossier.stories ?? []).length})
+                        </div>
+                        {(dossier.stories ?? []).map((st) => (
+                          <div key={st.id} className="sbx-dossier-baseline-row">
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+                              <span className={`sbx-badge ${sevBadgeClass(st.severity)}`}>
+                                {st.severity.toUpperCase()}
+                              </span>
+                              <HoverCard>
+                                <HoverCardTrigger
+                                  render={
+                                    <button
+                                      type="button"
+                                      className="sbx-link-btn sbx-cell-truncate-btn"
+                                      style={{ fontSize: 11.5 }}
+                                      onClick={() => selectStory(st.id)}
+                                    >
+                                      {st.title}
+                                    </button>
+                                  }
+                                />
+                                <HoverCardContent side="top" align="start" className="sbx-m2a-card">
+                                  <HoverCardArrow />
+                                  <div className="sbx-m2a-card-head">
+                                    <span className="sbx-m2a-card-title">{st.title}</span>
+                                    <span className={`sbx-badge ${sevBadgeClass(st.severity)}`}>
+                                      {st.severity.toUpperCase()}
+                                    </span>
+                                  </div>
+                                  <div className="sbx-m2a-kv-grid">
+                                    <div className="sbx-m2a-kv">
+                                      <span className="sbx-m2a-kv-k">Actor</span>
+                                      <span className="sbx-m2a-kv-v">{st.primary_actor || '—'}</span>
+                                    </div>
+                                    <div className="sbx-m2a-kv">
+                                      <span className="sbx-m2a-kv-k">Status / Signals</span>
+                                      <span className="sbx-m2a-kv-v">
+                                        {st.status} · {st.signal_count} sig
+                                      </span>
+                                    </div>
+                                  </div>
+                                </HoverCardContent>
+                              </HoverCard>
+                            </div>
+                            <span
+                              className="mono tabular"
+                              style={{ fontSize: 10.5, color: 'var(--text-muted)', flexShrink: 0 }}
+                            >
+                              {st.signal_count} sig
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Recent Security Signals */}
+                    {showActivitySection && (dossier.recent_signals ?? []).length > 0 && (
+                      <div
+                        style={{ display: 'grid', gap: 6, minWidth: 0 }}
+                        data-testid="dossier-recent-signals"
+                      >
+                        <div className="sbx-dossier-section-title">
+                          Recent Signals ({(dossier.recent_signals ?? []).length})
+                        </div>
+                        {(dossier.recent_signals ?? []).slice(0, 5).map((sig) => (
+                          <div key={sig.id} className="sbx-dossier-baseline-row">
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+                              <span className={`sbx-badge ${sevBadgeClass(sig.severity)}`}>
+                                {sig.severity.toUpperCase()}
+                              </span>
+                              <HoverCard>
+                                <HoverCardTrigger
+                                  render={
+                                    <button
+                                      type="button"
+                                      className="sbx-m2a-inline-trigger sbx-cell-truncate"
+                                      style={{ fontSize: 11.5 }}
+                                      onClick={() =>
+                                        onJumpToSiem({
+                                          tab: 'signals',
+                                          filter: `rule_id == "${sig.rule_id}"`,
+                                        })
+                                      }
+                                    >
+                                      {sig.rule_title}
+                                    </button>
+                                  }
+                                />
+                                <HoverCardContent side="top" align="start" className="sbx-m2a-card">
+                                  <HoverCardArrow />
+                                  <div className="sbx-m2a-card-head">
+                                    <span className="sbx-m2a-card-title">{sig.rule_title}</span>
+                                    <span className={`sbx-badge ${sevBadgeClass(sig.severity)}`}>
+                                      {sig.severity.toUpperCase()}
+                                    </span>
+                                  </div>
+                                  <div className="sbx-m2a-card-sub">{sig.summary}</div>
+                                  <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                                    Rule {sig.rule_id} · {formatRelativeAge(sig.timestamp)}
+                                  </div>
+                                </HoverCardContent>
+                              </HoverCard>
+                            </div>
+                            <button
+                              type="button"
+                              className="sbx-btn sbx-btn-xs"
+                              style={{ flexShrink: 0 }}
+                              onClick={() =>
+                                onJumpToSiem({
+                                  tab: 'signals',
+                                  filter: `rule_id == "${sig.rule_id}"`,
+                                })
+                              }
+                            >
+                              SIEM
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Recent Traces */}
+                    {showActivitySection && (dossier.recent_traces ?? []).length > 0 && (
+                      <div style={{ display: 'grid', gap: 6, minWidth: 0 }}>
+                        <div className="sbx-dossier-section-title">Recent Traces</div>
+                        {(dossier.recent_traces ?? []).slice(0, 5).map((tr) => (
+                          <div
+                            key={`${tr.trace_id}-${tr.span_id}`}
+                            className="sbx-dossier-baseline-row"
+                          >
+                            <HoverCard>
+                              <HoverCardTrigger
+                                render={
+                                  <button
+                                    type="button"
+                                    className="sbx-link-btn mono sbx-cell-truncate-btn"
+                                    style={{ fontSize: 11.5, textAlign: 'left', flex: 1 }}
+                                    onClick={() => onJumpToTrace(tr.trace_id, tr.span_id)}
+                                  >
+                                    {tr.operation}
+                                  </button>
+                                }
+                              />
+                              <HoverCardContent side="top" align="start" className="sbx-m2a-card">
+                                <HoverCardArrow />
+                                <div className="sbx-m2a-card-head">
+                                  <span className="sbx-m2a-card-title">{tr.operation}</span>
+                                  <span
+                                    className={`sbx-badge ${
+                                      tr.status_code === 'ERROR' ? 'sbx-badge-critical' : 'sbx-badge-ok'
+                                    }`}
+                                  >
+                                    {tr.status_code}
+                                  </span>
+                                </div>
+                                <div className="sbx-m2a-kv-grid">
+                                  <div className="sbx-m2a-kv">
+                                    <span className="sbx-m2a-kv-k">Trace ID</span>
+                                    <span className="sbx-m2a-kv-v">{tr.trace_id}</span>
+                                  </div>
+                                  <div className="sbx-m2a-kv">
+                                    <span className="sbx-m2a-kv-k">Duration</span>
+                                    <span className="sbx-m2a-kv-v tabular">
+                                      {tr.duration_ms.toFixed(1)}ms
+                                    </span>
+                                  </div>
+                                </div>
+                              </HoverCardContent>
+                            </HoverCard>
+                            <span
+                              className={`mono tabular ${
+                                tr.status_code === 'ERROR' ? 'sbx-text-critical' : ''
+                              }`}
+                              style={{ fontSize: 11, flexShrink: 0 }}
+                            >
+                              {tr.duration_ms.toFixed(1)}ms
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            ) : selectedStoryId ? (
+              <div data-testid="command-story-inspector" className="sbx-command-dossier">
+                <div className="sbx-panel-header">
+                  <span className="sbx-panel-title">Attack Story Kill Chain</span>
+                  <Tooltip content="Close story inspector">
+                    <button
+                      type="button"
+                      className="sbx-btn sbx-btn-xs"
+                      aria-label="Close story inspector"
+                      onClick={clearSelection}
+                    >
+                      <IconClose size={12} />
+                    </button>
+                  </Tooltip>
+                </div>
+
+                {storyLoading && !activeStory ? (
+                  <DossierSkeleton />
+                ) : !activeStory ? (
+                  <div className="sbx-panel-body sbx-dossier-body" style={{ color: 'var(--text-muted)' }}>
+                    Attack story not found.
+                  </div>
+                ) : (
+                  <div className="sbx-panel-body sbx-dossier-body">
+                    <div style={{ display: 'grid', gap: 6, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <span className={`sbx-badge ${sevBadgeClass(activeStory.severity)}`}>
+                          {activeStory.severity.toUpperCase()}
                         </span>
+                        <span className="sbx-badge sbx-badge-low">{activeStory.status}</span>
+                        {activeStory.primary_actor && (
+                          <span
+                            className="mono sbx-wrap-anywhere"
+                            style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}
+                          >
+                            Actor {activeStory.primary_actor}
+                          </span>
+                        )}
+                      </div>
+                      <h2 className="sbx-wrap-anywhere" style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
+                        {activeStory.title}
+                      </h2>
+                    </div>
+
+                    {/* Lifecycle Status & Promote-to-Case Controls */}
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                      {STORY_STATUS_OPTIONS.map((st) => (
+                        <button
+                          key={st.id}
+                          type="button"
+                          disabled={isDemo || mutating}
+                          className={`sbx-btn sbx-btn-xs ${
+                            activeStory.status === st.id ? 'sbx-btn-primary' : ''
+                          }`}
+                          onClick={() => void handleStoryStatus(activeStory.id, st.id)}
+                        >
+                          {st.label}
+                        </button>
+                      ))}
+                      {activeStory.case_id ? (
+                        <button
+                          type="button"
+                          className="sbx-btn sbx-btn-xs sbx-btn-primary"
+                          onClick={() =>
+                            onJumpToSiem({ tab: 'cases', caseId: activeStory.case_id })
+                          }
+                        >
+                          Open Case
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="sbx-btn sbx-btn-xs sbx-btn-primary"
+                          disabled={isDemo || mutating}
+                          onClick={() => void handlePromoteStory(activeStory.id)}
+                        >
+                          Promote to Case
+                        </button>
                       )}
                     </div>
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                      <button
-                        type="button"
-                        className="sbx-btn sbx-btn-xs"
-                        onClick={() => onJumpToTracesByService(dossierServiceScope, 'waterfall')}
+
+                    {/* MITRE & Affected Services */}
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                      {(activeStory.mitre_tactics ?? []).map((tac) => (
+                        <HoverCard key={tac}>
+                          <HoverCardTrigger
+                            render={
+                              <button
+                                type="button"
+                                className="sbx-badge sbx-badge-high mono"
+                                onClick={() => onJumpToSiem({ tab: 'mitre' })}
+                              >
+                                {tac}
+                              </button>
+                            }
+                          />
+                          <HoverCardContent side="top" align="start" className="sbx-m2a-card">
+                            <HoverCardArrow />
+                            <div className="sbx-m2a-card-head">
+                              <span className="sbx-m2a-card-title">MITRE ATT&amp;CK Tactic</span>
+                              <span className="sbx-badge sbx-badge-high mono">{tac}</span>
+                            </div>
+                            <div className="sbx-m2a-card-sub">
+                              Observed stage in kill-chain correlation. Click to inspect full
+                              coverage in the SIEM ATT&amp;CK Matrix.
+                            </div>
+                          </HoverCardContent>
+                        </HoverCard>
+                      ))}
+                      {(activeStory.mitre_techniques ?? []).map((tech) => (
+                        <HoverCard key={tech}>
+                          <HoverCardTrigger
+                            render={
+                              <button
+                                type="button"
+                                className="sbx-badge sbx-badge-low mono"
+                                onClick={() => onJumpToSiem({ tab: 'mitre', technique: tech })}
+                              >
+                                {tech}
+                              </button>
+                            }
+                          />
+                          <HoverCardContent side="top" align="start" className="sbx-m2a-card">
+                            <HoverCardArrow />
+                            <div className="sbx-m2a-card-head">
+                              <span className="sbx-m2a-card-title">Technique {tech}</span>
+                            </div>
+                            <div className="sbx-m2a-card-sub">
+                              Click to pivot directly to {tech} detection rules and active signals.
+                            </div>
+                          </HoverCardContent>
+                        </HoverCard>
+                      ))}
+                      {(activeStory.affected_services ?? []).map((svc) => (
+                        <button
+                          key={svc}
+                          type="button"
+                          className="sbx-btn sbx-btn-xs mono"
+                          onClick={() => selectAsset(`service:${svc}`)}
+                        >
+                          {svc}
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Chronological Kill-Chain Timeline (@ui-sdk/react/timeline) */}
+                    <div style={{ display: 'grid', gap: 8, minWidth: 0 }}>
+                      <div className="sbx-dossier-section-title">
+                        Kill-Chain Timeline ({(activeStory.timeline ?? []).length})
+                      </div>
+                      <Timeline
+                        aria-label="Attack story kill-chain timeline"
+                        orientation="vertical"
                       >
-                        Traces
-                      </button>
-                      <button
-                        type="button"
-                        className="sbx-btn sbx-btn-xs"
-                        onClick={() => onPivotExplorer(dossierLogsSiql)}
-                      >
-                        Logs
-                      </button>
-                      <button
-                        type="button"
-                        className="sbx-btn sbx-btn-xs"
-                        onClick={() => onJumpToScans({ tab: 'findings' })}
-                      >
-                        Scans
-                      </button>
+                        {(activeStory.timeline ?? []).map((ev, idx, arr) => {
+                          const iso = Number.isFinite(ev.timestamp)
+                            ? new Date(Math.floor(ev.timestamp / 1e6)).toISOString()
+                            : undefined;
+                          const stepStatus =
+                            idx === arr.length - 1 ? ('current' as const) : ('complete' as const);
+                          return (
+                            <TimelineItem
+                              key={`${ev.timestamp}-${idx}`}
+                              value={`${ev.timestamp}-${idx}`}
+                              status={stepStatus}
+                            >
+                              <TimelineMarker />
+                              <TimelineConnector />
+                              <TimelineTime dateTime={iso}>
+                                <div className="sbx-m2a-timeline-step-head">
+                                  <span className="sbx-badge sbx-badge-low mono">
+                                    {ev.kind.toUpperCase()}
+                                  </span>
+                                  <span>{formatNsTimestamp(ev.timestamp)}</span>
+                                </div>
+                              </TimelineTime>
+                              <TimelineTitle className="sbx-wrap-anywhere">{ev.label}</TimelineTitle>
+                              <TimelineDescription>
+                                {ev.detail && (
+                                  <div
+                                    className="mono sbx-wrap-anywhere"
+                                    style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}
+                                  >
+                                    {ev.detail}
+                                  </div>
+                                )}
+                                {ev.file_path && (
+                                  <div
+                                    className="mono sbx-wrap-anywhere"
+                                    style={{ fontSize: 10.5, color: 'var(--accent-cyan)', marginTop: 2 }}
+                                  >
+                                    {ev.file_path}
+                                    {ev.start_line ? `:${ev.start_line}` : ''}
+                                  </div>
+                                )}
+                                <div className="sbx-m2a-timeline-actions">
+                                  {ev.trace_id && (
+                                    <button
+                                      type="button"
+                                      className="sbx-btn sbx-btn-xs"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onJumpToTrace(ev.trace_id!, ev.span_id);
+                                      }}
+                                    >
+                                      Open Trace
+                                    </button>
+                                  )}
+                                  {ev.service && (
+                                    <button
+                                      type="button"
+                                      className="sbx-btn sbx-btn-xs"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        selectAsset(`service:${ev.service}`);
+                                      }}
+                                    >
+                                      {ev.finding_id
+                                        ? `Inspect LoC (${ev.service})`
+                                        : `Inspect ${ev.service}`}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="sbx-btn sbx-btn-xs"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      if (ev.trace_id) {
+                                        onPivotExplorer(
+                                          `logs | where trace_id == "${ev.trace_id}" | sort by timestamp asc | limit 200`
+                                        );
+                                      } else if (ev.service) {
+                                        onPivotExplorer(
+                                          `logs | where service == "${ev.service}" | sort by timestamp desc | limit 200`
+                                        );
+                                      } else if (ev.entity) {
+                                        const rawEnt = ev.entity.replace(/^ip:|^user:/, '');
+                                        onPivotExplorer(
+                                          `logs | search "${rawEnt}" | sort by timestamp desc | limit 200`
+                                        );
+                                      } else {
+                                        onPivotExplorer(`stories | where id == "${activeStory.id}"`);
+                                      }
+                                    }}
+                                  >
+                                    Explorer
+                                  </button>
+                                </div>
+                              </TimelineDescription>
+                            </TimelineItem>
+                          );
+                        })}
+                      </Timeline>
                     </div>
                   </div>
-
-                  {/* Equal-Height Expandable Asset Metadata Cards */}
+                )}
+              </div>
+            ) : (
+              <div className="sbx-command-dossier" data-testid="asset-inspector-overview">
+                <div className="sbx-panel-header">
+                  <span className="sbx-panel-title">Asset Inspector</span>
+                </div>
+                <div className="sbx-panel-body sbx-dossier-body">
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    Select a map node or attack story to inspect findings, drift, egress, and traces.
+                  </div>
                   <div
                     className="sbx-inspector-card-grid"
                     data-testid="asset-inspector-cards"
                   >
                     <InspectorCard
-                      id="runtime-telemetry"
-                      label="Runtime Telemetry"
+                      id="lead-story"
+                      label="Lead Attack Story"
                       badge={
-                        <span className="sbx-badge sbx-badge-low mono tabular">
-                          {formatCompactCount(Number(dossier.red?.calls ?? 0))} req
-                        </span>
+                        stories[0] ? (
+                          <span className={`sbx-badge ${sevBadgeClass(stories[0].severity)}`}>
+                            {stories[0].severity.toUpperCase()}
+                          </span>
+                        ) : (
+                          <span className="sbx-badge sbx-badge-ok">CLEAR</span>
+                        )
+                      }
+                      hoverContent={
+                        stories[0] ? (
+                          <>
+                            <div className="sbx-m2a-card-head">
+                              <span className="sbx-m2a-card-title">{stories[0].title}</span>
+                            </div>
+                            <div className="sbx-m2a-card-sub">
+                              Actor {stories[0].primary_actor || 'unknown'} ·{' '}
+                              {stories[0].signal_count} signals ·{' '}
+                              {(stories[0].affected_services ?? []).join(', ') || 'no services'}
+                            </div>
+                          </>
+                        ) : undefined
+                      }
+                      summary={
+                        stories[0]
+                          ? stories[0].title
+                          : 'No active multi-stage kill chains detected in this window.'
+                      }
+                      expandedContent={
+                        stories[0] ? (
+                          <div style={{ display: 'grid', gap: 4 }}>
+                            <div style={{ fontWeight: 500, color: 'var(--text-primary)' }}>
+                              {stories[0].title}
+                            </div>
+                            <div className="mono" style={{ fontSize: 11 }}>
+                              Actor: {stories[0].primary_actor || 'unknown'} ·{' '}
+                              {stories[0].signal_count} correlated signals
+                            </div>
+                            {(stories[0].affected_services ?? []).length > 0 && (
+                              <div className="mono" style={{ fontSize: 11 }}>
+                                Services: {stories[0].affected_services.join(', ')}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <span>No active multi-stage kill chains detected in this window.</span>
+                        )
+                      }
+                      actionLabel={stories[0] ? 'Open story' : undefined}
+                      onAction={stories[0] ? () => selectStory(stories[0].id) : undefined}
+                    />
+
+                    <InspectorCard
+                      id="top-toxic"
+                      label="Top Toxic Service"
+                      badge={
+                        toxicList[0] ? (
+                          <span
+                            className={`sbx-badge ${sevBadgeClass(toxicList[0].severity)} tabular`}
+                          >
+                            {toxicList[0].score}/100
+                          </span>
+                        ) : (
+                          <span className="sbx-badge sbx-badge-ok">LOW</span>
+                        )
+                      }
+                      hoverContent={
+                        toxicList[0] ? (
+                          <>
+                            <div className="sbx-m2a-card-head">
+                              <span className="sbx-m2a-card-title">{toxicList[0].service}</span>
+                              <span className="sbx-badge sbx-badge-critical tabular">
+                                {toxicList[0].score}/100
+                              </span>
+                            </div>
+                            <div className="sbx-m2a-factor-list">
+                              {(toxicList[0].factors ?? []).map((f) => (
+                                <div key={f.label} className="sbx-m2a-factor-item">
+                                  <span>{f.label}</span>
+                                  <span className="mono tabular">+{f.points}</span>
+                                </div>
+                              ))}
+                            </div>
+                          </>
+                        ) : undefined
+                      }
+                      summary={
+                        toxicList[0] ? (
+                          <span className="mono">
+                            {toxicList[0].service}:{' '}
+                            {(toxicList[0].factors ?? [])
+                              .map((f) => `${f.label} +${f.points}`)
+                              .join(' · ')}
+                          </span>
+                        ) : (
+                          'No services currently exceed the toxic risk threshold.'
+                        )
+                      }
+                      expandedContent={
+                        toxicList[0] ? (
+                          <div style={{ display: 'grid', gap: 4 }}>
+                            <div className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                              {toxicList[0].service} ({toxicList[0].environment || 'prod'})
+                            </div>
+                            <div style={{ fontSize: 11.5 }}>
+                              {(toxicList[0].factors ?? [])
+                                .map((f) => `${f.label} (+${f.points})`)
+                                .join(' · ')}
+                            </div>
+                            <div className="mono" style={{ fontSize: 11 }}>
+                              Open findings: {toxicList[0].open_findings} ({toxicList[0].critical_findings}{' '}
+                              critical) · Drift: {toxicList[0].drift_status}
+                            </div>
+                          </div>
+                        ) : (
+                          <span>No services currently exceed the toxic risk threshold.</span>
+                        )
+                      }
+                      actionLabel={toxicList[0] ? 'Inspect service' : undefined}
+                      onAction={
+                        toxicList[0]
+                          ? () => selectAsset(`service:${toxicList[0].service}`)
+                          : undefined
+                      }
+                    />
+
+                    <InspectorCard
+                      id="integrity-summary"
+                      label="Runtime Integrity"
+                      badge={
+                        (summary?.drifted_services ?? 0) > 0 ? (
+                          <span className="sbx-badge sbx-badge-critical tabular">
+                            {summary?.drifted_services} DRIFT
+                          </span>
+                        ) : (
+                          <span className="sbx-badge sbx-badge-ok">VERIFIED</span>
+                        )
                       }
                       summary={
                         <span className="mono tabular">
-                          Err {Number(dossier.red?.error_rate ?? 0).toFixed(1)}% · p95{' '}
-                          {Number(dossier.red?.p95_ms ?? 0).toFixed(0)}ms
-                          {Number(dossier.waf?.blocked_count ?? 0) > 0
-                            ? ` · WAF ${formatCompactCount(Number(dossier.waf?.blocked_count ?? 0))} blk`
-                            : ''}
+                          {summary?.verified_services ?? 0} verified ·{' '}
+                          {summary?.drifted_services ?? 0} drifted ·{' '}
+                          {summary?.unscanned_services ?? 0} unscanned ·{' '}
+                          {summary?.anomalies_24h ?? 0} anomalies
                         </span>
                       }
                       expandedContent={
                         <div className="mono tabular" style={{ display: 'grid', gap: 4 }}>
-                          <div>
-                            Calls: {formatCompactCount(Number(dossier.red?.calls ?? 0))} · Errors:{' '}
-                            {formatCompactCount(Number(dossier.red?.errors ?? 0))} (
-                            {Number(dossier.red?.error_rate ?? 0).toFixed(1)}%)
-                          </div>
-                          <div>
-                            Latency: p95 {Number(dossier.red?.p95_ms ?? 0).toFixed(1)}ms · p99{' '}
-                            {Number(dossier.red?.p99_ms ?? 0).toFixed(1)}ms
-                          </div>
-                          <div>
-                            WAF: {formatCompactCount(Number(dossier.waf?.blocked_count ?? 0))}{' '}
-                            blocked / {formatCompactCount(Number(dossier.waf?.allowed_count ?? 0))}{' '}
-                            allowed
-                          </div>
-                          <div>Containers: {(dossier.containers ?? []).length}</div>
+                          <div>Verified digests: {summary?.verified_services ?? 0}</div>
+                          <div>Drifted services: {summary?.drifted_services ?? 0}</div>
+                          <div>Unscanned workloads: {summary?.unscanned_services ?? 0}</div>
+                          <div>Behavioral anomalies (egress / TLS): {summary?.anomalies_24h ?? 0}</div>
                         </div>
                       }
                     />
 
                     <InspectorCard
-                      id="image-integrity"
-                      label="Image & Integrity"
+                      id="pillar-exposure"
+                      label="7-Pillar Coverage"
                       badge={
-                        <span className="sbx-badge sbx-badge-low mono tabular">
-                          {dossier.drift?.active_containers ?? (dossier.containers ?? []).length}{' '}
-                          {(dossier.drift?.active_containers ?? (dossier.containers ?? []).length) === 1
-                            ? 'ctr'
-                            : 'ctrs'}
-                        </span>
+                        (summary?.posture?.waf_blocks ?? 0) > 0 ? (
+                          <span className="sbx-badge sbx-badge-high mono tabular">
+                            {formatCompactCount(summary?.posture?.waf_blocks ?? 0)} WAF blk
+                          </span>
+                        ) : (
+                          <span className="sbx-badge sbx-badge-low">7 PILLARS</span>
+                        )
                       }
                       summary={
                         <span className="mono">
-                          {dossier.drift?.reason
-                            ? `${shortDigest(dossier.drift.running_digest) || 'no digest'}: ${dossier.drift.reason}`
-                            : shortDigest(dossier.drift?.running_digest || dossier.asset?.image_digest) ||
-                              'No container image digest observed.'}
+                          {activePillarsSummary.length > 0
+                            ? activePillarsSummary.join(' · ')
+                            : 'Zero open scan findings across all 7 security pillars.'}
                         </span>
                       }
                       expandedContent={
-                        <div className="mono" style={{ display: 'grid', gap: 4 }}>
-                          <div>
-                            Running: {dossier.drift?.running_digest || dossier.asset?.image_digest || 'none'}
-                          </div>
-                          {dossier.drift?.expected_digest && (
-                            <div style={{ color: 'var(--sev-ok)' }}>
-                              Expected: {dossier.drift.expected_digest}
+                        <div className="mono tabular" style={{ display: 'grid', gap: 3 }}>
+                          {POSTURE_PILLARS.map((p) => (
+                            <div
+                              key={p.key}
+                              style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}
+                            >
+                              <span>{p.label}</span>
+                              <span>{formatCompactCount(summary?.posture?.[p.key] ?? 0)}</span>
                             </div>
-                          )}
-                          {dossier.asset?.commit_sha && (
-                            <div>Commit: {dossier.asset.commit_sha}</div>
-                          )}
-                          {dossier.drift?.reason && (
-                            <div style={{ color: 'var(--text-secondary)' }}>
-                              {dossier.drift.reason}
-                            </div>
-                          )}
+                          ))}
                         </div>
                       }
-                    />
-
-                    {dossier.toxic && (dossier.toxic.factors ?? []).length > 0 && (
-                      <InspectorCard
-                        id="toxic-risk"
-                        label="Toxic Risk Score"
-                        badge={
-                          <span
-                            className={`sbx-badge ${sevBadgeClass(dossier.toxic.severity)} tabular`}
-                          >
-                            {dossier.toxic.score}/100
-                          </span>
-                        }
-                        summary={
-                          <span>
-                            {(dossier.toxic.factors ?? [])
-                              .map((f) => `${f.label} +${f.points}`)
-                              .join(' · ')}
-                          </span>
-                        }
-                        expandedContent={
-                          <div style={{ display: 'grid', gap: 6 }}>
-                            <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
-                              {(dossier.toxic.factors ?? []).map((f) => (
-                                <span
-                                  key={`${f.kind}-${f.label}`}
-                                  className={`sbx-badge ${
-                                    f.points >= 20 ? 'sbx-badge-critical' : 'sbx-badge-high'
-                                  } tabular`}
-                                  title={f.detail ?? f.label}
-                                >
-                                  {f.label} +{f.points}
-                                </span>
-                              ))}
-                            </div>
-                            {(dossier.toxic.factors ?? []).some((f) => f.detail) && (
-                              <div style={{ display: 'grid', gap: 3, fontSize: 11 }}>
-                                {(dossier.toxic.factors ?? [])
-                                  .filter((f) => f.detail)
-                                  .map((f) => (
-                                    <div key={`det-${f.kind}-${f.label}`}>
-                                      {f.label}: {f.detail}
-                                    </div>
-                                  ))}
-                              </div>
-                            )}
-                          </div>
-                        }
-                      />
-                    )}
-
-                    <InspectorCard
-                      id="asset-context"
-                      label="Identity & Mappings"
-                      badge={
-                        <span className="sbx-badge sbx-badge-low mono tabular">
-                          {(dossier.mappings ?? []).length} linked
-                        </span>
-                      }
-                      summary={
-                        <span className="mono">
-                          {dossier.asset_type}:{dossier.asset_id}
-                          {(dossier.mappings ?? []).length > 0
-                            ? ` · ${(dossier.mappings ?? [])
-                                .map((m) => `${m.match_kind}:${m.pattern}`)
-                                .join(', ')}`
-                            : ''}
-                        </span>
-                      }
-                      expandedContent={
-                        <div className="mono" style={{ display: 'grid', gap: 4 }}>
-                          <div>
-                            Asset: {dossier.asset_type}:{dossier.asset_id}
-                          </div>
-                          {dossier.resolved_target && (
-                            <div>Resolved target: {dossier.resolved_target}</div>
-                          )}
-                          {dossier.asset?.region && <div>Region: {dossier.asset.region}</div>}
-                          {(dossier.mappings ?? []).length > 0 ? (
-                            (dossier.mappings ?? []).map((m) => (
-                              <div key={m.id}>
-                                {m.match_kind}: {m.pattern}
-                              </div>
-                            ))
-                          ) : (
-                            <div style={{ color: 'var(--text-muted)' }}>
-                              No explicit asset mappings linked.
-                            </div>
-                          )}
-                        </div>
-                      }
+                      actionLabel="Open scans"
+                      onAction={() => onJumpToScans({ tab: 'findings' })}
                     />
                   </div>
-
-                  {/* Code-to-Runtime Findings (7 Pillars + LoC Viewer) */}
-                  <div style={{ display: 'grid', gap: 8, minWidth: 0 }}>
-                    <div className="sbx-dossier-section-title">
-                      Findings ({(dossier.findings ?? []).length})
-                    </div>
-                    {(dossier.findings ?? []).length === 0 ? (
-                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                        No open findings linked to this asset.
-                      </div>
-                    ) : (
-                      <div style={{ display: 'grid', gap: 8, minWidth: 0 }}>
-                        {(dossier.findings ?? []).map((f, idx) => (
-                          <FindingLocCard
-                            key={f.id}
-                            finding={f}
-                            defaultExpanded={
-                              idx < 2 || Boolean(f.code_snippet || f.endpoint_url || f.resource_id)
-                            }
-                          />
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Runtime Context: Egress & TLS Issuers with 1-Click Trust in Baseline */}
-                  {((dossier.observed_egress ?? []).length > 0 ||
-                    (dossier.observed_tls_issuers ?? []).length > 0) && (
-                    <div style={{ display: 'grid', gap: 8, minWidth: 0 }}>
-                      <div className="sbx-dossier-section-title">Runtime Egress &amp; TLS Issuers</div>
-
-                      {(dossier.observed_egress ?? []).map((eg, idx) => {
-                        const scope = eg.scope_key || dossierServiceScope;
-                        return (
-                          <div
-                            key={`eg-${scope}-${eg.host}-${idx}`}
-                            className="sbx-dossier-baseline-row"
-                          >
-                            <div
-                              style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: 6,
-                                minWidth: 0,
-                                flexWrap: 'wrap',
-                              }}
-                            >
-                              <span className="mono sbx-wrap-anywhere" style={{ fontSize: 11.5 }}>
-                                {eg.host}
-                              </span>
-                              {eg.scope_key && dossier.asset_type === 'egress' && (
-                                <span
-                                  className="mono"
-                                  style={{ fontSize: 10.5, color: 'var(--text-muted)' }}
-                                >
-                                  from {eg.scope_key}
-                                </span>
-                              )}
-                              {eg.state === 'anomalous' && (
-                                <span className="sbx-badge sbx-badge-critical">NEW</span>
-                              )}
-                              {eg.state === 'trusted' && (
-                                <span className="sbx-badge sbx-badge-ok">TRUSTED</span>
-                              )}
-                            </div>
-                            {eg.state === 'anomalous' && (
-                              <button
-                                type="button"
-                                className="sbx-btn sbx-btn-xs"
-                                style={{ flexShrink: 0 }}
-                                disabled={isDemo || mutating}
-                                aria-label={`Trust ${eg.host} in baseline`}
-                                onClick={() =>
-                                  void handleTrustBaseline(scope, 'egress_dest', eg.host)
-                                }
-                              >
-                                Trust in Baseline
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
-
-                      {(dossier.observed_tls_issuers ?? []).map((tls, idx) => {
-                        const keyVal = `${tls.upstream_host}|${tls.issuer}`;
-                        const scope = tls.scope_key || dossierServiceScope;
-                        return (
-                          <div
-                            key={`tls-${scope}-${keyVal}-${idx}`}
-                            className="sbx-dossier-baseline-row"
-                          >
-                            <div
-                              style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: 6,
-                                minWidth: 0,
-                                flexWrap: 'wrap',
-                              }}
-                            >
-                              <span
-                                className="mono sbx-wrap-anywhere"
-                                style={{ fontSize: 11, color: 'var(--text-secondary)' }}
-                              >
-                                {tls.upstream_host}
-                              </span>
-                              <span className="mono sbx-wrap-anywhere" style={{ fontSize: 11 }}>
-                                {tls.issuer}
-                              </span>
-                              {tls.scope_key && dossier.asset_type === 'egress' && (
-                                <span
-                                  className="mono"
-                                  style={{ fontSize: 10.5, color: 'var(--text-muted)' }}
-                                >
-                                  ({tls.scope_key})
-                                </span>
-                              )}
-                              {tls.state === 'anomalous' && (
-                                <span className="sbx-badge sbx-badge-critical">NEW TLS CA</span>
-                              )}
-                              {tls.state === 'trusted' && (
-                                <span className="sbx-badge sbx-badge-ok">TRUSTED</span>
-                              )}
-                            </div>
-                            {tls.state === 'anomalous' && (
-                              <button
-                                type="button"
-                                className="sbx-btn sbx-btn-xs"
-                                style={{ flexShrink: 0 }}
-                                disabled={isDemo || mutating}
-                                aria-label={`Trust ${tls.issuer} for ${tls.upstream_host} in baseline`}
-                                onClick={() =>
-                                  void handleTrustBaseline(scope, 'tls_issuer', keyVal)
-                                }
-                              >
-                                Trust in Baseline
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {/* Linked Attack Stories */}
-                  {(dossier.stories ?? []).length > 0 && (
-                    <div
-                      style={{ display: 'grid', gap: 6, minWidth: 0 }}
-                      data-testid="dossier-linked-stories"
-                    >
-                      <div className="sbx-dossier-section-title">
-                        Linked Attack Stories ({(dossier.stories ?? []).length})
-                      </div>
-                      {(dossier.stories ?? []).map((st) => (
-                        <div key={st.id} className="sbx-dossier-baseline-row">
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                            <span className={`sbx-badge ${sevBadgeClass(st.severity)}`}>
-                              {st.severity.toUpperCase()}
-                            </span>
-                            <button
-                              type="button"
-                              className="sbx-link-btn sbx-cell-truncate-btn"
-                              style={{ fontSize: 11.5 }}
-                              title={st.title}
-                              onClick={() => selectStory(st.id)}
-                            >
-                              {st.title}
-                            </button>
-                          </div>
-                          <span
-                            className="mono tabular"
-                            style={{ fontSize: 10.5, color: 'var(--text-muted)', flexShrink: 0 }}
-                          >
-                            {st.signal_count} sig
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Recent Security Signals */}
-                  {(dossier.recent_signals ?? []).length > 0 && (
-                    <div
-                      style={{ display: 'grid', gap: 6, minWidth: 0 }}
-                      data-testid="dossier-recent-signals"
-                    >
-                      <div className="sbx-dossier-section-title">
-                        Recent Signals ({(dossier.recent_signals ?? []).length})
-                      </div>
-                      {(dossier.recent_signals ?? []).slice(0, 5).map((sig) => (
-                        <div key={sig.id} className="sbx-dossier-baseline-row">
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                            <span className={`sbx-badge ${sevBadgeClass(sig.severity)}`}>
-                              {sig.severity.toUpperCase()}
-                            </span>
-                            <span
-                              className="sbx-cell-truncate"
-                              style={{ fontSize: 11.5 }}
-                              title={sig.rule_title}
-                            >
-                              {sig.rule_title}
-                            </span>
-                          </div>
-                          <button
-                            type="button"
-                            className="sbx-btn sbx-btn-xs"
-                            style={{ flexShrink: 0 }}
-                            onClick={() =>
-                              onJumpToSiem({
-                                tab: 'signals',
-                                filter: `rule_id == "${sig.rule_id}"`,
-                              })
-                            }
-                          >
-                            SIEM
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Recent Traces */}
-                  {(dossier.recent_traces ?? []).length > 0 && (
-                    <div style={{ display: 'grid', gap: 6, minWidth: 0 }}>
-                      <div className="sbx-dossier-section-title">Recent Traces</div>
-                      {(dossier.recent_traces ?? []).slice(0, 5).map((tr) => (
-                        <div
-                          key={`${tr.trace_id}-${tr.span_id}`}
-                          className="sbx-dossier-baseline-row"
-                        >
-                          <button
-                            type="button"
-                            className="sbx-link-btn mono sbx-cell-truncate-btn"
-                            style={{ fontSize: 11.5, textAlign: 'left' }}
-                            title={tr.operation}
-                            onClick={() => onJumpToTrace(tr.trace_id, tr.span_id)}
-                          >
-                            {tr.operation}
-                          </button>
-                          <span
-                            className={`mono tabular ${
-                              tr.status_code === 'ERROR' ? 'sbx-text-critical' : ''
-                            }`}
-                            style={{ fontSize: 11, flexShrink: 0 }}
-                          >
-                            {tr.duration_ms.toFixed(1)}ms
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          ) : selectedStoryId ? (
-            <div data-testid="command-story-inspector" className="sbx-command-dossier">
-              <div className="sbx-panel-header">
-                <span className="sbx-panel-title">Attack Story Kill Chain</span>
-                <button
-                  type="button"
-                  className="sbx-btn sbx-btn-xs"
-                  aria-label="Close story inspector"
-                  onClick={clearSelection}
-                >
-                  <IconClose size={12} />
-                </button>
-              </div>
-
-              {storyLoading && !activeStory ? (
-                <DossierSkeleton />
-              ) : !activeStory ? (
-                <div className="sbx-panel-body sbx-dossier-body" style={{ color: 'var(--text-muted)' }}>
-                  Attack story not found.
-                </div>
-              ) : (
-                <div className="sbx-panel-body sbx-dossier-body">
-                  <div style={{ display: 'grid', gap: 6, minWidth: 0 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                      <span className={`sbx-badge ${sevBadgeClass(activeStory.severity)}`}>
-                        {activeStory.severity.toUpperCase()}
-                      </span>
-                      <span className="sbx-badge sbx-badge-low">{activeStory.status}</span>
-                      {activeStory.primary_actor && (
-                        <span
-                          className="mono sbx-wrap-anywhere"
-                          style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}
-                        >
-                          Actor {activeStory.primary_actor}
-                        </span>
-                      )}
-                    </div>
-                    <h2 className="sbx-wrap-anywhere" style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
-                      {activeStory.title}
-                    </h2>
-                  </div>
-
-                  {/* Lifecycle Status & Promote-to-Case Controls */}
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                    {STORY_STATUS_OPTIONS.map((st) => (
-                      <button
-                        key={st.id}
-                        type="button"
-                        disabled={isDemo || mutating}
-                        className={`sbx-btn sbx-btn-xs ${
-                          activeStory.status === st.id ? 'sbx-btn-primary' : ''
-                        }`}
-                        onClick={() => void handleStoryStatus(activeStory.id, st.id)}
-                      >
-                        {st.label}
-                      </button>
-                    ))}
-                    {activeStory.case_id ? (
-                      <button
-                        type="button"
-                        className="sbx-btn sbx-btn-xs sbx-btn-primary"
-                        onClick={() =>
-                          onJumpToSiem({ tab: 'cases', caseId: activeStory.case_id })
-                        }
-                      >
-                        Open Case
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="sbx-btn sbx-btn-xs sbx-btn-primary"
-                        disabled={isDemo || mutating}
-                        onClick={() => void handlePromoteStory(activeStory.id)}
-                      >
-                        Promote to Case
-                      </button>
-                    )}
-                  </div>
-
-                  {/* MITRE & Affected Services */}
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                    {(activeStory.mitre_tactics ?? []).map((tac) => (
-                      <span key={tac} className="sbx-badge sbx-badge-high mono">
-                        {tac}
-                      </span>
-                    ))}
-                    {(activeStory.mitre_techniques ?? []).map((tech) => (
-                      <button
-                        key={tech}
-                        type="button"
-                        className="sbx-badge sbx-badge-low mono"
-                        onClick={() => onJumpToSiem({ tab: 'mitre', technique: tech })}
-                      >
-                        {tech}
-                      </button>
-                    ))}
-                    {(activeStory.affected_services ?? []).map((svc) => (
-                      <button
-                        key={svc}
-                        type="button"
-                        className="sbx-btn sbx-btn-xs mono"
-                        onClick={() => selectAsset(`service:${svc}`)}
-                      >
-                        {svc}
-                      </button>
-                    ))}
-                  </div>
-
-                  {/* Chronological Kill-Chain Timeline */}
-                  <div style={{ display: 'grid', gap: 8, minWidth: 0 }}>
-                    <div className="sbx-dossier-section-title">
-                      Kill-Chain Timeline ({(activeStory.timeline ?? []).length})
-                    </div>
-                    <div className="sbx-timeline">
-                      {(activeStory.timeline ?? []).map((ev, idx) => (
-                        <div key={`${ev.timestamp}-${idx}`} className="sbx-timeline-step">
-                          <div
-                            style={{
-                              display: 'flex',
-                              justifyContent: 'space-between',
-                              gap: 8,
-                              alignItems: 'center',
-                            }}
-                          >
-                            <span className="sbx-badge sbx-badge-low mono">
-                              {ev.kind.toUpperCase()}
-                            </span>
-                            <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                              {formatNsTimestamp(ev.timestamp)}
-                            </span>
-                          </div>
-                          <div className="sbx-wrap-anywhere" style={{ fontSize: 12, fontWeight: 500, marginTop: 4 }}>
-                            {ev.label}
-                          </div>
-                          {ev.detail && (
-                            <div
-                              className="mono sbx-wrap-anywhere"
-                              style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}
-                            >
-                              {ev.detail}
-                            </div>
-                          )}
-                          {ev.file_path && (
-                            <div
-                              className="mono sbx-wrap-anywhere"
-                              style={{ fontSize: 10.5, color: 'var(--accent-cyan)', marginTop: 2 }}
-                            >
-                              {ev.file_path}
-                              {ev.start_line ? `:${ev.start_line}` : ''}
-                            </div>
-                          )}
-                          <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
-                            {ev.trace_id && (
-                              <button
-                                type="button"
-                                className="sbx-btn sbx-btn-xs"
-                                onClick={() => onJumpToTrace(ev.trace_id!, ev.span_id)}
-                              >
-                                Open Trace
-                              </button>
-                            )}
-                            {ev.service && (
-                              <button
-                                type="button"
-                                className="sbx-btn sbx-btn-xs"
-                                onClick={() => selectAsset(`service:${ev.service}`)}
-                              >
-                                {ev.finding_id
-                                  ? `Inspect LoC (${ev.service})`
-                                  : `Inspect ${ev.service}`}
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="sbx-btn sbx-btn-xs"
-                              onClick={() => {
-                                if (ev.trace_id) {
-                                  onPivotExplorer(
-                                    `logs | where trace_id == "${ev.trace_id}" | sort by timestamp asc | limit 200`
-                                  );
-                                } else if (ev.service) {
-                                  onPivotExplorer(
-                                    `logs | where service == "${ev.service}" | sort by timestamp desc | limit 200`
-                                  );
-                                } else if (ev.entity) {
-                                  const rawEnt = ev.entity.replace(/^ip:|^user:/, '');
-                                  onPivotExplorer(
-                                    `logs | search "${rawEnt}" | sort by timestamp desc | limit 200`
-                                  );
-                                } else {
-                                  onPivotExplorer(`stories | where id == "${activeStory.id}"`);
-                                }
-                              }}
-                            >
-                              Explorer
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-          ) : (
-            <div className="sbx-command-dossier" data-testid="asset-inspector-overview">
-              <div className="sbx-panel-header">
-                <span className="sbx-panel-title">Asset Inspector</span>
-              </div>
-              <div className="sbx-panel-body sbx-dossier-body">
-                <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  Select a map node or attack story to inspect findings, drift, egress, and traces.
-                </div>
-                <div
-                  className="sbx-inspector-card-grid"
-                  data-testid="asset-inspector-cards"
-                >
-                  <InspectorCard
-                    id="lead-story"
-                    label="Lead Attack Story"
-                    badge={
-                      stories[0] ? (
-                        <span className={`sbx-badge ${sevBadgeClass(stories[0].severity)}`}>
-                          {stories[0].severity.toUpperCase()}
-                        </span>
-                      ) : (
-                        <span className="sbx-badge sbx-badge-ok">CLEAR</span>
-                      )
-                    }
-                    summary={
-                      stories[0]
-                        ? stories[0].title
-                        : 'No active multi-stage kill chains detected in this window.'
-                    }
-                    expandedContent={
-                      stories[0] ? (
-                        <div style={{ display: 'grid', gap: 4 }}>
-                          <div style={{ fontWeight: 500, color: 'var(--text-primary)' }}>
-                            {stories[0].title}
-                          </div>
-                          <div className="mono" style={{ fontSize: 11 }}>
-                            Actor: {stories[0].primary_actor || 'unknown'} ·{' '}
-                            {stories[0].signal_count} correlated signals
-                          </div>
-                          {(stories[0].affected_services ?? []).length > 0 && (
-                            <div className="mono" style={{ fontSize: 11 }}>
-                              Services: {stories[0].affected_services.join(', ')}
-                            </div>
-                          )}
-                        </div>
-                      ) : (
-                        <span>No active multi-stage kill chains detected in this window.</span>
-                      )
-                    }
-                    actionLabel={stories[0] ? 'Open story' : undefined}
-                    onAction={stories[0] ? () => selectStory(stories[0].id) : undefined}
-                  />
-
-                  <InspectorCard
-                    id="top-toxic"
-                    label="Top Toxic Service"
-                    badge={
-                      toxicList[0] ? (
-                        <span
-                          className={`sbx-badge ${sevBadgeClass(toxicList[0].severity)} tabular`}
-                        >
-                          {toxicList[0].score}/100
-                        </span>
-                      ) : (
-                        <span className="sbx-badge sbx-badge-ok">LOW</span>
-                      )
-                    }
-                    summary={
-                      toxicList[0] ? (
-                        <span className="mono">
-                          {toxicList[0].service}:{' '}
-                          {(toxicList[0].factors ?? [])
-                            .map((f) => `${f.label} +${f.points}`)
-                            .join(' · ')}
-                        </span>
-                      ) : (
-                        'No services currently exceed the toxic risk threshold.'
-                      )
-                    }
-                    expandedContent={
-                      toxicList[0] ? (
-                        <div style={{ display: 'grid', gap: 4 }}>
-                          <div className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
-                            {toxicList[0].service} ({toxicList[0].environment || 'prod'})
-                          </div>
-                          <div style={{ fontSize: 11.5 }}>
-                            {(toxicList[0].factors ?? [])
-                              .map((f) => `${f.label} (+${f.points})`)
-                              .join(' · ')}
-                          </div>
-                          <div className="mono" style={{ fontSize: 11 }}>
-                            Open findings: {toxicList[0].open_findings} ({toxicList[0].critical_findings}{' '}
-                            critical) · Drift: {toxicList[0].drift_status}
-                          </div>
-                        </div>
-                      ) : (
-                        <span>No services currently exceed the toxic risk threshold.</span>
-                      )
-                    }
-                    actionLabel={toxicList[0] ? 'Inspect service' : undefined}
-                    onAction={
-                      toxicList[0]
-                        ? () => selectAsset(`service:${toxicList[0].service}`)
-                        : undefined
-                    }
-                  />
-
-                  <InspectorCard
-                    id="integrity-summary"
-                    label="Runtime Integrity"
-                    badge={
-                      (summary?.drifted_services ?? 0) > 0 ? (
-                        <span className="sbx-badge sbx-badge-critical tabular">
-                          {summary?.drifted_services} DRIFT
-                        </span>
-                      ) : (
-                        <span className="sbx-badge sbx-badge-ok">VERIFIED</span>
-                      )
-                    }
-                    summary={
-                      <span className="mono tabular">
-                        {summary?.verified_services ?? 0} verified ·{' '}
-                        {summary?.drifted_services ?? 0} drifted ·{' '}
-                        {summary?.unscanned_services ?? 0} unscanned ·{' '}
-                        {summary?.anomalies_24h ?? 0} anomalies
-                      </span>
-                    }
-                    expandedContent={
-                      <div className="mono tabular" style={{ display: 'grid', gap: 4 }}>
-                        <div>Verified digests: {summary?.verified_services ?? 0}</div>
-                        <div>Drifted services: {summary?.drifted_services ?? 0}</div>
-                        <div>Unscanned workloads: {summary?.unscanned_services ?? 0}</div>
-                        <div>Behavioral anomalies (egress / TLS): {summary?.anomalies_24h ?? 0}</div>
-                      </div>
-                    }
-                  />
-
-                  <InspectorCard
-                    id="pillar-exposure"
-                    label="7-Pillar Coverage"
-                    badge={
-                      (summary?.posture?.waf_blocks ?? 0) > 0 ? (
-                        <span className="sbx-badge sbx-badge-high mono tabular">
-                          {formatCompactCount(summary?.posture?.waf_blocks ?? 0)} WAF blk
-                        </span>
-                      ) : (
-                        <span className="sbx-badge sbx-badge-low">7 PILLARS</span>
-                      )
-                    }
-                    summary={
-                      <span className="mono">
-                        {activePillarsSummary.length > 0
-                          ? activePillarsSummary.join(' · ')
-                          : 'Zero open scan findings across all 7 security pillars.'}
-                      </span>
-                    }
-                    expandedContent={
-                      <div className="mono tabular" style={{ display: 'grid', gap: 3 }}>
-                        {POSTURE_PILLARS.map((p) => (
-                          <div
-                            key={p.key}
-                            style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}
-                          >
-                            <span>{p.label}</span>
-                            <span>{formatCompactCount(summary?.posture?.[p.key] ?? 0)}</span>
-                          </div>
-                        ))}
-                      </div>
-                    }
-                    actionLabel="Open scans"
-                    onAction={() => onJumpToScans({ tab: 'findings' })}
-                  />
                 </div>
               </div>
-            </div>
-          )}
-        </div>
-      </div>
+            )}
+          </div>
+        </ResizablePanel>
+      </Resizable>
 
       {/* Band 3: Live Attack Stories & Toxic Combinations Tables */}
       <div className="sbx-two-col sbx-two-col-dense">
@@ -1919,27 +2928,62 @@ export function PostureView({
         >
           <div className="sbx-panel-header">
             <span className="sbx-panel-title">Live Attack Stories</span>
-            <button
-              type="button"
-              className="sbx-btn sbx-btn-xs"
-              onClick={() =>
-                onPivotExplorer('stories | sort by last_seen_ts desc | limit 100')
-              }
-            >
-              Query SiQL
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              {storySelection.selected.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    className="sbx-btn sbx-btn-xs sbx-btn-primary"
+                    onClick={() => {
+                      const quoted = storySelection.selected
+                        .map((id) => `"${id.replace(/"/g, '\\"')}"`)
+                        .join(', ');
+                      onPivotExplorer(`stories | where id in (${quoted})`);
+                    }}
+                  >
+                    Query {storySelection.selected.length} Selected
+                  </button>
+                  <button
+                    type="button"
+                    className="sbx-btn sbx-btn-xs"
+                    onClick={() => storySelection.setSelected([])}
+                  >
+                    Clear
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="sbx-btn sbx-btn-xs"
+                onClick={() =>
+                  onPivotExplorer('stories | sort by last_seen_ts desc | limit 100')
+                }
+              >
+                Query SiQL
+              </button>
+            </div>
           </div>
           <div className="sbx-table-wrap sbx-table-scroll-sm">
             <table className="sbx-table sbx-table-compact sbx-command-table">
               <colgroup>
+                <col style={{ width: 34 }} />
                 <col style={{ width: 78 }} />
                 <col />
                 <col style={{ width: 118 }} />
-                <col style={{ width: 48 }} />
+                <col style={{ width: 58 }} />
                 <col style={{ width: 64 }} />
               </colgroup>
               <thead>
                 <tr>
+                  <th className="sbx-m2a-select-cell">
+                    <input
+                      type="checkbox"
+                      className="sbx-checkbox"
+                      aria-label="Select all attack stories"
+                      checked={stories.length > 0 && storySelection.selected.length === stories.length}
+                      onChange={() => storySelection.toggleAll()}
+                    />
+                  </th>
                   <th>Severity</th>
                   <th>Story</th>
                   <th>Actor</th>
@@ -1949,52 +2993,188 @@ export function PostureView({
               </thead>
               <tbody>
                 {sitrep === null && sitrepLoading ? (
-                  <TableSkeleton columns={5} rows={4} />
+                  <TableSkeleton columns={6} rows={4} />
                 ) : stories.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={5}
+                      colSpan={6}
                       style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 18 }}
                     >
                       No active attack stories in this window.
                     </td>
                   </tr>
                 ) : (
-                  stories.map((st) => (
-                    <tr key={st.id} className={selectedStoryId === st.id ? 'selected' : ''}>
-                      <td>
-                        <span className={`sbx-badge ${sevBadgeClass(st.severity)}`}>
-                          {st.severity.toUpperCase()}
-                        </span>
-                      </td>
-                      <td className="sbx-cell-truncate">
-                        <button
-                          type="button"
-                          className="sbx-link-btn sbx-cell-truncate-btn"
-                          title={st.title}
-                          onClick={() => selectStory(st.id)}
+                  stories.map((st, idx) => {
+                    const isChecked = storySelection.isSelected(st.id);
+                    const rowItemProps = storiesRoving.getItemProps<HTMLButtonElement>(st.id, {
+                      preferred: selectedStoryId === st.id,
+                      props: {
+                        onClick: () => {
+                          storiesRoving.remember(st.id);
+                          selectStory(st.id);
+                        },
+                      },
+                    });
+                    return (
+                      <tr
+                        key={st.id}
+                        className={selectedStoryId === st.id ? 'selected' : ''}
+                        data-selected={isChecked ? 'true' : undefined}
+                      >
+                        <td className="sbx-m2a-select-cell">
+                          <input
+                            type="checkbox"
+                            className="sbx-checkbox"
+                            aria-label={`Select story ${st.title}`}
+                            checked={isChecked}
+                            onChange={(e) => {
+                              e.stopPropagation();
+                              storySelection.toggle(st.id);
+                            }}
+                          />
+                        </td>
+                        <td>
+                          <span className={`sbx-badge ${sevBadgeClass(st.severity)}`}>
+                            {st.severity.toUpperCase()}
+                          </span>
+                        </td>
+                        <td className="sbx-cell-truncate">
+                          <HoverCard>
+                            <HoverCardTrigger
+                              render={
+                                <button
+                                  type="button"
+                                  className="sbx-link-btn sbx-cell-truncate-btn"
+                                  style={{ fontSize: 12 }}
+                                  {...rowItemProps}
+                                >
+                                  {st.title}
+                                </button>
+                              }
+                            />
+                            <HoverCardContent side="top" align="start" className="sbx-m2a-card">
+                              <HoverCardArrow />
+                              <div className="sbx-m2a-card-head">
+                                <span className="sbx-m2a-card-title">{st.title}</span>
+                                <span className={`sbx-badge ${sevBadgeClass(st.severity)}`}>
+                                  {st.severity.toUpperCase()}
+                                </span>
+                              </div>
+                              <div className="sbx-m2a-kv-grid">
+                                <div className="sbx-m2a-kv">
+                                  <span className="sbx-m2a-kv-k">Primary Actor</span>
+                                  <span className="sbx-m2a-kv-v">{st.primary_actor || '—'}</span>
+                                </div>
+                                <div className="sbx-m2a-kv">
+                                  <span className="sbx-m2a-kv-k">Affected Services</span>
+                                  <span className="sbx-m2a-kv-v">
+                                    {(st.affected_services ?? []).join(', ') || '—'}
+                                  </span>
+                                </div>
+                                <div className="sbx-m2a-kv">
+                                  <span className="sbx-m2a-kv-k">MITRE Tactics</span>
+                                  <span className="sbx-m2a-kv-v">
+                                    {(st.mitre_tactics ?? []).join(', ') || '—'}
+                                  </span>
+                                </div>
+                                <div className="sbx-m2a-kv">
+                                  <span className="sbx-m2a-kv-k">Timeline Steps</span>
+                                  <span className="sbx-m2a-kv-v tabular">
+                                    {(st.timeline ?? []).length} events
+                                  </span>
+                                </div>
+                              </div>
+                            </HoverCardContent>
+                          </HoverCard>
+                        </td>
+                        <td className="mono sbx-cell-truncate" style={{ fontSize: 11.5 }}>
+                          <HoverCard>
+                            <HoverCardTrigger
+                              render={
+                                <button
+                                  type="button"
+                                  className="sbx-m2a-inline-trigger sbx-cell-truncate"
+                                  style={{ width: '100%' }}
+                                  aria-label={`Actor details for ${st.primary_actor || st.affected_services[0] || st.title} (story ${idx + 1})`}
+                                >
+                                  {st.primary_actor || (st.affected_services[0] ?? '—')}
+                                </button>
+                              }
+                            />
+                            <HoverCardContent side="top" align="start" className="sbx-m2a-card">
+                              <HoverCardArrow />
+                              <div className="sbx-m2a-card-head">
+                                <span className="sbx-m2a-card-title">
+                                  {st.primary_actor || (st.affected_services[0] ?? 'Unknown actor')}
+                                </span>
+                              </div>
+                              <div className="sbx-m2a-card-sub">
+                                First seen {formatRelativeAge(st.first_seen_ts)} · Last seen{' '}
+                                {formatRelativeAge(st.last_seen_ts)}
+                              </div>
+                            </HoverCardContent>
+                          </HoverCard>
+                        </td>
+                        <td className="mono tabular" style={{ textAlign: 'right' }}>
+                          <Popover>
+                            <PopoverTrigger
+                              type="button"
+                              stopPropagation
+                              className="sbx-m2a-info-chip"
+                              aria-label={`Inspect ${st.signal_count} signals for story ${st.id}`}
+                            >
+                              {st.signal_count}
+                            </PopoverTrigger>
+                            <PopoverContent side="left" align="center" stopPropagation className="sbx-m2a-card">
+                              <PopoverArrow />
+                              <div className="sbx-m2a-card-head">
+                                <PopoverTitle>Correlated Signals ({st.signal_count})</PopoverTitle>
+                                <PopoverClose aria-label="Close signal summary">Close</PopoverClose>
+                              </div>
+                              <div className="sbx-m2a-kv-grid">
+                                <div className="sbx-m2a-kv">
+                                  <span className="sbx-m2a-kv-k">Techniques</span>
+                                  <span className="sbx-m2a-kv-v">
+                                    {(st.mitre_techniques ?? []).join(', ') || '—'}
+                                  </span>
+                                </div>
+                                <div className="sbx-m2a-kv">
+                                  <span className="sbx-m2a-kv-k">Traces / Findings</span>
+                                  <span className="sbx-m2a-kv-v tabular">
+                                    {(st.trace_ids ?? []).length} tr · {(st.finding_ids ?? []).length} fnd
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="sbx-m2a-card-actions">
+                                <button
+                                  type="button"
+                                  className="sbx-btn sbx-btn-xs sbx-btn-primary"
+                                  onClick={() => selectStory(st.id)}
+                                >
+                                  Open Kill Chain
+                                </button>
+                                <button
+                                  type="button"
+                                  className="sbx-btn sbx-btn-xs"
+                                  onClick={() =>
+                                    onPivotExplorer(`stories | where id == "${st.id}"`)
+                                  }
+                                >
+                                  Explorer
+                                </button>
+                              </div>
+                            </PopoverContent>
+                          </Popover>
+                        </td>
+                        <td
+                          className="mono"
+                          style={{ fontSize: 11, color: 'var(--text-muted)', textAlign: 'right' }}
                         >
-                          {st.title}
-                        </button>
-                      </td>
-                      <td
-                        className="mono sbx-cell-truncate"
-                        style={{ fontSize: 11.5 }}
-                        title={st.primary_actor || (st.affected_services[0] ?? '')}
-                      >
-                        {st.primary_actor || (st.affected_services[0] ?? '—')}
-                      </td>
-                      <td className="mono tabular" style={{ textAlign: 'right' }}>
-                        {st.signal_count}
-                      </td>
-                      <td
-                        className="mono"
-                        style={{ fontSize: 11, color: 'var(--text-muted)', textAlign: 'right' }}
-                      >
-                        {formatRelativeAge(st.last_seen_ts)}
-                      </td>
-                    </tr>
-                  ))
+                          {formatRelativeAge(st.last_seen_ts)}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -2047,20 +3227,70 @@ export function PostureView({
                       .slice(0, 3)
                       .map((f) => `${f.label} +${f.points}`)
                       .join(' · ');
+                    const toxicRowProps = toxicRoving.getItemProps<HTMLButtonElement>(tc.service, {
+                      preferred: selectedAsset === `service:${tc.service}`,
+                      props: {
+                        onClick: () => {
+                          toxicRoving.remember(tc.service);
+                          selectAsset(`service:${tc.service}`);
+                        },
+                      },
+                    });
                     return (
                       <tr
                         key={tc.service}
                         className={selectedAsset === `service:${tc.service}` ? 'selected' : ''}
                       >
                         <td className="sbx-cell-truncate">
-                          <button
-                            type="button"
-                            className="sbx-link-btn mono sbx-cell-truncate-btn"
-                            title={tc.service}
-                            onClick={() => selectAsset(`service:${tc.service}`)}
-                          >
-                            {tc.service}
-                          </button>
+                          <HoverCard>
+                            <HoverCardTrigger
+                              render={
+                                <button
+                                  type="button"
+                                  className="sbx-link-btn mono sbx-cell-truncate-btn"
+                                  aria-label={`${tc.service} — Toxic combination service`}
+                                  {...toxicRowProps}
+                                >
+                                  {tc.service}
+                                </button>
+                              }
+                            />
+                            <HoverCardContent side="top" align="start" className="sbx-m2a-card">
+                              <HoverCardArrow />
+                              <div className="sbx-m2a-card-head">
+                                <span className="sbx-m2a-card-title">{tc.service}</span>
+                                <span className={`sbx-badge ${sevBadgeClass(tc.severity)} tabular`}>
+                                  {tc.score}/100
+                                </span>
+                              </div>
+                              <div className="sbx-m2a-kv-grid">
+                                <div className="sbx-m2a-kv">
+                                  <span className="sbx-m2a-kv-k">Exposure</span>
+                                  <span className="sbx-m2a-kv-v">
+                                    {tc.internet_facing ? 'Internet-facing' : 'Internal'}
+                                  </span>
+                                </div>
+                                <div className="sbx-m2a-kv">
+                                  <span className="sbx-m2a-kv-k">Open Findings</span>
+                                  <span className="sbx-m2a-kv-v tabular">
+                                    {tc.open_findings} ({tc.critical_findings} crit)
+                                  </span>
+                                </div>
+                                <div className="sbx-m2a-kv">
+                                  <span className="sbx-m2a-kv-k">Stories / Anom</span>
+                                  <span className="sbx-m2a-kv-v tabular">
+                                    {tc.active_stories} stories · {tc.anomaly_count} anom
+                                  </span>
+                                </div>
+                                <div className="sbx-m2a-kv">
+                                  <span className="sbx-m2a-kv-k">Datastores</span>
+                                  <span className="sbx-m2a-kv-v">
+                                    {(tc.datastores ?? []).join(', ') || '—'}
+                                  </span>
+                                </div>
+                              </div>
+                            </HoverCardContent>
+                          </HoverCard>
                         </td>
                         <td>
                           <span className={`sbx-badge ${sevBadgeClass(tc.severity)} tabular`}>
@@ -2077,9 +3307,58 @@ export function PostureView({
                         <td
                           className="sbx-cell-truncate"
                           style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}
-                          title={factorsText}
                         >
-                          {factorsText}
+                          <HoverCard>
+                            <HoverCardTrigger
+                              render={
+                                <button
+                                  type="button"
+                                  className="sbx-m2a-inline-trigger sbx-cell-truncate"
+                                  style={{ width: '100%' }}
+                                  aria-label={`${factorsText ? `${factorsText} — ` : ''}Inspect toxic scoring factors for ${tc.service}`}
+                                >
+                                  {factorsText}
+                                </button>
+                              }
+                            />
+                            <HoverCardContent side="top" align="end" className="sbx-m2a-card">
+                              <HoverCardArrow />
+                              <div className="sbx-m2a-card-head">
+                                <span className="sbx-m2a-card-title">
+                                  {tc.service} Risk Breakdown
+                                </span>
+                                <span className={`sbx-badge ${sevBadgeClass(tc.severity)} tabular`}>
+                                  {tc.score}/100
+                                </span>
+                              </div>
+                              <div className="sbx-m2a-factor-list">
+                                {(tc.factors ?? []).map((f) => (
+                                  <div key={`${tc.service}-${f.kind}-${f.label}`} className="sbx-m2a-factor-item">
+                                    <div>
+                                      <div style={{ fontWeight: 500 }}>{f.label}</div>
+                                      {f.detail && (
+                                        <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                                          {f.detail}
+                                        </div>
+                                      )}
+                                    </div>
+                                    <span className="mono tabular" style={{ color: 'var(--sev-critical-text)' }}>
+                                      +{f.points}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                              <div className="sbx-m2a-card-actions">
+                                <button
+                                  type="button"
+                                  className="sbx-btn sbx-btn-xs sbx-btn-primary"
+                                  onClick={() => selectAsset(`service:${tc.service}`)}
+                                >
+                                  Inspect Service
+                                </button>
+                              </div>
+                            </HoverCardContent>
+                          </HoverCard>
                         </td>
                       </tr>
                     );
@@ -2090,6 +3369,57 @@ export function PostureView({
           </div>
         </div>
       </div>
+
+      {/* Baseline Trust & Destructive Action Confirmation AlertDialog (Agent Bridge Guarded) */}
+      <AlertDialog
+        open={Boolean(pendingConfirm)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setPendingConfirm(null);
+        }}
+      >
+        <AlertDialogBackdrop />
+        <AlertDialogContent>
+          <AlertDialogTitle>
+            {pendingConfirm?.kind === 'trust_all_anomalies'
+              ? `Trust ${pendingConfirm.items.length} anomalous baselines?`
+              : 'Delete asset mapping?'}
+          </AlertDialogTitle>
+          <AlertDialogDescription>
+            {pendingConfirm?.kind === 'trust_all_anomalies' ? (
+              <>
+                This marks all {pendingConfirm.items.length} anomalous runtime egress destinations and
+                TLS issuers on <strong>{pendingConfirm.assetLabel}</strong> as trusted baseline
+                entries and suppresses future anomaly alerts for them.
+              </>
+            ) : pendingConfirm?.kind === 'delete_mapping' ? (
+              <>
+                Remove mapping pattern <span className="mono">{pendingConfirm.pattern}</span>? Code
+                and WAF telemetry will no longer correlate automatically via this rule.
+              </>
+            ) : null}
+          </AlertDialogDescription>
+          <div>
+            <AlertDialogClose value="cancel">Cancel</AlertDialogClose>
+            <AlertDialogClose
+              value="confirm"
+              data-agent-confirm={
+                pendingConfirm?.kind === 'trust_all_anomalies'
+                  ? 'Trust all anomalous runtime baselines for this asset'
+                  : 'Delete asset mapping rule'
+              }
+              onClick={() => {
+                if (pendingConfirm) {
+                  const action = pendingConfirm;
+                  setPendingConfirm(null);
+                  void executeConfirmedBaselineAction(action);
+                }
+              }}
+            >
+              Confirm
+            </AlertDialogClose>
+          </div>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* Explicit Asset Mappings Modal */}
       <Modal
@@ -2144,25 +3474,35 @@ export function PostureView({
                 ) : (
                   (mappings ?? []).map((m) => (
                     <tr key={m.id}>
-                      <td
-                        className="mono sbx-cell-truncate"
-                        style={{ fontSize: 11 }}
-                        title={m.match_kind}
-                      >
+                      <td className="mono sbx-cell-truncate" style={{ fontSize: 11 }}>
                         {m.match_kind}
                       </td>
-                      <td
-                        className="mono sbx-cell-truncate"
-                        style={{ fontSize: 11.5 }}
-                        title={m.pattern}
-                      >
-                        {m.pattern}
+                      <td className="mono sbx-cell-truncate" style={{ fontSize: 11.5 }}>
+                        <HoverCard>
+                          <HoverCardTrigger
+                            render={
+                              <button
+                                type="button"
+                                className="sbx-m2a-inline-trigger sbx-cell-truncate"
+                                style={{ width: '100%' }}
+                                aria-label={`Mapping pattern ${m.pattern}`}
+                              >
+                                {m.pattern}
+                              </button>
+                            }
+                          />
+                          <HoverCardContent side="top" align="start" className="sbx-m2a-card">
+                            <HoverCardArrow />
+                            <div className="sbx-m2a-card-head">
+                              <span className="sbx-m2a-card-title">{m.match_kind}</span>
+                            </div>
+                            <div className="mono sbx-wrap-anywhere" style={{ fontSize: 11.5 }}>
+                              {m.pattern} → {m.target_asset_type}:{m.target_asset_id}
+                            </div>
+                          </HoverCardContent>
+                        </HoverCard>
                       </td>
-                      <td
-                        className="mono sbx-cell-truncate"
-                        style={{ fontSize: 11.5 }}
-                        title={`${m.target_asset_type}:${m.target_asset_id}`}
-                      >
+                      <td className="mono sbx-cell-truncate" style={{ fontSize: 11.5 }}>
                         {m.target_asset_type}:{m.target_asset_id}
                       </td>
                       <td style={{ textAlign: 'right' }}>

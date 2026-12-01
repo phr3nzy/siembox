@@ -1,4 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Button } from '@ui-sdk/react/button';
+import {
+  PasswordInput,
+  PasswordInputControl,
+  PasswordInputToggle,
+} from '@ui-sdk/react/password-input';
 import type { SiemboxApiClient } from '../api/client';
 import type {
   APIKeyRecord,
@@ -21,18 +27,60 @@ import type {
 import { formatBytes, formatNsTimestamp, formatRelativeAge } from '../utils/format';
 import { highlightCode } from '../utils/highlight';
 import {
+  guardAgentChange,
+  recordAgentTelemetry,
+  updateConsoleAgentContext,
+  type GuardAgentChangeDetails,
+} from '../agent/consoleAgent';
+import {
   IconCheck,
   IconClose,
   IconCopy,
+  IconLock,
   IconRefresh,
   IconSettings,
   IconShieldCheck,
 } from './Icons';
-import { Modal } from './Dialog';
+import {
+  AlertDialog,
+  AlertDialogBackdrop,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+  Modal,
+} from './Dialog';
 import { Select } from './Select';
 import { Switch } from './Switch';
+import { Tooltip } from './Tooltip';
 import { SectionSpinner, TableSkeleton } from './Skeleton';
 import { toast } from './ToastHost';
+import {
+  HoverCard,
+  HoverCardArrow,
+  HoverCardContent,
+  HoverCardTrigger,
+  Popover,
+  PopoverArrow,
+  PopoverClose,
+  PopoverContent,
+  PopoverDescription,
+  PopoverTitle,
+  PopoverTrigger,
+  ScrollArea,
+  ScrollAreaContent,
+  ScrollAreaScrollbar,
+  ScrollAreaThumb,
+  ScrollAreaViewport,
+  Tabs,
+  TabsIndicator,
+  TabsList,
+  TabsPanel,
+  TabsTab,
+  useRovingFocus,
+  useVirtualList,
+} from './ui';
+import '../styles/views-m3b.css';
 
 export interface SettingsModalProps {
   open: boolean;
@@ -45,6 +93,25 @@ export interface SettingsModalProps {
   onOpenWizard?: () => void;
   onPivotExplorer?: (query: string) => void;
 }
+
+type PendingSettingsAction =
+  | { kind: 'cleanup' }
+  | { kind: 'create_api_key'; name: string; scope: KeyScope }
+  | {
+      kind: 'create_agent_key';
+      name: string;
+      perm: AgentPermissions;
+      rpm: number;
+      expiryDays?: number;
+    }
+  | { kind: 'revoke_key'; record: APIKeyRecord }
+  | { kind: 'delete_user'; user: UserRecord }
+  | { kind: 'update_user_role'; user: UserRecord; role: RoleType }
+  | { kind: 'toggle_user_disabled'; user: UserRecord; disabled: boolean }
+  | { kind: 'delete_webhook'; hook: AlertWebhook }
+  | { kind: 'create_repo_integration' }
+  | { kind: 'create_cloud_integration' }
+  | { kind: 'delete_integration'; integration: Integration };
 
 const SECTIONS: Array<{ id: SettingsSectionId; label: string }> = [
   { id: 'alerts', label: 'Alerts & Webhooks' },
@@ -64,6 +131,32 @@ const ROLE_OPTIONS: Array<{ value: RoleType; label: string; hint: string }> = [
   { value: 'viewer', label: 'viewer', hint: 'read-only telemetry' },
 ];
 
+const ROLE_PERMISSIONS_MATRIX: Record<
+  string,
+  { summary: string; capabilities: string[] }
+> = {
+  owner: {
+    summary: 'Unrestricted workspace authority including storage engine & privileged admin accounts.',
+    capabilities: ['Storage S3/R2 & quota', 'Owner/admin RBAC', 'API/Agent keys', 'Cleanup & SIEM rules'],
+  },
+  admin: {
+    summary: 'Full operational administration excluding storage engine swaps and owner accounts.',
+    capabilities: ['Non-owner RBAC', 'Webhooks & SIEM rules', 'Ingest/query keys', 'Integrations'],
+  },
+  operator: {
+    summary: 'Infrastructure & lifecycle operator for cloud/repo sync and retention cleanup.',
+    capabilities: ['Cloud & Repo discovery', 'Dry-run & cleanup', 'Resource linking', 'Read telemetry'],
+  },
+  analyst: {
+    summary: 'Security operations analyst with triage, case management, and audit verification.',
+    capabilities: ['Triage stories & findings', 'Verify SHA-256 audit', 'SiQL & traces', 'Cases'],
+  },
+  viewer: {
+    summary: 'Read-only access to dashboards, posture, traces, metrics, and explorer.',
+    capabilities: ['View posture & overview', 'Read SiQL & traces', 'Read scans & SIEM'],
+  },
+};
+
 const NON_PRIVILEGED_ROLE_OPTIONS = ROLE_OPTIONS.filter(
   (r) => r.value !== 'owner' && r.value !== 'admin'
 );
@@ -73,6 +166,13 @@ const AGENT_PERM_OPTIONS: Array<{ value: AgentPermissions; label: string; hint: 
   { value: 'triage', label: 'triage', hint: 'stories, findings, baselines' },
   { value: 'ops_admin', label: 'ops_admin', hint: 'mappings, retention, cleanup' },
 ];
+
+const WEBHOOK_PROVIDER_INFO: Record<WebhookProvider, { format: string; header: string }> = {
+  slack: { format: 'Slack Block Kit JSON', header: 'Content-Type: application/json' },
+  discord: { format: 'Discord Rich Embed', header: 'Content-Type: application/json' },
+  pagerduty: { format: 'PagerDuty Events API v2', header: 'routing_key in payload' },
+  generic: { format: 'Signed JSON Webhook', header: 'X-Siembox-Signature: sha256=...' },
+};
 
 const WEBHOOK_EVENTS = [
   { id: 'attack_story', label: 'Attack Stories' },
@@ -133,6 +233,31 @@ export function SettingsModal({
   const [section, setSection] = useState<SettingsSectionId>(initialSection);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const tabRefs = useRef<Partial<Record<SettingsSectionId, HTMLButtonElement | null>>>({});
+  const [pendingAction, setPendingAction] = useState<PendingSettingsAction | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const agentKeySourceRef = useRef<string | undefined>(undefined);
+  const apiKeySourceRef = useRef<string | undefined>(undefined);
+  const webhookSourceRef = useRef<string | undefined>(undefined);
+  const userCreateSourceRef = useRef<string | undefined>(undefined);
+  const repoIntegrationSourceRef = useRef<string | undefined>(undefined);
+  const cloudIntegrationSourceRef = useRef<string | undefined>(undefined);
+  const storageSaveSourceRef = useRef<string | undefined>(undefined);
+  const [compactRail, setCompactRail] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia('(max-width: 820px)');
+    const sync = () => setCompactRail(mql.matches);
+    sync();
+    mql.addEventListener?.('change', sync);
+    return () => mql.removeEventListener?.('change', sync);
+  }, []);
+
+  const railRoving = useRovingFocus({
+    orientation: compactRail ? 'horizontal' : 'vertical',
+    loop: true,
+    defaultStop: initialSection,
+  });
 
   const canAdmin = isAdminPrincipal(principal, isDemo);
   const canManageOwners = isOwnerPrincipal(principal, isDemo);
@@ -151,7 +276,21 @@ export function SettingsModal({
   useEffect(() => {
     if (!open) return;
     tabRefs.current[section]?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
-  }, [open, section]);
+    railRoving.remember(section);
+    updateConsoleAgentContext({
+      openModals: ['settings'],
+      settingsSection: section,
+      tenantId: principal?.tenant_id ?? 'demo',
+      isDemo,
+      role: principal?.role,
+      scope: principal?.scope,
+    });
+    recordAgentTelemetry({
+      kind: 'modal',
+      name: 'settings.section',
+      detail: { section, isDemo },
+    });
+  }, [open, section, railRoving.remember, principal?.tenant_id, principal?.role, principal?.scope, isDemo]);
 
   const selectSection = (next: SettingsSectionId) => {
     setSection(next);
@@ -274,6 +413,18 @@ export function SettingsModal({
   const [auditVerify, setAuditVerify] = useState<AuditVerifyResult | null>(null);
   const [auditVerifying, setAuditVerifying] = useState(false);
   const [auditError, setAuditError] = useState<string | null>(null);
+
+  const auditRows = useMemo(() => auditEntries ?? [], [auditEntries]);
+  const auditVirtual = useVirtualList({
+    count: () => auditRows.length,
+    estimate: () => 36,
+    overscan: 8,
+    key: (index) => auditRows[index]?.id ?? index,
+  });
+
+  useEffect(() => {
+    auditVirtual.refresh();
+  }, [auditRows, auditVirtual.refresh]);
 
   // Reset session-scoped cached secrets & results whenever principal/tenant/demo changes
   useEffect(() => {
@@ -493,6 +644,16 @@ export function SettingsModal({
   const handleCreateWebhook = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isDemo || !canAdmin) return;
+    const source = webhookSourceRef.current;
+    webhookSourceRef.current = undefined;
+    if (
+      !guardAgentChange(
+        { source, reason: 'create_webhook' },
+        { isDemo, requireConfirm: true, confirmed: false, label: 'Create alert webhook' }
+      )
+    ) {
+      return;
+    }
     setWhBusy(true);
     setWhError(null);
     try {
@@ -538,12 +699,12 @@ export function SettingsModal({
     }
   };
 
-  const handleDeleteWebhook = async (id: string) => {
+  const executeDeleteWebhook = async (hook: AlertWebhook) => {
     if (isDemo || !canAdmin) return;
     setWhBusy(true);
     try {
-      await api.deleteAlertWebhook(id);
-      setWebhooks((prev) => (prev ?? []).filter((w) => w.id !== id));
+      await api.deleteAlertWebhook(hook.id);
+      setWebhooks((prev) => (prev ?? []).filter((w) => w.id !== hook.id));
       toast.info('Webhook deleted');
     } catch (err) {
       setWhError(err instanceof Error ? err.message : 'Failed to delete webhook.');
@@ -552,8 +713,27 @@ export function SettingsModal({
     }
   };
 
-  const handleCreateRepoIntegration = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleDeleteWebhook = async (
+    hook: AlertWebhook,
+    details?: GuardAgentChangeDetails,
+    confirmed = false
+  ) => {
+    if (isDemo || !canAdmin) return;
+    if (
+      !guardAgentChange(details ?? { source: 'pointer', reason: 'delete_webhook' }, {
+        isDemo,
+        requireConfirm: true,
+        confirmed,
+        label: `Delete alert webhook ${hook.name}`,
+      })
+    ) {
+      setPendingAction({ kind: 'delete_webhook', hook });
+      return;
+    }
+    await executeDeleteWebhook(hook);
+  };
+
+  const executeCreateRepoIntegration = async () => {
     if (isDemo || !canAdmin) return;
     setIntBusyId('create-repo');
     setIntError(null);
@@ -586,8 +766,24 @@ export function SettingsModal({
     }
   };
 
-  const handleCreateCloudIntegration = async (e: React.FormEvent) => {
+  const handleCreateRepoIntegration = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isDemo || !canAdmin) return;
+    const source = repoIntegrationSourceRef.current;
+    repoIntegrationSourceRef.current = undefined;
+    if (
+      !guardAgentChange(
+        { source, reason: 'create_repo_integration' },
+        { isDemo, requireConfirm: true, confirmed: false, label: 'Connect repository provider' }
+      )
+    ) {
+      setPendingAction({ kind: 'create_repo_integration' });
+      return;
+    }
+    await executeCreateRepoIntegration();
+  };
+
+  const executeCreateCloudIntegration = async () => {
     if (isDemo || !canAdmin) return;
     setIntBusyId('create-cloud');
     setIntError(null);
@@ -625,6 +821,23 @@ export function SettingsModal({
     } finally {
       setIntBusyId(null);
     }
+  };
+
+  const handleCreateCloudIntegration = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isDemo || !canAdmin) return;
+    const source = cloudIntegrationSourceRef.current;
+    cloudIntegrationSourceRef.current = undefined;
+    if (
+      !guardAgentChange(
+        { source, reason: 'create_cloud_integration' },
+        { isDemo, requireConfirm: true, confirmed: false, label: 'Connect cloud provider' }
+      )
+    ) {
+      setPendingAction({ kind: 'create_cloud_integration' });
+      return;
+    }
+    await executeCreateCloudIntegration();
   };
 
   const handleDiscoverIntegration = async (id: string) => {
@@ -708,18 +921,38 @@ export function SettingsModal({
     }
   };
 
-  const handleDeleteIntegration = async (id: string) => {
+  const executeDeleteIntegration = async (integration: Integration) => {
     if (isDemo || !canAdmin) return;
-    setIntBusyId(id);
+    setIntBusyId(integration.id);
     try {
-      await api.deleteIntegration(id);
-      setIntegrations((prev) => (prev ?? []).filter((it) => it.id !== id));
+      await api.deleteIntegration(integration.id);
+      setIntegrations((prev) => (prev ?? []).filter((it) => it.id !== integration.id));
       toast.info('Integration removed');
     } catch (err) {
       setIntError(err instanceof Error ? err.message : 'Failed to delete integration.');
     } finally {
       setIntBusyId(null);
     }
+  };
+
+  const handleDeleteIntegration = async (
+    integration: Integration,
+    details?: GuardAgentChangeDetails,
+    confirmed = false
+  ) => {
+    if (isDemo || !canAdmin) return;
+    if (
+      !guardAgentChange(details ?? { source: 'pointer', reason: 'delete_integration' }, {
+        isDemo,
+        requireConfirm: true,
+        confirmed,
+        label: `Disconnect integration ${integration.name}`,
+      })
+    ) {
+      setPendingAction({ kind: 'delete_integration', integration });
+      return;
+    }
+    await executeDeleteIntegration(integration);
   };
 
   const handlePrefillR2 = (endpoint: string, bucket?: string) => {
@@ -736,6 +969,16 @@ export function SettingsModal({
   const handleSaveStorageSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isDemo || !canAdmin) return;
+    const source = storageSaveSourceRef.current;
+    storageSaveSourceRef.current = undefined;
+    if (
+      !guardAgentChange(
+        { source, reason: 'save_storage' },
+        { isDemo, requireConfirm: true, confirmed: false, label: 'Save storage and retention settings' }
+      )
+    ) {
+      return;
+    }
     setSettingsBusy(true);
     setSettingsError(null);
     try {
@@ -808,7 +1051,7 @@ export function SettingsModal({
     }
   };
 
-  const handleConfirmCleanup = async () => {
+  const executeConfirmCleanup = async () => {
     if (isDemo || !canOperate || !cleanupDryRun?.plan.confirm_token) return;
     setCleanupBusy(true);
     setSettingsError(null);
@@ -827,9 +1070,38 @@ export function SettingsModal({
     }
   };
 
+  const handleConfirmCleanup = async (
+    details?: GuardAgentChangeDetails,
+    confirmed = false
+  ) => {
+    if (isDemo || !canOperate || !cleanupDryRun?.plan.confirm_token) return;
+    if (
+      !guardAgentChange(details ?? { source: 'pointer', reason: 'confirm_cleanup' }, {
+        isDemo,
+        requireConfirm: true,
+        confirmed,
+        label: 'Execute storage retention cleanup',
+      })
+    ) {
+      setPendingAction({ kind: 'cleanup' });
+      return;
+    }
+    await executeConfirmCleanup();
+  };
+
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isDemo || !canAdmin) return;
+    const source = userCreateSourceRef.current;
+    userCreateSourceRef.current = undefined;
+    if (
+      !guardAgentChange(
+        { source, reason: 'create_user' },
+        { isDemo, requireConfirm: true, confirmed: false, label: 'Create workspace user' }
+      )
+    ) {
+      return;
+    }
     setUsersBusy(true);
     setUsersError(null);
     try {
@@ -849,7 +1121,7 @@ export function SettingsModal({
     }
   };
 
-  const handleUpdateUserRole = async (u: UserRecord, role: RoleType) => {
+  const executeUpdateUserRole = async (u: UserRecord, role: RoleType) => {
     if (isDemo || !canAdmin) return;
     setUsersBusy(true);
     setUsersError(null);
@@ -864,11 +1136,31 @@ export function SettingsModal({
     }
   };
 
-  const handleToggleUserDisabled = async (u: UserRecord) => {
+  const handleUpdateUserRole = async (
+    u: UserRecord,
+    role: RoleType,
+    details?: GuardAgentChangeDetails,
+    confirmed = false
+  ) => {
+    if (isDemo || !canAdmin) return;
+    if (
+      !guardAgentChange(details ?? { source: 'pointer', reason: 'update_user_role' }, {
+        isDemo,
+        requireConfirm: true,
+        confirmed,
+        label: `Change RBAC role for ${u.email} to ${role}`,
+      })
+    ) {
+      setPendingAction({ kind: 'update_user_role', user: u, role });
+      return;
+    }
+    await executeUpdateUserRole(u, role);
+  };
+
+  const executeToggleUserDisabled = async (u: UserRecord, nextDisabled: boolean) => {
     if (isDemo || !canAdmin) return;
     setUsersBusy(true);
     setUsersError(null);
-    const nextDisabled = !u.disabled_at;
     try {
       const res = await api.updateUser(u.id, { disabled: nextDisabled });
       setUsers((prev) => (prev ?? []).map((item) => (item.id === u.id ? res.user : item)));
@@ -880,7 +1172,28 @@ export function SettingsModal({
     }
   };
 
-  const handleDeleteUser = async (u: UserRecord) => {
+  const handleToggleUserDisabled = async (
+    u: UserRecord,
+    details?: GuardAgentChangeDetails,
+    confirmed = false
+  ) => {
+    if (isDemo || !canAdmin) return;
+    const nextDisabled = !u.disabled_at;
+    if (
+      !guardAgentChange(details ?? { source: 'pointer', reason: 'toggle_user_disabled' }, {
+        isDemo,
+        requireConfirm: true,
+        confirmed,
+        label: `${nextDisabled ? 'Disable' : 'Enable'} user ${u.email}`,
+      })
+    ) {
+      setPendingAction({ kind: 'toggle_user_disabled', user: u, disabled: nextDisabled });
+      return;
+    }
+    await executeToggleUserDisabled(u, nextDisabled);
+  };
+
+  const executeDeleteUser = async (u: UserRecord) => {
     if (isDemo || !canAdmin) return;
     setUsersBusy(true);
     setUsersError(null);
@@ -895,22 +1208,45 @@ export function SettingsModal({
     }
   };
 
-  const handleCreateAgentKey = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleDeleteUser = async (
+    u: UserRecord,
+    details?: GuardAgentChangeDetails,
+    confirmed = false
+  ) => {
+    if (isDemo || !canAdmin) return;
+    if (
+      !guardAgentChange(details ?? { source: 'pointer', reason: 'delete_user' }, {
+        isDemo,
+        requireConfirm: true,
+        confirmed,
+        label: `Delete user ${u.email}`,
+      })
+    ) {
+      setPendingAction({ kind: 'delete_user', user: u });
+      return;
+    }
+    await executeDeleteUser(u);
+  };
+
+  const executeCreateAgentKey = async (
+    name: string,
+    perm: AgentPermissions,
+    rpm: number,
+    expiryDays?: number
+  ) => {
     if (isDemo || !canAdmin) return;
     setKeysBusy(true);
     setKeysError(null);
     try {
-      const cleanName = agentName.trim() || 'ai-agent';
-      const res = await api.createKey(cleanName, 'agent', {
-        agent_name: cleanName,
-        agent_permissions: agentPerm,
-        rate_limit_rpm: Math.max(10, Number.parseInt(agentRpm, 10) || 120),
-        expires_in_days: Number.parseInt(agentExpiryDays, 10) || undefined,
+      const res = await api.createKey(name, 'agent', {
+        agent_name: name,
+        agent_permissions: perm,
+        rate_limit_rpm: rpm,
+        expires_in_days: expiryDays,
       });
       setMintedAgentKey(res.plain_key);
       setKeys((prev) => [res.record, ...(prev ?? [])]);
-      toast.success(`Minted agent key for ${cleanName}`);
+      toast.success(`Minted agent key for ${name}`);
     } catch (err) {
       setKeysError(err instanceof Error ? err.message : 'Failed to mint agent key.');
     } finally {
@@ -918,16 +1254,15 @@ export function SettingsModal({
     }
   };
 
-  const handleCreateApiKey = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeCreateApiKey = async (name: string, scope: KeyScope) => {
     if (isDemo || !canAdmin) return;
     setKeysBusy(true);
     setKeysError(null);
     try {
-      const res = await api.createKey(apiKeyName.trim() || 'api-key', apiKeyScope);
+      const res = await api.createKey(name, scope);
       setMintedApiKey(res.plain_key);
       setKeys((prev) => [res.record, ...(prev ?? [])]);
-      toast.success(`Minted ${apiKeyScope} API key`);
+      toast.success(`Minted ${scope} API key`);
     } catch (err) {
       setKeysError(err instanceof Error ? err.message : 'Failed to mint API key.');
     } finally {
@@ -935,19 +1270,99 @@ export function SettingsModal({
     }
   };
 
-  const handleRevokeKey = async (id: string) => {
+  const executeRevokeKey = async (record: APIKeyRecord) => {
     if (isDemo || !canAdmin) return;
     setKeysBusy(true);
     setKeysError(null);
     try {
-      await api.revokeKey(id);
-      setKeys((prev) => (prev ?? []).filter((k) => k.id !== id));
+      await api.revokeKey(record.id);
+      setKeys((prev) => (prev ?? []).filter((k) => k.id !== record.id));
       toast.info('Key revoked');
     } catch (err) {
       setKeysError(err instanceof Error ? err.message : 'Failed to revoke key.');
     } finally {
       setKeysBusy(false);
     }
+  };
+
+  const handleRevokeKey = async (
+    record: APIKeyRecord,
+    details?: GuardAgentChangeDetails,
+    confirmed = false
+  ) => {
+    if (isDemo || !canAdmin) return;
+    if (
+      !guardAgentChange(details ?? { source: 'pointer', reason: 'revoke_key' }, {
+        isDemo,
+        requireConfirm: true,
+        confirmed,
+        label: `Revoke API key ${record.name}`,
+      })
+    ) {
+      setPendingAction({ kind: 'revoke_key', record });
+      return;
+    }
+    await executeRevokeKey(record);
+  };
+
+  const handleCreateAgentKeySubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isDemo || !canAdmin) return;
+    const name = agentName.trim() || 'ai-agent';
+    const perm = agentPerm;
+    const rpm = Math.max(10, Number.parseInt(agentRpm, 10) || 120);
+    const expiryDays = Number.parseInt(agentExpiryDays, 10) || undefined;
+    const source = agentKeySourceRef.current;
+    agentKeySourceRef.current = undefined;
+    if (
+      !guardAgentChange(
+        { source, reason: 'create_agent_key' },
+        {
+          isDemo,
+          requireConfirm: true,
+          confirmed: false,
+          label: `Mint AI agent key ${name} (${perm})`,
+        }
+      )
+    ) {
+      setPendingAction({
+        kind: 'create_agent_key',
+        name,
+        perm,
+        rpm,
+        expiryDays,
+      });
+      return;
+    }
+    void executeCreateAgentKey(name, perm, rpm, expiryDays);
+  };
+
+  const handleCreateApiKeySubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isDemo || !canAdmin) return;
+    const name = apiKeyName.trim() || 'api-key';
+    const scope = apiKeyScope;
+    const source = apiKeySourceRef.current;
+    apiKeySourceRef.current = undefined;
+    if (
+      !guardAgentChange(
+        { source, reason: 'create_api_key' },
+        {
+          isDemo,
+          requireConfirm: true,
+          confirmed: false,
+          label: `Mint ${scope} API key ${name}`,
+        }
+      )
+    ) {
+      setPendingAction({
+        kind: 'create_api_key',
+        name,
+        scope,
+      });
+      return;
+    }
+    void executeCreateApiKey(name, scope);
   };
 
   const handleVerifyAuditChain = async () => {
@@ -962,6 +1377,11 @@ export function SettingsModal({
       } else {
         toast.error(`Chain mismatch at seq ${res.broken_at_seq}`);
       }
+      recordAgentTelemetry({
+        kind: 'action',
+        name: 'settings.verify_audit_chain',
+        detail: { valid: res.valid, checked: res.checked_entries },
+      });
     } catch (err) {
       setAuditError(err instanceof Error ? err.message : 'Chain verification failed.');
     } finally {
@@ -1044,6 +1464,112 @@ export function SettingsModal({
           { value: 'query', label: 'query', hint: 'read & SiQL' },
         ];
 
+  const renderConfirmMeta = (action: PendingSettingsAction | null) => {
+    if (!action) {
+      return {
+        title: 'Confirm Action',
+        description: '',
+        confirmText: 'Confirm action',
+        buttonLabel: 'Confirm',
+        danger: false,
+      };
+    }
+    switch (action.kind) {
+      case 'cleanup':
+        return {
+          title: 'Confirm Storage Retention Cleanup',
+          description: `Delete ${cleanupDryRun?.plan.expired_segments ?? 0} expired segments and reclaim ${formatBytes(cleanupDryRun?.plan.reclaimable_bytes ?? 0)}. Immutable SHA-256 audit logs are always preserved.`,
+          confirmText: 'Execute storage retention cleanup',
+          buttonLabel: 'Execute Cleanup',
+          danger: true,
+        };
+      case 'create_api_key':
+        return {
+          title: 'Generate Scoped API Key',
+          description: `Mint a new "${action.scope}" API key named "${action.name}". The plain secret will be displayed once.`,
+          confirmText: `Mint ${action.scope} API key ${action.name}`,
+          buttonLabel: 'Confirm & Mint',
+          danger: false,
+        };
+      case 'create_agent_key':
+        return {
+          title: 'Mint AI Agent MCP Key',
+          description: `Mint an "sbx_agt_" token for "${action.name}" with "${action.perm}" tier at ${action.rpm} RPM.`,
+          confirmText: `Mint AI agent key ${action.name} (${action.perm})`,
+          buttonLabel: 'Confirm & Mint',
+          danger: false,
+        };
+      case 'revoke_key':
+        return {
+          title: 'Revoke API Key',
+          description: `Revoke "${action.record.name}" (${action.record.prefix}…)? Collectors or agents using this key will immediately receive HTTP 401.`,
+          confirmText: `Revoke API key ${action.record.name}`,
+          buttonLabel: 'Revoke Key',
+          danger: true,
+        };
+      case 'delete_user':
+        return {
+          title: 'Delete Workspace User',
+          description: `Permanently delete user "${action.user.email}" (${action.user.role})? Active sessions will be invalidated.`,
+          confirmText: `Delete user ${action.user.email}`,
+          buttonLabel: 'Delete User',
+          danger: true,
+        };
+      case 'update_user_role':
+        return {
+          title: 'Change User RBAC Role',
+          description: `Change role for "${action.user.email}" from "${action.user.role}" to "${action.role}"?`,
+          confirmText: `Change RBAC role for ${action.user.email} to ${action.role}`,
+          buttonLabel: 'Update Role',
+          danger: false,
+        };
+      case 'toggle_user_disabled':
+        return {
+          title: action.disabled ? 'Disable User Account' : 'Enable User Account',
+          description: action.disabled
+            ? `Disable "${action.user.email}"? Active sessions will be blocked until re-enabled.`
+            : `Re-enable workspace access for "${action.user.email}"?`,
+          confirmText: `${action.disabled ? 'Disable' : 'Enable'} user ${action.user.email}`,
+          buttonLabel: action.disabled ? 'Disable User' : 'Enable User',
+          danger: action.disabled,
+        };
+      case 'delete_webhook':
+        return {
+          title: 'Delete Alert Webhook',
+          description: `Delete webhook "${action.hook.name}" (${action.hook.provider.toUpperCase()})? Outbound alert notifications to this destination will stop.`,
+          confirmText: `Delete alert webhook ${action.hook.name}`,
+          buttonLabel: 'Delete Webhook',
+          danger: true,
+        };
+      case 'create_repo_integration':
+        return {
+          title: 'Connect Repository Provider',
+          description: `Connect ${repoProvider.toUpperCase()} integration "${repoName.trim() || `${repoProvider.toUpperCase()} Integration`}" to this workspace?`,
+          confirmText: 'Connect repository provider',
+          buttonLabel: 'Connect Repository',
+          danger: false,
+        };
+      case 'create_cloud_integration':
+        return {
+          title: 'Connect Cloud Provider',
+          description: `Connect ${cloudProvider.toUpperCase()} integration "${cloudName.trim() || (cloudProvider === 'aws' ? `AWS (${awsRegion})` : 'Cloudflare Edge')}" to this workspace?`,
+          confirmText: 'Connect cloud provider',
+          buttonLabel: 'Connect Cloud',
+          danger: false,
+        };
+      case 'delete_integration':
+        return {
+          title: 'Disconnect Integration',
+          description: `Disconnect "${action.integration.name}" (${action.integration.provider.toUpperCase()}) and remove its stored credentials and resource mappings?`,
+          confirmText: `Disconnect integration ${action.integration.name}`,
+          buttonLabel: 'Disconnect',
+          danger: true,
+        };
+    }
+  };
+
+  const confirmMeta = renderConfirmMeta(pendingAction);
+
   return (
     <Modal
       open={open}
@@ -1081,23 +1607,37 @@ export function SettingsModal({
       </div>
 
       <div className="sbx-settings-layout" data-testid="settings-modal-layout">
-        {/* Left Category Rail */}
+        {/* Left Category Rail with Roving Focus */}
         <nav className="sbx-settings-rail" aria-label="Settings sections">
-          {SECTIONS.map((item) => (
-            <button
-              key={item.id}
-              ref={(el) => {
-                tabRefs.current[item.id] = el;
-              }}
-              type="button"
-              data-testid={`settings-tab-${item.id}`}
-              className={`sbx-settings-nav-btn ${section === item.id ? 'active' : ''}`}
-              aria-current={section === item.id ? 'page' : undefined}
-              onClick={() => selectSection(item.id)}
-            >
-              <span>{item.label}</span>
-            </button>
-          ))}
+          {SECTIONS.map((item) => {
+            const rovingProps = railRoving.getItemProps<HTMLElement>(item.id, {
+              preferred: section === item.id,
+              props: {
+                ref: (el: HTMLElement | null) => {
+                  tabRefs.current[item.id] = el as HTMLButtonElement | null;
+                },
+                onClick: () => selectSection(item.id),
+                onKeyDown: (e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    selectSection(item.id);
+                  }
+                },
+              },
+            });
+            return (
+              <Button
+                key={item.id}
+                {...rovingProps}
+                type="button"
+                data-testid={`settings-tab-${item.id}`}
+                className={`sbx-settings-nav-btn ${section === item.id ? 'active' : ''}`}
+                aria-current={section === item.id ? 'page' : undefined}
+              >
+                <span>{item.label}</span>
+              </Button>
+            );
+          })}
         </nav>
 
         {/* Right Section Content Pane */}
@@ -1140,51 +1680,133 @@ export function SettingsModal({
                             </td>
                           </tr>
                         ) : (
-                          (webhooks ?? []).map((hook) => (
-                            <tr key={hook.id}>
-                              <td style={{ fontWeight: 500 }}>{hook.name}</td>
-                              <td>
-                                <span className="sbx-badge sbx-badge-low mono">
-                                  {hook.provider.toUpperCase()}
-                                </span>
-                              </td>
-                              <td className="mono sbx-cell-truncate" style={{ maxWidth: 210, fontSize: 11 }}>
-                                {hook.url}
-                              </td>
-                              <td>
-                                <span className="sbx-badge sbx-badge-high">
-                                  {hook.min_severity.toUpperCase()}
-                                </span>
-                              </td>
-                              <td className="mono" style={{ fontSize: 11 }}>
-                                {whTestResult[hook.id]
-                                  ? whTestResult[hook.id].text
-                                  : hook.last_status_code
-                                  ? `HTTP ${hook.last_status_code}`
-                                  : 'Never sent'}
-                              </td>
-                              <td style={{ textAlign: 'right' }}>
-                                <div style={{ display: 'inline-flex', gap: 4 }}>
-                                  <button
-                                    type="button"
-                                    className="sbx-btn sbx-btn-xs"
-                                    disabled={whBusy}
-                                    onClick={() => void handleTestWebhook(hook.id)}
-                                  >
-                                    Test
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="sbx-btn sbx-btn-xs"
-                                    disabled={whBusy}
-                                    onClick={() => void handleDeleteWebhook(hook.id)}
-                                  >
-                                    Delete
-                                  </button>
-                                </div>
-                              </td>
-                            </tr>
-                          ))
+                          (webhooks ?? []).map((hook) => {
+                            const provMeta =
+                              WEBHOOK_PROVIDER_INFO[hook.provider as WebhookProvider] ??
+                              WEBHOOK_PROVIDER_INFO.generic;
+                            const deliveryText = whTestResult[hook.id]
+                              ? whTestResult[hook.id].text
+                              : hook.last_status_code
+                              ? `HTTP ${hook.last_status_code}`
+                              : 'Never sent';
+                            return (
+                              <tr key={hook.id}>
+                                <td style={{ fontWeight: 500 }}>{hook.name}</td>
+                                <td>
+                                  <HoverCard delay={250} closeDelay={120}>
+                                    <HoverCardTrigger
+                                      render={
+                                        <button
+                                          type="button"
+                                          className="sbx-badge sbx-badge-low mono"
+                                          aria-label={`${hook.provider.toUpperCase()} — Webhook provider details for ${hook.name}`}
+                                        >
+                                          {hook.provider.toUpperCase()}
+                                        </button>
+                                      }
+                                    />
+                                    <HoverCardContent side="top" align="start">
+                                      <HoverCardArrow />
+                                      <div className="sbx-ui-card-meta">
+                                        <div className="sbx-ui-card-title">{provMeta.format}</div>
+                                        <div className="sbx-ui-card-row">
+                                          <span>Signature</span>
+                                          <span className="mono">{provMeta.header}</span>
+                                        </div>
+                                        <div className="sbx-ui-card-row">
+                                          <span>Events</span>
+                                          <span className="mono">{hook.events.join(', ')}</span>
+                                        </div>
+                                      </div>
+                                    </HoverCardContent>
+                                  </HoverCard>
+                                </td>
+                                <td className="mono sbx-cell-truncate" style={{ maxWidth: 210, fontSize: 11 }}>
+                                  {hook.url}
+                                </td>
+                                <td>
+                                  <span className="sbx-badge sbx-badge-high">
+                                    {hook.min_severity.toUpperCase()}
+                                  </span>
+                                </td>
+                                <td>
+                                  <Popover>
+                                    <PopoverTrigger
+                                      render={
+                                        <button
+                                          type="button"
+                                          className="sbx-m3b-hash-btn"
+                                          aria-label={`${deliveryText} — Delivery telemetry for ${hook.name}`}
+                                        >
+                                          {deliveryText}
+                                        </button>
+                                      }
+                                    />
+                                    <PopoverContent side="top" align="end">
+                                      <PopoverArrow />
+                                      <div className="sbx-m3b-popover-meta">
+                                        <div className="sbx-topbar-popover-head">
+                                          <PopoverTitle>Webhook Delivery Status</PopoverTitle>
+                                          <PopoverClose aria-label={`Close delivery status for ${hook.name}`}>
+                                            <IconClose size={11} />
+                                          </PopoverClose>
+                                        </div>
+                                        <div className="sbx-m3b-kv-list mono">
+                                          <div className="sbx-m3b-kv-row">
+                                            <span>Last status</span>
+                                            <span>{deliveryText}</span>
+                                          </div>
+                                          <div className="sbx-m3b-kv-row">
+                                            <span>Signing secret</span>
+                                            <span>{hook.has_secret ? 'HMAC configured' : 'None'}</span>
+                                          </div>
+                                          <div className="sbx-m3b-kv-row">
+                                            <span>Last sent</span>
+                                            <span>
+                                              {hook.last_sent_ts
+                                                ? formatNsTimestamp(hook.last_sent_ts)
+                                                : 'Never'}
+                                            </span>
+                                          </div>
+                                          {hook.last_error && (
+                                            <div className="sbx-m3b-kv-row">
+                                              <span>Error</span>
+                                              <span style={{ color: 'var(--sev-critical-text)' }}>
+                                                {hook.last_error}
+                                              </span>
+                                            </div>
+                                          )}
+                                        </div>
+                                      </div>
+                                    </PopoverContent>
+                                  </Popover>
+                                </td>
+                                <td style={{ textAlign: 'right' }}>
+                                  <div style={{ display: 'inline-flex', gap: 4 }}>
+                                    <button
+                                      type="button"
+                                      className="sbx-btn sbx-btn-xs"
+                                      disabled={whBusy}
+                                      aria-label={`Test webhook ${hook.name}`}
+                                      onClick={() => void handleTestWebhook(hook.id)}
+                                    >
+                                      Test
+                                    </button>
+                                    <Button
+                                      type="button"
+                                      className="sbx-btn sbx-btn-xs"
+                                      disabled={whBusy}
+                                      aria-label={`Delete webhook ${hook.name}`}
+                                      data-agent-confirm={`Delete alert webhook ${hook.name}`}
+                                      onClick={(_e, details) => void handleDeleteWebhook(hook, details)}
+                                    >
+                                      Delete
+                                    </Button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })
                         )}
                       </tbody>
                     </table>
@@ -1203,7 +1825,7 @@ export function SettingsModal({
                           onChange={(e) => setWhName(e.target.value)}
                         />
                       </label>
-                      <label style={{ display: 'grid', gap: 4 }}>
+                      <div className="sbx-m3b-field">
                         <span className="sbx-kpi-label">Provider</span>
                         <Select
                           ariaLabel="Settings Webhook Provider"
@@ -1216,7 +1838,7 @@ export function SettingsModal({
                           ]}
                           onChange={(v) => setWhProvider(v as WebhookProvider)}
                         />
-                      </label>
+                      </div>
                       <label style={{ display: 'grid', gap: 4 }}>
                         <span className="sbx-kpi-label">Destination URL</span>
                         <input
@@ -1228,7 +1850,7 @@ export function SettingsModal({
                           onChange={(e) => setWhUrl(e.target.value)}
                         />
                       </label>
-                      <label style={{ display: 'grid', gap: 4 }}>
+                      <div className="sbx-m3b-field">
                         <span className="sbx-kpi-label">Min severity</span>
                         <Select
                           ariaLabel="Settings Webhook Severity"
@@ -1241,19 +1863,30 @@ export function SettingsModal({
                           ]}
                           onChange={setWhMinSev}
                         />
-                      </label>
+                      </div>
                     </div>
-                    <label style={{ display: 'grid', gap: 4 }}>
-                      <span className="sbx-kpi-label">Signing secret / routing key (optional)</span>
-                      <input
-                        aria-label="Settings Webhook Secret"
-                        type="password"
-                        className="sbx-input mono"
-                        placeholder="Optional HMAC secret or PagerDuty key"
+                    <div className="sbx-m3b-field">
+                      <label htmlFor="settings-wh-secret" className="sbx-kpi-label">
+                        Signing secret / routing key (optional)
+                      </label>
+                      <PasswordInput
                         value={whSecret}
-                        onChange={(e) => setWhSecret(e.target.value)}
-                      />
-                    </label>
+                        onValueChange={setWhSecret}
+                        autoComplete="off"
+                      >
+                        <PasswordInputControl
+                          id="settings-wh-secret"
+                          aria-label="Settings Webhook Secret"
+                          className="sbx-input mono"
+                          placeholder="Optional HMAC secret or PagerDuty key"
+                          data-agent-secret=""
+                          onChange={(e) => setWhSecret(e.target.value)}
+                        />
+                        <PasswordInputToggle aria-label="Show / Hide masked field (settings-wh-cred)">
+                          {(st) => (st.visible ? 'Hide' : 'Show')}
+                        </PasswordInputToggle>
+                      </PasswordInput>
+                    </div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
                         {WEBHOOK_EVENTS.map((ev) => (
@@ -1274,9 +1907,17 @@ export function SettingsModal({
                           </label>
                         ))}
                       </div>
-                      <button type="submit" className="sbx-btn sbx-btn-primary" disabled={whBusy}>
+                      <Button
+                        type="submit"
+                        className="sbx-btn sbx-btn-primary"
+                        disabled={whBusy}
+                        data-agent-confirm="Create alert webhook"
+                        onClick={(_e, details) => {
+                          webhookSourceRef.current = details.source;
+                        }}
+                      >
                         Add Webhook
-                      </button>
+                      </Button>
                     </div>
                   </form>
                 </>
@@ -1333,19 +1974,27 @@ export function SettingsModal({
                             type="button"
                             className="sbx-btn sbx-btn-xs"
                             disabled={intBusyId === it.id}
+                            aria-label={`Discover resources for ${it.name}`}
                             onClick={() => void handleDiscoverIntegration(it.id)}
                           >
                             <IconRefresh size={11} /> Discover
                           </button>
-                          <button
-                            type="button"
-                            className="sbx-btn sbx-btn-xs"
-                            disabled={isDemo || !canAdmin || intBusyId === it.id}
-                            title={isDemo ? 'Read-only demo' : undefined}
-                            onClick={() => void handleDeleteIntegration(it.id)}
-                          >
-                            Delete
-                          </button>
+                          <Tooltip content="Read-only demo" disabled={!isDemo}>
+                            <Button
+                              type="button"
+                              className="sbx-btn sbx-btn-xs"
+                              disabled={isDemo || !canAdmin || intBusyId === it.id}
+                              focusableWhenDisabled
+                              aria-label={`Delete repository integration ${it.name}`}
+                              data-agent-confirm={`Disconnect integration ${it.name}`}
+                              onClick={(_e, details) => {
+                                if (isDemo || !canAdmin || intBusyId === it.id) return;
+                                void handleDeleteIntegration(it, details);
+                              }}
+                            >
+                              Delete
+                            </Button>
+                          </Tooltip>
                         </div>
                       </div>
 
@@ -1386,6 +2035,7 @@ export function SettingsModal({
                                     type="button"
                                     className="sbx-btn sbx-btn-xs"
                                     disabled={isDemo || !canAdmin || intBusyId === key}
+                                    aria-label={`Link ${r.name} in ${it.name}`}
                                     onClick={() => void handleLinkResource(it, r.id, r.kind || 'repo', r.name)}
                                   >
                                     Link
@@ -1404,6 +2054,7 @@ export function SettingsModal({
                             <button
                               type="button"
                               className="sbx-btn sbx-btn-xs"
+                              aria-label={`${copiedId === `ci-${it.id}` ? 'Copied' : 'Copy'} CI snippet for ${it.name}`}
                               onClick={() => copyText(`ci-${it.id}`, disc.ci_snippet!)}
                             >
                               {copiedId === `ci-${it.id}` ? <IconCheck size={11} /> : <IconCopy size={11} />}
@@ -1425,7 +2076,7 @@ export function SettingsModal({
               <form className="sbx-settings-card" onSubmit={(e) => void handleCreateRepoIntegration(e)}>
                 <div className="sbx-panel-title">Connect GitHub or GitLab</div>
                 <div className="sbx-settings-grid-2">
-                  <label style={{ display: 'grid', gap: 4 }}>
+                  <div className="sbx-m3b-field">
                     <span className="sbx-kpi-label">Provider</span>
                     <Select
                       ariaLabel="Repo Integration Provider"
@@ -1437,7 +2088,7 @@ export function SettingsModal({
                       ]}
                       onChange={(v) => setRepoProvider(v as 'github' | 'gitlab')}
                     />
-                  </label>
+                  </div>
                   <label style={{ display: 'grid', gap: 4 }}>
                     <span className="sbx-kpi-label">Display name</span>
                     <input
@@ -1463,27 +2114,42 @@ export function SettingsModal({
                       onChange={(e) => setRepoOrgOrUrl(e.target.value)}
                     />
                   </label>
-                  <label style={{ display: 'grid', gap: 4 }}>
-                    <span className="sbx-kpi-label">Access Token (encrypted at rest)</span>
-                    <input
-                      aria-label="Repo Access Token"
-                      type="password"
-                      className="sbx-input mono"
-                      disabled={isDemo || !canAdmin}
-                      placeholder={repoProvider === 'github' ? 'github_pat_...' : 'glpat-...'}
+                  <div className="sbx-m3b-field">
+                    <label htmlFor="settings-repo-token" className="sbx-kpi-label">
+                      Access Token (encrypted at rest)
+                    </label>
+                    <PasswordInput
                       value={repoToken}
-                      onChange={(e) => setRepoToken(e.target.value)}
-                    />
-                  </label>
+                      onValueChange={setRepoToken}
+                      disabled={isDemo || !canAdmin}
+                      autoComplete="off"
+                    >
+                      <PasswordInputControl
+                        id="settings-repo-token"
+                        aria-label="Repo Access Token"
+                        className="sbx-input mono"
+                        placeholder={repoProvider === 'github' ? 'github_pat_...' : 'glpat-...'}
+                        data-agent-secret=""
+                        onChange={(e) => setRepoToken(e.target.value)}
+                      />
+                      <PasswordInputToggle aria-label="Show / Hide masked field (settings-repo-cred)">
+                        {(st) => (st.visible ? 'Hide' : 'Show')}
+                      </PasswordInputToggle>
+                    </PasswordInput>
+                  </div>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                  <button
+                  <Button
                     type="submit"
                     className="sbx-btn sbx-btn-primary"
                     disabled={isDemo || !canAdmin || intBusyId === 'create-repo'}
+                    data-agent-confirm="Connect repository provider"
+                    onClick={(_e, details) => {
+                      repoIntegrationSourceRef.current = details.source;
+                    }}
                   >
                     {isDemo ? 'Read-only demo' : 'Connect Repository Provider'}
-                  </button>
+                  </Button>
                 </div>
               </form>
                 </>
@@ -1538,18 +2204,21 @@ export function SettingsModal({
                             type="button"
                             className="sbx-btn sbx-btn-xs"
                             disabled={intBusyId === it.id}
+                            aria-label={`Discover resources for ${it.name}`}
                             onClick={() => void handleDiscoverIntegration(it.id)}
                           >
                             <IconRefresh size={11} /> Discover
                           </button>
-                          <button
+                          <Button
                             type="button"
                             className="sbx-btn sbx-btn-xs"
                             disabled={isDemo || !canAdmin || intBusyId === it.id}
-                            onClick={() => void handleDeleteIntegration(it.id)}
+                            aria-label={`Delete cloud integration ${it.name}`}
+                            data-agent-confirm={`Disconnect integration ${it.name}`}
+                            onClick={(_e, details) => void handleDeleteIntegration(it, details)}
                           >
                             Delete
-                          </button>
+                          </Button>
                         </div>
                       </div>
 
@@ -1573,6 +2242,7 @@ export function SettingsModal({
                                     <button
                                       type="button"
                                       className="sbx-btn sbx-btn-xs"
+                                      aria-label={`Use for R2 (${r.name})`}
                                       onClick={() =>
                                         handlePrefillR2(
                                           r.endpoint || disc?.suggested_r2?.endpoint || '',
@@ -1588,6 +2258,7 @@ export function SettingsModal({
                                       type="button"
                                       className="sbx-btn sbx-btn-xs"
                                       disabled={isDemo || !canAdmin || intBusyId === key}
+                                      aria-label={`Attach K2 stream ${r.name}`}
                                       onClick={() =>
                                         void handleLinkResource(it, r.id, r.kind, r.name, {
                                           attachK2: true,
@@ -1620,6 +2291,7 @@ export function SettingsModal({
                                         type="button"
                                         className="sbx-btn sbx-btn-xs"
                                         disabled={isDemo || !canAdmin || intBusyId === key}
+                                        aria-label={`Bind ${r.name} in ${it.name}`}
                                         onClick={() => void handleLinkResource(it, r.id, r.kind, r.name)}
                                       >
                                         Bind
@@ -1640,7 +2312,7 @@ export function SettingsModal({
               <form className="sbx-settings-card" onSubmit={(e) => void handleCreateCloudIntegration(e)}>
                 <div className="sbx-panel-title">Connect AWS or Cloudflare</div>
                 <div className="sbx-settings-grid-2">
-                  <label style={{ display: 'grid', gap: 4 }}>
+                  <div className="sbx-m3b-field">
                     <span className="sbx-kpi-label">Provider</span>
                     <Select
                       ariaLabel="Cloud Integration Provider"
@@ -1652,7 +2324,7 @@ export function SettingsModal({
                       ]}
                       onChange={(v) => setCloudProvider(v as 'aws' | 'cloudflare')}
                     />
-                  </label>
+                  </div>
                   <label style={{ display: 'grid', gap: 4 }}>
                     <span className="sbx-kpi-label">Display name</span>
                     <input
@@ -1672,6 +2344,7 @@ export function SettingsModal({
                     <label style={{ display: 'grid', gap: 4 }}>
                       <span className="sbx-kpi-label">AWS Region</span>
                       <input
+                        aria-label="Settings AWS Region"
                         className="sbx-input mono"
                         disabled={isDemo || !canAdmin}
                         value={awsRegion}
@@ -1681,6 +2354,7 @@ export function SettingsModal({
                     <label style={{ display: 'grid', gap: 4 }}>
                       <span className="sbx-kpi-label">Account ID (optional)</span>
                       <input
+                        aria-label="Settings AWS Account ID"
                         className="sbx-input mono"
                         disabled={isDemo || !canAdmin}
                         placeholder="123456789012"
@@ -1691,74 +2365,117 @@ export function SettingsModal({
                     <label style={{ display: 'grid', gap: 4 }}>
                       <span className="sbx-kpi-label">Access Key ID</span>
                       <input
+                        aria-label="Settings AWS Access Key ID"
                         className="sbx-input mono"
                         disabled={isDemo || !canAdmin}
                         value={awsAccessKey}
                         onChange={(e) => setAwsAccessKey(e.target.value)}
                       />
                     </label>
-                    <label style={{ display: 'grid', gap: 4 }}>
-                      <span className="sbx-kpi-label">Secret Access Key</span>
-                      <input
-                        type="password"
-                        className="sbx-input mono"
-                        disabled={isDemo || !canAdmin}
+                    <div className="sbx-m3b-field">
+                      <label htmlFor="settings-aws-secret" className="sbx-kpi-label">
+                        Secret Access Key
+                      </label>
+                      <PasswordInput
                         value={awsSecretKey}
-                        onChange={(e) => setAwsSecretKey(e.target.value)}
-                      />
-                    </label>
+                        onValueChange={setAwsSecretKey}
+                        disabled={isDemo || !canAdmin}
+                        autoComplete="off"
+                      >
+                        <PasswordInputControl
+                          id="settings-aws-secret"
+                          aria-label="Settings AWS Secret Access Key"
+                          className="sbx-input mono"
+                          data-agent-secret=""
+                          onChange={(e) => setAwsSecretKey(e.target.value)}
+                        />
+                        <PasswordInputToggle aria-label="Show / Hide masked field (settings-aws-cred)">
+                          {(st) => (st.visible ? 'Hide' : 'Show')}
+                        </PasswordInputToggle>
+                      </PasswordInput>
+                    </div>
                   </div>
                 ) : (
                   <div className="sbx-settings-grid-2">
                     <label style={{ display: 'grid', gap: 4 }}>
                       <span className="sbx-kpi-label">Cloudflare Account ID</span>
                       <input
+                        aria-label="Settings Cloudflare Account ID"
                         className="sbx-input mono"
                         disabled={isDemo || !canAdmin}
                         value={cfAccountId}
                         onChange={(e) => setCfAccountId(e.target.value)}
                       />
                     </label>
-                    <label style={{ display: 'grid', gap: 4 }}>
-                      <span className="sbx-kpi-label">API Token (Zones/R2/K2)</span>
-                      <input
-                        type="password"
-                        className="sbx-input mono"
-                        disabled={isDemo || !canAdmin}
+                    <div className="sbx-m3b-field">
+                      <label htmlFor="settings-cf-token" className="sbx-kpi-label">
+                        API Token (Zones/R2/K2)
+                      </label>
+                      <PasswordInput
                         value={cfApiToken}
-                        onChange={(e) => setCfApiToken(e.target.value)}
-                      />
-                    </label>
+                        onValueChange={setCfApiToken}
+                        disabled={isDemo || !canAdmin}
+                        autoComplete="off"
+                      >
+                        <PasswordInputControl
+                          id="settings-cf-token"
+                          aria-label="Settings Cloudflare API Token"
+                          className="sbx-input mono"
+                          data-agent-secret=""
+                          onChange={(e) => setCfApiToken(e.target.value)}
+                        />
+                        <PasswordInputToggle aria-label="Show / Hide masked field (settings-cf-cred)">
+                          {(st) => (st.visible ? 'Hide' : 'Show')}
+                        </PasswordInputToggle>
+                      </PasswordInput>
+                    </div>
                     <label style={{ display: 'grid', gap: 4 }}>
                       <span className="sbx-kpi-label">R2 S3 Access Key ID (optional)</span>
                       <input
+                        aria-label="Settings Cloudflare R2 Access Key ID"
                         className="sbx-input mono"
                         disabled={isDemo || !canAdmin}
                         value={cfR2AccessKey}
                         onChange={(e) => setCfR2AccessKey(e.target.value)}
                       />
                     </label>
-                    <label style={{ display: 'grid', gap: 4 }}>
-                      <span className="sbx-kpi-label">R2 S3 Secret Key (optional)</span>
-                      <input
-                        type="password"
-                        className="sbx-input mono"
-                        disabled={isDemo || !canAdmin}
+                    <div className="sbx-m3b-field">
+                      <label htmlFor="settings-cf-r2-secret" className="sbx-kpi-label">
+                        R2 S3 Secret Key (optional)
+                      </label>
+                      <PasswordInput
                         value={cfR2SecretKey}
-                        onChange={(e) => setCfR2SecretKey(e.target.value)}
-                      />
-                    </label>
+                        onValueChange={setCfR2SecretKey}
+                        disabled={isDemo || !canAdmin}
+                        autoComplete="off"
+                      >
+                        <PasswordInputControl
+                          id="settings-cf-r2-secret"
+                          aria-label="Settings Cloudflare R2 Secret Key"
+                          className="sbx-input mono"
+                          data-agent-secret=""
+                          onChange={(e) => setCfR2SecretKey(e.target.value)}
+                        />
+                        <PasswordInputToggle aria-label="Show / Hide masked field (settings-cf-obj-cred)">
+                          {(st) => (st.visible ? 'Hide' : 'Show')}
+                        </PasswordInputToggle>
+                      </PasswordInput>
+                    </div>
                   </div>
                 )}
 
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                  <button
+                  <Button
                     type="submit"
                     className="sbx-btn sbx-btn-primary"
                     disabled={isDemo || !canAdmin || intBusyId === 'create-cloud'}
+                    data-agent-confirm="Connect cloud provider"
+                    onClick={(_e, details) => {
+                      cloudIntegrationSourceRef.current = details.source;
+                    }}
                   >
                     {isDemo ? 'Read-only demo' : 'Connect Cloud Provider'}
-                  </button>
+                  </Button>
                 </div>
               </form>
                 </>
@@ -1769,12 +2486,77 @@ export function SettingsModal({
           {/* 4. STORAGE & RETENTION */}
           {section === 'storage' && (
             <>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <span className="sbx-panel-title">Storage &amp; Retention</span>
-                  <span className="sbx-badge sbx-badge-ok mono">
-                    {(settingsData?.active_backend || storageBackend).toUpperCase()}
-                  </span>
+                  <HoverCard delay={250} closeDelay={120}>
+                    <HoverCardTrigger
+                      render={
+                        <button
+                          type="button"
+                          className="sbx-badge sbx-badge-ok mono"
+                          aria-label={`${(settingsData?.active_backend || storageBackend).toUpperCase()} — Active storage backend summary`}
+                        >
+                          {(settingsData?.active_backend || storageBackend).toUpperCase()}
+                        </button>
+                      }
+                    />
+                    <HoverCardContent side="bottom" align="start">
+                      <HoverCardArrow />
+                      <div className="sbx-ui-card-meta">
+                        <div className="sbx-ui-card-title">Active Storage Architecture</div>
+                        <div className="sbx-ui-card-row">
+                          <span>Format</span>
+                          <span className="mono">Apache Parquet + Zstd</span>
+                        </div>
+                        <div className="sbx-ui-card-row">
+                          <span>LRU cache</span>
+                          <span className="mono">{cacheMiB} MiB local NVMe</span>
+                        </div>
+                        <div className="sbx-ui-card-row">
+                          <span>Path style</span>
+                          <span className="mono">{s3PathStyle ? 'Enabled' : 'Virtual-hosted'}</span>
+                        </div>
+                      </div>
+                    </HoverCardContent>
+                  </HoverCard>
+                  <Popover>
+                    <PopoverTrigger
+                      render={
+                        <button
+                          type="button"
+                          className="sbx-m3b-info-btn"
+                          aria-label="K2 & S3/R2 guide — Storage, K2 Streams, and quota guide"
+                        >
+                          K2 &amp; S3/R2 guide
+                        </button>
+                      }
+                    />
+                    <PopoverContent side="bottom" align="start">
+                      <PopoverArrow />
+                      <div className="sbx-m3b-popover-meta">
+                        <div className="sbx-topbar-popover-head">
+                          <PopoverTitle>Storage, Quota &amp; K2 Streams</PopoverTitle>
+                          <PopoverClose aria-label="Close storage and K2 guide">
+                            <IconClose size={11} />
+                          </PopoverClose>
+                        </div>
+                        <PopoverDescription>
+                          Cloudflare R2 requires path-style URLs and region <code className="mono">auto</code>. K2 Streams consume durable edge logs from <code className="mono">latest</code> or <code className="mono">earliest</code> offset.
+                        </PopoverDescription>
+                        <div className="sbx-m3b-kv-list mono">
+                          <div className="sbx-m3b-kv-row">
+                            <span>Quota ceiling</span>
+                            <span>{formatBytes(settingsData?.tenant_settings?.platform_quota_bytes || 10 * GIB)}</span>
+                          </div>
+                          <div className="sbx-m3b-kv-row">
+                            <span>Audit retention</span>
+                            <span>Immutable (never pruned)</span>
+                          </div>
+                        </div>
+                      </div>
+                    </PopoverContent>
+                  </Popover>
                 </div>
                 {settingsLoading && <SectionSpinner label="Loading" />}
               </div>
@@ -1799,7 +2581,7 @@ export function SettingsModal({
                       onChange={(e) => setWorkspaceName(e.target.value)}
                     />
                   </label>
-                  <label style={{ display: 'grid', gap: 4 }}>
+                  <div className="sbx-m3b-field">
                     <span className="sbx-kpi-label">Cold storage backend</span>
                     <Select
                       ariaLabel="Storage Backend"
@@ -1822,7 +2604,7 @@ export function SettingsModal({
                         }
                       }}
                     />
-                  </label>
+                  </div>
                 </div>
 
                 {storageBackend !== 'local' && (
@@ -1899,18 +2681,29 @@ export function SettingsModal({
                         onChange={(e) => setS3AccessKey(e.target.value)}
                       />
                     </label>
-                    <label style={{ display: 'grid', gap: 4 }}>
-                      <span className="sbx-kpi-label">Secret Access Key</span>
-                      <input
-                        aria-label="S3 Secret Key"
-                        type="password"
-                        className="sbx-input mono"
-                        disabled={isDemo || !settingsData?.can_manage_storage}
-                        placeholder="Leave blank to keep stored secret"
+                    <div className="sbx-m3b-field">
+                      <label htmlFor="settings-s3-secret" className="sbx-kpi-label">
+                        Secret Access Key
+                      </label>
+                      <PasswordInput
                         value={s3SecretKey}
-                        onChange={(e) => setS3SecretKey(e.target.value)}
-                      />
-                    </label>
+                        onValueChange={setS3SecretKey}
+                        disabled={isDemo || !settingsData?.can_manage_storage}
+                        autoComplete="off"
+                      >
+                        <PasswordInputControl
+                          id="settings-s3-secret"
+                          aria-label="S3 Secret Key"
+                          className="sbx-input mono"
+                          placeholder="Leave blank to keep stored secret"
+                          data-agent-secret=""
+                          onChange={(e) => setS3SecretKey(e.target.value)}
+                        />
+                        <PasswordInputToggle aria-label="Show / Hide masked field (settings-s3-cred)">
+                          {(st) => (st.visible ? 'Hide' : 'Show')}
+                        </PasswordInputToggle>
+                      </PasswordInput>
+                    </div>
                     <div style={{ gridColumn: '1 / -1' }}>
                       <Switch
                         checked={s3PathStyle}
@@ -2005,7 +2798,7 @@ export function SettingsModal({
                         onChange={(e) => setK2StreamId(e.target.value)}
                       />
                     </label>
-                    <label style={{ display: 'grid', gap: 4 }}>
+                    <div className="sbx-m3b-field">
                       <span className="sbx-kpi-label">Start offset</span>
                       <Select
                         ariaLabel="K2 Start At"
@@ -2017,30 +2810,45 @@ export function SettingsModal({
                         ]}
                         onChange={setK2StartAt}
                       />
-                    </label>
-                    <label style={{ display: 'grid', gap: 4 }}>
-                      <span className="sbx-kpi-label">K2 Bearer Token</span>
-                      <input
-                        aria-label="K2 Token"
-                        type="password"
-                        className="sbx-input mono"
-                        disabled={isDemo || !canAdmin}
-                        placeholder={settingsData?.tenant_settings?.has_k2_token ? 'Stored' : 'cf_k2_...'}
+                    </div>
+                    <div className="sbx-m3b-field">
+                      <label htmlFor="settings-k2-token" className="sbx-kpi-label">
+                        K2 Bearer Token
+                      </label>
+                      <PasswordInput
                         value={k2Token}
-                        onChange={(e) => setK2Token(e.target.value)}
-                      />
-                    </label>
+                        onValueChange={setK2Token}
+                        disabled={isDemo || !canAdmin}
+                        autoComplete="off"
+                      >
+                        <PasswordInputControl
+                          id="settings-k2-token"
+                          aria-label="K2 Token"
+                          className="sbx-input mono"
+                          placeholder={settingsData?.tenant_settings?.has_k2_token ? 'Stored' : 'cf_k2_...'}
+                          data-agent-secret=""
+                          onChange={(e) => setK2Token(e.target.value)}
+                        />
+                        <PasswordInputToggle aria-label="Show / Hide masked field (settings-k2-cred)">
+                          {(st) => (st.visible ? 'Hide' : 'Show')}
+                        </PasswordInputToggle>
+                      </PasswordInput>
+                    </div>
                   </div>
                 )}
 
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                  <button
+                  <Button
                     type="submit"
                     className="sbx-btn sbx-btn-primary"
                     disabled={isDemo || !canAdmin || settingsBusy}
+                    data-agent-confirm="Save storage and retention settings"
+                    onClick={(_e, details) => {
+                      storageSaveSourceRef.current = details.source;
+                    }}
                   >
                     {isDemo ? 'Read-only demo' : settingsBusy ? 'Saving…' : 'Save Storage & Retention'}
-                  </button>
+                  </Button>
                 </div>
               </form>
 
@@ -2063,13 +2871,42 @@ export function SettingsModal({
                   </label>
                 </div>
                 <div className="sbx-settings-grid-3 mono tabular" style={{ fontSize: 12 }}>
-                  <div className="sbx-dossier-meta-card">
-                    <span className="sbx-kpi-label">Compressed Footprint</span>
-                    <strong>{costEstimate.compressedGb.toFixed(1)} GB</strong>
-                    <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                      from {costEstimate.rawGb.toFixed(0)} GB raw
-                    </span>
-                  </div>
+                  <HoverCard delay={250} closeDelay={120}>
+                    <HoverCardTrigger
+                      render={
+                        <button
+                          type="button"
+                          className="sbx-dossier-meta-card"
+                          style={{ textAlign: 'left', cursor: 'pointer' }}
+                          aria-label={`Compressed Footprint ${costEstimate.compressedGb.toFixed(1)} GB from ${costEstimate.rawGb.toFixed(0)} GB raw — calculation details`}
+                        >
+                          <span className="sbx-kpi-label">Compressed Footprint</span>
+                          <strong>{costEstimate.compressedGb.toFixed(1)} GB</strong>
+                          <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                            from {costEstimate.rawGb.toFixed(0)} GB raw
+                          </span>
+                        </button>
+                      }
+                    />
+                    <HoverCardContent side="top" align="start">
+                      <HoverCardArrow />
+                      <div className="sbx-ui-card-meta">
+                        <div className="sbx-ui-card-title">Parquet + Zstd Compression</div>
+                        <div className="sbx-ui-card-row">
+                          <span>Retention window</span>
+                          <span className="mono">{logsDays} days</span>
+                        </div>
+                        <div className="sbx-ui-card-row">
+                          <span>Raw volume</span>
+                          <span className="mono">{costEstimate.rawGb.toFixed(0)} GB</span>
+                        </div>
+                        <div className="sbx-ui-card-row">
+                          <span>Compression ratio</span>
+                          <span className="mono">7.5x Zstd</span>
+                        </div>
+                      </div>
+                    </HoverCardContent>
+                  </HoverCard>
                   <div className="sbx-dossier-meta-card">
                     <span className="sbx-kpi-label">AWS S3 Standard</span>
                     <strong>${costEstimate.s3MonthlyUsd.toFixed(2)}/mo</strong>
@@ -2085,7 +2922,7 @@ export function SettingsModal({
                 </div>
               </div>
 
-              {/* Safe Manual Dry-Run -> Confirm Cleanup */}
+              {/* Safe Manual Dry-Run -> AlertDialog Confirm Cleanup */}
               <div className="sbx-settings-card" data-testid="storage-cleanup-card">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <div>
@@ -2094,10 +2931,11 @@ export function SettingsModal({
                       Always previews expired segments before deletion. Immutable audit logs are never pruned.
                     </div>
                   </div>
-                  <button
+                  <Button
                     type="button"
                     className="sbx-btn"
                     disabled={isDemo || !canOperate || cleanupBusy}
+                    data-agent-confirm="Run storage retention cleanup"
                     onClick={() => void handleDryRunCleanup()}
                   >
                     {isDemo
@@ -2107,7 +2945,7 @@ export function SettingsModal({
                       : cleanupBusy
                       ? 'Scanning…'
                       : 'Dry-Run Cleanup'}
-                  </button>
+                  </Button>
                 </div>
 
                 {cleanupDryRun && (
@@ -2133,14 +2971,15 @@ export function SettingsModal({
                       >
                         Cancel
                       </button>
-                      <button
+                      <Button
                         type="button"
                         className="sbx-btn sbx-btn-danger sbx-btn-xs"
                         disabled={cleanupBusy || !cleanupDryRun.plan.confirm_token}
-                        onClick={() => void handleConfirmCleanup()}
+                        data-agent-confirm="Execute storage retention cleanup"
+                        onClick={(_e, details) => void handleConfirmCleanup(details)}
                       >
                         Confirm Cleanup
-                      </button>
+                      </Button>
                     </div>
                   </div>
                 )}
@@ -2163,8 +3002,42 @@ export function SettingsModal({
           {/* 5. USERS & PERMISSIONS (5-Role RBAC) */}
           {section === 'users' && (
             <>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <span className="sbx-panel-title">Users &amp; Permissions</span>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span className="sbx-panel-title">Users &amp; Permissions</span>
+                  <Popover>
+                    <PopoverTrigger
+                      render={
+                        <button
+                          type="button"
+                          className="sbx-m3b-info-btn"
+                          aria-label="RBAC matrix — Compare 5-role RBAC permissions"
+                        >
+                          RBAC matrix
+                        </button>
+                      }
+                    />
+                    <PopoverContent side="bottom" align="start">
+                      <PopoverArrow />
+                      <div className="sbx-m3b-popover-meta">
+                        <div className="sbx-topbar-popover-head">
+                          <PopoverTitle>5-Role Workspace RBAC</PopoverTitle>
+                          <PopoverClose aria-label="Close RBAC matrix">
+                            <IconClose size={11} />
+                          </PopoverClose>
+                        </div>
+                        <div className="sbx-m3b-kv-list mono">
+                          {ROLE_OPTIONS.map((r) => (
+                            <div key={r.value} className="sbx-m3b-kv-row">
+                              <span>{r.label}</span>
+                              <span>{r.hint}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </PopoverContent>
+                  </Popover>
+                </div>
                 {usersLoading && <SectionSpinner label="Loading" />}
               </div>
 
@@ -2207,21 +3080,88 @@ export function SettingsModal({
                       (users ?? []).map((u) => {
                         const rowLocked =
                           isDemo || !canAdmin || (isPrivilegedRole(u.role) && !canManageOwners);
+                        const roleInfo =
+                          ROLE_PERMISSIONS_MATRIX[u.role.toLowerCase()] ??
+                          ROLE_PERMISSIONS_MATRIX.viewer;
                         return (
                           <tr key={u.id} data-testid={`user-row-${u.email}`}>
                             <td className="mono" style={{ fontSize: 11.5 }}>{u.email}</td>
                             <td>
                               {rowLocked ? (
-                                <span className="sbx-badge sbx-badge-low mono">{u.role}</span>
+                                <HoverCard delay={250} closeDelay={120}>
+                                  <HoverCardTrigger
+                                    render={
+                                      <button
+                                        type="button"
+                                        className="sbx-badge sbx-badge-low mono"
+                                        aria-label={`RBAC permissions for ${u.email} (${u.role})`}
+                                      >
+                                        {u.role}
+                                      </button>
+                                    }
+                                  />
+                                  <HoverCardContent side="top" align="start">
+                                    <HoverCardArrow />
+                                    <div className="sbx-ui-card-meta">
+                                      <div className="sbx-ui-card-title">
+                                        Role: <span className="mono">{u.role}</span>
+                                      </div>
+                                      <p style={{ margin: 0, fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                                        {roleInfo.summary}
+                                      </p>
+                                      <div className="sbx-m3b-perm-list">
+                                        {roleInfo.capabilities.map((cap) => (
+                                          <span key={cap} className="sbx-badge sbx-badge-low">
+                                            {cap}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  </HoverCardContent>
+                                </HoverCard>
                               ) : (
-                                <Select
-                                  ariaLabel={`Role for ${u.email}`}
-                                  mono
-                                  value={u.role}
-                                  disabled={usersBusy}
-                                  options={canManageOwners ? ROLE_OPTIONS : NON_PRIVILEGED_ROLE_OPTIONS}
-                                  onChange={(v) => void handleUpdateUserRole(u, v as RoleType)}
-                                />
+                                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                  <Select
+                                    ariaLabel={`Role for ${u.email}`}
+                                    mono
+                                    value={u.role}
+                                    disabled={usersBusy}
+                                    options={canManageOwners ? ROLE_OPTIONS : NON_PRIVILEGED_ROLE_OPTIONS}
+                                    data-agent-confirm={`Change RBAC role for ${u.email}`}
+                                    onChange={(v, details) => void handleUpdateUserRole(u, v as RoleType, details)}
+                                  />
+                                  <HoverCard delay={250} closeDelay={120}>
+                                    <HoverCardTrigger
+                                      render={
+                                        <button
+                                          type="button"
+                                          className="sbx-m3b-info-btn"
+                                          aria-label={`Inspect permissions for ${u.email}`}
+                                        >
+                                          ?
+                                        </button>
+                                      }
+                                    />
+                                    <HoverCardContent side="top" align="start">
+                                      <HoverCardArrow />
+                                      <div className="sbx-ui-card-meta">
+                                        <div className="sbx-ui-card-title">
+                                          Role: <span className="mono">{u.role}</span>
+                                        </div>
+                                        <p style={{ margin: 0, fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                                          {roleInfo.summary}
+                                        </p>
+                                        <div className="sbx-m3b-perm-list">
+                                          {roleInfo.capabilities.map((cap) => (
+                                            <span key={cap} className="sbx-badge sbx-badge-low">
+                                              {cap}
+                                            </span>
+                                          ))}
+                                        </div>
+                                      </div>
+                                    </HoverCardContent>
+                                  </HoverCard>
+                                </div>
                               )}
                             </td>
                             <td>
@@ -2234,23 +3174,26 @@ export function SettingsModal({
                             </td>
                             <td style={{ textAlign: 'right' }}>
                               <div style={{ display: 'inline-flex', gap: 4 }}>
-                                <button
+                                <Button
                                   type="button"
                                   className="sbx-btn sbx-btn-xs"
                                   disabled={rowLocked || usersBusy}
-                                  onClick={() => void handleToggleUserDisabled(u)}
+                                  aria-label={`${u.disabled_at ? 'Enable' : 'Disable'} user ${u.email}`}
+                                  data-agent-confirm={`${u.disabled_at ? 'Enable' : 'Disable'} user ${u.email}`}
+                                  onClick={(_e, details) => void handleToggleUserDisabled(u, details)}
                                 >
                                   {u.disabled_at ? 'Enable' : 'Disable'}
-                                </button>
-                                <button
+                                </Button>
+                                <Button
                                   type="button"
                                   className="sbx-btn sbx-btn-danger sbx-btn-xs"
                                   disabled={rowLocked || usersBusy}
                                   aria-label={`Delete user ${u.email}`}
-                                  onClick={() => void handleDeleteUser(u)}
+                                  data-agent-confirm={`Delete user ${u.email}`}
+                                  onClick={(_e, details) => void handleDeleteUser(u, details)}
                                 >
                                   Delete
-                                </button>
+                                </Button>
                               </div>
                             </td>
                           </tr>
@@ -2277,21 +3220,32 @@ export function SettingsModal({
                       onChange={(e) => setNewUserEmail(e.target.value)}
                     />
                   </label>
-                  <label style={{ display: 'grid', gap: 4 }}>
-                    <span className="sbx-kpi-label">Password</span>
-                    <input
-                      aria-label="New User Password"
-                      type="password"
-                      required
-                      minLength={8}
-                      className="sbx-input"
-                      disabled={isDemo || !canAdmin}
-                      placeholder="Min 8 chars"
+                  <div className="sbx-m3b-field">
+                    <label htmlFor="settings-new-user-pw" className="sbx-kpi-label">
+                      Password
+                    </label>
+                    <PasswordInput
                       value={newUserPassword}
-                      onChange={(e) => setNewUserPassword(e.target.value)}
-                    />
-                  </label>
-                  <label style={{ display: 'grid', gap: 4 }}>
+                      onValueChange={setNewUserPassword}
+                      required
+                      disabled={isDemo || !canAdmin}
+                      autoComplete="new-password"
+                    >
+                      <PasswordInputControl
+                        id="settings-new-user-pw"
+                        aria-label="New User Password"
+                        minLength={8}
+                        className="sbx-input"
+                        placeholder="Min 8 chars"
+                        data-agent-secret=""
+                        onChange={(e) => setNewUserPassword(e.target.value)}
+                      />
+                      <PasswordInputToggle aria-label="Show / Hide masked field (settings-user-pass)">
+                        {(st) => (st.visible ? 'Hide' : 'Show')}
+                      </PasswordInputToggle>
+                    </PasswordInput>
+                  </div>
+                  <div className="sbx-m3b-field">
                     <span className="sbx-kpi-label">RBAC Role</span>
                     <Select
                       ariaLabel="New User Role"
@@ -2301,16 +3255,20 @@ export function SettingsModal({
                       options={canManageOwners ? ROLE_OPTIONS : NON_PRIVILEGED_ROLE_OPTIONS}
                       onChange={(v) => setNewUserRole(v as RoleType)}
                     />
-                  </label>
+                  </div>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                  <button
+                  <Button
                     type="submit"
                     className="sbx-btn sbx-btn-primary"
                     disabled={isDemo || !canAdmin || usersBusy}
+                    data-agent-confirm="Create workspace user"
+                    onClick={(_e, details) => {
+                      userCreateSourceRef.current = details.source;
+                    }}
                   >
                     {isDemo ? 'Read-only demo' : 'Add User'}
-                  </button>
+                  </Button>
                 </div>
               </form>
                 </>
@@ -2322,7 +3280,50 @@ export function SettingsModal({
           {section === 'agents' && (
             <>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                <span className="sbx-panel-title">AI Agents (MCP) &amp; Immutable Audit Trail</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span className="sbx-panel-title">AI Agents (MCP) &amp; Immutable Audit Trail</span>
+                  <Popover>
+                    <PopoverTrigger
+                      render={
+                        <button
+                          type="button"
+                          className="sbx-m3b-info-btn"
+                          aria-label="MCP endpoints — endpoint and tool details"
+                        >
+                          MCP endpoints
+                        </button>
+                      }
+                    />
+                    <PopoverContent side="bottom" align="start">
+                      <PopoverArrow />
+                      <div className="sbx-m3b-popover-meta">
+                        <div className="sbx-topbar-popover-head">
+                          <PopoverTitle>Model Context Protocol (MCP)</PopoverTitle>
+                          <PopoverClose aria-label="Close MCP endpoint details">
+                            <IconClose size={11} />
+                          </PopoverClose>
+                        </div>
+                        <PopoverDescription>
+                          Expose SIEMbox telemetry tools over Streamable HTTP or CLI stdio with per-agent RPM rate limits.
+                        </PopoverDescription>
+                        <div className="sbx-m3b-kv-list mono">
+                          <div className="sbx-m3b-kv-row">
+                            <span>HTTP URL</span>
+                            <span>{baseOrigin}/mcp</span>
+                          </div>
+                          <div className="sbx-m3b-kv-row">
+                            <span>Tools</span>
+                            <span>siql_query, posture, traces, triage</span>
+                          </div>
+                          <div className="sbx-m3b-kv-row">
+                            <span>Audit</span>
+                            <span>Every call SHA-256 chained</span>
+                          </div>
+                        </div>
+                      </div>
+                    </PopoverContent>
+                  </Popover>
+                </div>
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   {onPivotExplorer && canQueryAudit && (
                     <button
@@ -2333,15 +3334,31 @@ export function SettingsModal({
                       Query in Explorer
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className="sbx-btn sbx-btn-primary sbx-btn-xs"
-                    disabled={!canQueryAudit || auditVerifying}
-                    onClick={() => void handleVerifyAuditChain()}
-                  >
-                    <IconShieldCheck size={12} />
-                    {auditVerifying ? 'Verifying…' : 'Verify Chain Integrity'}
-                  </button>
+                  <HoverCard delay={250} closeDelay={120}>
+                    <HoverCardTrigger
+                      render={
+                        <button
+                          type="button"
+                          className="sbx-btn sbx-btn-primary sbx-btn-xs"
+                          disabled={!canQueryAudit || auditVerifying}
+                          onClick={() => void handleVerifyAuditChain()}
+                        >
+                          <IconShieldCheck size={12} />
+                          {auditVerifying ? 'Verifying…' : 'Verify Chain Integrity'}
+                        </button>
+                      }
+                    />
+                    <HoverCardContent side="bottom" align="end">
+                      <HoverCardArrow />
+                      <div className="sbx-ui-card-meta">
+                        <div className="sbx-ui-card-title">SHA-256 Chain Verification</div>
+                        <p style={{ margin: 0, fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                          Recomputes every entry hash from genesis <code className="mono">seq=1</code>{' '}
+                          to detect out-of-band deletions or tampering.
+                        </p>
+                      </div>
+                    </HoverCardContent>
+                  </HoverCard>
                 </div>
               </div>
 
@@ -2379,7 +3396,7 @@ export function SettingsModal({
                 ) : (
                   <>
                     {keysError && <div className="sbx-toast" role="alert">{keysError}</div>}
-                    <form onSubmit={(e) => void handleCreateAgentKey(e)} className="sbx-settings-grid-2">
+                    <form onSubmit={handleCreateAgentKeySubmit} className="sbx-settings-grid-2">
                       <label style={{ display: 'grid', gap: 4 }}>
                         <span className="sbx-kpi-label">Agent name</span>
                         <input
@@ -2390,7 +3407,7 @@ export function SettingsModal({
                           onChange={(e) => setAgentName(e.target.value)}
                         />
                       </label>
-                      <label style={{ display: 'grid', gap: 4 }}>
+                      <div className="sbx-m3b-field">
                         <span className="sbx-kpi-label">Permission tier</span>
                         <Select
                           ariaLabel="Agent Permission Tier"
@@ -2399,7 +3416,7 @@ export function SettingsModal({
                           options={AGENT_PERM_OPTIONS}
                           onChange={(v) => setAgentPerm(v as AgentPermissions)}
                         />
-                      </label>
+                      </div>
                       <label style={{ display: 'grid', gap: 4 }}>
                         <span className="sbx-kpi-label">Rate limit (RPM)</span>
                         <input
@@ -2424,15 +3441,24 @@ export function SettingsModal({
                         />
                       </label>
                       <div style={{ gridColumn: '1 / -1', display: 'flex', justifyContent: 'flex-end' }}>
-                        <button type="submit" className="sbx-btn sbx-btn-primary" disabled={keysBusy}>
+                        <Button
+                          type="submit"
+                          className="sbx-btn sbx-btn-primary"
+                          disabled={keysBusy}
+                          data-agent-confirm="Mint AI agent MCP key"
+                          onClick={(_e, details) => {
+                            agentKeySourceRef.current = details.source;
+                          }}
+                        >
                           Mint AI Agent Key
-                        </button>
+                        </Button>
                       </div>
                     </form>
 
                     {mintedAgentKey && (
                       <div
                         data-testid="minted-agent-key-banner"
+                        data-agent-secret=""
                         className="sbx-dossier-meta-card mono"
                         style={{
                           borderColor: 'rgba(16, 185, 129, 0.45)',
@@ -2482,14 +3508,16 @@ export function SettingsModal({
                                 </td>
                                 <td className="mono tabular">{k.rate_limit_rpm ?? 120}</td>
                                 <td style={{ textAlign: 'right' }}>
-                                  <button
+                                  <Button
                                     type="button"
                                     className="sbx-btn sbx-btn-danger sbx-btn-xs"
                                     disabled={keysBusy}
-                                    onClick={() => void handleRevokeKey(k.id)}
+                                    aria-label={`Revoke API key ${k.agent_name || k.name}`}
+                                    data-agent-confirm={`Revoke API key ${k.agent_name || k.name}`}
+                                    onClick={(_e, details) => void handleRevokeKey(k, details)}
                                   >
                                     Revoke
-                                  </button>
+                                  </Button>
                                 </td>
                               </tr>
                             ))}
@@ -2500,25 +3528,21 @@ export function SettingsModal({
                   </>
                 )}
 
-                {/* Copyable MCP Config Snippets */}
-                <div style={{ display: 'grid', gap: 6, paddingTop: 4 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <div className="sbx-tabs">
-                      <button
-                        type="button"
-                        className={`sbx-tab ${mcpSnippetTab === 'http' ? 'active' : ''}`}
-                        onClick={() => setMcpSnippetTab('http')}
-                      >
-                        Streamable HTTP (/mcp)
-                      </button>
-                      <button
-                        type="button"
-                        className={`sbx-tab ${mcpSnippetTab === 'stdio' ? 'active' : ''}`}
-                        onClick={() => setMcpSnippetTab('stdio')}
-                      >
-                        CLI Stdio (siembox mcp)
-                      </button>
-                    </div>
+                {/* Copyable MCP Config Snippets using Tabs */}
+                <Tabs<'http' | 'stdio'>
+                  value={mcpSnippetTab}
+                  onValueChange={(next, details) => {
+                    if (!next) return;
+                    if (!guardAgentChange(details, { label: 'Switch MCP snippet tab' })) return;
+                    setMcpSnippetTab(next);
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingTop: 4 }}>
+                    <TabsList aria-label="MCP transport snippets">
+                      <TabsTab value="http">Streamable HTTP (/mcp)</TabsTab>
+                      <TabsTab value="stdio">CLI Stdio (siembox mcp)</TabsTab>
+                      <TabsIndicator />
+                    </TabsList>
                     <button
                       type="button"
                       className="sbx-btn sbx-btn-xs"
@@ -2528,21 +3552,35 @@ export function SettingsModal({
                       {copiedId === `mcp-${mcpSnippetTab}` ? 'Copied' : 'Copy JSON'}
                     </button>
                   </div>
-                  <pre
-                    className="sbx-pre"
-                    style={{ maxHeight: 150 }}
-                    dangerouslySetInnerHTML={{
-                      __html: highlightCode('json', mcpSnippets[mcpSnippetTab]),
-                    }}
-                  />
-                </div>
+                  <TabsPanel value="http">
+                    <pre
+                      className="sbx-pre"
+                      data-agent-secret={mintedAgentKey ? '' : undefined}
+                      style={{ maxHeight: 150 }}
+                      dangerouslySetInnerHTML={{
+                        __html: highlightCode('json', mcpSnippets.http),
+                      }}
+                    />
+                  </TabsPanel>
+                  <TabsPanel value="stdio">
+                    <pre
+                      className="sbx-pre"
+                      data-agent-secret={mintedAgentKey ? '' : undefined}
+                      style={{ maxHeight: 150 }}
+                      dangerouslySetInnerHTML={{
+                        __html: highlightCode('json', mcpSnippets.stdio),
+                      }}
+                    />
+                  </TabsPanel>
+                </Tabs>
               </div>
 
-              {/* Live Audit Log Table */}
+              {/* Live Virtualized Audit Log Table inside ScrollArea */}
               <div className="sbx-settings-card" data-testid="settings-audit-table">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                     <span className="sbx-panel-title">Immutable Audit Log</span>
+                    <span className="sbx-badge sbx-badge-low mono tabular">{auditRows.length}</span>
                     {auditLoading && <SectionSpinner label="Loading" />}
                   </div>
                   {canQueryAudit && (
@@ -2569,69 +3607,134 @@ export function SettingsModal({
                 ) : (
                   <>
                     {auditError && <div className="sbx-toast" role="alert">{auditError}</div>}
-                <div className="sbx-table-wrap" style={{ maxHeight: 220, overflowY: 'auto' }}>
-                  <table className="sbx-table sbx-table-compact">
-                    <thead>
-                      <tr>
-                        <th>Seq</th>
-                        <th>Actor</th>
-                        <th>Action</th>
-                        <th>Resource</th>
-                        <th>Status</th>
-                        <th>Hash</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {auditEntries === null && auditLoading ? (
-                        <TableSkeleton columns={6} rows={3} />
-                      ) : (auditEntries ?? []).length === 0 ? (
-                        <tr>
-                          <td colSpan={6} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 14 }}>
-                            No audit records match this filter.
-                          </td>
-                        </tr>
-                      ) : (
-                        (auditEntries ?? []).map((ev) => (
-                          <tr key={ev.id}>
-                            <td className="mono tabular">#{ev.seq}</td>
-                            <td
-                              className="mono sbx-cell-truncate"
-                              style={{ maxWidth: 165, fontSize: 11 }}
-                              title={`${ev.actor_type} ${ev.actor_name || ev.actor_id}`}
+                    <ScrollArea className="sbx-m3b-scroll-area" style={{ height: 224 }}>
+                      <ScrollAreaViewport ref={auditVirtual.scrollerRef} style={{ height: 224 }}>
+                        <ScrollAreaContent>
+                          <div className="sbx-m3b-audit-header">
+                            <span>Seq</span>
+                            <span>Actor</span>
+                            <span>Action</span>
+                            <span>Resource</span>
+                            <span>Status</span>
+                            <span>Hash</span>
+                          </div>
+                          {auditEntries === null && auditLoading ? (
+                            <div style={{ padding: 14, color: 'var(--text-muted)', fontSize: 12 }}>
+                              Loading audit entries…
+                            </div>
+                          ) : auditRows.length === 0 ? (
+                            <div style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 14, fontSize: 12 }}>
+                              No audit records match this filter.
+                            </div>
+                          ) : (
+                            <div
+                              style={{
+                                position: 'relative',
+                                height: `${auditVirtual.totalSize}px`,
+                                minWidth: 580,
+                              }}
                             >
-                              <span className={`sbx-badge ${ev.actor_type === 'agent' ? 'sbx-badge-high' : 'sbx-badge-low'}`}>
-                                {ev.actor_type}
-                              </span>{' '}
-                              {ev.actor_name || ev.actor_id}
-                            </td>
-                            <td
-                              className="mono sbx-cell-truncate"
-                              style={{ maxWidth: 175, fontSize: 11 }}
-                              title={ev.action}
-                            >
-                              {ev.action}
-                            </td>
-                            <td
-                              className="mono sbx-cell-truncate"
-                              style={{ maxWidth: 145, fontSize: 11 }}
-                              title={`${ev.resource_type}:${ev.resource_id}`}
-                            >
-                              {ev.resource_type}:{ev.resource_id}
-                            </td>
-                            <td>
-                              <span className={`sbx-badge ${ev.status === 'ok' ? 'sbx-badge-ok' : 'sbx-badge-critical'}`}>
-                                {ev.status}
-                              </span>
-                            </td>
-                            <td className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }} title={ev.entry_hash}>
-                              {ev.entry_hash ? `${ev.entry_hash.slice(0, 8)}…` : '—'}
-                            </td>
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
-                </div>
+                              {auditVirtual.items.map((vItem) => {
+                                const ev = auditRows[vItem.index];
+                                if (!ev) return null;
+                                return (
+                                  <div
+                                    key={vItem.key}
+                                    ref={auditVirtual.measureRow(vItem.index)}
+                                    className="sbx-m3b-audit-row"
+                                    style={{
+                                      position: 'absolute',
+                                      top: 0,
+                                      left: 0,
+                                      width: '100%',
+                                      transform: `translateY(${vItem.start}px)`,
+                                    }}
+                                  >
+                                    <span className="mono tabular">#{ev.seq}</span>
+                                    <span
+                                      className="mono sbx-cell-truncate"
+                                      title={`${ev.actor_type} ${ev.actor_name || ev.actor_id}`}
+                                    >
+                                      <span className={`sbx-badge ${ev.actor_type === 'agent' ? 'sbx-badge-high' : 'sbx-badge-low'}`}>
+                                        {ev.actor_type}
+                                      </span>{' '}
+                                      {ev.actor_name || ev.actor_id}
+                                    </span>
+                                    <span className="mono sbx-cell-truncate" title={ev.action}>
+                                      {ev.action}
+                                    </span>
+                                    <span
+                                      className="mono sbx-cell-truncate"
+                                      title={`${ev.resource_type}:${ev.resource_id}`}
+                                    >
+                                      {ev.resource_type}:{ev.resource_id}
+                                    </span>
+                                    <span>
+                                      <span className={`sbx-badge ${ev.status === 'ok' ? 'sbx-badge-ok' : 'sbx-badge-critical'}`}>
+                                        {ev.status}
+                                      </span>
+                                    </span>
+                                    <span>
+                                      <Popover>
+                                        <PopoverTrigger
+                                          render={
+                                            <button
+                                              type="button"
+                                              className="sbx-m3b-hash-btn"
+                                              aria-label={`${ev.entry_hash ? `${ev.entry_hash.slice(0, 8)}…` : '—'} — Audit hash proof for seq ${ev.seq}`}
+                                            >
+                                              {ev.entry_hash ? `${ev.entry_hash.slice(0, 8)}…` : '—'}
+                                            </button>
+                                          }
+                                        />
+                                        <PopoverContent side="left" align="center">
+                                          <PopoverArrow />
+                                          <div className="sbx-m3b-popover-meta">
+                                            <div className="sbx-topbar-popover-head">
+                                              <PopoverTitle>Audit Entry #{ev.seq} Hash Proof</PopoverTitle>
+                                              <PopoverClose aria-label={`Close audit proof #${ev.seq}`}>
+                                                <IconClose size={11} />
+                                              </PopoverClose>
+                                            </div>
+                                            <PopoverDescription>
+                                              Chained SHA-256 digest linking previous sequence into tamper-evident log.
+                                            </PopoverDescription>
+                                            <div className="sbx-m3b-kv-list mono">
+                                              <div className="sbx-m3b-kv-row">
+                                                <span>Timestamp</span>
+                                                <span>{formatNsTimestamp(ev.timestamp)}</span>
+                                              </div>
+                                              <div className="sbx-m3b-kv-row">
+                                                <span>Actor</span>
+                                                <span>{ev.actor_type}:{ev.actor_name || ev.actor_id}</span>
+                                              </div>
+                                              <div className="sbx-m3b-kv-row">
+                                                <span>Prev hash</span>
+                                                <span>{ev.prev_hash || 'genesis (0000…)'}</span>
+                                              </div>
+                                              <div className="sbx-m3b-kv-row">
+                                                <span>Entry hash</span>
+                                                <span>{ev.entry_hash || '—'}</span>
+                                              </div>
+                                            </div>
+                                          </div>
+                                        </PopoverContent>
+                                      </Popover>
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </ScrollAreaContent>
+                      </ScrollAreaViewport>
+                      <ScrollAreaScrollbar orientation="vertical">
+                        <ScrollAreaThumb />
+                      </ScrollAreaScrollbar>
+                      <ScrollAreaScrollbar orientation="horizontal">
+                        <ScrollAreaThumb />
+                      </ScrollAreaScrollbar>
+                    </ScrollArea>
                   </>
                 )}
               </div>
@@ -2642,7 +3745,18 @@ export function SettingsModal({
           {section === 'keys' && (
             <>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <span className="sbx-panel-title">API Keys</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span className="sbx-panel-title">API Keys</span>
+                  <Tooltip content="Minted secrets are hashed at rest and shown only once">
+                    <button
+                      type="button"
+                      className="sbx-m3b-info-btn"
+                      aria-label="One-time secret — API key secret policy"
+                    >
+                      <IconLock size={10} /> One-time secret
+                    </button>
+                  </Tooltip>
+                </div>
                 {keysLoading && <SectionSpinner label="Loading" />}
               </div>
 
@@ -2655,7 +3769,7 @@ export function SettingsModal({
               ) : (
                 <>
                   {keysError && <div className="sbx-toast" role="alert">{keysError}</div>}
-                  <form className="sbx-settings-card" onSubmit={(e) => void handleCreateApiKey(e)}>
+                  <form className="sbx-settings-card" onSubmit={handleCreateApiKeySubmit}>
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                       <input
                         aria-label="Settings API Key Name"
@@ -2672,14 +3786,23 @@ export function SettingsModal({
                         options={apiKeyScopeOptions}
                         onChange={(v) => setApiKeyScope(v as KeyScope)}
                       />
-                      <button type="submit" className="sbx-btn sbx-btn-primary" disabled={keysBusy}>
+                      <Button
+                        type="submit"
+                        className="sbx-btn sbx-btn-primary"
+                        disabled={keysBusy}
+                        data-agent-confirm="Mint scoped API key"
+                        onClick={(_e, details) => {
+                          apiKeySourceRef.current = details.source;
+                        }}
+                      >
                         Mint API Key
-                      </button>
+                      </Button>
                     </div>
                   </form>
 
                   {mintedApiKey && (
                     <div
+                      data-agent-secret=""
                       className="sbx-dossier-meta-card mono"
                       style={{
                         borderColor: 'rgba(16, 185, 129, 0.45)',
@@ -2737,14 +3860,16 @@ export function SettingsModal({
                                   {formatNsTimestamp(k.created_at)}
                                 </td>
                                 <td style={{ textAlign: 'right' }}>
-                                  <button
+                                  <Button
                                     type="button"
                                     className="sbx-btn sbx-btn-danger sbx-btn-xs"
                                     disabled={keysBusy || revokeLocked}
-                                    onClick={() => void handleRevokeKey(k.id)}
+                                    aria-label={`Revoke API key ${k.name}`}
+                                    data-agent-confirm={`Revoke API key ${k.name}`}
+                                    onClick={(_e, details) => void handleRevokeKey(k, details)}
                                   >
                                     Revoke
-                                  </button>
+                                  </Button>
                                 </td>
                               </tr>
                             );
@@ -2759,6 +3884,103 @@ export function SettingsModal({
           )}
         </div>
       </div>
+
+      {/* Strict Guarded AlertDialog for all destructive/admin Settings mutations */}
+      <AlertDialog
+        open={Boolean(pendingAction)}
+        container={typeof document !== 'undefined' ? document.body : undefined}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && !confirmBusy) {
+            setPendingAction(null);
+          }
+        }}
+      >
+        <AlertDialogBackdrop />
+        <AlertDialogContent container={typeof document !== 'undefined' ? document.body : undefined}>
+          <AlertDialogTitle>{confirmMeta.title}</AlertDialogTitle>
+          <AlertDialogDescription>{confirmMeta.description}</AlertDialogDescription>
+          <div className="sbx-m3b-alert-actions">
+            <AlertDialogClose value="cancel" className="sbx-btn" disabled={confirmBusy}>
+              Cancel
+            </AlertDialogClose>
+            <AlertDialogClose
+              value="confirm"
+              className={confirmMeta.danger ? 'sbx-btn sbx-btn-danger' : 'sbx-btn sbx-btn-primary'}
+              disabled={confirmBusy}
+              data-agent-confirm={confirmMeta.confirmText}
+              action={async (_event, details) => {
+                if (!pendingAction) return;
+                const allowed = guardAgentChange(
+                  { source: details.source, reason: 'confirm' },
+                  {
+                    requireConfirm: true,
+                    confirmed: true,
+                    isDemo,
+                    label: confirmMeta.confirmText,
+                  }
+                );
+                if (!allowed) {
+                  setPendingAction(null);
+                  return;
+                }
+                setConfirmBusy(true);
+                try {
+                  switch (pendingAction.kind) {
+                    case 'cleanup':
+                      await executeConfirmCleanup();
+                      break;
+                    case 'create_api_key':
+                      await executeCreateApiKey(pendingAction.name, pendingAction.scope);
+                      break;
+                    case 'create_agent_key':
+                      await executeCreateAgentKey(
+                        pendingAction.name,
+                        pendingAction.perm,
+                        pendingAction.rpm,
+                        pendingAction.expiryDays
+                      );
+                      break;
+                    case 'revoke_key':
+                      await executeRevokeKey(pendingAction.record);
+                      break;
+                    case 'delete_user':
+                      await executeDeleteUser(pendingAction.user);
+                      break;
+                    case 'update_user_role':
+                      await executeUpdateUserRole(pendingAction.user, pendingAction.role);
+                      break;
+                    case 'toggle_user_disabled':
+                      await executeToggleUserDisabled(pendingAction.user, pendingAction.disabled);
+                      break;
+                    case 'delete_webhook':
+                      await executeDeleteWebhook(pendingAction.hook);
+                      break;
+                    case 'create_repo_integration':
+                      await executeCreateRepoIntegration();
+                      break;
+                    case 'create_cloud_integration':
+                      await executeCreateCloudIntegration();
+                      break;
+                    case 'delete_integration':
+                      await executeDeleteIntegration(pendingAction.integration);
+                      break;
+                  }
+                  recordAgentTelemetry({
+                    kind: 'action',
+                    name: `settings.${pendingAction.kind}`,
+                    detail: { confirmed: true, source: details.source },
+                  });
+                } finally {
+                  setConfirmBusy(false);
+                  setPendingAction(null);
+                }
+              }}
+            >
+              {confirmMeta.buttonLabel}
+            </AlertDialogClose>
+          </div>
+        </AlertDialogContent>
+      </AlertDialog>
     </Modal>
   );
 }

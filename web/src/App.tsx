@@ -1,5 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Button } from '@ui-sdk/react/button';
+import { OverlayHost } from '@ui-sdk/react/overlays';
 import { SiemboxApiClient } from './api/client';
+import {
+  mountConsoleAgent,
+  recordAgentTelemetry,
+  updateConsoleAgentContext,
+} from './agent/consoleAgent';
 import type {
   AuthStatusResponse,
   CommandFocus,
@@ -16,6 +23,8 @@ import {
   type ConsoleRouteState,
 } from './utils/router';
 import {
+  IconChevronDown,
+  IconClose,
   IconCommand,
   IconExplorer,
   IconLock,
@@ -37,6 +46,28 @@ import { SetupWizardModal } from './components/SetupWizardModal';
 import { Drawer } from './components/Dialog';
 import { Tooltip } from './components/Tooltip';
 import { ToastHost, toast } from './components/ToastHost';
+import {
+  HoverCard,
+  HoverCardArrow,
+  HoverCardContent,
+  HoverCardTrigger,
+  Menu,
+  MenuContent,
+  MenuGroup,
+  MenuGroupLabel,
+  MenuItem,
+  MenuSeparator,
+  MenuShortcut,
+  MenuTrigger,
+  Popover,
+  PopoverArrow,
+  PopoverClose,
+  PopoverContent,
+  PopoverDescription,
+  PopoverTitle,
+  PopoverTrigger,
+  useRovingFocus,
+} from './components/ui';
 import { WorkspaceSkeleton } from './components/Skeleton';
 import { PostureView, type PostureRouteSync } from './views/PostureView';
 import { OverviewView } from './views/OverviewView';
@@ -47,6 +78,64 @@ import { SiemView, type SiemRouteSync } from './views/SiemView';
 import { ScansView, type ScansRouteSync } from './views/ScansView';
 import { OnboardingView } from './views/OnboardingView';
 import './styles/console.css';
+
+interface ConsoleNavItem {
+  id: ConsoleViewId;
+  label: string;
+  shortcut: string;
+  icon: React.ReactNode;
+}
+
+function ConsoleNavList({
+  items,
+  activeView,
+  onSelectView,
+  onAfterSelect,
+  ariaLabel,
+}: {
+  items: ConsoleNavItem[];
+  activeView: ConsoleViewId;
+  onSelectView: (view: ConsoleViewId) => void;
+  onAfterSelect?: () => void;
+  ariaLabel: string;
+}) {
+  const roving = useRovingFocus({
+    orientation: 'vertical',
+    loop: true,
+    remember: true,
+    defaultStop: activeView,
+  });
+
+  return (
+    <nav className="sbx-nav" aria-label={ariaLabel}>
+      {items.map((item) => {
+        const isActive = activeView === item.id;
+        const itemProps = roving.getItemProps<HTMLElement>(item.id, {
+          preferred: isActive,
+        });
+        return (
+          <Button
+            key={item.id}
+            className={`sbx-nav-btn ${isActive ? 'active' : ''}`}
+            aria-current={isActive ? 'page' : undefined}
+            {...itemProps}
+            onClick={() => {
+              roving.remember(item.id);
+              onSelectView(item.id);
+              onAfterSelect?.();
+            }}
+          >
+            <span className="sbx-nav-label">
+              {item.icon}
+              <span>{item.label}</span>
+            </span>
+            <span className="sbx-kbd">{item.shortcut}</span>
+          </Button>
+        );
+      })}
+    </nav>
+  );
+}
 
 export function App() {
   const api = useMemo(() => new SiemboxApiClient(), []);
@@ -127,6 +216,90 @@ export function App() {
       (!principal && authStatus?.demo_enabled)
   );
   const authRequiredGate = Boolean(!booting && !principal && !authStatus?.demo_enabled);
+
+  const isDemoRef = useRef(isDemoMode);
+  isDemoRef.current = isDemoMode;
+  const authGateRef = useRef(authRequiredGate);
+  authGateRef.current = authRequiredGate;
+
+  useEffect(() => {
+    const unmount = mountConsoleAgent({
+      readOnly: () => authGateRef.current,
+      isDemo: () => isDemoRef.current,
+      context: {
+        view: route.view,
+        routePath: `${window.location.pathname}${window.location.search}`,
+        isDemo: isDemoMode,
+      },
+    });
+    return unmount;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const openModals: string[] = [];
+    if (paletteOpen) openModals.push('command-palette');
+    if (settingsOpen && !authRequiredGate) openModals.push('settings');
+    if (wizardOpen) openModals.push('setup-wizard');
+    if (authModalOpen || authRequiredGate) openModals.push('auth');
+    if (mobileNavOpen) openModals.push('mobile-nav');
+
+    updateConsoleAgentContext({
+      view: route.view,
+      routePath: `${window.location.pathname}${window.location.search}`,
+      isDemo: isDemoMode,
+      openModals,
+      tenantId: principal?.tenant_id,
+      role: principal?.role,
+      scope: principal?.scope,
+      settingsSection,
+    });
+  }, [
+    route.view,
+    isDemoMode,
+    paletteOpen,
+    settingsOpen,
+    settingsSection,
+    wizardOpen,
+    authModalOpen,
+    authRequiredGate,
+    mobileNavOpen,
+    principal,
+  ]);
+
+  const prevViewRef = useRef<ConsoleViewId | null>(null);
+  useEffect(() => {
+    if (prevViewRef.current !== route.view) {
+      prevViewRef.current = route.view;
+      recordAgentTelemetry({
+        kind: 'view',
+        name: route.view,
+        detail: {
+          routePath: `${window.location.pathname}${window.location.search}`,
+          isDemo: isDemoMode,
+        },
+      });
+    }
+  }, [route.view, isDemoMode]);
+
+  const prevModalsKeyRef = useRef('');
+  useEffect(() => {
+    const active: string[] = [];
+    if (paletteOpen) active.push('command-palette');
+    if (settingsOpen && !authRequiredGate) active.push('settings');
+    if (wizardOpen) active.push('setup-wizard');
+    if (authModalOpen || authRequiredGate) active.push('auth');
+    if (mobileNavOpen) active.push('mobile-nav');
+    const key = active.join(',');
+    if (key !== prevModalsKeyRef.current) {
+      prevModalsKeyRef.current = key;
+      recordAgentTelemetry({
+        kind: 'modal',
+        name: key || 'none',
+        detail: { openModals: active },
+      });
+    }
+  }, [paletteOpen, settingsOpen, authRequiredGate, wizardOpen, authModalOpen, mobileNavOpen]);
 
   const openSettings = useCallback(
     (section?: SettingsSectionId) => {
@@ -282,6 +455,11 @@ export function App() {
         if (paletteOpen) {
           e.preventDefault();
           setPaletteOpen(false);
+          return;
+        }
+        if (e.eventPhase === Event.AT_TARGET && mobileNavOpen) {
+          e.preventDefault();
+          setMobileNavOpen(false);
           return;
         }
         if (authModalOpen && !authRequiredGate) {
@@ -707,42 +885,28 @@ export function App() {
 
   const activeView = route.view;
 
-  const renderNavBody = (onSelect?: () => void) => (
+  const renderNavBody = (onSelect?: () => void, variant: 'rail' | 'drawer' = 'rail') => (
     <>
       <div className="sbx-brand">
         <div className="sbx-brand-logo">
           <SiemboxLogo size={22} alt="" />
           <span>Siembox</span>
         </div>
-        <span className="sbx-version-tag">v2.0.0</span>
+        <span className="sbx-version-tag">v2.1.0</span>
       </div>
 
-      <nav className="sbx-nav" aria-label="Console views">
-        {navItems.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            className={`sbx-nav-btn ${activeView === item.id ? 'active' : ''}`}
-            aria-current={activeView === item.id ? 'page' : undefined}
-            onClick={() => {
-              navigateView(item.id, false);
-              onSelect?.();
-            }}
-          >
-            <span className="sbx-nav-label">
-              {item.icon}
-              <span>{item.label}</span>
-            </span>
-            <span className="sbx-kbd">{item.shortcut}</span>
-          </button>
-        ))}
-      </nav>
+      <ConsoleNavList
+        items={navItems}
+        activeView={activeView}
+        ariaLabel={variant === 'drawer' ? 'Mobile console views' : 'Console views'}
+        onSelectView={(view) => navigateView(view, false)}
+        onAfterSelect={onSelect}
+      />
 
       <div className="sbx-rail-footer">
-        <button
-          type="button"
+        <Button
           className="sbx-nav-btn sbx-rail-settings-btn"
-          aria-label="Open Settings"
+          aria-label={variant === 'drawer' ? 'Open Settings from Drawer' : 'Open Settings'}
           onClick={() => {
             openSettings();
             onSelect?.();
@@ -752,8 +916,8 @@ export function App() {
             <IconSettings size={14} />
             <span>Settings</span>
           </span>
-          <span className="sbx-kbd">Ctrl+,</span>
-        </button>
+          <span className="sbx-kbd" aria-hidden="true">Ctrl+,</span>
+        </Button>
         <div className="sbx-shortcut-row">
           <span>Switch view</span>
           <span className="sbx-kbd">1–8</span>
@@ -777,7 +941,7 @@ export function App() {
       </a>
 
       <aside className="sbx-rail" aria-label="Primary Navigation">
-        {renderNavBody()}
+        {renderNavBody(undefined, 'rail')}
       </aside>
 
       <Drawer
@@ -786,25 +950,117 @@ export function App() {
         ariaLabel="Navigation Drawer"
         side="left"
       >
-        <div className="sbx-drawer-nav">{renderNavBody(() => setMobileNavOpen(false))}</div>
+        <div className="sbx-drawer-nav">
+          {renderNavBody(() => setMobileNavOpen(false), 'drawer')}
+        </div>
       </Drawer>
 
       <div className="sbx-main">
         <header className="sbx-topbar">
           <div className="sbx-topbar-left">
-            <button
-              type="button"
+            <Button
               className="sbx-btn sbx-btn-xs sbx-mobile-menu-btn"
               aria-label="Open navigation menu"
               aria-expanded={mobileNavOpen}
               onClick={() => setMobileNavOpen(true)}
             >
               <IconMenu size={15} />
-            </button>
-            <span className="sbx-tenant-pill" title={principal?.tenant_id ?? 'demo'}>
-              <strong>{principal?.tenant_id ?? 'demo'}</strong>
-            </span>
-            {isDemoMode && <span className="sbx-demo-banner">READ-ONLY DEMO</span>}
+            </Button>
+            <HoverCard delay={300} closeDelay={120}>
+              <HoverCardTrigger
+                render={
+                  <button
+                    type="button"
+                    className="sbx-tenant-pill sbx-tenant-trigger"
+                    title={principal?.tenant_id ?? 'demo'}
+                    aria-label={`Workspace ${principal?.tenant_id ?? 'demo'}`}
+                  >
+                    <strong>{principal?.tenant_id ?? 'demo'}</strong>
+                  </button>
+                }
+              />
+              <HoverCardContent side="bottom" align="start">
+                <HoverCardArrow />
+                <div className="sbx-ui-card-meta">
+                  <div className="sbx-ui-card-title">
+                    Workspace:{' '}
+                    <span className="mono">{principal?.tenant_id ?? 'demo'}</span>
+                  </div>
+                  <div className="sbx-ui-card-row">
+                    <span>Access mode</span>
+                    <span className="mono">
+                      {isDemoMode ? 'Read-Only Demo' : 'Authenticated'}
+                    </span>
+                  </div>
+                  <div className="sbx-ui-card-row">
+                    <span>Principal</span>
+                    <span className="mono">
+                      {principal?.email ?? principal?.role ?? principal?.scope ?? 'demo-guest'}
+                    </span>
+                  </div>
+                  <div className="sbx-ui-card-row">
+                    <span>Active view</span>
+                    <span className="mono">{activeView}</span>
+                  </div>
+                </div>
+              </HoverCardContent>
+            </HoverCard>
+
+            <Popover>
+              <PopoverTrigger
+                render={
+                  <button
+                    type="button"
+                    className={
+                      isDemoMode
+                        ? 'sbx-demo-banner sbx-status-trigger'
+                        : 'sbx-status-pill sbx-status-trigger'
+                    }
+                    aria-label={isDemoMode ? 'READ-ONLY DEMO — Demo mode status' : 'LIVE — Connection status'}
+                  >
+                    {isDemoMode ? 'READ-ONLY DEMO' : 'LIVE'}
+                  </button>
+                }
+              />
+              <PopoverContent side="bottom" align="start" className="sbx-topbar-popover">
+                <PopoverArrow />
+                <div className="sbx-topbar-popover-head">
+                  <PopoverTitle>
+                    {isDemoMode ? 'Read-Only Demo Workspace' : 'Live Console Connected'}
+                  </PopoverTitle>
+                  <PopoverClose
+                    aria-label={
+                      isDemoMode ? 'Close demo status' : 'Close connection status'
+                    }
+                  >
+                    <IconClose size={11} />
+                  </PopoverClose>
+                </div>
+                <PopoverDescription>
+                  {isDemoMode
+                    ? 'Exploratory telemetry is active. Configuration updates and destructive operations require signing in.'
+                    : `Connected as ${principal?.email ?? principal?.scope ?? 'operator'} on workspace ${principal?.tenant_id ?? 'default'}.`}
+                </PopoverDescription>
+                <div className="sbx-topbar-popover-actions">
+                  {isDemoMode && (
+                    <Button
+                      className="sbx-btn sbx-btn-xs sbx-btn-primary"
+                      onClick={() => setAuthModalOpen(true)}
+                    >
+                      <IconLock size={11} /> Sign in
+                    </Button>
+                  )}
+                  <Button
+                    className="sbx-btn sbx-btn-xs"
+                    onClick={() => openSettings()}
+                    disabled={authRequiredGate}
+                  >
+                    Settings
+                  </Button>
+                </div>
+              </PopoverContent>
+            </Popover>
+
             {chordArmed && (
               <span className="sbx-chord-pill" role="status">
                 G … (P / O / E / T / M / S / C / K)
@@ -813,20 +1069,72 @@ export function App() {
           </div>
 
           <div className="sbx-topbar-right">
+            <Menu>
+              <MenuTrigger
+                aria-label="Quick Actions"
+                className="sbx-btn sbx-topbar-actions-btn"
+              >
+                <IconChevronDown size={12} />
+                <span className="sbx-topbar-actions-label">Actions</span>
+              </MenuTrigger>
+              <MenuContent align="end" sideOffset={6}>
+                <MenuGroup>
+                  <MenuGroupLabel>Jump to View</MenuGroupLabel>
+                  <MenuItem onSelect={() => navigateView('posture', true)}>
+                    Posture <MenuShortcut>G P</MenuShortcut>
+                  </MenuItem>
+                  <MenuItem onSelect={() => navigateView('overview', true)}>
+                    Overview <MenuShortcut>G O</MenuShortcut>
+                  </MenuItem>
+                  <MenuItem onSelect={() => navigateView('explorer', true)}>
+                    Explorer <MenuShortcut>G E</MenuShortcut>
+                  </MenuItem>
+                  <MenuItem onSelect={() => navigateView('traces', true)}>
+                    Traces <MenuShortcut>G T</MenuShortcut>
+                  </MenuItem>
+                  <MenuItem onSelect={() => navigateView('siem', true)}>
+                    SIEM <MenuShortcut>G S</MenuShortcut>
+                  </MenuItem>
+                  <MenuItem onSelect={() => navigateView('scans', true)}>
+                    Scans <MenuShortcut>G C</MenuShortcut>
+                  </MenuItem>
+                </MenuGroup>
+                <MenuSeparator />
+                <MenuGroup>
+                  <MenuGroupLabel>Console Tools</MenuGroupLabel>
+                  <MenuItem onSelect={() => setPaletteOpen(true)}>
+                    Command Palette <MenuShortcut>Ctrl+K</MenuShortcut>
+                  </MenuItem>
+                  <MenuItem onSelect={() => openSettings()} disabled={authRequiredGate}>
+                    Workspace Settings <MenuShortcut>Ctrl+,</MenuShortcut>
+                  </MenuItem>
+                  <MenuItem onSelect={() => setWizardOpen(true)} disabled={authRequiredGate}>
+                    Guided Setup Wizard
+                  </MenuItem>
+                  {isDemoMode || !principal ? (
+                    <MenuItem onSelect={() => setAuthModalOpen(true)}>Sign in</MenuItem>
+                  ) : (
+                    <MenuItem destructive onSelect={() => void handleLogout()}>
+                      Sign out
+                    </MenuItem>
+                  )}
+                </MenuGroup>
+              </MenuContent>
+            </Menu>
+
             <Tooltip
               content="Workspace Settings"
               shortcut="Ctrl+,"
               side="bottom"
               align="right"
             >
-              <button
-                type="button"
+              <Button
                 className="sbx-btn"
                 onClick={() => openSettings()}
                 aria-label="Workspace Settings"
               >
                 <IconSettings size={13} />
-              </button>
+              </Button>
             </Tooltip>
 
             <Tooltip
@@ -835,26 +1143,24 @@ export function App() {
               side="bottom"
               align="right"
             >
-              <button
-                type="button"
+              <Button
                 className="sbx-btn"
                 onClick={() => setPaletteOpen(true)}
                 aria-label="Open Command Palette"
               >
                 <IconSearch size={13} />
-                <span className="sbx-topbar-cmd-label">Commands</span>
-                <span className="sbx-kbd">Ctrl+K</span>
-              </button>
+                <span className="sbx-topbar-cmd-label">Command</span>
+                <span className="sbx-kbd" aria-hidden="true">Ctrl+K</span>
+              </Button>
             </Tooltip>
 
             {isDemoMode || !principal ? (
-              <button
-                type="button"
+              <Button
                 className="sbx-btn sbx-btn-primary"
                 onClick={() => setAuthModalOpen(true)}
               >
                 <IconLock size={12} /> Sign in
-              </button>
+              </Button>
             ) : (
               <div className="sbx-topbar-user">
                 <span
@@ -863,13 +1169,12 @@ export function App() {
                 >
                   {principal.email ?? principal.scope}
                 </span>
-                <button
-                  type="button"
+                <Button
                   className="sbx-btn sbx-btn-xs"
                   onClick={() => void handleLogout()}
                 >
                   Sign out
-                </button>
+                </Button>
               </div>
             )}
           </div>
@@ -1059,6 +1364,7 @@ export function App() {
         onLogin={handleLogin}
       />
 
+      <OverlayHost />
       <ToastHost />
     </div>
   );

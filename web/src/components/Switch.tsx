@@ -1,4 +1,5 @@
 import { useId } from 'react';
+import { Switch as UiSwitch, SwitchThumb } from '@ui-sdk/react/switch';
 
 interface SwitchProps {
   checked: boolean;
@@ -13,25 +14,22 @@ export function Switch({ checked, onChange, label, disabled = false }: SwitchPro
 
   return (
     <div className="sbx-switch-row">
-      <button
+      <UiSwitch
         id={switchId}
-        type="button"
-        role="checkbox"
-        aria-checked={checked}
-        aria-labelledby={labelId}
+        checked={checked}
         disabled={disabled}
+        aria-labelledby={labelId}
         className="sbx-switch"
-        data-checked={checked ? 'true' : 'false'}
-        onClick={() => onChange(!checked)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') {
-            e.preventDefault();
-            onChange(!checked);
+        onCheckedChange={(nextChecked, details) => {
+          if (disabled) {
+            details.cancel();
+            return;
           }
+          onChange(nextChecked);
         }}
       >
-        <span className="sbx-switch-thumb" aria-hidden="true" />
-      </button>
+        <SwitchThumb className="sbx-switch-thumb" />
+      </UiSwitch>
       <label id={labelId} htmlFor={switchId} className="sbx-switch-label">
         {label}
       </label>

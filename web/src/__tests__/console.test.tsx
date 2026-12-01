@@ -669,7 +669,7 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     const critBadges = await screen.findAllByText(/CRITICAL PATH/i);
     expect(critBadges.length).toBeGreaterThanOrEqual(2);
 
-    fireEvent.click(screen.getByRole('button', { name: /Correlated Logs/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /Correlated Logs/i }));
     expect(await screen.findByText(/pq: syntax error at UNION SELECT/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Service Map/i }));
@@ -704,7 +704,7 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     ).toBeInTheDocument();
     expect(screen.getByText('SSH Brute Force Burst')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /MITRE ATT&CK/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /MITRE ATT&CK/i }));
     const mitreCell = await screen.findByTestId('mitre-cell-T1190');
     fireEvent.click(mitreCell);
 
@@ -717,7 +717,7 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     ).toBeInTheDocument();
     expect(screen.queryByText('SSH Brute Force Burst')).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /Rule Studio & Replay/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /Rule Studio & Replay/i }));
     fireEvent.click(await screen.findByRole('button', { name: /Load Sample Attack/i }));
     fireEvent.click(screen.getByRole('button', { name: /Run Replay/i }));
 
@@ -789,14 +789,14 @@ describe('Siembox Operator Web Console (Task 6)', () => {
 
     // Explorer custom Select (Time Range & Row Limit)
     fireEvent.keyDown(window, { key: '3' });
-    const rangeCombo = await screen.findByRole('combobox', { name: 'Time Range' });
+    const rangeCombo = await screen.findByRole('combobox', { name: /Time Range/i });
     fireEvent.click(rangeCombo);
-    const rangeMenu = screen.getByRole('listbox', { name: 'Time Range' });
+    const rangeMenu = screen.getByRole('listbox', { name: /Time Range/i });
     fireEvent.click(within(rangeMenu).getByRole('option', { name: 'Last 1h' }));
     expect(rangeCombo).toHaveTextContent('Last 1h');
 
     // Opening a combobox via keyboard and pressing '6' type-ahead must NOT jump to SIEM view
-    const limitCombo = screen.getByRole('combobox', { name: 'Row Limit' });
+    const limitCombo = screen.getByRole('combobox', { name: /Row Limit/i });
     fireEvent.keyDown(limitCombo, { key: 'ArrowDown' });
     fireEvent.keyDown(limitCombo, { key: '5' });
     fireEvent.keyDown(limitCombo, { key: 'Enter' });
@@ -805,7 +805,7 @@ describe('Siembox Operator Web Console (Task 6)', () => {
 
     // Metrics custom Switch (Overlay p95 / p99 Quantiles)
     fireEvent.keyDown(window, { key: '5' });
-    const quantileSwitch = await screen.findByRole('checkbox', {
+    const quantileSwitch = await screen.findByRole('switch', {
       name: /Overlay p95 \/ p99 Quantiles/i,
     });
     expect(quantileSwitch).toHaveAttribute('aria-checked', 'true');
@@ -822,7 +822,7 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     expect(await screen.findByRole('dialog', { name: 'Navigation Drawer' })).toBeInTheDocument();
     fireEvent.keyDown(window, { key: '3' });
     expect(screen.queryByLabelText(/SiQL Query/i)).not.toBeInTheDocument();
-    fireEvent.keyDown(window, { key: 'Escape' });
+    fireEvent.keyDown(document, { key: 'Escape' });
 
     // Switch to Traces, press Enter in Filter Service, and activate a Service Map node via keyboard
     fireEvent.keyDown(window, { key: '4' });
@@ -865,7 +865,7 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     expect(screen.queryByText(/Detected Stripe Secret Token/i)).not.toBeInTheDocument();
 
     // Optimistic triage PATCH
-    const resolveBtn = screen.getByRole('button', { name: 'Resolve' });
+    const resolveBtn = screen.getByRole('button', { name: /^Resolve finding/i });
     fireEvent.click(resolveBtn);
     await waitFor(() => {
       expect(
@@ -876,15 +876,15 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     });
 
     // Switch to Scan runs and CI integration tabs
-    fireEvent.click(screen.getByRole('button', { name: /Scan runs/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /Scan runs/i }));
     expect(await screen.findByText(/-1 fixed/i)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /CI integration/i }));
-    fireEvent.click(screen.getByRole('button', { name: /GitLab CI/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /CI integration/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /GitLab CI/i }));
     expect(await screen.findByText(/\.gitlab-ci\.yml security posture gate/i)).toBeInTheDocument();
 
     // Switch back to Findings and click LIVE runtime correlation badge -> jumps to Traces
-    fireEvent.click(screen.getByRole('button', { name: /^Findings/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /^Findings/i }));
     const liveBadge = await screen.findByRole('button', { name: /LIVE: api-gateway/i });
     fireEvent.click(liveBadge);
     expect(await screen.findByText('POST /checkout')).toBeInTheDocument();

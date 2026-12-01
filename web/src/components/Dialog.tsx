@@ -1,11 +1,111 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import React, { useEffect, useRef } from 'react';
+import {
+  Dialog as UiDialog,
+  DialogBackdrop as UiDialogBackdrop,
+  DialogClose,
+  DialogContent as UiDialogContent,
+  DialogDescription,
+  DialogShortcut,
+  DialogTitle,
+  DialogTrigger,
+  createDialogController,
+  type DialogApi,
+  type DialogBackdropState,
+  type DialogCloseActionDetails,
+  type DialogCloseProps,
+  type DialogCloseState,
+  type DialogContentProps,
+  type DialogContentState,
+  type DialogController,
+  type DialogDismissAttemptDetails,
+  type DialogDismissReason,
+  type DialogFinalFocus,
+  type DialogInitialFocus,
+  type DialogOpenChangeDetails,
+  type DialogOpenChangeReason,
+  type DialogOptions,
+  type DialogPayloadChangeReason,
+  type DialogPrimitive,
+  type DialogProps,
+  type DialogSharedOptions,
+  type DialogShortcutProps,
+  type DialogShortcutState,
+  type DialogTriggerProps,
+  type DialogTriggerState,
+} from '@ui-sdk/react/dialog';
+import {
+  Drawer as UiDrawer,
+  DrawerBackdrop as UiDrawerBackdrop,
+  DrawerClose,
+  DrawerContent as UiDrawerContent,
+  DrawerDescription,
+  DrawerHandle,
+  DrawerOutlet,
+  DrawerShortcut,
+  DrawerTitle,
+  DrawerTrigger,
+  createDrawerController,
+  sheetPhysics,
+  type DrawerApi,
+  type DrawerBackdropState,
+  type DrawerContentProps,
+  type DrawerContentState,
+  type DrawerController,
+  type DrawerDismissAttemptDetails,
+  type DrawerDismissReason,
+  type DrawerDriver,
+  type DrawerHandleState,
+  type DrawerKeyframes,
+  type DrawerOpenChangeReason,
+  type DrawerOptions,
+  type DrawerOutletProps,
+  type DrawerOutletState,
+  type DrawerPayloadChangeReason,
+  type DrawerPrimitive,
+  type DrawerProps as UiDrawerProps,
+  type DrawerSide,
+  type DrawerSnapPointChangeReason,
+  type DrawerTriggerProps,
+  type SheetPhysics,
+  type SnapPoint,
+} from '@ui-sdk/react/drawer';
+import {
+  AlertDialog as UiAlertDialog,
+  AlertDialogBackdrop as UiAlertDialogBackdrop,
+  AlertDialogClose as UiAlertDialogClose,
+  AlertDialogContent as UiAlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogShortcut,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+  confirm,
+  createAlertDialogController,
+  createConfirm,
+  type AlertDialogBackdropState,
+  type AlertDialogCloseActionDetails,
+  type AlertDialogCloseProps,
+  type AlertDialogCloseState,
+  type AlertDialogContentProps,
+  type AlertDialogContentState,
+  type AlertDialogController,
+  type AlertDialogOpenChangeReason,
+  type AlertDialogOptions,
+  type AlertDialogPayloadChangeReason,
+  type AlertDialogPrimitive,
+  type AlertDialogProps,
+  type AlertDialogShortcutProps,
+  type AlertDialogShortcutState,
+  type AlertDialogTriggerProps,
+  type AlertDialogTriggerState,
+  type ConfirmEntry,
+  type ConfirmOptions,
+} from '@ui-sdk/react/alert-dialog';
 
 const FOCUSABLE_SELECTOR =
   'input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"]):not([disabled])';
 
 // Track active dialog stack and original non-dialog focus so nested or chained modals
-// (e.g. CommandPalette -> SettingsModal -> Close) always restore focus cleanly.
+// always restore focus cleanly when useDialogFocusTrap is used directly.
 const openDialogStack: Array<React.RefObject<HTMLDivElement | null>> = [];
 let rootPreDialogFocus: HTMLElement | null = null;
 
@@ -16,15 +116,17 @@ function isTopDialog(containerRef: React.RefObject<HTMLDivElement | null>): bool
   );
 }
 
+/**
+ * Legacy focus-trap hook kept exported for backward compatibility.
+ */
 export function useDialogFocusTrap(
   open: boolean,
-  containerRef: React.RefObject<HTMLDivElement | null>
+  containerRef: React.RefObject<HTMLDivElement | null>,
 ): void {
   const prevFocusRef = useRef<HTMLElement | null>(null);
   const fallbackFocusRef = useRef<HTMLElement | null>(null);
   const wasOpenRef = useRef(false);
 
-  // Capture trigger focus before React commits any autofocus child inside the dialog.
   if (open && !wasOpenRef.current && typeof document !== 'undefined') {
     const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     prevFocusRef.current = active;
@@ -52,7 +154,7 @@ export function useDialogFocusTrap(
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Tab' || !containerRef.current || !isTopDialog(containerRef)) return;
       const focusables = Array.from(
-        containerRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
+        containerRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
       ).filter((el) => {
         if (el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
         const style = window.getComputedStyle(el);
@@ -103,19 +205,20 @@ export function useDialogFocusTrap(
   }, [open, containerRef]);
 }
 
-interface ModalProps {
+export interface ModalProps {
   open: boolean;
   onClose: () => void;
   ariaLabel: string;
   required?: boolean;
   width?: string;
   className?: string;
+  container?: Element | DocumentFragment | null;
   children: React.ReactNode;
 }
 
 /**
- * Centered dialog with interruptible CSS transition (`[data-open="true"]`, never `@keyframes`),
- * scale(0.95) -> scale(1) from 50% 50%, viewport portal, focus trap, and Escape dismissal.
+ * Centered modal dialog backed by `@ui-sdk/react/dialog`.
+ * Renders into `document.body` by default so dialog content never sits inside an ancestor `<form>`.
  */
 export function Modal({
   open,
@@ -124,256 +227,281 @@ export function Modal({
   required = false,
   width = 'min(520px, 94vw)',
   className = '',
+  container,
   children,
 }: ModalProps) {
-  const [rendered, setRendered] = useState(open);
-  const [visible, setVisible] = useState(false);
-  const panelRef = useRef<HTMLDivElement>(null);
+  const dialogController = React.useMemo(() => createDialogController(), []);
+  const openRef = React.useRef(open);
+  openRef.current = open;
 
-  useDialogFocusTrap(open, panelRef);
-
-  useEffect(() => {
-    if (open) {
-      setRendered(true);
-      let raf2 = 0;
-      const raf1 = window.requestAnimationFrame(() => {
-        raf2 = window.requestAnimationFrame(() => setVisible(true));
-      });
-      return () => {
-        window.cancelAnimationFrame(raf1);
-        window.cancelAnimationFrame(raf2);
-      };
+  React.useLayoutEffect(() => {
+    if (open && !dialogController.isOpen()) {
+      dialogController.setOpen(true);
+    } else if (!open && dialogController.isOpen()) {
+      dialogController.setOpen(false);
     }
-    setVisible(false);
-    const timer = window.setTimeout(() => setRendered(false), 180);
-    return () => window.clearTimeout(timer);
-  }, [open]);
+  }, [open, dialogController]);
 
-  useEffect(() => {
-    if (!open || required) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.defaultPrevented && isTopDialog(panelRef)) {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, required, onClose]);
+  const resolvedContainer =
+    container !== undefined ? container : typeof document !== 'undefined' ? document.body : undefined;
 
-  if (!rendered) return null;
-
-  const overlay = (
-    <div
-      className="sbx-backdrop sbx-modal-backdrop"
-      data-open={visible ? 'true' : 'false'}
+  return (
+    <UiDialog
+      controller={dialogController}
+      defaultOpen={open}
+      modal={true}
+      dismissible={!required}
+      closeOnOutsidePress={!required}
+      container={resolvedContainer}
+      onOpenChange={(nextOpen, details) => {
+        if (!nextOpen) {
+          if (required && openRef.current) {
+            details.cancel();
+            return;
+          }
+          if (openRef.current) {
+            onClose();
+          }
+        }
+      }}
     >
-      {!required && (
-        <button
-          type="button"
-          tabIndex={-1}
-          aria-label={`Close ${ariaLabel}`}
-          className="sbx-backdrop-scrim"
-          onClick={onClose}
-        />
-      )}
-      <div
-        ref={panelRef}
-        tabIndex={-1}
-        className={`sbx-modal sbx-modal-panel ${className}`.trim()}
-        data-open={visible ? 'true' : 'false'}
-        style={{ width }}
-        role="dialog"
-        aria-modal="true"
+      <UiDialogBackdrop className="sbx-backdrop sbx-modal-backdrop" />
+      <UiDialogContent
         aria-label={ariaLabel}
+        className={`sbx-modal sbx-modal-panel ${className}`.trim()}
+        style={{ width }}
+        container={resolvedContainer}
       >
+        <DialogTitle className="sr-only">{ariaLabel}</DialogTitle>
         {children}
-      </div>
-    </div>
+      </UiDialogContent>
+    </UiDialog>
   );
-
-  return typeof document !== 'undefined' ? createPortal(overlay, document.body) : overlay;
 }
 
-interface DrawerProps {
+export interface DrawerProps {
   open: boolean;
   onClose: () => void;
   ariaLabel: string;
   side?: 'left' | 'bottom';
+  container?: Element | DocumentFragment | null;
   children: React.ReactNode;
 }
 
 /**
- * Vaul-physics slide drawer:
- * - Single-pointer capture (`setPointerCapture`)
- * - Direct `el.style.transform = translate3d(...)` during drag (zero CSS variable style recalc)
- * - Logarithmic resistance past edge + `> 0.11` px/ms flick velocity dismissal
+ * Slide sheet drawer backed by `@ui-sdk/react/drawer` with SIEMbox's default `side = 'left'`.
  */
 export function Drawer({
   open,
   onClose,
   ariaLabel,
   side = 'left',
+  container,
   children,
 }: DrawerProps) {
-  const [rendered, setRendered] = useState(open);
-  const [visible, setVisible] = useState(false);
-  const sheetRef = useRef<HTMLDivElement>(null);
-  const dragRef = useRef<{
-    pointerId: number | null;
-    startCoord: number;
-    lastCoord: number;
-    lastTime: number;
-    velocity: number;
-    delta: number;
-  }>({
-    pointerId: null,
-    startCoord: 0,
-    lastCoord: 0,
-    lastTime: 0,
-    velocity: 0,
-    delta: 0,
-  });
+  const drawerController = React.useMemo(() => createDrawerController(), []);
+  const openRef = React.useRef(open);
+  openRef.current = open;
 
-  useDialogFocusTrap(open, sheetRef);
-
-  useEffect(() => {
-    if (open) {
-      setRendered(true);
-      if (sheetRef.current) {
-        sheetRef.current.style.transition = '';
-        sheetRef.current.style.transform = '';
-      }
-      let raf2 = 0;
-      const raf1 = window.requestAnimationFrame(() => {
-        raf2 = window.requestAnimationFrame(() => setVisible(true));
-      });
-      return () => {
-        window.cancelAnimationFrame(raf1);
-        window.cancelAnimationFrame(raf2);
-      };
+  React.useLayoutEffect(() => {
+    if (open && !drawerController.isOpen()) {
+      drawerController.setOpen(true);
+    } else if (!open && drawerController.isOpen()) {
+      drawerController.setOpen(false);
     }
-    setVisible(false);
-    const timer = window.setTimeout(() => {
-      if (sheetRef.current) {
-        sheetRef.current.style.transition = '';
-        sheetRef.current.style.transform = '';
-      }
-      setRendered(false);
-    }, 240);
-    return () => window.clearTimeout(timer);
-  }, [open]);
+  }, [open, drawerController]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.defaultPrevented && isTopDialog(sheetRef)) {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  const resolvedContainer =
+    container !== undefined ? container : typeof document !== 'undefined' ? document.body : undefined;
 
-  if (!rendered) return null;
-
-  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
-    if (dragRef.current.pointerId !== null) return;
-    const target = e.target as HTMLElement;
-    if (target.closest('button, a, input, [role="combobox"]')) return;
-    const el = sheetRef.current;
-    if (!el) return;
-    dragRef.current = {
-      pointerId: e.pointerId,
-      startCoord: side === 'left' ? e.clientX : e.clientY,
-      lastCoord: side === 'left' ? e.clientX : e.clientY,
-      lastTime: performance.now(),
-      velocity: 0,
-      delta: 0,
-    };
-    el.style.transition = 'none';
-    el.setPointerCapture?.(e.pointerId);
-  };
-
-  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const d = dragRef.current;
-    if (d.pointerId !== e.pointerId || !sheetRef.current) return;
-    const coord = side === 'left' ? e.clientX : e.clientY;
-    const now = performance.now();
-    const dt = Math.max(1, now - d.lastTime);
-    const rawDelta = coord - d.startCoord;
-    const stepDelta = coord - d.lastCoord;
-    d.velocity = stepDelta / dt;
-    d.lastCoord = coord;
-    d.lastTime = now;
-
-    if (side === 'left') {
-      const tx = rawDelta <= 0 ? rawDelta : Math.log10(1 + rawDelta) * 12;
-      d.delta = tx;
-      sheetRef.current.style.transform = `translate3d(${tx}px, 0, 0)`;
-    } else {
-      const ty = rawDelta >= 0 ? rawDelta : -Math.log10(1 + Math.abs(rawDelta)) * 12;
-      d.delta = ty;
-      sheetRef.current.style.transform = `translate3d(0, ${ty}px, 0)`;
-    }
-  };
-
-  const finishDrag = (e: React.PointerEvent<HTMLDivElement>) => {
-    const d = dragRef.current;
-    if (d.pointerId !== e.pointerId || !sheetRef.current) return;
-    const el = sheetRef.current;
-    if (el.hasPointerCapture?.(e.pointerId)) {
-      el.releasePointerCapture(e.pointerId);
-    }
-    d.pointerId = null;
-
-    const shouldDismiss =
-      e.type !== 'pointercancel' &&
-      (side === 'left'
-        ? d.velocity < -0.11 || d.delta < -(el.offsetWidth || 240) * 0.35
-        : d.velocity > 0.11 || d.delta > (el.offsetHeight || 300) * 0.35);
-
-    el.style.transition = '';
-    if (shouldDismiss) {
-      el.style.transform =
-        side === 'left' ? 'translate3d(-100%, 0, 0)' : 'translate3d(0, 100%, 0)';
-      onClose();
-    } else {
-      el.style.transform = '';
-    }
-  };
-
-  const drawerOverlay = (
-    <div
-      className="sbx-backdrop sbx-drawer-backdrop"
-      data-open={visible ? 'true' : 'false'}
+  return (
+    <UiDrawer
+      controller={drawerController}
+      defaultOpen={open}
+      side={side}
+      modal={true}
+      dismissible={true}
+      closeOnOutsidePress={true}
+      container={resolvedContainer}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && openRef.current) {
+          onClose();
+        }
+      }}
     >
-      <button
-        type="button"
-        tabIndex={-1}
-        aria-label={`Close ${ariaLabel}`}
-        className="sbx-backdrop-scrim"
-        onClick={onClose}
-      />
-      <div
-        ref={sheetRef}
-        tabIndex={-1}
-        role="dialog"
-        aria-modal="true"
+      <UiDrawerBackdrop className="sbx-backdrop sbx-drawer-backdrop" />
+      <UiDrawerContent
         aria-label={ariaLabel}
         className={`sbx-drawer sbx-drawer-${side}`}
-        data-open={visible ? 'true' : 'false'}
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={finishDrag}
-        onPointerCancel={finishDrag}
+        container={resolvedContainer}
       >
+        <DrawerTitle className="sr-only">{ariaLabel}</DrawerTitle>
         {children}
-      </div>
-    </div>
+      </UiDrawerContent>
+    </UiDrawer>
   );
-
-  return typeof document !== 'undefined' ? createPortal(drawerOverlay, document.body) : drawerOverlay;
 }
+
+export function AlertDialog({
+  container,
+  ...props
+}: AlertDialogProps): React.JSX.Element {
+  const resolvedContainer =
+    container !== undefined ? container : typeof document !== 'undefined' ? document.body : undefined;
+  return <UiAlertDialog container={resolvedContainer} {...props} />;
+}
+
+export function AlertDialogBackdrop({
+  className,
+  ...props
+}: React.ComponentProps<typeof UiAlertDialogBackdrop>): React.JSX.Element | null {
+  return (
+    <UiAlertDialogBackdrop
+      {...props}
+      className={['sbx-backdrop sbx-modal-backdrop', className].filter(Boolean).join(' ')}
+    />
+  );
+}
+
+export function AlertDialogContent({
+  container,
+  className,
+  ...props
+}: React.ComponentProps<typeof UiAlertDialogContent>): React.JSX.Element | null {
+  const resolvedContainer =
+    container !== undefined ? container : typeof document !== 'undefined' ? document.body : undefined;
+  return (
+    <UiAlertDialogContent
+      {...props}
+      container={resolvedContainer}
+      className={['sbx-modal sbx-alert-dialog', className].filter(Boolean).join(' ')}
+    />
+  );
+}
+
+export type SiemboxAlertDialogCloseProps = React.ComponentProps<typeof UiAlertDialogClose> & {
+  'data-agent-confirm'?: string;
+};
+
+export function AlertDialogClose({
+  value,
+  children,
+  'data-agent-confirm': agentConfirm,
+  ...props
+}: SiemboxAlertDialogCloseProps): React.JSX.Element | null {
+  const resolvedConfirm =
+    agentConfirm !== undefined
+      ? agentConfirm
+      : value === 'confirm'
+      ? typeof children === 'string' && children.trim()
+        ? children.trim()
+        : 'Confirm destructive action'
+      : undefined;
+
+  return (
+    <UiAlertDialogClose
+      {...props}
+      value={value}
+      {...(resolvedConfirm ? { 'data-agent-confirm': resolvedConfirm } : {})}
+    >
+      {children}
+    </UiAlertDialogClose>
+  );
+}
+
+export {
+  UiDialog as Dialog,
+  UiDialogBackdrop as DialogBackdrop,
+  DialogClose,
+  UiDialogContent as DialogContent,
+  DialogDescription,
+  DialogShortcut,
+  DialogTitle,
+  DialogTrigger,
+  createDialogController,
+  UiDrawer as DrawerRoot,
+  UiDrawerBackdrop as DrawerBackdrop,
+  DrawerClose,
+  UiDrawerContent as DrawerContent,
+  DrawerDescription,
+  DrawerHandle,
+  DrawerOutlet,
+  DrawerShortcut,
+  DrawerTitle,
+  DrawerTrigger,
+  createDrawerController,
+  sheetPhysics,
+  AlertDialogDescription,
+  AlertDialogShortcut,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+  confirm,
+  createAlertDialogController,
+  createConfirm,
+};
+
+export type {
+  AlertDialogBackdropState,
+  AlertDialogCloseActionDetails,
+  AlertDialogCloseProps,
+  AlertDialogCloseState,
+  AlertDialogContentProps,
+  AlertDialogContentState,
+  AlertDialogController,
+  AlertDialogOpenChangeReason,
+  AlertDialogOptions,
+  AlertDialogPayloadChangeReason,
+  AlertDialogPrimitive,
+  AlertDialogProps,
+  AlertDialogShortcutProps,
+  AlertDialogShortcutState,
+  AlertDialogTriggerProps,
+  AlertDialogTriggerState,
+  ConfirmEntry,
+  ConfirmOptions,
+  DialogApi,
+  DialogBackdropState,
+  DialogCloseActionDetails,
+  DialogCloseProps,
+  DialogCloseState,
+  DialogContentProps,
+  DialogContentState,
+  DialogController,
+  DialogDismissAttemptDetails,
+  DialogDismissReason,
+  DialogFinalFocus,
+  DialogInitialFocus,
+  DialogOpenChangeDetails,
+  DialogOpenChangeReason,
+  DialogOptions,
+  DialogPayloadChangeReason,
+  DialogPrimitive,
+  DialogProps,
+  DialogSharedOptions,
+  DialogShortcutProps,
+  DialogShortcutState,
+  DialogTriggerProps,
+  DialogTriggerState,
+  DrawerApi,
+  DrawerBackdropState,
+  DrawerContentProps,
+  DrawerContentState,
+  DrawerController,
+  DrawerDismissAttemptDetails,
+  DrawerDismissReason,
+  DrawerDriver,
+  DrawerHandleState,
+  DrawerKeyframes,
+  DrawerOpenChangeReason,
+  DrawerOptions,
+  DrawerOutletProps,
+  DrawerOutletState,
+  DrawerPayloadChangeReason,
+  DrawerPrimitive,
+  DrawerSide,
+  DrawerSnapPointChangeReason,
+  DrawerTriggerProps,
+  SheetPhysics,
+  SnapPoint,
+  UiDrawerProps,
+};

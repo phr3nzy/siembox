@@ -1,4 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Waterfall,
+  WaterfallAxis,
+  WaterfallBar,
+  WaterfallCell,
+  WaterfallColumnHeader,
+  WaterfallHeaderRow,
+  WaterfallIndicator,
+  WaterfallMark,
+  WaterfallRow,
+  WaterfallRowHeader,
+  createWaterfallController,
+  visibleWaterfallRows,
+  type WaterfallDataItem,
+} from '@ui-sdk/react/waterfall';
 import type { SiemboxApiClient } from '../api/client';
 import type {
   SpanRecord,
@@ -17,14 +32,48 @@ import {
 } from '../utils/format';
 import { highlightCode } from '../utils/highlight';
 import { useContainerWidth } from '../utils/useContainerWidth';
-import { IconRefresh } from '../components/Icons';
+import { recordAgentTelemetry, updateConsoleAgentContext } from '../agent/consoleAgent';
+import { IconClose, IconRefresh } from '../components/Icons';
 import { Select } from '../components/Select';
+import { Tooltip } from '../components/Tooltip';
 import {
   ChartSkeleton,
   ListSkeleton,
   SectionSpinner,
   SkeletonBar,
 } from '../components/Skeleton';
+import {
+  HoverCard,
+  HoverCardArrow,
+  HoverCardContent,
+  HoverCardTrigger,
+  Popover,
+  PopoverArrow,
+  PopoverClose,
+  PopoverContent,
+  PopoverDescription,
+  PopoverTitle,
+  PopoverTrigger,
+  Resizable,
+  ResizableHandle,
+  ResizablePanel,
+  ScrollArea,
+  ScrollAreaContent,
+  ScrollAreaCorner,
+  ScrollAreaScrollbar,
+  ScrollAreaThumb,
+  ScrollAreaViewport,
+  Tabs,
+  TabsIndicator,
+  TabsList,
+  TabsPanel,
+  TabsTab,
+  createHoverCardController,
+  createPopoverController,
+  useRovingFocus,
+  useTypeahead,
+} from '../components/ui';
+import '../styles/views-m2c.css';
 
 export interface TracesRouteSync {
   mode?: 'waterfall' | 'topology';
@@ -50,13 +99,18 @@ interface TracesViewProps {
   onPivotExplorer: (query: string) => void;
 }
 
-interface WaterfallNode {
+interface SpanMeta {
   span: SpanRecord;
   depth: number;
   isCritical: boolean;
-  offsetPct: number;
-  widthPct: number;
+  isErr: boolean;
+  selfTimeNs: number;
+  startOffsetMs: number;
 }
+
+type TopoInspectorPayload =
+  | { kind: 'node'; node: TopologyNode }
+  | { kind: 'edge'; edge: TopologyEdge };
 
 const TOPO_NODE_W = 220;
 const TOPO_NODE_H = 88;
@@ -102,7 +156,7 @@ function computeSmartEdge(
   src: { x: number; y: number },
   dst: { x: number; y: number },
   obstacles: Array<{ x: number; y: number }>,
-  pairOffset = 0
+  pairOffset = 0,
 ): { path: string; curve: CubicCurve; labelX: number; labelY: number } {
   const srcCx = src.x + TOPO_NODE_W / 2;
   const srcCy = src.y + TOPO_NODE_H / 2;
@@ -132,7 +186,6 @@ function computeSmartEdge(
     cx2 = isLeftToRight ? x2 - span : x2 + span;
     cy2 = y2;
 
-    // Deflect skip-layer curves around any intermediate obstacle cards in the horizontal corridor
     const minCorridorX = Math.min(x1, x2) + 8;
     const maxCorridorX = Math.max(x1, x2) - 8;
     const blocking = obstacles.filter((obs) => {
@@ -158,7 +211,6 @@ function computeSmartEdge(
       cy2 = ctrlY;
     }
   } else {
-    // Same-column / vertically stacked: check if an intermediate row sits between src and dst
     const topY = Math.min(src.y, dst.y) + TOPO_NODE_H;
     const botY = Math.max(src.y, dst.y);
     const blockingVert = obstacles.filter(
@@ -166,11 +218,10 @@ function computeSmartEdge(
         obs.y + TOPO_NODE_H > topY + 4 &&
         obs.y < botY - 4 &&
         srcCx >= obs.x - 24 &&
-        srcCx <= obs.x + TOPO_NODE_W + 24
+        srcCx <= obs.x + TOPO_NODE_W + 24,
     );
 
     if (blockingVert.length > 0) {
-      // Arch cleanly around the right side of the column so intermediate cards stay untouched
       x1 = src.x + TOPO_NODE_W;
       y1 = srcCy + pairOffset;
       x2 = dst.x + TOPO_NODE_W;
@@ -178,7 +229,7 @@ function computeSmartEdge(
       const maxRight = Math.max(
         x1,
         x2,
-        ...blockingVert.map((o) => o.x + TOPO_NODE_W)
+        ...blockingVert.map((o) => o.x + TOPO_NODE_W),
       );
       const avgX = (x1 + x2) / 2;
       const targetMidX = maxRight + 96;
@@ -255,14 +306,35 @@ export function TracesView({
   const [selectedSpanId, setSelectedSpanId] = useState<string | null>(focusedSpanId ?? null);
   const desiredSpanRef = useRef<string | null>(focusedSpanId ?? null);
 
-  // Section 3: Service dependency topology state + interactive drag state
+  // Waterfall @ui-sdk/react/waterfall controls
+  const [waterfallCtrl] = useState(() => createWaterfallController());
+  const [pendingRevealSpanId, setPendingRevealSpanId] = useState<string | null>(null);
+  const [expandedSpans, setExpandedSpans] = useState<string[]>([]);
+  const [criticalOnly, setCriticalOnly] = useState(false);
+  const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
+  const [isCompactSplit, setIsCompactSplit] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 1100px)').matches
+      : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia('(max-width: 1100px)');
+    const sync = () => setIsCompactSplit(mql.matches);
+    sync();
+    mql.addEventListener?.('change', sync);
+    return () => mql.removeEventListener?.('change', sync);
+  }, []);
+
+  // Section 3: Service dependency topology state + interactive drag + hover/popover
   const [topology, setTopology] = useState<TopologyResponse | null>(null);
   const [topologyLoading, setTopologyLoading] = useState(initialMode === 'topology');
   const topoFetchedRef = useRef(false);
   const topoGenRef = useRef(0);
   const topoAbortRef = useRef<AbortController | null>(null);
   const [customPositions, setCustomPositions] = useState<Record<string, { x: number; y: number }>>(
-    {}
+    {},
   );
   const [hoveredService, setHoveredService] = useState<string | null>(null);
   const [draggingService, setDraggingService] = useState<string | null>(null);
@@ -279,12 +351,21 @@ export function TracesView({
     moved: boolean;
   } | null>(null);
 
+  const [topoHover] = useState(() => createHoverCardController<TopoInspectorPayload>());
+  const [topoPopover] = useState(() => createPopoverController<TopoInspectorPayload>());
+
   const [error, setError] = useState<string | null>(null);
   const appliedFilterRef = useRef({
     service: initialService ?? '',
     status: initialStatus,
     minMs: initialMinMs,
   });
+
+  const resolvedContainer = typeof document !== 'undefined' ? document.body : undefined;
+
+  useEffect(() => {
+    updateConsoleAgentContext({ view: 'traces' });
+  }, []);
 
   // Sync external URL route changes (Back/Forward or deep-link jumps)
   useEffect(() => {
@@ -297,10 +378,11 @@ export function TracesView({
 
   useEffect(() => {
     desiredSpanRef.current = focusedSpanId ?? null;
+    const spans = traceDetail?.spans ?? [];
     if (focusedSpanId) {
       setSelectedSpanId(focusedSpanId);
-    } else if (traceDetail && traceDetail.spans.length > 0) {
-      setSelectedSpanId(traceDetail.spans[0].span_id);
+    } else if (spans.length > 0) {
+      setSelectedSpanId(spans[0].span_id);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusedSpanId]);
@@ -311,7 +393,7 @@ export function TracesView({
       setMode('waterfall');
     } else if (traces && traces.length > 0) {
       setSelectedTraceId((prev) =>
-        prev && traces.some((t) => t.trace_id === prev) ? prev : traces[0].trace_id
+        prev && traces.some((t) => t.trace_id === prev) ? prev : traces[0].trace_id,
       );
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -354,6 +436,16 @@ export function TracesView({
           if (prev && list.some((t) => t.trace_id === prev)) return prev;
           return list[0]?.trace_id ?? null;
         });
+        recordAgentTelemetry({
+          kind: 'action',
+          name: 'traces_list_loaded',
+          detail: {
+            service: svc.trim() || null,
+            status: st,
+            minMs: minMs || null,
+            count: list.length,
+          },
+        });
       } catch (err) {
         if (ctrl.signal.aborted || traceListGenRef.current !== gen) return;
         setError(err instanceof Error ? err.message : 'Failed to load distributed traces.');
@@ -364,7 +456,7 @@ export function TracesView({
         }
       }
     },
-    [api, serviceFilter, minDurationMs, statusFilter, focusedTraceId]
+    [api, serviceFilter, minDurationMs, statusFilter, focusedTraceId],
   );
 
   // Independent loader: Service topology graph (only scanned when viewing Service Map)
@@ -379,7 +471,19 @@ export function TracesView({
     try {
       const topoRes = await api.getTopology({ signal: ctrl.signal });
       if (ctrl.signal.aborted || topoGenRef.current !== gen) return;
-      setTopology(topoRes);
+      const normalizedTopo: TopologyResponse = {
+        nodes: topoRes.nodes ?? [],
+        edges: topoRes.edges ?? [],
+      };
+      setTopology(normalizedTopo);
+      recordAgentTelemetry({
+        kind: 'action',
+        name: 'traces_topology_loaded',
+        detail: {
+          nodes: normalizedTopo.nodes.length,
+          edges: normalizedTopo.edges.length,
+        },
+      });
     } catch (err) {
       if (ctrl.signal.aborted || topoGenRef.current !== gen) return;
       setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load topology.'));
@@ -391,7 +495,7 @@ export function TracesView({
     }
   }, [api]);
 
-  // Progressive active-mode loading: only run expensive span queries for the active mode
+  // Progressive active-mode loading
   useEffect(() => {
     if (mode === 'topology') {
       if (!topoFetchedRef.current) {
@@ -407,7 +511,7 @@ export function TracesView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode]);
 
-  // Re-sync trace filters & re-query when URL query params change (e.g. Browser Back/Forward)
+  // Re-sync trace filters & re-query when URL query params change
   useEffect(() => {
     const nextSvc = initialService ?? '';
     const nextSt = initialStatus;
@@ -450,17 +554,33 @@ export function TracesView({
       .getTrace(selectedTraceId, { signal: ctrl.signal })
       .then((res) => {
         if (cancelled || ctrl.signal.aborted) return;
-        setTraceDetail(res);
+        const spans = res.spans ?? [];
+        const normalizedTrace: TraceDetailResponse = {
+          ...res,
+          spans,
+          critical_path_span_ids: res.critical_path_span_ids ?? [],
+          logs: res.logs ?? [],
+        };
+        setTraceDetail(normalizedTrace);
         const targetSpan = desiredSpanRef.current;
-        if (targetSpan && res.spans.some((s) => s.span_id === targetSpan)) {
+        if (targetSpan && spans.some((s) => s.span_id === targetSpan)) {
           setSelectedSpanId(targetSpan);
         } else {
           setSelectedSpanId((prev) =>
-            prev && res.spans.some((s) => s.span_id === prev)
+            prev && spans.some((s) => s.span_id === prev)
               ? prev
-              : res.spans[0]?.span_id ?? null
+              : spans[0]?.span_id ?? null,
           );
         }
+        recordAgentTelemetry({
+          kind: 'action',
+          name: 'traces_detail_loaded',
+          detail: {
+            traceId: res.trace_id,
+            spans: spans.length,
+            logs: normalizedTrace.logs?.length ?? 0,
+          },
+        });
       })
       .catch((err) => {
         if (!cancelled && !ctrl.signal.aborted) {
@@ -476,10 +596,20 @@ export function TracesView({
     };
   }, [api, selectedTraceId, mode, focusedTraceId]);
 
-  // Assemble hierarchical span waterfall rows
-  const waterfallRows: WaterfallNode[] = useMemo(() => {
-    if (!traceDetail || traceDetail.spans.length === 0) return [];
-    const spans = [...traceDetail.spans].sort((a, b) => a.timestamp - b.timestamp);
+  // Assemble hierarchical WaterfallData + SpanMeta map for @ui-sdk/react/waterfall
+  const waterfallModel = useMemo(() => {
+    const rawSpans = traceDetail?.spans ?? [];
+    if (!traceDetail || rawSpans.length === 0) {
+      return {
+        items: [] as WaterfallDataItem[],
+        criticalItems: [] as WaterfallDataItem[],
+        metaMap: new Map<string, SpanMeta>(),
+        parentIds: [] as string[],
+        totalDurationMs: 1,
+      };
+    }
+
+    const spans = [...rawSpans].sort((a, b) => a.timestamp - b.timestamp);
     const byId = new Map(spans.map((s) => [s.span_id, s]));
     const childrenMap = new Map<string, SpanRecord[]>();
     const roots: SpanRecord[] = [];
@@ -495,52 +625,183 @@ export function TracesView({
     }
 
     const critSet = new Set(traceDetail.critical_path_span_ids ?? []);
-    const traceStart =
-      traceDetail.start_ts || Math.min(...spans.map((s) => s.timestamp));
+    const traceStart = traceDetail.start_ts || Math.min(...spans.map((s) => s.timestamp));
     const totalNs = Math.max(
       1,
       traceDetail.duration_ns ||
-        Math.max(...spans.map((s) => s.end_timestamp - traceStart))
+        Math.max(...spans.map((s) => s.end_timestamp - traceStart)),
     );
+    const totalDurationMs = Math.max(0.1, totalNs / 1_000_000);
 
-    const ordered: WaterfallNode[] = [];
+    const metaMap = new Map<string, SpanMeta>();
+    const parentIds: string[] = [];
     const visited = new Set<string>();
 
-    const walk = (span: SpanRecord, depth: number) => {
-      if (visited.has(span.span_id)) return;
+    const buildItem = (span: SpanRecord, depth: number): WaterfallDataItem | null => {
+      if (visited.has(span.span_id)) return null;
       visited.add(span.span_id);
-      const offsetPct = Math.max(
-        0,
-        Math.min(98, ((span.timestamp - traceStart) / totalNs) * 100)
-      );
-      const widthPct = Math.max(
-        1.2,
-        Math.min(100 - offsetPct, (span.duration_ns / totalNs) * 100)
-      );
-      ordered.push({
+
+      const kids = childrenMap.get(span.span_id) ?? [];
+      const intervals = kids
+        .map(
+          (k) =>
+            [
+              Math.max(span.timestamp, k.timestamp),
+              Math.min(span.end_timestamp, k.end_timestamp),
+            ] as const,
+        )
+        .filter(([a, b]) => b > a)
+        .sort((a, b) => a[0] - b[0]);
+
+      let childBusyNs = 0;
+      let curStart = -1;
+      let curEnd = -1;
+      for (const [s, e] of intervals) {
+        if (curStart < 0) {
+          curStart = s;
+          curEnd = e;
+        } else if (s <= curEnd) {
+          curEnd = Math.max(curEnd, e);
+        } else {
+          childBusyNs += curEnd - curStart;
+          curStart = s;
+          curEnd = e;
+        }
+      }
+      if (curStart >= 0) childBusyNs += curEnd - curStart;
+
+      const startOffsetMs = Math.max(0, (span.timestamp - traceStart) / 1_000_000);
+      const durationMs = Math.max(0.01, span.duration_ns / 1_000_000);
+      const selfTimeNs = Math.max(0, span.duration_ns - childBusyNs);
+
+      metaMap.set(span.span_id, {
         span,
         depth,
         isCritical: critSet.has(span.span_id),
-        offsetPct,
-        widthPct,
+        isErr: span.status_code === 'ERROR',
+        selfTimeNs,
+        startOffsetMs,
       });
-      const kids = childrenMap.get(span.span_id) ?? [];
-      for (const k of kids) walk(k, depth + 1);
+
+      const childItems = kids
+        .map((k) => buildItem(k, depth + 1))
+        .filter((x): x is WaterfallDataItem => x !== null);
+
+      if (childItems.length > 0) {
+        parentIds.push(span.span_id);
+      }
+
+      return {
+        value: span.span_id,
+        label: `${span.service} · ${span.operation}`,
+        start: startOffsetMs,
+        duration: durationMs,
+        ...(childItems.length > 0 ? { children: childItems } : {}),
+      };
     };
 
-    for (const r of roots) walk(r, 0);
-    for (const s of spans) {
-      if (!visited.has(s.span_id)) walk(s, 0);
+    const items: WaterfallDataItem[] = [];
+    for (const r of roots) {
+      const node = buildItem(r, 0);
+      if (node) items.push(node);
     }
-    return ordered;
+    for (const s of spans) {
+      if (!visited.has(s.span_id)) {
+        const node = buildItem(s, 0);
+        if (node) items.push(node);
+      }
+    }
+
+    const filterCritical = (list: WaterfallDataItem[]): WaterfallDataItem[] => {
+      const out: WaterfallDataItem[] = [];
+      for (const item of list) {
+        const filteredKids = item.children ? filterCritical(item.children) : [];
+        const isSelfCrit = critSet.has(item.value);
+        if (isSelfCrit || filteredKids.length > 0) {
+          out.push({
+            ...item,
+            ...(filteredKids.length > 0 ? { children: filteredKids } : { children: undefined }),
+          });
+        }
+      }
+      return out;
+    };
+
+    const criticalItems = critSet.size > 0 ? filterCritical(items) : items;
+
+    return {
+      items,
+      criticalItems,
+      metaMap,
+      parentIds,
+      totalDurationMs,
+    };
   }, [traceDetail]);
 
-  const activeSpan = useMemo(
-    () => traceDetail?.spans.find((s) => s.span_id === selectedSpanId) ?? null,
-    [traceDetail, selectedSpanId]
-  );
+  // Expand all parent spans and reset zoom range whenever a new trace loads
+  useEffect(() => {
+    setExpandedSpans(waterfallModel.parentIds);
+    setZoomRange([0, waterfallModel.totalDurationMs]);
+  }, [traceDetail?.trace_id, waterfallModel.parentIds, waterfallModel.totalDurationMs]);
 
-  // Cycle-safe Sugiyama Layered DAG with generous breathing space regardless of node count
+  // Reveal a span only after Waterfall is mounted & attached in the 'spans' tab
+  useEffect(() => {
+    if (
+      !pendingRevealSpanId ||
+      mode !== 'waterfall' ||
+      detailTab !== 'spans' ||
+      !traceDetail ||
+      !waterfallModel.metaMap.has(pendingRevealSpanId)
+    ) {
+      return;
+    }
+    const targetId = pendingRevealSpanId;
+    if (waterfallCtrl.getValue() !== undefined) {
+      waterfallCtrl.reveal(targetId);
+      setPendingRevealSpanId(null);
+      return;
+    }
+    let cancelled = false;
+    const raf = requestAnimationFrame(() => {
+      if (cancelled) return;
+      if (waterfallCtrl.getValue() !== undefined) {
+        waterfallCtrl.reveal(targetId);
+      }
+      setPendingRevealSpanId((prev) => (prev === targetId ? null : prev));
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
+  }, [pendingRevealSpanId, mode, detailTab, traceDetail, waterfallModel.metaMap, waterfallCtrl]);
+
+  const activeWaterfallItems = criticalOnly ? waterfallModel.criticalItems : waterfallModel.items;
+  const visibleRows = useMemo(
+    () => visibleWaterfallRows(activeWaterfallItems, expandedSpans),
+    [activeWaterfallItems, expandedSpans],
+  );
+  const fullRange: [number, number] = useMemo(
+    () => [0, waterfallModel.totalDurationMs],
+    [waterfallModel.totalDurationMs],
+  );
+  const effectiveRange = zoomRange ?? fullRange;
+
+  const zoomWaterfall = (factor: number) => {
+    const [start, end] = effectiveRange;
+    const total = fullRange[1];
+    const center = (start + end) / 2;
+    const nextHalf = Math.max(0.05, Math.min(((end - start) * factor) / 2, total / 2));
+    const from = Math.min(Math.max(0, center - nextHalf), Math.max(0, total - nextHalf * 2));
+    setZoomRange([from, Math.min(total, from + nextHalf * 2)]);
+  };
+
+  const activeSpan = useMemo(
+    () => (traceDetail?.spans ?? []).find((s) => s.span_id === selectedSpanId) ?? null,
+    [traceDetail, selectedSpanId],
+  );
+  const activeSpanMeta = activeSpan ? waterfallModel.metaMap.get(activeSpan.span_id) : undefined;
+
+  // Cycle-safe Sugiyama Layered DAG
   const defaultGraphLayout = useMemo(() => {
     const nodes = topology?.nodes ?? [];
     const edges = topology?.edges ?? [];
@@ -579,7 +840,6 @@ export function TracesView({
         queue.push(svc);
       }
     }
-    // Pure cycle fallback: seed highest-call service at layer 0
     if (queue.length === 0 && nodes.length > 0) {
       const seed = [...nodes].sort((a, b) => b.calls - a.calls)[0];
       layerOf.set(seed.service, 0);
@@ -608,7 +868,6 @@ export function TracesView({
       }
     }
 
-    // Compact sparse layer indices to 0..K
     const distinctLayers = Array.from(new Set(layerOf.values())).sort((a, b) => a - b);
     const layerRemap = new Map(distinctLayers.map((l, idx) => [l, idx]));
 
@@ -627,7 +886,6 @@ export function TracesView({
       byLayer.set(l, arr);
     }
 
-    // Balance isolated root-only services across columns of <=3 rows so large disconnected sets breathe
     if (isolatedNodes.length > 0) {
       isolatedNodes.sort((a, b) => b.calls - a.calls || a.service.localeCompare(b.service));
       const startCol = byLayer.size > 0 ? Math.max(...Array.from(byLayer.keys())) + 1 : 0;
@@ -640,7 +898,6 @@ export function TracesView({
       });
     }
 
-    // Barycenter ordering pass to minimize edge crossings within each layer
     const orderIndex = new Map<string, number>();
     const sortedLayerKeys = Array.from(byLayer.keys()).sort((a, b) => a - b);
     for (const l of sortedLayerKeys) {
@@ -676,11 +933,11 @@ export function TracesView({
     const baseWidth = Math.max(
       820,
       topoViewportWidth,
-      TOPO_PAD_X * 2 + contentWidth
+      TOPO_PAD_X * 2 + contentWidth,
     );
     const baseHeight = Math.max(
       360,
-      TOPO_PAD_Y * 2 + (maxRows - 1) * rowStepY + TOPO_NODE_H
+      TOPO_PAD_Y * 2 + (maxRows - 1) * rowStepY + TOPO_NODE_H,
     );
 
     const startX =
@@ -732,7 +989,7 @@ export function TracesView({
         const hasReverse = edgeSet.has(`${edge.target}->${edge.source}`);
         const pairOffset = hasReverse ? (edge.source < edge.target ? -16 : 16) : 0;
         const obstacles = allPositioned.filter(
-          (p) => p.node.service !== edge.source && p.node.service !== edge.target
+          (p) => p.node.service !== edge.source && p.node.service !== edge.target,
         );
         const geom = computeSmartEdge(src, dst, obstacles, pairOffset);
         const label =
@@ -758,10 +1015,9 @@ export function TracesView({
           px + pw / 2 + 4 > n.x &&
           px - pw / 2 - 4 < n.x + TOPO_NODE_W &&
           py + TOPO_PILL_H / 2 + 4 > n.y &&
-          py - TOPO_PILL_H / 2 - 4 < n.y + TOPO_NODE_H
+          py - TOPO_PILL_H / 2 - 4 < n.y + TOPO_NODE_H,
       );
 
-    // Separate crossing edge pills along their own Bezier curves first, then relax remaining overlaps
     for (let i = 0; i < rawEdges.length; i++) {
       for (let j = i + 1; j < rawEdges.length; j++) {
         const a = rawEdges[i];
@@ -838,6 +1094,8 @@ export function TracesView({
 
   const openServiceTraces = useCallback(
     (service: string) => {
+      topoHover.close();
+      topoPopover.close();
       setServiceFilter(service);
       setTabInstant(false);
       setMode('waterfall');
@@ -847,16 +1105,21 @@ export function TracesView({
         traceId: null,
         spanId: null,
       });
+      recordAgentTelemetry({
+        kind: 'action',
+        name: 'traces_filter_service',
+        detail: { service },
+      });
       void loadTraceList({ service });
     },
-    [loadTraceList, onSyncRoute]
+    [loadTraceList, onSyncRoute, topoHover, topoPopover],
   );
 
   const handleNodePointerDown = (
     e: React.PointerEvent<SVGGElement>,
     service: string,
     x: number,
-    y: number
+    y: number,
   ) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.stopPropagation();
@@ -885,6 +1148,7 @@ export function TracesView({
     if (!sess.moved && Math.hypot(rawDx, rawDy) < 4) return;
 
     sess.moved = true;
+    topoHover.close();
     if (draggingService !== sess.service) {
       setDraggingService(sess.service);
     }
@@ -939,6 +1203,11 @@ export function TracesView({
       spanId: null,
       replace: true,
     });
+    recordAgentTelemetry({
+      kind: 'action',
+      name: 'traces_search',
+      detail: { mode, service: serviceFilter, status: statusFilter, minMs: minDurationMs },
+    });
     if (mode === 'topology') {
       tracesFetchedRef.current = false;
       void loadTopology();
@@ -957,6 +1226,35 @@ export function TracesView({
     }
     return set;
   }, [hoveredService, defaultGraphLayout.edges]);
+
+  const serviceNeighbors = useMemo(() => {
+    const map = new Map<string, { upstream: TopologyEdge[]; downstream: TopologyEdge[] }>();
+    for (const n of topology?.nodes ?? []) {
+      map.set(n.service, { upstream: [], downstream: [] });
+    }
+    for (const e of defaultGraphLayout.edges) {
+      map.get(e.source)?.downstream.push(e);
+      map.get(e.target)?.upstream.push(e);
+    }
+    return map;
+  }, [topology?.nodes, defaultGraphLayout.edges]);
+
+  // Roving focus for mode switch, trace list, and topology summary strip
+  const modeRoving = useRovingFocus({ orientation: 'horizontal', loop: true });
+  const traceListRoving = useRovingFocus({ orientation: 'vertical', loop: false });
+  const traceListTypeahead = useTypeahead(500);
+  const topoSummaryRoving = useRovingFocus({ orientation: 'horizontal', loop: true });
+
+  const switchMode = (nextMode: 'waterfall' | 'topology', instant = false) => {
+    setTabInstant(instant);
+    setMode(nextMode);
+    onSyncRoute?.({ mode: nextMode });
+    recordAgentTelemetry({
+      kind: 'action',
+      name: 'traces_mode_change',
+      detail: { mode: nextMode },
+    });
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
@@ -982,48 +1280,40 @@ export function TracesView({
       {/* Top Mode & Filter Bar */}
       <div className="sbx-panel">
         <div className="sbx-panel-header">
-          <div className="sbx-tabs">
+          <div className="sbx-tabs" role="group" aria-label="Traces view mode">
             <button
               type="button"
-              className={`sbx-tab ${mode === 'waterfall' ? 'active' : ''}`}
-              aria-pressed={mode === 'waterfall'}
-              onClick={() => {
-                setTabInstant(false);
-                setMode('waterfall');
-                onSyncRoute?.({ mode: 'waterfall' });
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-                  e.preventDefault();
-                  setTabInstant(true);
-                  setMode('topology');
-                  onSyncRoute?.({ mode: 'topology' });
-                  (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
-                }
-              }}
+              {...modeRoving.getItemProps<HTMLButtonElement>('waterfall', {
+                props: {
+                  className: `sbx-tab ${mode === 'waterfall' ? 'active' : ''}`,
+                  'aria-pressed': mode === 'waterfall',
+                  onClick: () => switchMode('waterfall', false),
+                  onKeyDown: (e) => {
+                    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                      switchMode('topology', true);
+                    }
+                  },
+                },
+              })}
             >
               Trace Waterfall
             </button>
             <button
               type="button"
-              className={`sbx-tab ${mode === 'topology' ? 'active' : ''}`}
-              aria-pressed={mode === 'topology'}
-              onClick={() => {
-                setTabInstant(false);
-                setMode('topology');
-                onSyncRoute?.({ mode: 'topology' });
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-                  e.preventDefault();
-                  setTabInstant(true);
-                  setMode('waterfall');
-                  onSyncRoute?.({ mode: 'waterfall' });
-                  (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
-                }
-              }}
+              {...modeRoving.getItemProps<HTMLButtonElement>('topology', {
+                props: {
+                  className: `sbx-tab ${mode === 'topology' ? 'active' : ''}`,
+                  'aria-pressed': mode === 'topology',
+                  onClick: () => switchMode('topology', false),
+                  onKeyDown: (e) => {
+                    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                      switchMode('waterfall', true);
+                    }
+                  },
+                },
+              })}
             >
-              Service Map{topology !== null ? ` (${topology.nodes.length})` : ''}
+              Service Map{topology !== null ? ` (${(topology.nodes ?? []).length})` : ''}
             </button>
           </div>
 
@@ -1075,7 +1365,11 @@ export function TracesView({
         </div>
       </div>
 
-      {error && <div className="sbx-toast" role="alert">{error}</div>}
+      {error && (
+        <div className="sbx-toast" role="alert">
+          {error}
+        </div>
+      )}
 
       {mode === 'topology' ? (
         <div
@@ -1084,11 +1378,14 @@ export function TracesView({
           data-instant={tabInstant ? 'true' : 'false'}
         >
           <div className="sbx-panel-header">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <span className="sbx-panel-title">Service dependency graph</span>
               {topologyLoading && topology !== null && <SectionSpinner label="Refreshing" />}
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                Drag or Alt+Arrow to arrange · Click pill/right-click for RED details
+              </span>
               {hasCustomPositions && (
                 <button
                   type="button"
@@ -1176,7 +1473,7 @@ export function TracesView({
                     })}
                   </g>
 
-                  {/* Layer 2: Draggable Service Cards with Full RED + p50/p95/p99 Metrics */}
+                  {/* Layer 2: Draggable Service Cards with Full RED + HoverCard/Popover */}
                   <g className="sbx-topo-nodes">
                     {resolvedGraph.positioned.map(({ x, y, node }) => {
                       const errRate = node.calls > 0 ? (node.errors / node.calls) * 100 : 0;
@@ -1195,16 +1492,32 @@ export function TracesView({
                           tabIndex={0}
                           aria-label={`Filter traces for ${node.service}`}
                           transform={`translate(${x}, ${y})`}
-                          onMouseEnter={() => setHoveredService(node.service)}
-                          onMouseLeave={() =>
-                            setHoveredService((prev) => (prev === node.service ? null : prev))
-                          }
+                          onMouseEnter={(e) => {
+                            setHoveredService(node.service);
+                            if (!draggingService) {
+                              void topoHover.open({
+                                payload: { kind: 'node', node },
+                                anchor: e.currentTarget,
+                              });
+                            }
+                          }}
+                          onMouseLeave={() => {
+                            setHoveredService((prev) => (prev === node.service ? null : prev));
+                            topoHover.close();
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            topoHover.close();
+                            void topoPopover.open({
+                              payload: { kind: 'node', node },
+                              anchor: { x: e.clientX, y: e.clientY },
+                            });
+                          }}
                           onPointerDown={(e) => handleNodePointerDown(e, node.service, x, y)}
                           onPointerMove={handleNodePointerMove}
                           onPointerUp={(e) => handleNodePointerUp(e, node.service)}
                           onPointerCancel={handleNodePointerCancel}
                           onClick={(e) => {
-                            // Keyboard/synthetic click fallback when pointerdown wasn't fired
                             if (e.detail === 0) {
                               openServiceTraces(node.service);
                             }
@@ -1213,6 +1526,12 @@ export function TracesView({
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault();
                               openServiceTraces(node.service);
+                            } else if (e.key === 'i' || (e.shiftKey && e.key === 'F10')) {
+                              e.preventDefault();
+                              void topoPopover.open({
+                                payload: { kind: 'node', node },
+                                anchor: e.currentTarget,
+                              });
                             } else if (e.altKey && e.key.startsWith('Arrow')) {
                               e.preventDefault();
                               const step = 20;
@@ -1248,7 +1567,6 @@ export function TracesView({
                             strokeWidth={1.4}
                           />
 
-                          {/* Drag grip dots (top-right subtle affordance) */}
                           <g fill="var(--text-muted)" opacity={0.65}>
                             <circle cx={TOPO_NODE_W - 18} cy={16} r={1.3} />
                             <circle cx={TOPO_NODE_W - 13} cy={16} r={1.3} />
@@ -1264,6 +1582,7 @@ export function TracesView({
                             fill={node.errors > 0 ? 'var(--sev-critical)' : 'var(--sev-ok)'}
                           />
                           <text
+                            aria-hidden="true"
                             x={25}
                             y={24}
                             clipPath="url(#sbx-topo-title-clip)"
@@ -1276,6 +1595,7 @@ export function TracesView({
                           </text>
 
                           <text
+                            aria-hidden="true"
                             x={14}
                             y={48}
                             fill="var(--text-secondary)"
@@ -1294,6 +1614,7 @@ export function TracesView({
                           />
 
                           <text
+                            aria-hidden="true"
                             x={14}
                             y={75}
                             fill="var(--text-muted)"
@@ -1308,8 +1629,8 @@ export function TracesView({
                     })}
                   </g>
 
-                  {/* Layer 3: Unobscured Edge Latency Pills (with p95 + p99 & collision avoidance) */}
-                  <g className="sbx-topo-labels" pointerEvents="none">
+                  {/* Layer 3: Interactive Edge Latency Pills */}
+                  <g className="sbx-topo-labels">
                     {resolvedGraph.renderedEdges.map(({ edge, label, pillW, labelX, labelY }) => {
                       const dimmed =
                         hoveredService !== null &&
@@ -1318,9 +1639,36 @@ export function TracesView({
                       return (
                         <g
                           key={`pill-${edge.source}->${edge.target}`}
-                          className="sbx-topo-edge-pill"
+                          className="sbx-topo-edge-pill sbx-topo-edge-pill-btn"
                           data-dimmed={dimmed ? 'true' : 'false'}
                           transform={`translate(${labelX.toFixed(1)}, ${labelY.toFixed(1)})`}
+                          role="button"
+                          tabIndex={0}
+                          aria-label={`Inspect edge ${edge.source} to ${edge.target}: ${label}`}
+                          onMouseEnter={(e) => {
+                            void topoHover.open({
+                              payload: { kind: 'edge', edge },
+                              anchor: e.currentTarget,
+                            });
+                          }}
+                          onMouseLeave={() => topoHover.close()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            topoHover.close();
+                            void topoPopover.open({
+                              payload: { kind: 'edge', edge },
+                              anchor: e.currentTarget,
+                            });
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              void topoPopover.open({
+                                payload: { kind: 'edge', edge },
+                                anchor: e.currentTarget,
+                              });
+                            }
+                          }}
                         >
                           <rect
                             x={-pillW / 2}
@@ -1336,6 +1684,7 @@ export function TracesView({
                             }
                           />
                           <text
+                            aria-hidden="true"
                             x={0}
                             y={3.5}
                             textAnchor="middle"
@@ -1353,15 +1702,56 @@ export function TracesView({
               )}
             </div>
           </div>
+
+          {/* Keyboard-accessible Service Summary Strip with Roving Focus & Popover */}
+          {resolvedGraph.positioned.length > 0 && (
+            <div
+              className="sbx-topo-summary-strip"
+              role="group"
+              aria-label="Service RED quick inspect"
+            >
+              <span style={{ fontSize: 11, color: 'var(--text-muted)', marginRight: 4 }}>
+                Services:
+              </span>
+              {resolvedGraph.positioned.map(({ node }) => {
+                const errRate = node.calls > 0 ? (node.errors / node.calls) * 100 : 0;
+                const errRateText = `${errRate.toFixed(1)}% err`;
+                const chipProps = topoSummaryRoving.getItemProps<HTMLButtonElement>(node.service, {
+                  props: {
+                    className: `sbx-chip ${node.errors > 0 ? 'active' : ''}`,
+                    'aria-label': `${node.service} ${errRateText} — Inspect RED metrics`,
+                    onClick: (e) => {
+                      void topoPopover.open({
+                        payload: { kind: 'node', node },
+                        anchor: e.currentTarget,
+                      });
+                    },
+                  },
+                });
+                return (
+                  <button key={node.service} type="button" {...chipProps}>
+                    <span>{node.service}</span>{' '}
+                    <span style={{ color: node.errors > 0 ? 'var(--sev-critical-text)' : 'var(--text-muted)' }}>
+                      {errRateText}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       ) : (
-        <div
+        <Resizable
           key="waterfall"
-          className="sbx-traces-split sbx-tab-stage"
+          autoSaveId="siembox:traces-split"
+          orientation={isCompactSplit ? 'vertical' : 'horizontal'}
+          className="sbx-traces-resizable sbx-tab-stage"
           data-instant={tabInstant ? 'true' : 'false'}
         >
-          {/* Section 1: Trace List */}
-          <div
+          {/* Section 1: Trace List inside ScrollArea */}
+          <ResizablePanel
+            defaultSize={28}
+            minSize={20}
             className="sbx-panel sbx-split-pane sbx-section-dim"
             data-refreshing={tracesLoading && traces !== null ? 'true' : 'false'}
           >
@@ -1371,86 +1761,135 @@ export function TracesView({
               </span>
               {tracesLoading && traces !== null && <SectionSpinner label="Loading" />}
             </div>
-            <div className="sbx-split-scroll" style={{ minHeight: 200 }}>
-              {traces === null && tracesLoading ? (
-                <ListSkeleton rows={6} />
-              ) : (traces ?? []).length === 0 ? (
-                <div style={{ padding: 24, textAlign: 'center', color: 'var(--text-muted)' }}>
-                  No traces matched active filters.
-                </div>
-              ) : (
-                traces!.map((tr, tIdx) => (
-                  <button
-                    key={tr.trace_id}
-                    type="button"
-                    className={`sbx-list-item ${selectedTraceId === tr.trace_id ? 'active' : ''}`}
-                    onClick={() => {
-                      desiredSpanRef.current = null;
-                      setSelectedTraceId(tr.trace_id);
-                      onSyncRoute?.({ traceId: tr.trace_id, spanId: null });
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'ArrowDown' && tIdx + 1 < traces!.length) {
-                        e.preventDefault();
-                        const nextId = traces![tIdx + 1].trace_id;
+            <ScrollArea className="sbx-traces-scroll" type="auto">
+              <ScrollAreaViewport
+                role="region"
+                aria-label="Recent traces"
+                onKeyDown={(e) => {
+                  const list = traces ?? [];
+                  if (list.length === 0) return;
+                  const curIdx = list.findIndex((t) => t.trace_id === selectedTraceId);
+                  traceListTypeahead.handleKeyDown(
+                    e,
+                    list.map((t) => `${t.root_service} ${t.root_operation}`),
+                    curIdx,
+                    (matchIdx) => {
+                      const matched = list[matchIdx];
+                      if (matched) {
                         desiredSpanRef.current = null;
-                        setSelectedTraceId(nextId);
-                        onSyncRoute?.({ traceId: nextId, spanId: null, replace: true });
-                        (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
-                      } else if (e.key === 'ArrowUp' && tIdx > 0) {
-                        e.preventDefault();
-                        const prevId = traces![tIdx - 1].trace_id;
-                        desiredSpanRef.current = null;
-                        setSelectedTraceId(prevId);
-                        onSyncRoute?.({ traceId: prevId, spanId: null, replace: true });
-                        (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
+                        setSelectedTraceId(matched.trace_id);
+                        traceListRoving.focus(matched.trace_id);
                       }
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        gap: 6,
-                        width: '100%',
-                      }}
-                    >
-                      <span className="mono" style={{ fontWeight: 600, fontSize: 12 }}>
-                        {tr.root_service}
-                      </span>
-                      <span className="mono" style={{ color: 'var(--accent-cyan)', fontSize: 11.5 }}>
-                        {formatDurationMs(tr.duration_ms)}
-                      </span>
+                    },
+                  );
+                }}
+              >
+                <ScrollAreaContent>
+                  {traces === null && tracesLoading ? (
+                    <ListSkeleton rows={6} />
+                  ) : (traces ?? []).length === 0 ? (
+                    <div style={{ padding: 24, textAlign: 'center', color: 'var(--text-muted)' }}>
+                      No traces matched active filters.
                     </div>
-                    <div
-                      className="mono"
-                      style={{
-                        fontSize: 11.5,
-                        color: 'var(--text-secondary)',
-                        margin: '2px 0 5px',
-                      }}
-                    >
-                      {tr.root_operation}
-                    </div>
-                    <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                      <span className="sbx-badge sbx-badge-low">{tr.span_count} spans</span>
-                      {tr.error_count > 0 && (
-                        <span className="sbx-badge sbx-badge-critical">
-                          {tr.error_count} errors
-                        </span>
-                      )}
-                      <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                        {tr.trace_id.slice(0, 10)}…
-                      </span>
-                    </div>
-                  </button>
-                ))
-              )}
-            </div>
-          </div>
+                  ) : (
+                    traces!.map((tr, tIdx) => {
+                      const itemProps = traceListRoving.getItemProps<HTMLButtonElement>(
+                        tr.trace_id,
+                        {
+                          props: {
+                            className: `sbx-list-item ${
+                              selectedTraceId === tr.trace_id ? 'active' : ''
+                            }`,
+                            onClick: () => {
+                              desiredSpanRef.current = null;
+                              setSelectedTraceId(tr.trace_id);
+                              onSyncRoute?.({ traceId: tr.trace_id, spanId: null });
+                            },
+                            onKeyDown: (e) => {
+                              if (e.key === 'ArrowDown' && tIdx + 1 < traces!.length) {
+                                const nextId = traces![tIdx + 1].trace_id;
+                                desiredSpanRef.current = null;
+                                setSelectedTraceId(nextId);
+                                onSyncRoute?.({ traceId: nextId, spanId: null, replace: true });
+                              } else if (e.key === 'ArrowUp' && tIdx > 0) {
+                                const prevId = traces![tIdx - 1].trace_id;
+                                desiredSpanRef.current = null;
+                                setSelectedTraceId(prevId);
+                                onSyncRoute?.({ traceId: prevId, spanId: null, replace: true });
+                              }
+                            },
+                          },
+                        },
+                      );
+                      return (
+                        <button key={tr.trace_id} type="button" {...itemProps}>
+                          <div
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              gap: 6,
+                              width: '100%',
+                            }}
+                          >
+                            <span className="mono" style={{ fontWeight: 600, fontSize: 12 }}>
+                              {tr.root_service}
+                            </span>
+                            <span
+                              className="mono"
+                              style={{ color: 'var(--accent-cyan)', fontSize: 11.5 }}
+                            >
+                              {formatDurationMs(tr.duration_ms)}
+                            </span>
+                          </div>
+                          <div
+                            className="mono"
+                            style={{
+                              fontSize: 11.5,
+                              color: 'var(--text-secondary)',
+                              margin: '2px 0 5px',
+                            }}
+                          >
+                            {tr.root_operation}
+                          </div>
+                          <div
+                            style={{
+                              display: 'flex',
+                              gap: 6,
+                              alignItems: 'center',
+                              flexWrap: 'wrap',
+                            }}
+                          >
+                            <span className="sbx-badge sbx-badge-low">{tr.span_count} spans</span>
+                            {tr.error_count > 0 && (
+                              <span className="sbx-badge sbx-badge-critical">
+                                {tr.error_count} errors
+                              </span>
+                            )}
+                            <span
+                              className="mono"
+                              style={{ fontSize: 10.5, color: 'var(--text-muted)' }}
+                            >
+                              {tr.trace_id.slice(0, 10)}…
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })
+                  )}
+                </ScrollAreaContent>
+              </ScrollAreaViewport>
+              <ScrollAreaScrollbar orientation="vertical">
+                <ScrollAreaThumb />
+              </ScrollAreaScrollbar>
+            </ScrollArea>
+          </ResizablePanel>
 
-          {/* Section 2: Span Waterfall & Correlated Logs */}
-          <div
+          <ResizableHandle aria-label="Resize traces list and span waterfall" />
+
+          {/* Section 2: Span Waterfall (@ui-sdk/react/waterfall) & Correlated Logs */}
+          <ResizablePanel
+            defaultSize={72}
+            minSize={40}
             className="sbx-panel sbx-split-pane sbx-section-dim"
             data-refreshing={detailLoading && traceDetail !== null ? 'true' : 'false'}
           >
@@ -1485,7 +1924,17 @@ export function TracesView({
                 Select a trace to inspect its span waterfall and critical path.
               </div>
             ) : (
-              <>
+              <Tabs
+                value={detailTab}
+                onValueChange={(next) => {
+                  if (next === 'spans' || next === 'logs') {
+                    setTabInstant(false);
+                    setDetailTab(next);
+                    onSyncRoute?.({ tab: next, replace: true });
+                  }
+                }}
+                style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, gap: 0 }}
+              >
                 <div className="sbx-panel-header">
                   <div style={{ minWidth: 0 }}>
                     <div className="mono sbx-wrap-anywhere" style={{ fontWeight: 600, fontSize: 12.5 }}>
@@ -1503,333 +1952,771 @@ export function TracesView({
                       }}
                     >
                       <span>Duration {formatDurationNs(traceDetail.duration_ns)}</span>
-                      <span>{traceDetail.spans.length} spans</span>
+                      <span>{traceDetail.spans?.length ?? 0} spans</span>
                       <span>{traceDetail.critical_path_span_ids?.length ?? 0} critical path</span>
                     </div>
                   </div>
-                  <div className="sbx-tabs">
-                    <button
-                      type="button"
-                      className={`sbx-tab ${detailTab === 'spans' ? 'active' : ''}`}
-                      aria-pressed={detailTab === 'spans'}
-                      onClick={() => {
-                        setTabInstant(false);
-                        setDetailTab('spans');
-                        onSyncRoute?.({ tab: 'spans', replace: true });
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-                          e.preventDefault();
-                          setTabInstant(true);
-                          setDetailTab('logs');
-                          onSyncRoute?.({ tab: 'logs', replace: true });
-                          (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
-                        }
-                      }}
-                    >
-                      Span Waterfall ({traceDetail.spans.length})
-                    </button>
-                    <button
-                      type="button"
-                      className={`sbx-tab ${detailTab === 'logs' ? 'active' : ''}`}
-                      aria-pressed={detailTab === 'logs'}
-                      onClick={() => {
-                        setTabInstant(false);
-                        setDetailTab('logs');
-                        onSyncRoute?.({ tab: 'logs', replace: true });
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-                          e.preventDefault();
-                          setTabInstant(true);
-                          setDetailTab('spans');
-                          onSyncRoute?.({ tab: 'spans', replace: true });
-                          (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
-                        }
-                      }}
-                    >
+                  <TabsList aria-label="Trace detail sections">
+                    <TabsTab value="spans">Span Waterfall ({traceDetail.spans?.length ?? 0})</TabsTab>
+                    <TabsTab value="logs">
                       Correlated Logs ({traceDetail.logs?.length ?? 0})
-                    </button>
-                  </div>
+                    </TabsTab>
+                    <TabsIndicator />
+                  </TabsList>
                 </div>
 
-                {detailTab === 'spans' ? (
-                  <div
-                    key="spans-tab"
-                    className="sbx-panel-body sbx-split-scroll sbx-tab-stage"
-                    data-instant={tabInstant ? 'true' : 'false'}
-                    style={{ display: 'grid', alignContent: 'start', gap: 12 }}
-                  >
-                    <div
-                      style={{
-                        border: '1px solid var(--border-hairline)',
-                        borderRadius: 6,
-                        overflow: 'hidden',
-                      }}
-                    >
-                      {waterfallRows.map(
-                        ({ span, depth, isCritical, offsetPct, widthPct }, wIdx) => {
-                          const isErr = span.status_code === 'ERROR';
-                          const selectSpan = (replaceHistory = true) => {
-                            desiredSpanRef.current = span.span_id;
-                            setSelectedSpanId(span.span_id);
-                            onSyncRoute?.({
-                              traceId: traceDetail.trace_id,
-                              spanId: span.span_id,
-                              replace: replaceHistory,
-                            });
-                          };
-                          return (
-                            <div
-                              key={span.span_id}
-                              data-testid={`waterfall-span-${span.span_id}`}
-                              tabIndex={0}
-                              role="button"
-                              aria-pressed={selectedSpanId === span.span_id}
-                              className={`sbx-waterfall-row ${
-                                selectedSpanId === span.span_id ? 'selected' : ''
-                              }`}
-                              onClick={() => selectSpan(false)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter' || e.key === ' ') {
-                                  e.preventDefault();
-                                  selectSpan(true);
-                                } else if (e.key === 'ArrowDown' && wIdx + 1 < waterfallRows.length) {
-                                  e.preventDefault();
-                                  const nextSpanId = waterfallRows[wIdx + 1].span.span_id;
-                                  desiredSpanRef.current = nextSpanId;
-                                  setSelectedSpanId(nextSpanId);
-                                  onSyncRoute?.({
-                                    traceId: traceDetail.trace_id,
-                                    spanId: nextSpanId,
-                                    replace: true,
-                                  });
-                                  (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
-                                } else if (e.key === 'ArrowUp' && wIdx > 0) {
-                                  e.preventDefault();
-                                  const prevSpanId = waterfallRows[wIdx - 1].span.span_id;
-                                  desiredSpanRef.current = prevSpanId;
-                                  setSelectedSpanId(prevSpanId);
-                                  onSyncRoute?.({
-                                    traceId: traceDetail.trace_id,
-                                    spanId: prevSpanId,
-                                    replace: true,
-                                  });
-                                  (
-                                    e.currentTarget.previousElementSibling as HTMLElement | null
-                                  )?.focus();
-                                }
-                              }}
-                            >
-                              <div
-                                style={{
-                                  paddingLeft: Math.min(depth, 6) * 14,
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  gap: 6,
-                                  overflow: 'hidden',
-                                  minWidth: 0,
-                                }}
-                              >
-                                <span className="sbx-badge sbx-badge-low">{span.service}</span>
-                                <span
-                                  className="mono"
-                                  style={{
-                                    fontSize: 11.5,
-                                    overflow: 'hidden',
-                                    textOverflow: 'ellipsis',
-                                    whiteSpace: 'nowrap',
-                                  }}
-                                >
-                                  {span.operation}
-                                </span>
-                              </div>
-
-                              {/* SVG Timeline Bar + Critical Path / Error Badges */}
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                                <svg
-                                  viewBox="0 0 300 18"
-                                  style={{ flex: 1, height: 18, display: 'block' }}
-                                >
-                                  <rect
-                                    x={0}
-                                    y={6}
-                                    width={300}
-                                    height={6}
-                                    rx={3}
-                                    fill="var(--bg-elevated)"
-                                  />
-                                  <rect
-                                    x={(offsetPct / 100) * 300}
-                                    y={3}
-                                    width={Math.max(4, (widthPct / 100) * 300)}
-                                    height={12}
-                                    rx={3}
-                                    fill={
-                                      isErr
-                                        ? 'var(--sev-critical)'
-                                        : isCritical
-                                        ? 'var(--accent-cyan)'
-                                        : 'var(--text-muted)'
-                                    }
-                                  />
-                                </svg>
-                                {isCritical && (
-                                  <span className="sbx-badge sbx-badge-high">CRITICAL PATH</span>
-                                )}
-                                {isErr && (
-                                  <span className="sbx-badge sbx-badge-critical">ERROR</span>
-                                )}
-                              </div>
-
-                              <div
-                                className="mono"
-                                style={{
-                                  textAlign: 'right',
-                                  fontSize: 11.5,
-                                  color: 'var(--text-secondary)',
-                                }}
-                              >
-                                {formatDurationNs(span.duration_ns)}
-                              </div>
-                            </div>
-                          );
-                        }
-                      )}
-                    </div>
-
-                    {/* Selected Span Inspector */}
-                    {activeSpan && (
-                      <div
-                        key={activeSpan.span_id}
-                        data-testid="active-span-inspector"
-                        className="sbx-inspector-enter"
-                        style={{
-                          padding: 11,
-                          borderRadius: 6,
-                          background: 'var(--bg-canvas)',
-                          border: '1px solid var(--border-hairline)',
-                          display: 'grid',
-                          gap: 8,
-                        }}
-                      >
+                <TabsPanel
+                  value="spans"
+                  style={{
+                    flex: 1,
+                    minHeight: 0,
+                    display: detailTab === 'spans' ? 'flex' : 'none',
+                    flexDirection: 'column',
+                  }}
+                >
+                  <ScrollArea className="sbx-traces-scroll" type="auto">
+                    <ScrollAreaViewport role="region" aria-label="Span waterfall and inspector">
+                      <ScrollAreaContent>
                         <div
-                          style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            alignItems: 'center',
-                            gap: 8,
-                            flexWrap: 'wrap',
-                          }}
+                          className="sbx-panel-body sbx-tab-stage"
+                          data-instant={tabInstant ? 'true' : 'false'}
+                          style={{ display: 'grid', alignContent: 'start', gap: 12 }}
                         >
-                          <span className="mono sbx-wrap-anywhere" style={{ fontWeight: 600 }}>
-                            {activeSpan.service} :: {activeSpan.operation} ({activeSpan.span_id})
-                          </span>
-                          <button
-                            type="button"
-                            className="sbx-btn sbx-btn-xs"
-                            onClick={() =>
-                              onPivotExplorer(
-                                `logs | where trace_id == "${activeSpan.trace_id}" | limit 200`
-                              )
-                            }
-                          >
-                            Query Trace Logs in Explorer
-                          </button>
-                        </div>
-                        {activeSpan.status_msg && (
-                          <div
-                            className="mono"
-                            style={{ color: 'var(--sev-critical-text)', fontSize: 11.5 }}
-                          >
-                            Status: {activeSpan.status_msg}
+                          {/* Waterfall Controls: Expand/Collapse, Critical Path Filter & Zoom */}
+                          <div className="sbx-wf-toolbar">
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                className="sbx-btn sbx-btn-xs"
+                                onClick={() => waterfallCtrl.expandAll()}
+                              >
+                                Expand all
+                              </button>
+                              <button
+                                type="button"
+                                className="sbx-btn sbx-btn-xs"
+                                onClick={() => waterfallCtrl.collapseAll()}
+                              >
+                                Collapse all
+                              </button>
+                              <button
+                                type="button"
+                                className={`sbx-chip ${criticalOnly ? 'active' : ''}`}
+                                aria-pressed={criticalOnly}
+                                onClick={() => setCriticalOnly((v) => !v)}
+                              >
+                                Critical path only
+                              </button>
+                            </div>
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                              <button
+                                type="button"
+                                className="sbx-btn sbx-btn-xs"
+                                onClick={() => zoomWaterfall(0.5)}
+                              >
+                                Zoom +
+                              </button>
+                              <button
+                                type="button"
+                                className="sbx-btn sbx-btn-xs"
+                                onClick={() => zoomWaterfall(2)}
+                              >
+                                Zoom -
+                              </button>
+                              <button
+                                type="button"
+                                className="sbx-btn sbx-btn-xs"
+                                onClick={() => setZoomRange(fullRange)}
+                              >
+                                Reset zoom
+                              </button>
+                            </div>
                           </div>
-                        )}
-                        <pre
-                          className="sbx-pre"
-                          dangerouslySetInnerHTML={{
-                            __html: highlightCode(
-                              'json',
-                              JSON.stringify(activeSpan.attrs ?? {}, null, 2)
-                            ),
-                          }}
-                        />
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div
-                    key="logs-tab"
-                    className="sbx-table-wrap sbx-split-scroll-both sbx-tab-stage"
-                    data-instant={tabInstant ? 'true' : 'false'}
-                  >
-                    <table className="sbx-table">
-                      <thead>
-                        <tr>
-                          <th>Timestamp</th>
-                          <th>Severity</th>
-                          <th>Service</th>
-                          <th>Span ID</th>
-                          <th>Body</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {(traceDetail.logs ?? []).length === 0 ? (
-                          <tr>
-                            <td
-                              colSpan={5}
-                              style={{ textAlign: 'center', padding: 20, color: 'var(--text-muted)' }}
+
+                          {/* @ui-sdk/react/waterfall Treegrid */}
+                          <Waterfall
+                            aria-label="Trace span waterfall"
+                            className="sbx-traces-waterfall"
+                            items={activeWaterfallItems}
+                            controller={waterfallCtrl}
+                            range={effectiveRange}
+                            expanded={expandedSpans}
+                            onExpandedChange={(next) => setExpandedSpans(next)}
+                            value={selectedSpanId}
+                            onValueChange={(nextSpanId) => {
+                              if (!nextSpanId) return;
+                              desiredSpanRef.current = nextSpanId;
+                              setSelectedSpanId(nextSpanId);
+                              onSyncRoute?.({
+                                traceId: traceDetail.trace_id,
+                                spanId: nextSpanId,
+                                replace: false,
+                              });
+                              recordAgentTelemetry({
+                                kind: 'action',
+                                name: 'traces_select_span',
+                                detail: { traceId: traceDetail.trace_id, spanId: nextSpanId },
+                              });
+                            }}
+                            getBarLabel={(item, { start, duration }) => {
+                              const meta = waterfallModel.metaMap.get(item.value);
+                              const selfTxt = meta ? formatDurationNs(meta.selfTimeNs) : '';
+                              return `${item.label}, starts at ${start}, lasts ${duration}${
+                                selfTxt ? `, self time ${selfTxt}` : ''
+                              }`;
+                            }}
+                          >
+                            <WaterfallHeaderRow>
+                              <WaterfallColumnHeader>Span</WaterfallColumnHeader>
+                              <WaterfallColumnHeader aria-label="Timeline">
+                                <WaterfallAxis maxTicks={5} />
+                                <WaterfallMark time={waterfallModel.totalDurationMs}>
+                                  Trace End
+                                </WaterfallMark>
+                              </WaterfallColumnHeader>
+                              <WaterfallColumnHeader>Duration</WaterfallColumnHeader>
+                            </WaterfallHeaderRow>
+
+                            {visibleRows.map(({ item }) => {
+                              const meta = waterfallModel.metaMap.get(item.value);
+                              if (!meta) return null;
+                              const { span, isCritical, isErr, selfTimeNs, startOffsetMs } = meta;
+                              const hasChildren = Boolean(item.children && item.children.length > 0);
+                              const attrEntries = Object.entries(span.attrs ?? {});
+                              return (
+                                <WaterfallRow
+                                  key={item.value}
+                                  value={item.value}
+                                  data-testid={`waterfall-span-${span.span_id}`}
+                                  data-critical={isCritical ? 'true' : undefined}
+                                  data-error={isErr ? 'true' : undefined}
+                                  className={selectedSpanId === span.span_id ? 'selected' : ''}
+                                >
+                                  <WaterfallRowHeader>
+                                    {hasChildren && (
+                                      <WaterfallIndicator aria-hidden="true">▸</WaterfallIndicator>
+                                    )}
+                                    <span className="sbx-badge sbx-badge-low">{span.service}</span>
+                                    <span
+                                      className="mono"
+                                      style={{
+                                        fontSize: 11.5,
+                                        overflow: 'hidden',
+                                        textOverflow: 'ellipsis',
+                                        whiteSpace: 'nowrap',
+                                        minWidth: 0,
+                                        flex: 1,
+                                      }}
+                                    >
+                                      {span.operation}
+                                    </span>
+                                    {isCritical && (
+                                      <span className="sbx-badge sbx-badge-high">
+                                        CRITICAL PATH
+                                      </span>
+                                    )}
+                                    {isErr && (
+                                      <span className="sbx-badge sbx-badge-critical">ERROR</span>
+                                    )}
+                                  </WaterfallRowHeader>
+
+                                  <WaterfallBar
+                                    data-critical={isCritical ? 'true' : undefined}
+                                    data-error={isErr ? 'true' : undefined}
+                                  >
+                                    <HoverCard
+                                      delay={280}
+                                      closeDelay={120}
+                                      container={resolvedContainer}
+                                    >
+                                      <HoverCardTrigger
+                                        aria-label={`${span.service} ${span.operation} (${formatDurationNs(span.duration_ns)})`}
+                                        render={
+                                          <span
+                                            className="sbx-wf-bar-hit"
+                                            aria-label={`${span.service} ${span.operation} (${formatDurationNs(span.duration_ns)})`}
+                                          />
+                                        }
+                                      />
+                                      <HoverCardContent
+                                        side="top"
+                                        align="center"
+                                        container={resolvedContainer}
+                                      >
+                                        <HoverCardArrow />
+                                        <div className="sbx-ui-card-meta">
+                                          <div className="sbx-ui-card-title mono">
+                                            {span.service} :: {span.operation}
+                                          </div>
+                                          <div className="sbx-ui-card-row">
+                                            <span>Duration / Self-time</span>
+                                            <span className="mono">
+                                              {formatDurationNs(span.duration_ns)} /{' '}
+                                              {formatDurationNs(selfTimeNs)}
+                                            </span>
+                                          </div>
+                                          <div className="sbx-ui-card-row">
+                                            <span>Start offset / Status</span>
+                                            <span className="mono">
+                                              +{formatCompactMs(startOffsetMs)} · {span.status_code}
+                                            </span>
+                                          </div>
+                                          {span.status_msg && (
+                                            <div
+                                              className="mono"
+                                              style={{
+                                                fontSize: 11,
+                                                color: 'var(--sev-critical-text)',
+                                              }}
+                                            >
+                                              {span.status_msg}
+                                            </div>
+                                          )}
+                                          {attrEntries.slice(0, 3).map(([k, v]) => (
+                                            <div key={k} className="sbx-ui-card-row">
+                                              <span className="mono">{k}</span>
+                                              <span
+                                                className="mono"
+                                                style={{
+                                                  maxWidth: 160,
+                                                  overflow: 'hidden',
+                                                  textOverflow: 'ellipsis',
+                                                }}
+                                              >
+                                                {v}
+                                              </span>
+                                            </div>
+                                          ))}
+                                          <div
+                                            style={{
+                                              display: 'flex',
+                                              gap: 6,
+                                              flexWrap: 'wrap',
+                                              marginTop: 4,
+                                            }}
+                                          >
+                                            <button
+                                              type="button"
+                                              className="sbx-btn sbx-btn-xs"
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                setSelectedSpanId(span.span_id);
+                                                setDetailTab('logs');
+                                                onSyncRoute?.({
+                                                  traceId: traceDetail.trace_id,
+                                                  spanId: span.span_id,
+                                                  tab: 'logs',
+                                                  replace: false,
+                                                });
+                                              }}
+                                            >
+                                              Correlated Logs
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="sbx-btn sbx-btn-xs sbx-btn-primary"
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                onPivotExplorer(
+                                                  `logs | where trace_id == "${span.trace_id}" and span_id == "${span.span_id}" | limit 200`,
+                                                );
+                                              }}
+                                            >
+                                              Explorer Logs
+                                            </button>
+                                          </div>
+                                        </div>
+                                      </HoverCardContent>
+                                    </HoverCard>
+                                  </WaterfallBar>
+
+                                  <WaterfallCell className="sbx-wf-duration-cell">
+                                    <span>{formatDurationNs(span.duration_ns)}</span>
+                                    <Popover container={resolvedContainer}>
+                                      <PopoverTrigger
+                                        stopPropagation
+                                        className="sbx-wf-info-btn"
+                                        aria-label={`Inspect span ${span.service} ${span.operation} (${span.span_id})`}
+                                      >
+                                        i
+                                      </PopoverTrigger>
+                                      <PopoverContent
+                                        side="left"
+                                        align="center"
+                                        container={resolvedContainer}
+                                        style={{ width: 'min(340px, calc(100vw - 24px))' }}
+                                      >
+                                        <PopoverArrow />
+                                        <div className="sbx-topbar-popover-head">
+                                          <PopoverTitle className="mono">
+                                            {span.service} :: {span.operation}
+                                          </PopoverTitle>
+                                          <PopoverClose aria-label="Close span details">
+                                            <IconClose size={11} />
+                                          </PopoverClose>
+                                        </div>
+                                        <PopoverDescription className="mono">
+                                          Duration {formatDurationNs(span.duration_ns)} · Self-time{' '}
+                                          {formatDurationNs(selfTimeNs)} · Status {span.status_code}
+                                        </PopoverDescription>
+                                        {span.status_msg && (
+                                          <div
+                                            className="mono"
+                                            style={{
+                                              color: 'var(--sev-critical-text)',
+                                              fontSize: 11,
+                                              marginTop: 6,
+                                            }}
+                                          >
+                                            Error: {span.status_msg}
+                                          </div>
+                                        )}
+                                        {attrEntries.length > 0 && (
+                                          <div
+                                            style={{
+                                              display: 'grid',
+                                              gap: 4,
+                                              marginTop: 8,
+                                              maxHeight: 140,
+                                              overflowY: 'auto',
+                                            }}
+                                          >
+                                            {attrEntries.map(([k, v]) => (
+                                              <div
+                                                key={k}
+                                                className="sbx-ui-card-row mono"
+                                                style={{ fontSize: 11 }}
+                                              >
+                                                <span style={{ color: 'var(--text-muted)' }}>
+                                                  {k}
+                                                </span>
+                                                <span style={{ overflowWrap: 'anywhere' }}>
+                                                  {v}
+                                                </span>
+                                              </div>
+                                            ))}
+                                          </div>
+                                        )}
+                                        <div className="sbx-topbar-popover-actions">
+                                          <button
+                                            type="button"
+                                            className="sbx-btn sbx-btn-xs"
+                                            onClick={() => {
+                                              setSelectedSpanId(span.span_id);
+                                              setDetailTab('logs');
+                                              onSyncRoute?.({
+                                                traceId: traceDetail.trace_id,
+                                                spanId: span.span_id,
+                                                tab: 'logs',
+                                                replace: false,
+                                              });
+                                            }}
+                                          >
+                                            Jump to Correlated Logs
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="sbx-btn sbx-btn-xs sbx-btn-primary"
+                                            onClick={() =>
+                                              onPivotExplorer(
+                                                `logs | where trace_id == "${span.trace_id}" | limit 200`,
+                                              )
+                                            }
+                                          >
+                                            Query in Explorer
+                                          </button>
+                                        </div>
+                                      </PopoverContent>
+                                    </Popover>
+                                  </WaterfallCell>
+                                </WaterfallRow>
+                              );
+                            })}
+                          </Waterfall>
+
+                          {/* Selected Span Inspector */}
+                          {activeSpan && (
+                            <div
+                              key={activeSpan.span_id}
+                              data-testid="active-span-inspector"
+                              className="sbx-inspector-enter sbx-traces-inspector"
                             >
-                              No correlated logs recorded on this trace.
-                            </td>
-                          </tr>
-                        ) : (
-                          (traceDetail.logs ?? []).map((lg, i) => (
-                            <tr key={lg.seq ?? i}>
-                              <td className="mono">{formatNsTimestamp(lg.timestamp)}</td>
-                              <td>
-                                <span className={`sbx-badge sbx-badge-${severityRank(lg.severity)}`}>
-                                  {lg.severity}
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  justifyContent: 'space-between',
+                                  alignItems: 'center',
+                                  gap: 8,
+                                  flexWrap: 'wrap',
+                                }}
+                              >
+                                <span className="mono sbx-wrap-anywhere" style={{ fontWeight: 600 }}>
+                                  {activeSpan.service} :: {activeSpan.operation} ({activeSpan.span_id})
                                 </span>
-                              </td>
-                              <td className="mono">{lg.service}</td>
-                              <td className="mono">
-                                {lg.span_id ? (
+                                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                  {activeSpanMeta && (
+                                    <Tooltip content="Exclusive self-time excluding child spans">
+                                      <span
+                                        className="sbx-badge sbx-badge-low"
+                                        tabIndex={0}
+                                        aria-label={`Self ${formatDurationNs(activeSpanMeta.selfTimeNs)} — Exclusive self-time`}
+                                      >
+                                        Self {formatDurationNs(activeSpanMeta.selfTimeNs)}
+                                      </span>
+                                    </Tooltip>
+                                  )}
                                   <button
                                     type="button"
-                                    className="sbx-link-btn"
-                                    onClick={() => {
-                                      desiredSpanRef.current = lg.span_id!;
-                                      setSelectedSpanId(lg.span_id!);
-                                      setTabInstant(false);
-                                      setDetailTab('spans');
-                                      onSyncRoute?.({
-                                        traceId: traceDetail.trace_id,
-                                        spanId: lg.span_id!,
-                                        tab: 'spans',
-                                        replace: false,
-                                      });
+                                    className="sbx-btn sbx-btn-xs"
+                                    onClick={() =>
+                                      onPivotExplorer(
+                                        `logs | where trace_id == "${activeSpan.trace_id}" | limit 200`,
+                                      )
+                                    }
+                                  >
+                                    Query Trace Logs in Explorer
+                                  </button>
+                                </div>
+                              </div>
+                              {activeSpan.status_msg && (
+                                <div
+                                  className="mono"
+                                  style={{ color: 'var(--sev-critical-text)', fontSize: 11.5 }}
+                                >
+                                  Status: {activeSpan.status_msg}
+                                </div>
+                              )}
+                              <pre
+                                className="sbx-pre"
+                                dangerouslySetInnerHTML={{
+                                  __html: highlightCode(
+                                    'json',
+                                    JSON.stringify(activeSpan.attrs ?? {}, null, 2),
+                                  ),
+                                }}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      </ScrollAreaContent>
+                    </ScrollAreaViewport>
+                    <ScrollAreaScrollbar orientation="vertical">
+                      <ScrollAreaThumb />
+                    </ScrollAreaScrollbar>
+                    <ScrollAreaScrollbar orientation="horizontal">
+                      <ScrollAreaThumb />
+                    </ScrollAreaScrollbar>
+                    <ScrollAreaCorner />
+                  </ScrollArea>
+                </TabsPanel>
+
+                <TabsPanel
+                  value="logs"
+                  style={{
+                    flex: 1,
+                    minHeight: 0,
+                    display: detailTab === 'logs' ? 'flex' : 'none',
+                    flexDirection: 'column',
+                  }}
+                >
+                  <ScrollArea className="sbx-traces-scroll" type="auto">
+                    <ScrollAreaViewport role="region" aria-label="Correlated trace logs">
+                      <ScrollAreaContent>
+                        <div
+                          className="sbx-table-wrap sbx-tab-stage"
+                          data-instant={tabInstant ? 'true' : 'false'}
+                        >
+                          <table className="sbx-table">
+                            <thead>
+                              <tr>
+                                <th>Timestamp</th>
+                                <th>Severity</th>
+                                <th>Service</th>
+                                <th>Span ID</th>
+                                <th>Body</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {(traceDetail.logs ?? []).length === 0 ? (
+                                <tr>
+                                  <td
+                                    colSpan={5}
+                                    style={{
+                                      textAlign: 'center',
+                                      padding: 20,
+                                      color: 'var(--text-muted)',
                                     }}
                                   >
-                                    {lg.span_id}
-                                  </button>
-                                ) : (
-                                  '—'
-                                )}
-                              </td>
-                              <td className="mono">{lg.body}</td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </>
+                                    No correlated logs recorded on this trace.
+                                  </td>
+                                </tr>
+                              ) : (
+                                (traceDetail.logs ?? []).map((lg, i) => (
+                                  <tr key={lg.seq ?? i}>
+                                    <td className="mono">{formatNsTimestamp(lg.timestamp)}</td>
+                                    <td>
+                                      <span
+                                        className={`sbx-badge sbx-badge-${severityRank(lg.severity)}`}
+                                      >
+                                        {lg.severity}
+                                      </span>
+                                    </td>
+                                    <td className="mono">{lg.service}</td>
+                                    <td className="mono">
+                                      {lg.span_id ? (
+                                        <button
+                                          type="button"
+                                          className="sbx-link-btn"
+                                          onClick={() => {
+                                            const targetSpanId = lg.span_id!;
+                                            desiredSpanRef.current = targetSpanId;
+                                            setSelectedSpanId(targetSpanId);
+                                            if (
+                                              criticalOnly &&
+                                              !waterfallModel.metaMap.get(targetSpanId)?.isCritical
+                                            ) {
+                                              setCriticalOnly(false);
+                                            }
+                                            setTabInstant(false);
+                                            setPendingRevealSpanId(targetSpanId);
+                                            setDetailTab('spans');
+                                            onSyncRoute?.({
+                                              traceId: traceDetail.trace_id,
+                                              spanId: targetSpanId,
+                                              tab: 'spans',
+                                              replace: false,
+                                            });
+                                          }}
+                                        >
+                                          {lg.span_id}
+                                        </button>
+                                      ) : (
+                                        '—'
+                                      )}
+                                    </td>
+                                    <td className="mono">{lg.body}</td>
+                                  </tr>
+                                ))
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
+                      </ScrollAreaContent>
+                    </ScrollAreaViewport>
+                    <ScrollAreaScrollbar orientation="vertical">
+                      <ScrollAreaThumb />
+                    </ScrollAreaScrollbar>
+                    <ScrollAreaScrollbar orientation="horizontal">
+                      <ScrollAreaThumb />
+                    </ScrollAreaScrollbar>
+                    <ScrollAreaCorner />
+                  </ScrollArea>
+                </TabsPanel>
+              </Tabs>
             )}
-          </div>
-        </div>
+          </ResizablePanel>
+        </Resizable>
       )}
+
+      {/* Topology Node & Edge HoverCard (RED + Upstream/Downstream Preview) */}
+      <HoverCard controller={topoHover} delay={160} closeDelay={100} container={resolvedContainer}>
+        <HoverCardContent<TopoInspectorPayload> side="top" align="center" container={resolvedContainer}>
+          {(state) => {
+            const p = state.payload;
+            if (!p) return null;
+            if (p.kind === 'node') {
+              const { node } = p;
+              const errRate = node.calls > 0 ? (node.errors / node.calls) * 100 : 0;
+              const rel = serviceNeighbors.get(node.service);
+              return (
+                <>
+                  <HoverCardArrow />
+                  <div className="sbx-ui-card-meta">
+                    <div className="sbx-ui-card-title mono">{node.service}</div>
+                    <div className="sbx-ui-card-row">
+                      <span>Throughput / Errors</span>
+                      <span className="mono">
+                        {formatCompactCount(node.calls)} req ({errRate.toFixed(1)}% err)
+                      </span>
+                    </div>
+                    <div className="sbx-ui-card-row">
+                      <span>RED Latency</span>
+                      <span className="mono">
+                        p50 {formatCompactMs(node.p50_ms)} · p95 {formatCompactMs(node.p95_ms)} ·
+                        p99 {formatCompactMs(node.p99_ms)}
+                      </span>
+                    </div>
+                    <div className="sbx-ui-card-row">
+                      <span>Topology links</span>
+                      <span className="mono">
+                        {rel?.upstream.length ?? 0} in / {rel?.downstream.length ?? 0} out
+                      </span>
+                    </div>
+                  </div>
+                </>
+              );
+            }
+            const { edge } = p;
+            const errRate = edge.calls > 0 ? (edge.errors / edge.calls) * 100 : 0;
+            return (
+              <>
+                <HoverCardArrow />
+                <div className="sbx-ui-card-meta">
+                  <div className="sbx-ui-card-title mono">
+                    {edge.source} → {edge.target}
+                  </div>
+                  <div className="sbx-ui-card-row">
+                    <span>Calls / Error Rate</span>
+                    <span className="mono">
+                      {formatCompactCount(edge.calls)} ({errRate.toFixed(1)}% err)
+                    </span>
+                  </div>
+                  <div className="sbx-ui-card-row">
+                    <span>Latency</span>
+                    <span className="mono">
+                      p95 {formatCompactMs(edge.p95_ms)}
+                      {edge.p99_ms !== undefined ? ` · p99 ${formatCompactMs(edge.p99_ms)}` : ''}
+                    </span>
+                  </div>
+                </div>
+              </>
+            );
+          }}
+        </HoverCardContent>
+      </HoverCard>
+
+      {/* Topology Node & Edge Interactive Popover (Upstream/Downstream Links + Pivots) */}
+      <Popover controller={topoPopover} container={resolvedContainer}>
+        <PopoverContent<TopoInspectorPayload>
+          side="bottom"
+          align="center"
+          container={resolvedContainer}
+          style={{ width: 'min(340px, calc(100vw - 24px))' }}
+        >
+          {(state) => {
+            const p = state.payload;
+            if (!p) return null;
+            if (p.kind === 'node') {
+              const { node } = p;
+              const errRate = node.calls > 0 ? (node.errors / node.calls) * 100 : 0;
+              const rel = serviceNeighbors.get(node.service);
+              return (
+                <>
+                  <PopoverArrow />
+                  <div className="sbx-topbar-popover-head">
+                    <PopoverTitle className="mono">{node.service}</PopoverTitle>
+                    <PopoverClose aria-label="Close service topology details">
+                      <IconClose size={11} />
+                    </PopoverClose>
+                  </div>
+                  <PopoverDescription className="mono">
+                    {formatCompactCount(node.calls)} calls · {node.errors} errors (
+                    {errRate.toFixed(1)}%) · p50 {formatCompactMs(node.p50_ms)} · p95{' '}
+                    {formatCompactMs(node.p95_ms)} · p99 {formatCompactMs(node.p99_ms)}
+                  </PopoverDescription>
+                  {rel && (rel.upstream.length > 0 || rel.downstream.length > 0) && (
+                    <div style={{ display: 'grid', gap: 6, marginTop: 8, fontSize: 11 }}>
+                      {rel.upstream.length > 0 && (
+                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
+                          <span style={{ color: 'var(--text-muted)' }}>Upstream:</span>
+                          {rel.upstream.map((u) => (
+                            <button
+                              key={u.source}
+                              type="button"
+                              className="sbx-chip"
+                              onClick={() => openServiceTraces(u.source)}
+                            >
+                              {u.source}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {rel.downstream.length > 0 && (
+                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
+                          <span style={{ color: 'var(--text-muted)' }}>Downstream:</span>
+                          {rel.downstream.map((d) => (
+                            <button
+                              key={d.target}
+                              type="button"
+                              className="sbx-chip"
+                              onClick={() => openServiceTraces(d.target)}
+                            >
+                              {d.target}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  <div className="sbx-topbar-popover-actions">
+                    <button
+                      type="button"
+                      className="sbx-btn sbx-btn-xs sbx-btn-primary"
+                      onClick={() => openServiceTraces(node.service)}
+                    >
+                      Filter Service Traces
+                    </button>
+                    <button
+                      type="button"
+                      className="sbx-btn sbx-btn-xs"
+                      onClick={() => {
+                        topoPopover.close();
+                        onPivotExplorer(
+                          `logs | where service == "${node.service}" | sort by timestamp desc | limit 200`,
+                        );
+                      }}
+                    >
+                      Service Logs in Explorer
+                    </button>
+                  </div>
+                </>
+              );
+            }
+
+            const { edge } = p;
+            const errRate = edge.calls > 0 ? (edge.errors / edge.calls) * 100 : 0;
+            return (
+              <>
+                <PopoverArrow />
+                <div className="sbx-topbar-popover-head">
+                  <PopoverTitle className="mono">
+                    {edge.source} → {edge.target}
+                  </PopoverTitle>
+                  <PopoverClose aria-label="Close edge topology details">
+                    <IconClose size={11} />
+                  </PopoverClose>
+                </div>
+                <PopoverDescription className="mono">
+                  {formatCompactCount(edge.calls)} calls · {edge.errors} errors ({errRate.toFixed(1)}
+                  %) · p95 {formatCompactMs(edge.p95_ms)}
+                  {edge.p99_ms !== undefined ? ` · p99 ${formatCompactMs(edge.p99_ms)}` : ''}
+                </PopoverDescription>
+                <div className="sbx-topbar-popover-actions">
+                  <button
+                    type="button"
+                    className="sbx-btn sbx-btn-xs sbx-btn-primary"
+                    onClick={() => openServiceTraces(edge.target)}
+                  >
+                    Filter {edge.target} Traces
+                  </button>
+                  <button
+                    type="button"
+                    className="sbx-btn sbx-btn-xs"
+                    onClick={() => {
+                      topoPopover.close();
+                      onPivotExplorer(
+                        `spans | where service == "${edge.target}" | sort by timestamp desc | limit 200`,
+                      );
+                    }}
+                  >
+                    Target Spans in Explorer
+                  </button>
+                </div>
+              </>
+            );
+          }}
+        </PopoverContent>
+      </Popover>
     </div>
   );
 }
