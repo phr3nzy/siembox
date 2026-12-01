@@ -16,7 +16,8 @@ import { collectObservedSchema } from '../utils/siql';
 import { useContainerWidth } from '../utils/useContainerWidth';
 import { recordAgentTelemetry, updateConsoleAgentContext } from '../agent/consoleAgent';
 import { toast } from '../components/ToastHost';
-import { IconCheck, IconClose, IconCopy, IconPause, IconPlay } from '../components/Icons';
+import { IconCheck, IconClose, IconCopy, IconMoreHorizontal, IconPause, IconPlay } from '../components/Icons';
+import { ExpandableSegment } from '../components/ExpandableSegment';
 import { Select } from '../components/Select';
 import { SiqlEditor } from '../components/SiqlEditor';
 import { Tooltip } from '../components/Tooltip';
@@ -1121,6 +1122,20 @@ export function ExplorerView({
                   </DataGridColumn>
                   {columns.map((col) => {
                     const isSorted = sortState.key === col && sortState.direction !== 'none';
+                    const colWidth =
+                      col === 'timestamp'
+                        ? 204
+                        : col === 'severity'
+                        ? 86
+                        : col === 'service'
+                        ? 122
+                        : col === 'host'
+                        ? 116
+                        : col === 'trace_id'
+                        ? 130
+                        : col === 'body'
+                        ? 390
+                        : 140;
                     const dirIndicator =
                       sortState.key === col
                         ? sortState.direction === 'ascending'
@@ -1130,7 +1145,7 @@ export function ExplorerView({
                           : ''
                         : '';
                     return (
-                      <DataGridColumn key={col} value={col} sortable render={<th />}>
+                      <DataGridColumn key={col} value={col} sortable render={<th style={{ width: colWidth }} />}>
                         <button
                           type="button"
                           className="sbx-col-sort-btn"
@@ -1351,9 +1366,6 @@ export function ExplorerView({
                                     className="mono"
                                     style={{
                                       maxWidth: col === 'body' ? 460 : 180,
-                                      overflow: 'hidden',
-                                      textOverflow: 'ellipsis',
-                                      whiteSpace: 'nowrap',
                                     }}
                                   />
                                 }
@@ -1362,6 +1374,7 @@ export function ExplorerView({
                                   <button
                                     type="button"
                                     className="sbx-row-trigger-btn mono"
+                                    style={{ width: '100%', textAlign: 'left' }}
                                     aria-expanded={selectedRowIdx === rIdx}
                                     title={textVal}
                                     onClick={() =>
@@ -1369,10 +1382,12 @@ export function ExplorerView({
                                     }
                                     onKeyDown={handleRowKeyDown}
                                   >
-                                    {textVal}
+                                    <ExpandableSegment align={col === 'body' ? 'right' : 'left'}>
+                                      {textVal}
+                                    </ExpandableSegment>
                                   </button>
                                 ) : (
-                                  textVal
+                                  <ExpandableSegment>{textVal}</ExpandableSegment>
                                 )}
                               </DataGridCell>
                             );
@@ -1390,7 +1405,7 @@ export function ExplorerView({
                                 aria-label={`Row ${rIdx + 1} actions`}
                                 className="sbx-btn sbx-btn-xs"
                               >
-                                ⋯
+                                <IconMoreHorizontal size={12} />
                               </MenuTrigger>
                             </MenuContextTrigger>
                           </DataGridCell>

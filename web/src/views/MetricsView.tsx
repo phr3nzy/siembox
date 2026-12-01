@@ -6,7 +6,8 @@ import { recordAgentTelemetry, updateConsoleAgentContext } from '../agent/consol
 import type { MetricSamplePoint, MetricSeriesResponse } from '../types';
 import { escapeSiqlString, formatNsTimestamp, formatShortTime } from '../utils/format';
 import { useContainerWidth } from '../utils/useContainerWidth';
-import { IconCheck, IconChevronDown, IconRefresh } from '../components/Icons';
+import { IconCheck, IconChevronDown, IconEye, IconRefresh, IconTraces } from '../components/Icons';
+import { ExpandableSegment } from '../components/ExpandableSegment';
 import { Select } from '../components/Select';
 import { Switch } from '../components/Switch';
 import { toast } from '../components/ToastHost';
@@ -1736,13 +1737,14 @@ export function MetricsView({
                                 <button
                                   type="button"
                                   className="sbx-link-btn"
+                                  style={{ width: '100%', textAlign: 'left' }}
                                   aria-label={`${traceId} — Jump to trace row ${i + 1}`}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     jumpToTraceWithTelemetry(traceId, ex.pt.exemplar_span_id);
                                   }}
                                 >
-                                  {traceId}
+                                  <ExpandableSegment>{traceId}</ExpandableSegment>
                                 </button>
                               }
                             />
@@ -1802,7 +1804,7 @@ export function MetricsView({
                                     className="sbx-btn sbx-btn-xs"
                                     aria-label={`Preview exemplar ${traceId} row ${i + 1}`}
                                   >
-                                    Preview
+                                    <IconEye size={11} /> Preview
                                   </button>
                                 }
                               />
@@ -1881,7 +1883,7 @@ export function MetricsView({
                                 jumpToTraceWithTelemetry(traceId, ex.pt.exemplar_span_id);
                               }}
                             >
-                              Inspect Waterfall
+                              <IconTraces size={11} /> Inspect Waterfall
                             </button>
                           </div>
                         </DataGridCell>

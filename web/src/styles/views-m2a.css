@@ -189,8 +189,12 @@
 .sbx-m2a-card {
   display: grid;
   gap: 8px;
-  min-width: min(240px, calc(100vw - 48px));
-  max-width: min(350px, calc(100vw - 32px));
+  min-width: min(240px, var(--available-width, calc(100vw - 48px)));
+  max-width: min(350px, var(--available-width, calc(100vw - 32px)));
+}
+
+.sbx-m2a-card .sbx-popover-inner {
+  gap: 8px;
 }
 
 .sbx-m2a-card-head {

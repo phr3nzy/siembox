@@ -34,6 +34,7 @@ import { highlightCode } from '../utils/highlight';
 import { useContainerWidth } from '../utils/useContainerWidth';
 import { recordAgentTelemetry, updateConsoleAgentContext } from '../agent/consoleAgent';
 import { IconClose, IconRefresh } from '../components/Icons';
+import { ExpandableSegment } from '../components/ExpandableSegment';
 import { Select } from '../components/Select';
 import { Tooltip } from '../components/Tooltip';
 import {
@@ -2426,7 +2427,14 @@ export function TracesView({
                           className="sbx-table-wrap sbx-tab-stage"
                           data-instant={tabInstant ? 'true' : 'false'}
                         >
-                          <table className="sbx-table">
+                          <table className="sbx-table" style={{ minWidth: 680 }}>
+                            <colgroup>
+                              <col style={{ width: 176 }} />
+                              <col style={{ width: 84 }} />
+                              <col style={{ width: 124 }} />
+                              <col style={{ width: 112 }} />
+                              <col />
+                            </colgroup>
                             <thead>
                               <tr>
                                 <th>Timestamp</th>
@@ -2494,7 +2502,9 @@ export function TracesView({
                                         '—'
                                       )}
                                     </td>
-                                    <td className="mono">{lg.body}</td>
+                                    <td className="mono">
+                                      <ExpandableSegment align="right">{lg.body}</ExpandableSegment>
+                                    </td>
                                   </tr>
                                 ))
                               )}

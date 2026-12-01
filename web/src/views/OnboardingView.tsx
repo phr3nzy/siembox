@@ -11,7 +11,8 @@ import {
   updateConsoleAgentContext,
 } from '../agent/consoleAgent';
 import { toast } from '../components/ToastHost';
-import { IconCheck, IconClose, IconCopy, IconLock, IconSettings } from '../components/Icons';
+import { IconCheck, IconChevronDown, IconClose, IconCopy, IconLock, IconSettings, IconTrash } from '../components/Icons';
+import { ExpandableSegment } from '../components/ExpandableSegment';
 import { Select } from '../components/Select';
 import { Tooltip } from '../components/Tooltip';
 import { SectionSpinner, TableSkeleton } from '../components/Skeleton';
@@ -740,7 +741,14 @@ action(
             <ScrollAreaViewport style={{ maxHeight: 260 }}>
               <ScrollAreaContent>
                 <div className="sbx-table-wrap" style={{ border: 'none' }}>
-                  <table className="sbx-table">
+                  <table className="sbx-table" style={{ minWidth: 680 }}>
+                    <colgroup>
+                      <col />
+                      <col style={{ width: 132 }} />
+                      <col style={{ width: 96 }} />
+                      <col style={{ width: 196 }} />
+                      <col style={{ width: 190 }} />
+                    </colgroup>
                     <thead>
                       <tr>
                         <th>Name</th>
@@ -769,7 +777,7 @@ action(
                           return (
                             <tr key={k.id} className="sbx-fade-in">
                               <td className="mono" style={{ fontWeight: 600 }}>
-                                {k.name}
+                                <ExpandableSegment>{k.name}</ExpandableSegment>
                               </td>
                               <td className="mono">{k.prefix}…</td>
                               <td>
@@ -814,7 +822,7 @@ action(
                                       aria-label={`Actions for API key ${k.name}`}
                                       className="sbx-btn sbx-btn-xs"
                                     >
-                                      Actions <span aria-hidden="true">▾</span>
+                                      Actions <IconChevronDown size={10} />
                                     </MenuTrigger>
                                     <MenuContent align="end" sideOffset={4} stopPropagation>
                                       <MenuGroup>
@@ -846,7 +854,7 @@ action(
                                     data-agent-confirm={`Revoke API key ${k.name}`}
                                     onClick={() => setPendingAction({ kind: 'revoke', record: k })}
                                   >
-                                    Revoke
+                                    <IconTrash size={11} /> Revoke
                                   </Button>
                                 </div>
                               </td>

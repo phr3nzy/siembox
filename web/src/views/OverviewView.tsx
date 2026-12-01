@@ -26,7 +26,16 @@ import {
   formatRelativeAge,
   severityRank,
 } from '../utils/format';
-import { IconCheck, IconChevronDown, IconRefresh } from '../components/Icons';
+import {
+  IconCheck,
+  IconChevronDown,
+  IconExplorer,
+  IconMetrics,
+  IconMoreHorizontal,
+  IconRefresh,
+  IconSiem,
+  IconTraces,
+} from '../components/Icons';
 import { SectionSpinner, SkeletonBar, TableSkeleton } from '../components/Skeleton';
 import {
   DataGrid,
@@ -1483,7 +1492,17 @@ export function OverviewView({
 
             <TabsPanel value="streams">
               <div className="sbx-table-wrap sbx-table-scroll-sm" style={{ minHeight: 220 }}>
-                <table className="sbx-table sbx-table-compact">
+                <table className="sbx-table sbx-table-compact" style={{ minWidth: 500 }}>
+                  <colgroup>
+                    <col style={{ width: 78 }} />
+                    <col style={{ width: 60 }} />
+                    <col style={{ width: 38 }} />
+                    <col style={{ width: 58 }} />
+                    <col style={{ width: 58 }} />
+                    <col style={{ width: 48 }} />
+                    <col style={{ width: 52 }} />
+                    <col style={{ width: 106 }} />
+                  </colgroup>
                   <thead>
                     <tr>
                       <th>Stream</th>
@@ -1758,7 +1777,7 @@ export function OverviewView({
                                     className="sbx-btn sbx-btn-compact"
                                     onClick={() => onJumpToTraces(undefined, 'waterfall')}
                                   >
-                                    Traces
+                                    <IconTraces size={10} /> Traces
                                   </button>
                                 ) : st.signal === 'metrics' ? (
                                   <button
@@ -1772,7 +1791,7 @@ export function OverviewView({
                                           )
                                     }
                                   >
-                                    Metrics
+                                    <IconMetrics size={10} /> Metrics
                                   </button>
                                 ) : (
                                   <button
@@ -1782,7 +1801,7 @@ export function OverviewView({
                                       onPivotExplorer('logs | sort by timestamp desc | limit 200')
                                     }
                                   >
-                                    Explorer
+                                    <IconExplorer size={10} /> Explorer
                                   </button>
                                 )}
                                 <Menu>
@@ -1791,7 +1810,7 @@ export function OverviewView({
                                     className="sbx-m2b-icon-btn"
                                     aria-label={`Actions for ${st.signal} stream`}
                                   >
-                                    ⋯
+                                    <IconMoreHorizontal size={12} />
                                   </MenuTrigger>
                                   <MenuContent align="end" sideOffset={4} stopPropagation>
                                     <MenuGroup>
@@ -2200,6 +2219,12 @@ export function OverviewView({
               {scanRecentRuns.length > 0 ? (
                 <div className="sbx-table-wrap sbx-table-scroll-sm">
                   <table className="sbx-table sbx-table-compact">
+                    <colgroup>
+                      <col />
+                      <col style={{ width: 96 }} />
+                      <col style={{ width: 92 }} />
+                      <col style={{ width: 84 }} />
+                    </colgroup>
                     <thead>
                       <tr>
                         <th>Repo</th>
@@ -3168,7 +3193,7 @@ export function OverviewView({
                                   });
                                 }}
                               >
-                                Signals
+                                <IconSiem size={11} /> Signals
                               </button>
                               <Menu>
                                 <MenuTrigger
@@ -3176,7 +3201,7 @@ export function OverviewView({
                                   className="sbx-m2b-icon-btn"
                                   aria-label={`Quick pivots for entity ${ent.entity_type} ${ent.entity_id}`}
                                 >
-                                  ⋯
+                                  <IconMoreHorizontal size={12} />
                                 </MenuTrigger>
                                 <MenuContent align="end" sideOffset={4} stopPropagation>
                                   <MenuGroup>
@@ -3594,7 +3619,7 @@ export function OverviewView({
                                   onJumpToTraces(svc.service, 'waterfall');
                                 }}
                               >
-                                Traces
+                                <IconTraces size={11} /> Traces
                               </button>
                               <Menu>
                                 <MenuTrigger
@@ -3602,7 +3627,7 @@ export function OverviewView({
                                   className="sbx-m2b-icon-btn"
                                   aria-label={`Quick pivots for service ${svc.service}`}
                                 >
-                                  ⋯
+                                  <IconMoreHorizontal size={12} />
                                 </MenuTrigger>
                                 <MenuContent align="end" sideOffset={4} stopPropagation>
                                   <MenuGroup>

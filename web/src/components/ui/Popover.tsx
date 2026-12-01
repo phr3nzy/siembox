@@ -1,4 +1,4 @@
-import type * as React from 'react';
+import * as React from 'react';
 import type { PartProps } from '@ui-sdk/react/primitive';
 import {
   Popover as UiPopover,
@@ -85,15 +85,55 @@ export type SiemboxPopoverContentProps<Payload = unknown> = PartProps<
     stopPropagation?: boolean;
   };
 
+function splitPopoverArrow(
+  node: React.ReactNode,
+  arrows: React.ReactNode[],
+  rest: React.ReactNode[],
+): void {
+  React.Children.forEach(node, (child) => {
+    if (child === null || child === undefined || typeof child === 'boolean') return;
+    if (React.isValidElement(child)) {
+      if (child.type === React.Fragment) {
+        const fragProps = child.props as { children?: React.ReactNode };
+        splitPopoverArrow(fragProps.children, arrows, rest);
+        return;
+      }
+      if (child.type === PopoverArrow) {
+        arrows.push(child);
+        return;
+      }
+    }
+    rest.push(child);
+  });
+}
+
+function wrapPopoverChildren(node: React.ReactNode): React.ReactNode {
+  const arrows: React.ReactNode[] = [];
+  const rest: React.ReactNode[] = [];
+  splitPopoverArrow(node, arrows, rest);
+  return (
+    <>
+      {arrows}
+      <div className="sbx-popover-inner">{rest}</div>
+    </>
+  );
+}
+
 export function PopoverContent<Payload = unknown>({
   className,
-  sideOffset = 6,
+  sideOffset = 8,
   collisionPadding = 12,
   stopPropagation,
   onClick,
   onPointerDown,
+  children,
   ...props
 }: SiemboxPopoverContentProps<Payload>): React.JSX.Element | null {
+  const wrappedChildren: SiemboxPopoverContentProps<Payload>['children'] =
+    typeof children === 'function'
+      ? (payload) => wrapPopoverChildren(children(payload))
+      : wrapPopoverChildren(children);
+
   return (
     <UiPopoverContent<Payload>
       {...props}
@@ -102,7 +142,9 @@ export function PopoverContent<Payload = unknown>({
       className={mergeSlotClass<PopoverContentState<Payload>>('sbx-ui-popover', className)}
       onClick={stopPopupEvent(stopPropagation, onClick)}
       onPointerDown={stopPopupEvent(stopPropagation, onPointerDown)}
-    />
+    >
+      {wrappedChildren}
+    </UiPopoverContent>
   );
 }
 

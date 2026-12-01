@@ -36,7 +36,24 @@ import type {
 import { formatCompactCount, formatNsTimestamp, formatNumber, severityRank } from '../utils/format';
 import { collectObservedSchema, evaluateSiqlFilter } from '../utils/siql';
 import { toast } from '../components/ToastHost';
-import { IconClose, IconPlay, IconRefresh } from '../components/Icons';
+import {
+  IconAlertTriangle,
+  IconArrowUpRight,
+  IconBan,
+  IconBriefcase,
+  IconCheck,
+  IconClock,
+  IconClose,
+  IconEye,
+  IconMoreVertical,
+  IconPlay,
+  IconRefresh,
+  IconTraces,
+  IconTrash,
+  IconZap,
+} from '../components/Icons';
+import { CodeEditor } from '../components/CodeEditor';
+import { ExpandableSegment } from '../components/ExpandableSegment';
 import { Select } from '../components/Select';
 import { SiqlEditor } from '../components/SiqlEditor';
 import {
@@ -698,7 +715,7 @@ export function SiemView({
 
   const sigVirtual = useVirtualList({
     count: () => sortedSignals.length,
-    estimate: () => 82,
+    estimate: () => 86,
     key: (idx) => sortedSignals[idx]?.id ?? idx,
     overscan: 10,
     keep: () =>
@@ -1454,7 +1471,7 @@ export function SiemView({
                                       />
                                     </DataGridCell>
                                     <DataGridCell className="mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
-                                      {formatNsTimestamp(sig.timestamp)}
+                                      <ExpandableSegment>{formatNsTimestamp(sig.timestamp)}</ExpandableSegment>
                                     </DataGridCell>
                                     <DataGridCell>
                                       <span className={`sbx-badge sbx-badge-${severityRank(sig.severity)}`}>
@@ -1519,6 +1536,7 @@ export function SiemView({
                                                 />
                                               }
                                             >
+                                              <IconEye size={10} />
                                               Inspect
                                             </PopoverTrigger>
                                             <PopoverContent stopPropagation side="bottom" align="start">
@@ -1574,19 +1592,11 @@ export function SiemView({
                                           </Popover>
                                         </div>
 
-                                        <div
-                                          className="mono"
-                                          style={{
-                                            fontSize: 11,
-                                            color: 'var(--text-secondary)',
-                                            overflow: 'hidden',
-                                            textOverflow: 'ellipsis',
-                                            whiteSpace: 'nowrap',
-                                          }}
-                                          title={sig.summary}
-                                        >
-                                          {sig.summary}
-                                        </div>
+                                        <ExpandableSegment className="mono">
+                                          <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                                            {sig.summary}
+                                          </span>
+                                        </ExpandableSegment>
 
                                         {(sig.matched_trace_ids ?? []).length > 0 && (
                                           <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
@@ -1601,6 +1611,7 @@ export function SiemView({
                                                   onJumpToTrace(tid, sig.attrs?.span_id);
                                                 }}
                                               >
+                                                <IconTraces size={10} />
                                                 Trace {tid.slice(0, 10)}…
                                               </button>
                                             ))}
@@ -1613,6 +1624,7 @@ export function SiemView({
                                         <button
                                           type="button"
                                           className="sbx-link-btn"
+                                          style={{ width: '100%', textAlign: 'left' }}
                                           aria-label={`${sig.entity_type ?? 'entity'}:${sig.entity_id} — Filter logs for signal ${sig.id}`}
                                           onClick={(e) => {
                                             e.stopPropagation();
@@ -1621,7 +1633,7 @@ export function SiemView({
                                             );
                                           }}
                                         >
-                                          {`${sig.entity_type ?? 'entity'}:${sig.entity_id}`}
+                                          <ExpandableSegment>{`${sig.entity_type ?? 'entity'}:${sig.entity_id}`}</ExpandableSegment>
                                         </button>
                                       ) : (
                                         '—'
@@ -1660,7 +1672,7 @@ export function SiemView({
                                             void handleTriage(sig.id, 'triaging');
                                           }}
                                         >
-                                          Triaging
+                                          <IconClock size={11} /> Triaging
                                         </button>
                                         <button
                                           type="button"
@@ -1671,7 +1683,7 @@ export function SiemView({
                                             void handleTriage(sig.id, 'benign');
                                           }}
                                         >
-                                          Benign
+                                          <IconBan size={11} /> Benign
                                         </button>
                                         <button
                                           type="button"
@@ -1682,7 +1694,7 @@ export function SiemView({
                                             void handleTriage(sig.id, 'escalated');
                                           }}
                                         >
-                                          Escalate
+                                          <IconAlertTriangle size={11} /> Escalate
                                         </button>
                                         <button
                                           type="button"
@@ -1693,7 +1705,7 @@ export function SiemView({
                                             openPromoteModal([sig]);
                                           }}
                                         >
-                                          Promote to Case
+                                          <IconBriefcase size={11} /> Promote to Case
                                         </button>
                                         <MenuTrigger
                                           stopPropagation
@@ -1705,7 +1717,7 @@ export function SiemView({
                                             />
                                           }
                                         >
-                                          ⋮
+                                          <IconMoreVertical size={12} />
                                         </MenuTrigger>
                                       </div>
                                     </DataGridCell>
@@ -2587,6 +2599,7 @@ export function SiemView({
                             />
                           }
                         >
+                          <IconEye size={10} />
                           Rule metadata
                         </PopoverTrigger>
                         <PopoverContent side="bottom" align="start">
@@ -2652,7 +2665,7 @@ export function SiemView({
                         className="sbx-btn sbx-btn-xs"
                         onClick={handleLoadSampleAttack}
                       >
-                        Load Sample Attack Fixtures
+                        <IconZap size={11} /> Load Sample Attack Fixtures
                       </button>
                       {selectedRuleObj && selectedRuleObj.enabled && (
                         <button
@@ -2660,7 +2673,7 @@ export function SiemView({
                           className="sbx-btn sbx-btn-danger sbx-btn-xs"
                           onClick={() => setPendingDisableRule(selectedRuleObj)}
                         >
-                          Disable Rule
+                          <IconBan size={11} /> Disable Rule
                         </button>
                       )}
                       <button
@@ -2668,7 +2681,7 @@ export function SiemView({
                         className="sbx-btn sbx-btn-xs"
                         onClick={() => void handleSaveRule(true)}
                       >
-                        Save Rule
+                        <IconCheck size={11} /> Save Rule
                       </button>
                       <button
                         type="button"
@@ -2689,14 +2702,14 @@ export function SiemView({
                       <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)' }}>
                         Sigma rule YAML
                       </span>
-                      <textarea
-                        aria-label="Sigma Rule YAML"
-                        className="sbx-textarea mono"
+                      <CodeEditor
+                        ariaLabel="Sigma Rule YAML"
+                        language="yaml"
                         rows={11}
                         value={ruleYaml}
-                        onChange={(e) => {
+                        onChange={(nextVal) => {
                           userEditedYamlRef.current = true;
-                          setRuleYaml(e.target.value);
+                          setRuleYaml(nextVal);
                         }}
                       />
                     </label>
@@ -2708,12 +2721,12 @@ export function SiemView({
                         >
                           Sample spans (JSON)
                         </span>
-                        <textarea
-                          aria-label="Sample Spans JSON"
-                          className="sbx-textarea mono"
+                        <CodeEditor
+                          ariaLabel="Sample Spans JSON"
+                          language="json"
                           rows={6}
                           value={spansJson}
-                          onChange={(e) => setSpansJson(e.target.value)}
+                          onChange={setSpansJson}
                         />
                       </label>
                       <label style={{ display: 'grid', gap: 4 }}>
@@ -2722,12 +2735,12 @@ export function SiemView({
                         >
                           Sample logs (JSON)
                         </span>
-                        <textarea
-                          aria-label="Sample Logs JSON"
-                          className="sbx-textarea mono"
+                        <CodeEditor
+                          ariaLabel="Sample Logs JSON"
+                          language="json"
                           rows={6}
                           value={logsJson}
-                          onChange={(e) => setLogsJson(e.target.value)}
+                          onChange={setLogsJson}
                         />
                       </label>
                     </div>
@@ -3120,7 +3133,16 @@ export function SiemView({
                     {whError && <div className="sbx-toast" role="alert">{whError}</div>}
 
                     <div className="sbx-table-wrap sbx-table-scroll-sm">
-                      <table className="sbx-table sbx-table-compact">
+                      <table className="sbx-table sbx-table-compact" style={{ minWidth: 880 }}>
+                        <colgroup>
+                          <col style={{ width: 132 }} />
+                          <col style={{ width: 88 }} />
+                          <col />
+                          <col style={{ width: 82 }} />
+                          <col style={{ width: 144 }} />
+                          <col style={{ width: 108 }} />
+                          <col style={{ width: 198 }} />
+                        </colgroup>
                         <thead>
                           <tr>
                             <th>Name</th>
@@ -3190,7 +3212,7 @@ export function SiemView({
                                   </span>
                                 </td>
                                 <td className="mono" style={{ fontSize: 11.5 }}>
-                                  {hook.url}
+                                  <ExpandableSegment>{hook.url}</ExpandableSegment>
                                 </td>
                                 <td>
                                   <span className="sbx-badge sbx-badge-high">
@@ -3198,7 +3220,7 @@ export function SiemView({
                                   </span>
                                 </td>
                                 <td className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                                  {(hook.events ?? []).join(', ')}
+                                  <ExpandableSegment>{(hook.events ?? []).join(', ')}</ExpandableSegment>
                                 </td>
                                 <td className="mono" style={{ fontSize: 11 }}>
                                   {whTestResult[hook.id] ? (
@@ -3235,7 +3257,7 @@ export function SiemView({
                                       aria-label={`Send Test Sitrep to ${hook.name}`}
                                       onClick={() => void handleTestWebhook(hook.id)}
                                     >
-                                      Send Test Sitrep
+                                      <IconArrowUpRight size={11} /> Send Test Sitrep
                                     </button>
                                     <button
                                       type="button"
@@ -3244,7 +3266,7 @@ export function SiemView({
                                       aria-label={`Delete webhook ${hook.name}`}
                                       onClick={() => setPendingDeleteWebhook(hook)}
                                     >
-                                      Delete
+                                      <IconTrash size={11} /> Delete
                                     </button>
                                   </div>
                                 </td>
