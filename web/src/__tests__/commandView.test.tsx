@@ -943,7 +943,7 @@ describe('Virtual Commander Command Center UI & SIEM Webhooks (Task 9)', () => {
 
     const dossier = await screen.findByTestId('command-tactical-dossier');
     const trustBtn = await within(dossier).findByRole('button', {
-      name: /Trust 45\.155\.205\.42 in baseline/i,
+      name: /Trust in Baseline — 45\.155\.205\.42/i,
     });
     fireEvent.click(trustBtn);
 
@@ -1284,7 +1284,7 @@ describe('Virtual Commander Command Center UI & SIEM Webhooks (Task 9)', () => {
     fireEvent.keyDown(window, { key: ',', ctrlKey: true });
     expect(await screen.findByRole('dialog', { name: /Workspace Settings/i })).toBeInTheDocument();
 
-    fireEvent.keyDown(window, { key: 'Escape' });
+    fireEvent.keyDown(document, { key: 'Escape' });
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: /Workspace Settings/i })).not.toBeInTheDocument();
     });

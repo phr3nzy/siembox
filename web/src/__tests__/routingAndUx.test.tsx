@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { App } from '../App';
+import { SiemboxApiClient } from '../api/client';
+import { TracesView } from '../views/TracesView';
 import {
   formatCompactCount,
   formatCompactRuleLabel,
@@ -356,7 +358,7 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     render(<App />);
 
     // Boots straight into Metrics view with 5m step from URL
-    const stepCombo = await screen.findByRole('combobox', { name: 'Rollup Step' });
+    const stepCombo = await screen.findByRole('combobox', { name: /Rollup Step/i });
     expect(stepCombo).toHaveTextContent('5m step');
 
     // Click exemplar diamond -> navigates to /traces?trace=...&span=span-db-003 and selects span-db-003
@@ -372,7 +374,7 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     // Browser Back (popstate) returns to Metrics view with 5m step preserved
     window.history.back();
     fireEvent(window, new PopStateEvent('popstate'));
-    expect(await screen.findByRole('combobox', { name: 'Rollup Step' })).toHaveTextContent(
+    expect(await screen.findByRole('combobox', { name: /Rollup Step/i })).toHaveTextContent(
       '5m step'
     );
   });
@@ -487,12 +489,12 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     window.history.replaceState(null, '', '/siem');
     render(<App />);
 
-    const sevCombo = await screen.findByRole('combobox', { name: 'Signal Severity Filter' });
+    const sevCombo = await screen.findByRole('combobox', { name: /Signal Severity Filter/i });
     const initialMitreCalls = mock.calls.filter((c) => c.includes('/api/v1/siem/mitre')).length;
     const initialRuleCalls = mock.calls.filter((c) => c.includes('/api/v1/siem/rules')).length;
 
     fireEvent.click(sevCombo);
-    const menu = screen.getByRole('listbox', { name: 'Signal Severity Filter' });
+    const menu = screen.getByRole('listbox');
     fireEvent.click(within(menu).getByRole('option', { name: 'Critical' }));
 
     await waitFor(() => {
@@ -913,7 +915,7 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     window.history.replaceState(null, '', '/metrics');
     render(<App />);
 
-    const metricCombo = await screen.findByRole('combobox', { name: 'Metric Name' });
+    const metricCombo = await screen.findByRole('combobox', { name: /Metric Name/i });
     await waitFor(() => {
       fireEvent.click(metricCombo);
       expect(screen.getByRole('option', { name: 'system.cpu.utilization' })).toBeInTheDocument();
@@ -921,13 +923,13 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     fireEvent.click(screen.getByRole('option', { name: 'system.cpu.utilization' }));
 
     // Fresh metric renders immediately
-    expect(await screen.findByRole('button', { name: /fresh-cpu-node/i })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /^fresh-cpu-node/i })).toBeInTheDocument();
 
     // Now resolve the earlier slow request — it MUST be ignored!
     slowMetricGate.resolve();
     await new Promise((r) => setTimeout(r, 30));
-    expect(screen.queryByRole('button', { name: /stale-gateway/i })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /fresh-cpu-node/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^stale-gateway/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^fresh-cpu-node/i })).toBeInTheDocument();
 
     // Switch to Traces (waterfall mode): shows waterfall skeleton immediately without empty-state flash, and skips /topology scan
     const topoCallsBefore = mock.calls.filter((c) => c.includes('/api/v1/topology')).length;
@@ -971,7 +973,7 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     window.history.replaceState(null, '', '/explorer');
     render(<App />);
 
-    const rangeCombo = await screen.findByRole('combobox', { name: 'Time Range' });
+    const rangeCombo = await screen.findByRole('combobox', { name: /Time Range/i });
     await waitFor(() => expect(queryBodies.length).toBe(1));
     expect(queryBodies[0].start_ns).toBe(0);
 
@@ -1052,14 +1054,27 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
 
     const initialCard = await screen.findByTestId('overview-tactic-TA0001');
     const execCard = await screen.findByTestId('overview-tactic-TA0002');
-    expect(within(initialCard).getByText('1.4k active')).toHaveAttribute('title', '1,449 active signals');
+    expect(within(initialCard).getByText('1.4k active')).toBeInTheDocument();
+    expect(initialCard).toHaveAttribute('aria-label', expect.stringContaining('1,449 active signals'));
     expect(within(initialCard).getByText('13 rules')).toBeInTheDocument();
-    expect(within(execCard).getByText('1.29m active')).toHaveAttribute('title', '1,298,570 active signals');
+    expect(within(execCard).getByText('1.29m active')).toBeInTheDocument();
+    expect(execCard).toHaveAttribute('aria-label', expect.stringContaining('1,298,570 active signals'));
     expect(within(execCard).getByText('1 rule')).toBeInTheDocument();
+
+    // HoverCard detail popup exposes exact count on hover
+    fireEvent.pointerEnter(initialCard, { pointerType: 'mouse' });
+    expect(await screen.findByText('1,449', {}, { timeout: 2000 })).toBeInTheDocument();
+    fireEvent.pointerLeave(initialCard, { pointerType: 'mouse' });
+
+    fireEvent.pointerEnter(execCard, { pointerType: 'mouse' });
+    expect(await screen.findByText('1,298,570', {}, { timeout: 2000 })).toBeInTheDocument();
+    fireEvent.pointerLeave(execCard, { pointerType: 'mouse' });
 
     fireEvent.click(initialCard);
     const matrixCell = await screen.findByTestId('mitre-cell-T1190');
-    expect(within(matrixCell).getByText('1.4k sig')).toHaveAttribute('title', '1,449 active signals');
+    expect(within(matrixCell).getByText('1.4k sig')).toBeInTheDocument();
+    fireEvent.pointerEnter(matrixCell, { pointerType: 'mouse' });
+    expect(await screen.findByText('1,449 active signals', {}, { timeout: 2000 })).toBeInTheDocument();
   });
 
   it('computes compression ratios and relative ages across zero, L0 header, and 99.9%+ edge cases', () => {
@@ -1379,7 +1394,7 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     expect(within(scannerPills).getByRole('button', { name: 'trivy 3' })).toBeInTheDocument();
     expect(within(scannerPills).getByRole('button', { name: 'semgrep 2' })).toBeInTheDocument();
     expect(within(scannerPills).getByRole('button', { name: 'gitleaks 1' })).toBeInTheDocument();
-    expect(within(scansPanel).getByRole('button', { name: 'FAILED' })).toBeInTheDocument();
+    expect(within(scansPanel).getByRole('button', { name: /^FAILED/i })).toBeInTheDocument();
     fireEvent.click(within(scansPanel).getByRole('button', { name: '2 runtime' }));
     expect(window.location.pathname).toBe('/scans');
     expect(window.location.search).toContain('runtime=1');
@@ -1388,17 +1403,76 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     window.history.back();
     fireEvent(window, new PopStateEvent('popstate'));
     await screen.findByText('198.51.100.88');
-    fireEvent.click(screen.getByRole('button', { name: 'rule-sqli-shell' }));
+    fireEvent.click(screen.getByRole('button', { name: /^rule-sqli-shell/i }));
     expect(window.location.pathname).toBe('/siem/rules');
     expect(window.location.search).toContain('rule=rule-sqli-shell');
 
     window.history.back();
     fireEvent(window, new PopStateEvent('popstate'));
     await screen.findByText('198.51.100.88');
-    fireEvent.click(screen.getByRole('button', { name: 'Signals' }));
+    fireEvent.click(screen.getByRole('button', { name: /^Signals/i }));
 
     expect(window.location.pathname).toBe('/siem');
     expect(await screen.findByText('Matched Attacker Entity Signal')).toBeInTheDocument();
     expect(screen.queryByText('Unrelated Entity Signal')).not.toBeInTheDocument();
+  });
+
+  it('renders clean empty states in TracesView when topology.nodes or traceDetail.spans are null', async () => {
+    const nullMock = vi.fn(async (input: RequestInfo | URL) => {
+      const rawUrl =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url = new URL(rawUrl, 'http://localhost');
+      const json = (payload: unknown) =>
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+
+      if (url.pathname === '/api/v1/topology') {
+        return json({ nodes: null, edges: null });
+      }
+      if (url.pathname === '/api/v1/traces') {
+        return json({
+          traces: [
+            {
+              trace_id: 't1',
+              root_service: 'api',
+              root_operation: 'GET /',
+              start_ts: 1,
+              duration_ns: 1,
+              span_count: 0,
+              error_count: 0,
+              services: ['api'],
+            },
+          ],
+        });
+      }
+      if (url.pathname === '/api/v1/traces/t1') {
+        return json({
+          trace_id: 't1',
+          root_service: 'api',
+          root_operation: 'GET /',
+          start_ts: 1,
+          duration_ns: 1,
+          spans: null,
+          critical_path_span_ids: null,
+        });
+      }
+      return json({});
+    });
+    vi.stubGlobal('fetch', nullMock);
+
+    const api = new SiemboxApiClient();
+    const { unmount } = render(
+      <TracesView api={api} initialMode="waterfall" onPivotExplorer={vi.fn()} />,
+    );
+    expect(await screen.findByText('Trace t1')).toBeInTheDocument();
+    expect(screen.getAllByText('0 spans').length).toBeGreaterThan(0);
+    expect(screen.getByRole('tab', { name: /Span Waterfall \(0\)/i })).toBeInTheDocument();
+    unmount();
+
+    render(<TracesView api={api} initialMode="topology" onPivotExplorer={vi.fn()} />);
+    expect(await screen.findByText('No service spans ingested yet.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Service Map (0)' })).toBeInTheDocument();
   });
 });

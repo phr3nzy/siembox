@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, act } from '@testing-library/react';
+import { render, screen, fireEvent, act, within } from '@testing-library/react';
 import { useState } from 'react';
 import { Select } from '../components/Select';
 import { Switch } from '../components/Switch';
@@ -16,14 +16,17 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     resetTooltipWarmState();
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   });
 
   afterEach(() => {
+    toast.dismiss();
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
-  it('Select supports pointer origin-aware open, keyboard 0ms snap, arrow navigation, type-ahead, and Escape', () => {
+  it('Select supports open state, align mapping, keyboard arrow navigation, type-ahead, outside press, and Escape', () => {
     function Harness() {
       const [val, setVal] = useState('15m');
       return (
@@ -46,29 +49,30 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
     }
 
     render(<Harness />);
-    const trigger = screen.getByRole('combobox', { name: 'Time Range' });
-    const listbox = screen.getByRole('listbox', { hidden: true });
+    const trigger = screen.getByRole('combobox', { name: /Time Range/i });
 
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
-    expect(listbox).toHaveAttribute('data-align', 'right');
-    expect(listbox).toHaveAttribute('data-open', 'false');
+    expect(trigger).toHaveAttribute('data-closed', '');
+    expect(screen.queryByRole('listbox', { hidden: true })).toBeNull();
 
-    // Keyboard open snaps in 0ms (`data-instant="true"`)
+    // Keyboard open immediately mounts listbox with data-open="" and data-align="end"
     fireEvent.keyDown(trigger, { key: 'ArrowDown' });
     expect(trigger).toHaveAttribute('aria-expanded', 'true');
-    expect(screen.getByRole('listbox', { name: 'Time Range' })).toHaveAttribute('data-open', 'true');
-    expect(listbox).toHaveAttribute('data-instant', 'true');
+    const listbox = screen.getByRole('listbox', { name: /Time Range/i });
+    expect(listbox).toHaveAttribute('data-open', '');
+    expect(listbox).toHaveAttribute('data-align', 'end');
 
-    // ArrowDown -> End -> Enter selects "All Time"
+    // End -> Enter selects "All Time"
     fireEvent.keyDown(trigger, { key: 'End' });
     fireEvent.keyDown(trigger, { key: 'Enter' });
     expect(trigger).toHaveTextContent('All Time');
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
 
-    // Pointer click opens with animated transition (`data-instant="false"`) and closes on outside pointerdown
+    // Pointer click opens and closes on outside pointerdown
     fireEvent.click(trigger);
-    expect(listbox).toHaveAttribute('data-open', 'true');
-    expect(listbox).toHaveAttribute('data-instant', 'false');
+    const reopened = screen.getByRole('listbox', { name: /Time Range/i });
+    expect(reopened).toHaveAttribute('data-open', '');
+    expect(reopened).toHaveAttribute('data-align', 'end');
 
     fireEvent.pointerDown(screen.getByTestId('outside'));
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
@@ -81,24 +85,24 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
     expect(trigger).toHaveTextContent('All Time');
   });
 
-  it('Switch toggles via click, label click, and Enter key with accessible role="checkbox"', () => {
+  it('Switch toggles via click and label click with accessible role="switch"', () => {
     function Harness() {
       const [checked, setChecked] = useState(true);
       return <Switch checked={checked} onChange={setChecked} label="Overlay p95 / p99 Quantiles" />;
     }
 
     render(<Harness />);
-    const cb = screen.getByRole('checkbox', { name: /Overlay p95/i });
-    expect(cb).toHaveAttribute('aria-checked', 'true');
+    const sw = screen.getByRole('switch', { name: /Overlay p95/i });
+    expect(sw).toHaveAttribute('aria-checked', 'true');
 
-    fireEvent.click(cb);
-    expect(cb).toHaveAttribute('aria-checked', 'false');
+    fireEvent.click(sw);
+    expect(sw).toHaveAttribute('aria-checked', 'false');
 
     fireEvent.click(screen.getByText('Overlay p95 / p99 Quantiles'));
-    expect(cb).toHaveAttribute('aria-checked', 'true');
+    expect(sw).toHaveAttribute('aria-checked', 'true');
 
-    fireEvent.keyDown(cb, { key: 'Enter' });
-    expect(cb).toHaveAttribute('aria-checked', 'false');
+    fireEvent.click(sw);
+    expect(sw).toHaveAttribute('aria-checked', 'false');
   });
 
   it('Tooltip state machine enforces 400ms cold delay and 0ms warm handoff within 500ms', () => {
@@ -124,19 +128,22 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
     const tooltips = screen.getAllByRole('tooltip', { hidden: true });
 
     // Cold hover on Btn A waits 400ms
-    fireEvent.mouseEnter(btnA);
-    expect(tooltips[0]).toHaveAttribute('data-open', 'false');
+    fireEvent.pointerEnter(btnA, { pointerType: 'mouse' });
+    expect(tooltips[0]).toHaveAttribute('data-closed', '');
+    expect(tooltips[0]).toHaveAttribute('hidden', '');
+    expect(tooltips[0]).not.toHaveAttribute('data-open');
     act(() => {
       vi.advanceTimersByTime(400);
     });
-    expect(tooltips[0]).toHaveAttribute('data-open', 'true');
-    expect(tooltips[0]).toHaveAttribute('data-instant', 'false');
+    expect(tooltips[0]).toHaveAttribute('data-open', '');
+    expect(tooltips[0]).not.toHaveAttribute('hidden');
+    expect(tooltips[0]).not.toHaveAttribute('data-instant');
 
-    // Leave A -> immediately hover B opens in 0ms (`data-instant="true"`)
-    fireEvent.mouseLeave(btnA);
-    fireEvent.mouseEnter(btnB);
-    expect(tooltips[1]).toHaveAttribute('data-open', 'true');
-    expect(tooltips[1]).toHaveAttribute('data-instant', 'true');
+    // Leave A -> immediately hover B opens in 0ms (`data-instant=""`)
+    fireEvent.pointerLeave(btnA, { pointerType: 'mouse' });
+    fireEvent.pointerEnter(btnB, { pointerType: 'mouse' });
+    expect(tooltips[1]).toHaveAttribute('data-open', '');
+    expect(tooltips[1]).toHaveAttribute('data-instant', '');
   });
 
   it('Modal and Drawer honor Escape dismissal unless modal is required', () => {
@@ -146,7 +153,7 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
         <div>Locked</div>
       </Modal>
     );
-    fireEvent.keyDown(window, { key: 'Escape' });
+    fireEvent.keyDown(document, { key: 'Escape' });
     expect(onCloseReq).not.toHaveBeenCalled();
 
     const onCloseFree = vi.fn();
@@ -155,7 +162,7 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
         <div>Unlocked</div>
       </Modal>
     );
-    fireEvent.keyDown(window, { key: 'Escape' });
+    fireEvent.keyDown(document, { key: 'Escape' });
     expect(onCloseFree).toHaveBeenCalledTimes(1);
 
     const onCloseDrawer = vi.fn();
@@ -164,30 +171,31 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
         <div>Nav Items</div>
       </Drawer>
     );
-    fireEvent.keyDown(window, { key: 'Escape' });
+    fireEvent.keyDown(document, { key: 'Escape' });
     expect(onCloseDrawer).toHaveBeenCalledTimes(1);
   });
 
-  it('ToastHost shows notifications, pauses on document.hidden, and supports manual dismiss', () => {
+  it('ToastHost shows notifications, pauses on document.visibilityState hidden, and supports manual dismiss', () => {
     render(<ToastHost />);
     act(() => {
       toast.success('Rule saved', 1000);
     });
-    expect(screen.getByText('Rule saved')).toBeInTheDocument();
+    const region = screen.getByRole('region', { name: 'Notifications' });
+    expect(within(region).getByText('Rule saved')).toBeInTheDocument();
 
     // Simulate hidden tab
-    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
     fireEvent(document, new Event('visibilitychange'));
     act(() => {
       vi.advanceTimersByTime(2500);
     });
-    expect(screen.getByText('Rule saved')).toBeInTheDocument();
+    expect(within(region).getByText('Rule saved')).toBeInTheDocument();
 
     // Dismiss manually
-    fireEvent.click(screen.getByRole('button', { name: 'Dismiss notification' }));
-    expect(screen.queryByText('Rule saved')).not.toBeInTheDocument();
+    fireEvent.click(within(region).getByRole('button', { name: 'Dismiss notification' }));
+    expect(within(region).queryByText('Rule saved')).not.toBeInTheDocument();
 
-    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   });
 
   it('Select flips upward near viewport bottom and cycles type-ahead on repeated keys', () => {
@@ -207,13 +215,15 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
       );
     }
 
-    const origInnerHeight = window.innerHeight;
-    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
+    const origClientHeight = Object.getOwnPropertyDescriptor(document.documentElement, 'clientHeight');
+    Object.defineProperty(document.documentElement, 'clientHeight', { configurable: true, value: 800 });
+    const origClientWidth = Object.getOwnPropertyDescriptor(document.documentElement, 'clientWidth');
+    Object.defineProperty(document.documentElement, 'clientWidth', { configurable: true, value: 1200 });
+
     render(<Harness />);
 
-    const trigger = screen.getByRole('combobox', { name: 'Rollup Step' });
-    const root = trigger.parentElement!;
-    vi.spyOn(root, 'getBoundingClientRect').mockReturnValue({
+    const trigger = screen.getByRole('combobox', { name: /Rollup Step/i });
+    const triggerRect = {
       top: 740,
       bottom: 770,
       left: 20,
@@ -223,10 +233,40 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
       x: 20,
       y: 740,
       toJSON: () => ({}),
+    } as DOMRect;
+    const menuRect = {
+      top: 0,
+      bottom: 140,
+      left: 0,
+      right: 176,
+      width: 176,
+      height: 140,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect;
+
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(function (this: HTMLElement) {
+      if (this.getAttribute('role') === 'listbox') return 176;
+      return 0;
+    });
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
+      if (this.getAttribute('role') === 'listbox') return 140;
+      return 0;
+    });
+    vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(function (this: HTMLElement) {
+      if (this === trigger) return [triggerRect] as unknown as DOMRectList;
+      if (this.getAttribute('role') === 'listbox') return [menuRect] as unknown as DOMRectList;
+      return [] as unknown as DOMRectList;
+    });
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === trigger) return triggerRect;
+      if (this.getAttribute('role') === 'listbox') return menuRect;
+      return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
     });
 
     fireEvent.click(trigger);
-    const menu = screen.getByRole('listbox', { name: 'Rollup Step' });
+    const menu = screen.getByRole('listbox', { name: /Rollup Step/i });
     expect(menu).toHaveAttribute('data-side', 'top');
 
     // Repeated '1' cycles from '10s step' to '1m step'
@@ -235,12 +275,17 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
     fireEvent.keyDown(trigger, { key: 'Enter' });
     expect(trigger).toHaveTextContent('1m step');
 
-    Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight });
+    if (origClientHeight) {
+      Object.defineProperty(document.documentElement, 'clientHeight', origClientHeight);
+    }
+    if (origClientWidth) {
+      Object.defineProperty(document.documentElement, 'clientWidth', origClientWidth);
+    }
   });
 
-  it('Tooltip attaches aria-describedby, aligns near right edge, and closes on Escape', () => {
-    const origInnerWidth = window.innerWidth;
-    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 800 });
+  it('Tooltip attaches aria-describedby, clamps near right edge, and closes on Escape', async () => {
+    const origClientWidth = Object.getOwnPropertyDescriptor(document.documentElement, 'clientWidth');
+    Object.defineProperty(document.documentElement, 'clientWidth', { configurable: true, value: 800 });
 
     render(
       <Tooltip content="Copy secret">
@@ -249,8 +294,7 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
     );
 
     const btn = screen.getByRole('button', { name: 'Copy' });
-    const wrap = btn.parentElement!;
-    vi.spyOn(wrap, 'getBoundingClientRect').mockReturnValue({
+    const btnRect = {
       top: 40,
       bottom: 68,
       left: 720,
@@ -260,19 +304,36 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
       x: 720,
       y: 40,
       toJSON: () => ({}),
-    });
+    } as DOMRect;
+    vi.spyOn(btn, 'getClientRects').mockReturnValue([btnRect] as unknown as DOMRectList);
+    vi.spyOn(btn, 'getBoundingClientRect').mockReturnValue(btnRect);
 
-    fireEvent.focus(btn);
+    // Flush trackInput() microtask, then switch modality to keyboard before focusing trigger
+    await act(async () => {
+      await Promise.resolve();
+    });
+    act(() => {
+      fireEvent.keyDown(document, { key: 'Tab' });
+      btn.focus();
+      vi.advanceTimersByTime(0);
+    });
     const tip = screen.getByRole('tooltip');
-    expect(tip).toHaveAttribute('data-open', 'true');
-    expect(tip).toHaveAttribute('data-align', 'right');
+    expect(tip).toHaveAttribute('data-open', '');
+    expect(tip).toHaveAttribute('data-align', 'center');
     expect(btn).toHaveAttribute('aria-describedby', tip.id);
 
-    fireEvent.keyDown(window, { key: 'Escape' });
-    expect(screen.getByRole('tooltip', { hidden: true })).toHaveAttribute('data-open', 'false');
-    expect(btn).not.toHaveAttribute('aria-describedby');
+    act(() => {
+      fireEvent.keyDown(document, { key: 'Escape' });
+      vi.advanceTimersByTime(0);
+    });
+    const closedTip = screen.getByRole('tooltip', { hidden: true });
+    expect(closedTip).toHaveAttribute('data-closed', '');
+    expect(closedTip).toHaveAttribute('hidden', '');
+    expect(closedTip).not.toHaveAttribute('data-open');
 
-    Object.defineProperty(window, 'innerWidth', { configurable: true, value: origInnerWidth });
+    if (origClientWidth) {
+      Object.defineProperty(document.documentElement, 'clientWidth', origClientWidth);
+    }
   });
 
   it('Modal traps Tab focus and restores focus on close; Drawer handles drag and pointercancel safely', () => {
@@ -301,6 +362,11 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
       );
     }
 
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(function (this: HTMLElement) {
+      if (this.getAttribute('data-slot') === 'drawer-content') return 244;
+      return 0;
+    });
+
     render(<Harness />);
     const openModalBtn = screen.getByRole('button', { name: 'Open Modal' });
     openModalBtn.focus();
@@ -309,37 +375,48 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
     const first = screen.getByRole('button', { name: 'First' });
     const last = screen.getByRole('button', { name: 'Last' });
     last.focus();
-    fireEvent.keyDown(window, { key: 'Tab' });
+    fireEvent.keyDown(last, { key: 'Tab' });
     expect(document.activeElement).toBe(first);
-    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+    fireEvent.keyDown(first, { key: 'Tab', shiftKey: true });
     expect(document.activeElement).toBe(last);
 
     fireEvent.click(last);
     expect(document.activeElement).toBe(openModalBtn);
 
-    // Drawer drag + pointercancel safety + flick dismiss
+    // Drawer drag + touchcancel safety + leftward drag dismiss
     fireEvent.click(screen.getByRole('button', { name: 'Open Drawer' }));
     const drawer = screen.getByRole('dialog', { name: 'Test Drawer' });
-    Object.defineProperty(drawer, 'offsetWidth', { configurable: true, value: 244 });
 
     // Right-click must NOT initiate drag
     fireEvent.pointerDown(drawer, { pointerId: 1, pointerType: 'mouse', button: 2, clientX: 200 });
-    fireEvent.pointerMove(drawer, { pointerId: 1, clientX: 20 });
-    fireEvent.pointerUp(drawer, { pointerId: 1, clientX: 20 });
+    fireEvent.pointerMove(document, { pointerId: 1, pointerType: 'mouse', clientX: 20 });
+    fireEvent.pointerUp(document, { pointerId: 1, pointerType: 'mouse', clientX: 20 });
     expect(screen.getByRole('dialog', { name: 'Test Drawer' })).toBeInTheDocument();
 
-    // Pointercancel must not dismiss or throw
-    fireEvent.pointerDown(drawer, { pointerId: 2, pointerType: 'touch', button: 0, clientX: 200 });
-    fireEvent.pointerMove(drawer, { pointerId: 2, clientX: 50 });
-    fireEvent.pointerCancel(drawer, { pointerId: 2, clientX: 50 });
+    // Touchcancel on a sub-threshold drag must not dismiss or throw
+    fireEvent.touchStart(drawer, {
+      changedTouches: [{ identifier: 2, clientX: 200, clientY: 100 }],
+      touches: [{ identifier: 2, clientX: 200, clientY: 100 }],
+    });
+    fireEvent.touchMove(drawer, {
+      changedTouches: [{ identifier: 2, clientX: 170, clientY: 100 }],
+      touches: [{ identifier: 2, clientX: 170, clientY: 100 }],
+    });
+    fireEvent.touchCancel(drawer, {
+      changedTouches: [{ identifier: 2, clientX: 170, clientY: 100 }],
+      touches: [],
+    });
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
     expect(screen.getByRole('dialog', { name: 'Test Drawer' })).toBeInTheDocument();
 
     // Leftward drag past threshold dismisses
-    fireEvent.pointerDown(drawer, { pointerId: 3, pointerType: 'touch', button: 0, clientX: 200 });
-    fireEvent.pointerMove(drawer, { pointerId: 3, clientX: 60 });
-    fireEvent.pointerUp(drawer, { pointerId: 3, clientX: 60 });
+    fireEvent.pointerDown(drawer, { pointerId: 3, pointerType: 'mouse', button: 0, clientX: 200, clientY: 100 });
+    fireEvent.pointerMove(document, { pointerId: 3, pointerType: 'mouse', buttons: 1, clientX: 60, clientY: 100 });
+    fireEvent.pointerUp(document, { pointerId: 3, pointerType: 'mouse', clientX: 60, clientY: 100 });
     act(() => {
-      vi.advanceTimersByTime(260);
+      vi.advanceTimersByTime(500);
     });
     expect(screen.queryByRole('dialog', { name: 'Test Drawer' })).not.toBeInTheDocument();
   });
@@ -350,23 +427,23 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
       toast.info('Syncing', 600);
     });
     const region = screen.getByRole('region', { name: 'Notifications' });
-    fireEvent.mouseEnter(region);
+    fireEvent.pointerEnter(region, { pointerType: 'mouse' });
 
-    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
     fireEvent(document, new Event('visibilitychange'));
-    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     fireEvent(document, new Event('visibilitychange'));
 
     act(() => {
       vi.advanceTimersByTime(2000);
     });
     // Still hovered, so must NOT have auto-dismissed
-    expect(screen.getByText('Syncing')).toBeInTheDocument();
+    expect(within(region).getByText('Syncing')).toBeInTheDocument();
 
-    fireEvent.mouseLeave(region);
+    fireEvent.pointerLeave(region, { pointerType: 'mouse' });
     act(() => {
       vi.advanceTimersByTime(1000);
     });
-    expect(screen.queryByText('Syncing')).not.toBeInTheDocument();
+    expect(within(region).queryByText('Syncing')).not.toBeInTheDocument();
   });
 });

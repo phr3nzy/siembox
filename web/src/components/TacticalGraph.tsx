@@ -1,14 +1,50 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CommandGraphEdge, CommandGraphNode } from '../types';
 import { formatCompactCount } from '../utils/format';
+import { recordAgentTelemetry, updateConsoleAgentContext } from '../agent/consoleAgent';
 import { IconMaximize, IconMinimize, IconMinus, IconPlus } from './Icons';
+import { Tooltip } from './Tooltip';
+import {
+  HoverCard,
+  HoverCardArrow,
+  HoverCardContent,
+  Menu,
+  MenuContent,
+  MenuGroup,
+  MenuGroupLabel,
+  MenuItem,
+  MenuSeparator,
+  MenuTrigger,
+  Popover,
+  PopoverArrow,
+  PopoverClose,
+  PopoverContent,
+  PopoverDescription,
+  PopoverTitle,
+  PopoverTrigger,
+  useRovingFocus,
+  useTypeahead,
+} from './ui';
+import '../styles/views-m2a.css';
 
-interface TacticalGraphProps {
+export interface TacticalGraphProps {
   nodes: CommandGraphNode[];
   edges: CommandGraphEdge[];
   selectedNodeId?: string | null;
   onSelectNode: (node: CommandGraphNode) => void;
+  onPivotExplorer?: (node: CommandGraphNode) => void;
+  onPivotTraces?: (node: CommandGraphNode) => void;
+  onPivotScans?: (node: CommandGraphNode) => void;
 }
+
+type GraphFilterMode = 'all' | 'critical' | 'drifted' | 'internet';
+
+const FILTER_OPTIONS: Array<{ id: GraphFilterMode; label: string; description: string }> = [
+  { id: 'all', label: 'All Assets', description: 'Show every discovered actor, edge, service, and datastore.' },
+  { id: 'critical', label: 'High Risk', description: 'Critical/warn status, toxic score >= 55, or active stories.' },
+  { id: 'drifted', label: 'Drift & Anomalies', description: 'Drifted/unscanned digests or behavioral anomalies.' },
+  { id: 'internet', label: 'Edge & Egress', description: 'Internet-facing workloads, actors, WAF, and egress.' },
+];
 
 const NODE_W = 204;
 const NODE_H = 82;
@@ -199,6 +235,12 @@ function statusDotFill(node: CommandGraphNode): string {
   return 'var(--sev-ok)';
 }
 
+function statusBadgeClass(status: string): string {
+  if (status === 'critical') return 'sbx-badge-critical';
+  if (status === 'warn') return 'sbx-badge-high';
+  return 'sbx-badge-ok';
+}
+
 function nodeSubline(node: CommandGraphNode): string {
   if (node.asset_type === 'actor') {
     const n = Math.max(1, node.active_stories);
@@ -251,8 +293,8 @@ function nodeRightTag(node: CommandGraphNode): { text: string; bg: string; color
   return null;
 }
 
-function postureSummary(counts?: Record<string, number>): string {
-  if (!counts) return '';
+function postureEntries(counts?: Record<string, number>): Array<{ key: string; label: string; count: number }> {
+  if (!counts) return [];
   const order: Array<[string, string]> = [
     ['sast', 'SAST'],
     ['dast', 'DAST'],
@@ -262,12 +304,44 @@ function postureSummary(counts?: Record<string, number>): string {
     ['misconfig', 'CFG'],
     ['container', 'IMG'],
   ];
-  const parts: string[] = [];
+  const entries: Array<{ key: string; label: string; count: number }> = [];
   for (const [k, label] of order) {
     const v = counts[k] ?? 0;
-    if (v > 0) parts.push(`${label} ${v}`);
+    if (v > 0) entries.push({ key: k, label, count: v });
   }
-  return parts.slice(0, 3).join(' · ');
+  return entries;
+}
+
+function postureSummary(counts?: Record<string, number>): string {
+  return postureEntries(counts)
+    .slice(0, 3)
+    .map((e) => `${e.label} ${e.count}`)
+    .join(' · ');
+}
+
+function matchesGraphFilter(node: CommandGraphNode, filterMode: GraphFilterMode): boolean {
+  if (filterMode === 'all') return true;
+  if (filterMode === 'critical') {
+    return (
+      node.status === 'critical' ||
+      node.status === 'warn' ||
+      node.toxic_score >= 55 ||
+      node.active_stories > 0
+    );
+  }
+  if (filterMode === 'drifted') {
+    return (
+      node.drift_status === 'drifted' ||
+      node.drift_status === 'unscanned' ||
+      node.anomaly_count > 0
+    );
+  }
+  return (
+    node.internet_facing ||
+    node.asset_type === 'actor' ||
+    node.asset_type === 'waf' ||
+    node.asset_type === 'egress'
+  );
 }
 
 export function TacticalGraph({
@@ -275,18 +349,37 @@ export function TacticalGraph({
   edges,
   selectedNodeId,
   onSelectNode,
+  onPivotExplorer,
+  onPivotTraces,
+  onPivotScans,
 }: TacticalGraphProps) {
   const frameRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
+  const nodeElsRef = useRef<Map<string, SVGGElement>>(new Map());
+  const edgeElsRef = useRef<Map<string, SVGElement>>(new Map());
+  const hoverCloseTimerRef = useRef<number | null>(null);
+
   const [customPositions, setCustomPositions] = useState<Record<string, { x: number; y: number }>>(
     {}
   );
   const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [hoverCardNodeId, setHoverCardNodeId] = useState<string | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [panning, setPanning] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fallbackFullscreen, setFallbackFullscreen] = useState(false);
+
+  const [filterMode, setFilterMode] = useState<GraphFilterMode>('all');
+  const [focusedNeighborsNodeId, setFocusedNeighborsNodeId] = useState<string | null>(null);
+  const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
+  const [assetIndexOpen, setAssetIndexOpen] = useState(false);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    open: boolean;
+    node: CommandGraphNode | null;
+    point: { x: number; y: number } | null;
+  }>({ open: false, node: null, point: null });
 
   const [view, setView] = useState<{ zoom: number; panX: number; panY: number }>({
     zoom: 1,
@@ -330,14 +423,79 @@ export function TacticalGraph({
     prevMidY: number;
   } | null>(null);
 
+  const cancelHoverClose = useCallback(() => {
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleHoverClose = useCallback(
+    (nodeId: string) => {
+      cancelHoverClose();
+      hoverCloseTimerRef.current = window.setTimeout(() => {
+        setHoverCardNodeId((prev) => (prev === nodeId ? null : prev));
+        setHoveredId((prev) => (prev === nodeId ? null : prev));
+      }, 180);
+    },
+    [cancelHoverClose]
+  );
+
+  useEffect(() => {
+    return () => cancelHoverClose();
+  }, [cancelHoverClose]);
+
+  const popupContainer =
+    isFullscreen && frameRef.current
+      ? frameRef.current
+      : typeof document !== 'undefined'
+      ? document.body
+      : undefined;
+
+  const nodeById = useMemo(() => {
+    const map = new Map<string, CommandGraphNode>();
+    for (const n of nodes) map.set(n.id, n);
+    return map;
+  }, [nodes]);
+
+  const neighborIdsMap = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const n of nodes) map.set(n.id, new Set<string>());
+    for (const e of edges) {
+      map.get(e.source)?.add(e.target);
+      map.get(e.target)?.add(e.source);
+    }
+    return map;
+  }, [nodes, edges]);
+
+  const visibleNodes = useMemo(() => {
+    let base = nodes;
+    if (focusedNeighborsNodeId && nodeById.has(focusedNeighborsNodeId)) {
+      const allowed = new Set<string>([
+        focusedNeighborsNodeId,
+        ...(neighborIdsMap.get(focusedNeighborsNodeId) ?? []),
+      ]);
+      base = base.filter((n) => allowed.has(n.id));
+    }
+    if (filterMode !== 'all') {
+      base = base.filter((n) => matchesGraphFilter(n, filterMode));
+    }
+    return base;
+  }, [nodes, filterMode, focusedNeighborsNodeId, nodeById, neighborIdsMap]);
+
+  const visibleEdges = useMemo(() => {
+    const visibleSet = new Set(visibleNodes.map((n) => n.id));
+    return edges.filter((e) => visibleSet.has(e.source) && visibleSet.has(e.target));
+  }, [edges, visibleNodes]);
+
   // Assign discrete visual columns: layer 0 (Actors), layer 1 (WAF), layer 2 services
   // split cleanly into upstream/downstream sub-columns when service->service edges exist,
   // and final column for layer 3 (Datastores & Outbound Egress).
   const baseLayout = useMemo(() => {
-    const svcIds = new Set(nodes.filter((n) => n.layer === 2).map((n) => n.id));
+    const svcIds = new Set(visibleNodes.filter((n) => n.layer === 2).map((n) => n.id));
     const svcInbound = new Map<string, number>();
     for (const id of svcIds) svcInbound.set(id, 0);
-    for (const e of edges) {
+    for (const e of visibleEdges) {
       if (svcIds.has(e.source) && svcIds.has(e.target) && e.source !== e.target) {
         svcInbound.set(e.target, (svcInbound.get(e.target) ?? 0) + 1);
       }
@@ -354,7 +512,7 @@ export function TacticalGraph({
       bucket.nodes.push(node);
     };
 
-    for (const n of nodes) {
+    for (const n of visibleNodes) {
       if (n.layer <= 0) {
         pushCol(0, 'Actors', n);
       } else if (n.layer === 1) {
@@ -392,7 +550,7 @@ export function TacticalGraph({
     });
 
     return { positioned, columnHeaders };
-  }, [nodes, edges]);
+  }, [visibleNodes, visibleEdges]);
 
   const resolvedGraph = useMemo(() => {
     const posById = new Map<string, { node: CommandGraphNode; x: number; y: number }>();
@@ -410,9 +568,9 @@ export function TacticalGraph({
       return entry;
     });
 
-    const pairSet = new Set(edges.map((e) => `${e.source}->${e.target}`));
+    const pairSet = new Set(visibleEdges.map((e) => `${e.source}->${e.target}`));
 
-    const rawEdges = edges
+    const rawEdges = visibleEdges
       .map((edge) => {
         const src = posById.get(edge.source);
         const dst = posById.get(edge.target);
@@ -491,20 +649,69 @@ export function TacticalGraph({
       width: Math.round(maxX),
       height: Math.round(maxY),
     };
-  }, [baseLayout, customPositions, edges]);
+  }, [baseLayout, customPositions, visibleEdges]);
 
   const activeFocusId = hoveredId ?? selectedNodeId ?? null;
   const connectedIds = useMemo(() => {
     if (!activeFocusId) return null;
     const set = new Set<string>([activeFocusId]);
-    for (const e of edges) {
+    for (const e of visibleEdges) {
       if (e.source === activeFocusId) set.add(e.target);
       if (e.target === activeFocusId) set.add(e.source);
     }
     return set;
-  }, [activeFocusId, edges]);
+  }, [activeFocusId, visibleEdges]);
 
   const hasCustomPositions = Object.keys(customPositions).length > 0;
+
+  const selectNodeWithTelemetry = useCallback(
+    (node: CommandGraphNode, source = 'graph') => {
+      recordAgentTelemetry({
+        kind: 'action',
+        name: 'tactical_graph.select_node',
+        detail: {
+          nodeId: node.id,
+          assetType: node.asset_type,
+          toxicScore: node.toxic_score,
+          status: node.status,
+          source,
+        },
+      });
+      if (typeof window !== 'undefined') {
+        updateConsoleAgentContext({
+          routePath: `${window.location.pathname}${window.location.search}`,
+        });
+      }
+      onSelectNode(node);
+    },
+    [onSelectNode]
+  );
+
+  const toggleNeighborFocus = useCallback((node: CommandGraphNode) => {
+    setFocusedNeighborsNodeId((prev) => {
+      const next = prev === node.id ? null : node.id;
+      recordAgentTelemetry({
+        kind: 'action',
+        name: 'tactical_graph.focus_neighbors',
+        detail: { nodeId: node.id, active: next !== null },
+      });
+      return next;
+    });
+  }, []);
+
+  const handleFilterModeChange = useCallback((nextMode: GraphFilterMode) => {
+    setFilterMode(nextMode);
+    recordAgentTelemetry({
+      kind: 'action',
+      name: 'tactical_graph.filter_change',
+      detail: { filterMode: nextMode },
+    });
+    if (typeof window !== 'undefined') {
+      updateConsoleAgentContext({
+        routePath: `${window.location.pathname}${window.location.search}`,
+      });
+    }
+  }, []);
 
   // Apply cursor-focal zoom anchored at viewport-local coordinates (cx, cy)
   const zoomAroundViewportPoint = useCallback(
@@ -557,7 +764,13 @@ export function TacticalGraph({
     if (!isFullscreen && !fallbackFullscreen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (document.querySelector('[role="dialog"]')) return;
+        if (
+          document.querySelector(
+            '[role="dialog"], [role="alertdialog"], [data-slot="popover-content"][data-open], [data-slot="menu-content"][data-open]'
+          )
+        ) {
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         if (
@@ -568,6 +781,11 @@ export function TacticalGraph({
         }
         setFallbackFullscreen(false);
         setIsFullscreen(false);
+        recordAgentTelemetry({
+          kind: 'action',
+          name: 'tactical_graph.fullscreen',
+          detail: { fullscreen: false, trigger: 'escape' },
+        });
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -580,7 +798,13 @@ export function TacticalGraph({
       const cx = rect && rect.width > 0 ? rect.width / 2 : 360;
       const cy = rect && rect.height > 0 ? rect.height / 2 : 200;
       const factor = direction > 0 ? ZOOM_STEP : 1 / ZOOM_STEP;
-      zoomAroundViewportPoint(viewRef.current.zoom * factor, cx, cy);
+      const targetZoom = clampZoom(viewRef.current.zoom * factor);
+      zoomAroundViewportPoint(targetZoom, cx, cy);
+      recordAgentTelemetry({
+        kind: 'action',
+        name: 'tactical_graph.zoom',
+        detail: { direction: direction > 0 ? 'in' : 'out', zoom: targetZoom },
+      });
     },
     [zoomAroundViewportPoint]
   );
@@ -603,11 +827,23 @@ export function TacticalGraph({
     const panX = Math.round((vpW - contentW * fitZoom) / 2 - minX * fitZoom);
     const panY = Math.round((vpH - contentH * fitZoom) / 2 - minY * fitZoom);
     commitView({ zoom: fitZoom, panX, panY });
+    recordAgentTelemetry({
+      kind: 'action',
+      name: 'tactical_graph.fit',
+      detail: { zoom: fitZoom, panX, panY },
+    });
   }, [resolvedGraph.positioned, commitView]);
 
   const handleReset = useCallback(() => {
     setCustomPositions({});
+    setFilterMode('all');
+    setFocusedNeighborsNodeId(null);
     commitView({ zoom: 1, panX: 0, panY: 0 });
+    recordAgentTelemetry({
+      kind: 'action',
+      name: 'tactical_graph.reset',
+      detail: { zoom: 1 },
+    });
   }, [commitView]);
 
   const handleToggleFullscreen = useCallback(async () => {
@@ -623,6 +859,11 @@ export function TacticalGraph({
       }
       setFallbackFullscreen(false);
       setIsFullscreen(false);
+      recordAgentTelemetry({
+        kind: 'action',
+        name: 'tactical_graph.fullscreen',
+        detail: { fullscreen: false },
+      });
       return;
     }
     if (typeof frame.requestFullscreen === 'function') {
@@ -630,6 +871,11 @@ export function TacticalGraph({
         await frame.requestFullscreen();
         setIsFullscreen(true);
         setFallbackFullscreen(false);
+        recordAgentTelemetry({
+          kind: 'action',
+          name: 'tactical_graph.fullscreen',
+          detail: { fullscreen: true, native: true },
+        });
         return;
       } catch {
         // Fallback to CSS fixed-viewport fullscreen when native API is blocked
@@ -637,14 +883,26 @@ export function TacticalGraph({
     }
     setFallbackFullscreen(true);
     setIsFullscreen(true);
+    recordAgentTelemetry({
+      kind: 'action',
+      name: 'tactical_graph.fullscreen',
+      detail: { fullscreen: true, native: false },
+    });
   }, [isFullscreen]);
 
   // Viewport canvas pan & 2-finger pinch pointer handlers
   const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest('.sbx-tactical-node, .sbx-map-toolbar')) return;
+    if (
+      target?.closest(
+        '.sbx-tactical-node, .sbx-map-toolbar, .sbx-m2a-edge-hit, .sbx-m2a-edge-pill-btn'
+      )
+    ) {
+      return;
+    }
     if (e.pointerType === 'mouse' && e.button !== 0) return;
 
+    setHoverCardNodeId(null);
     activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -748,7 +1006,6 @@ export function TacticalGraph({
   // Fallback TouchEvent 2-finger pinch handler for environments emitting TouchEvents directly
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     if (e.touches.length >= 2) {
-      // Cancel any in-progress single-finger node drag or canvas pan when a 2-finger pinch starts
       dragSessionRef.current = null;
       setDraggingId(null);
       panSessionRef.current = null;
@@ -833,6 +1090,7 @@ export function TacticalGraph({
     if (!sess.moved && Math.hypot(rawDx, rawDy) < 4) return;
 
     sess.moved = true;
+    setHoverCardNodeId(null);
     if (draggingId !== sess.nodeId) setDraggingId(sess.nodeId);
 
     const activeZoom = viewRef.current.zoom || 1;
@@ -856,7 +1114,7 @@ export function TacticalGraph({
       // Ignore
     }
     if (!sess.moved) {
-      onSelectNode(node);
+      selectNodeWithTelemetry(node, 'pointer');
     }
   };
 
@@ -865,12 +1123,120 @@ export function TacticalGraph({
     setDraggingId(null);
   };
 
+  const toolbarRoving = useRovingFocus({
+    orientation: 'horizontal',
+    loop: true,
+    remember: true,
+    defaultStop: 'zoom-in',
+  });
+
+  const assetIndexRoving = useRovingFocus({
+    orientation: 'vertical',
+    loop: true,
+    remember: true,
+    defaultStop: selectedNodeId ?? visibleNodes[0]?.id ?? null,
+  });
+  const assetIndexTypeahead = useTypeahead();
+
   const zoomPct = Math.round(view.zoom * 100);
   const viewDirty =
     hasCustomPositions ||
+    filterMode !== 'all' ||
+    focusedNeighborsNodeId !== null ||
     Math.abs(view.zoom - 1) > 0.005 ||
     Math.abs(view.panX) > 0.5 ||
     Math.abs(view.panY) > 0.5;
+
+  const hoverCardNode = useMemo(
+    () => (hoverCardNodeId ? visibleNodes.find((n) => n.id === hoverCardNodeId) ?? null : null),
+    [hoverCardNodeId, visibleNodes]
+  );
+
+  const hoverCardAnchor = useMemo(() => {
+    if (!hoverCardNodeId) return null;
+    return {
+      getBoundingClientRect: () => {
+        const el = nodeElsRef.current.get(hoverCardNodeId);
+        return el ? el.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0 };
+      },
+    };
+  }, [hoverCardNodeId]);
+
+  const selectedEdge = useMemo(
+    () => (selectedEdgeId ? visibleEdges.find((e) => e.id === selectedEdgeId) ?? null : null),
+    [selectedEdgeId, visibleEdges]
+  );
+
+  const selectedEdgeAnchor = useMemo(() => {
+    if (!selectedEdgeId) return null;
+    return {
+      getBoundingClientRect: () => {
+        const el = edgeElsRef.current.get(selectedEdgeId);
+        return el ? el.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0 };
+      },
+    };
+  }, [selectedEdgeId]);
+
+  const activeToolbarNode = useMemo(() => {
+    if (selectedNodeId) {
+      const found = nodeById.get(selectedNodeId);
+      if (found) return found;
+    }
+    return visibleNodes[0] ?? nodes[0] ?? null;
+  }, [selectedNodeId, nodeById, visibleNodes, nodes]);
+
+  const renderNodeQuickActions = (node: CommandGraphNode) => (
+    <div className="sbx-m2a-card-actions">
+      <button
+        type="button"
+        className="sbx-btn sbx-btn-xs sbx-btn-primary"
+        onClick={(e) => {
+          e.stopPropagation();
+          setHoverCardNodeId(null);
+          selectNodeWithTelemetry(node, 'hover-card');
+        }}
+      >
+        Inspect Asset
+      </button>
+      <button
+        type="button"
+        className="sbx-btn sbx-btn-xs"
+        onClick={(e) => {
+          e.stopPropagation();
+          setHoverCardNodeId(null);
+          toggleNeighborFocus(node);
+        }}
+      >
+        {focusedNeighborsNodeId === node.id ? 'Show All' : 'Focus Neighbors'}
+      </button>
+      {onPivotTraces && (
+        <button
+          type="button"
+          className="sbx-btn sbx-btn-xs"
+          onClick={(e) => {
+            e.stopPropagation();
+            setHoverCardNodeId(null);
+            onPivotTraces(node);
+          }}
+        >
+          Traces
+        </button>
+      )}
+      {onPivotExplorer && (
+        <button
+          type="button"
+          className="sbx-btn sbx-btn-xs"
+          onClick={(e) => {
+            e.stopPropagation();
+            setHoverCardNodeId(null);
+            onPivotExplorer(node);
+          }}
+        >
+          Explorer
+        </button>
+      )}
+    </div>
+  );
 
   return (
     <div
@@ -887,65 +1253,628 @@ export function TacticalGraph({
         aria-label="Service & Threat Map controls"
         data-testid="map-toolbar"
       >
-        <button
-          type="button"
-          className="sbx-btn sbx-btn-xs sbx-map-tool-btn"
-          aria-label="Zoom out"
-          title="Zoom out (Ctrl + scroll)"
-          disabled={view.zoom <= MIN_ZOOM + 0.001}
-          onClick={() => handleZoomStep(-1)}
-        >
-          <IconMinus size={12} />
-        </button>
-        <button
-          type="button"
-          className="sbx-btn sbx-btn-xs sbx-map-zoom-btn mono tabular"
-          data-testid="map-zoom-readout"
-          aria-label="Reset zoom to 100%"
-          title="Reset zoom to 100%"
-          onClick={() => commitView({ zoom: 1, panX: 0, panY: 0 })}
-        >
-          {zoomPct}%
-        </button>
-        <button
-          type="button"
-          className="sbx-btn sbx-btn-xs sbx-map-tool-btn"
-          aria-label="Zoom in"
-          title="Zoom in (Ctrl + scroll)"
-          disabled={view.zoom >= MAX_ZOOM - 0.001}
-          onClick={() => handleZoomStep(1)}
-        >
-          <IconPlus size={12} />
-        </button>
+        <Tooltip content="Zoom out" shortcut="Ctrl+Scroll">
+          <button
+            type="button"
+            className="sbx-btn sbx-btn-xs sbx-map-tool-btn"
+            aria-label="Zoom out"
+            aria-disabled={view.zoom <= MIN_ZOOM + 0.001 || undefined}
+            {...toolbarRoving.getItemProps<HTMLButtonElement>('zoom-out', {
+              disabled: view.zoom <= MIN_ZOOM + 0.001,
+              props: {
+                onClick: () => {
+                  if (view.zoom <= MIN_ZOOM + 0.001) return;
+                  toolbarRoving.remember('zoom-out');
+                  handleZoomStep(-1);
+                },
+              },
+            })}
+          >
+            <IconMinus size={12} />
+          </button>
+        </Tooltip>
+
+        <Tooltip content="Reset zoom to 100%">
+          <button
+            type="button"
+            className="sbx-btn sbx-btn-xs sbx-map-zoom-btn mono tabular"
+            data-testid="map-zoom-readout"
+            aria-label="Reset zoom to 100%"
+            {...toolbarRoving.getItemProps<HTMLButtonElement>('zoom-reset', {
+              props: {
+                onClick: () => {
+                  toolbarRoving.remember('zoom-reset');
+                  commitView({ zoom: 1, panX: 0, panY: 0 });
+                  recordAgentTelemetry({
+                    kind: 'action',
+                    name: 'tactical_graph.zoom',
+                    detail: { direction: 'reset', zoom: 1 },
+                  });
+                },
+              },
+            })}
+          >
+            {zoomPct}%
+          </button>
+        </Tooltip>
+
+        <Tooltip content="Zoom in" shortcut="Ctrl+Scroll">
+          <button
+            type="button"
+            className="sbx-btn sbx-btn-xs sbx-map-tool-btn"
+            aria-label="Zoom in"
+            aria-disabled={view.zoom >= MAX_ZOOM - 0.001 || undefined}
+            {...toolbarRoving.getItemProps<HTMLButtonElement>('zoom-in', {
+              preferred: true,
+              disabled: view.zoom >= MAX_ZOOM - 0.001,
+              props: {
+                onClick: () => {
+                  if (view.zoom >= MAX_ZOOM - 0.001) return;
+                  toolbarRoving.remember('zoom-in');
+                  handleZoomStep(1);
+                },
+              },
+            })}
+          >
+            <IconPlus size={12} />
+          </button>
+        </Tooltip>
+
         <span className="sbx-map-tool-sep" aria-hidden="true" />
-        <button
-          type="button"
-          className="sbx-btn sbx-btn-xs"
-          aria-label="Fit map"
-          onClick={handleFit}
+
+        <Tooltip content="Fit all visible assets inside viewport">
+          <button
+            type="button"
+            className="sbx-btn sbx-btn-xs"
+            aria-label="Fit map"
+            {...toolbarRoving.getItemProps<HTMLButtonElement>('fit', {
+              props: {
+                onClick: () => {
+                  toolbarRoving.remember('fit');
+                  handleFit();
+                },
+              },
+            })}
+          >
+            Fit
+          </button>
+        </Tooltip>
+
+        <Tooltip content="Reset node positions, filters, and zoom">
+          <button
+            type="button"
+            className="sbx-btn sbx-btn-xs"
+            aria-label="Reset layout"
+            data-dirty={viewDirty ? 'true' : 'false'}
+            {...toolbarRoving.getItemProps<HTMLButtonElement>('reset', {
+              props: {
+                onClick: () => {
+                  toolbarRoving.remember('reset');
+                  handleReset();
+                },
+              },
+            })}
+          >
+            Reset
+          </button>
+        </Tooltip>
+
+        <Popover
+          open={filterPopoverOpen}
+          onOpenChange={setFilterPopoverOpen}
+          container={popupContainer}
         >
-          Fit
-        </button>
-        <button
-          type="button"
-          className="sbx-btn sbx-btn-xs"
-          aria-label="Reset layout"
-          data-dirty={viewDirty ? 'true' : 'false'}
-          onClick={handleReset}
+          <PopoverTrigger
+            {...toolbarRoving.getItemProps<HTMLButtonElement>('filter', {
+              props: {
+                onClick: () => toolbarRoving.remember('filter'),
+              },
+            })}
+            render={(triggerProps) => (
+              <Tooltip content="Filter visible graph nodes & neighbor isolation">
+                <button
+                  type="button"
+                  {...triggerProps}
+                  className={`sbx-btn sbx-btn-xs ${
+                    filterMode !== 'all' || focusedNeighborsNodeId ? 'sbx-btn-primary' : ''
+                  }`}
+                  aria-label={`Filter${filterMode !== 'all' ? ` (${filterMode})` : ''} — map assets`}
+                >
+                  Filter{filterMode !== 'all' ? ` (${filterMode})` : ''}
+                </button>
+              </Tooltip>
+            )}
+          />
+          <PopoverContent
+            align="end"
+            side="bottom"
+            container={popupContainer}
+            className="sbx-m2a-card"
+          >
+            <PopoverArrow />
+            <div className="sbx-m2a-card-head">
+              <PopoverTitle>Map Asset Filter</PopoverTitle>
+              <PopoverClose aria-label="Close map filter">Done</PopoverClose>
+            </div>
+            <PopoverDescription>
+              Slice the tactical topology by risk posture, runtime drift, or perimeter exposure.
+            </PopoverDescription>
+            <div style={{ display: 'grid', gap: 4 }}>
+              {FILTER_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={`sbx-m2a-asset-index-btn`}
+                  data-selected={filterMode === opt.id ? 'true' : 'false'}
+                  onClick={() => handleFilterModeChange(opt.id)}
+                >
+                  <div>
+                    <div style={{ fontWeight: 600 }}>{opt.label}</div>
+                    <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                      {opt.description}
+                    </div>
+                  </div>
+                </button>
+              ))}
+            </div>
+            {focusedNeighborsNodeId && (
+              <div className="sbx-m2a-card-actions">
+                <button
+                  type="button"
+                  className="sbx-btn sbx-btn-xs"
+                  onClick={() => setFocusedNeighborsNodeId(null)}
+                >
+                  Clear Neighbor Focus ({nodeById.get(focusedNeighborsNodeId)?.label ?? focusedNeighborsNodeId})
+                </button>
+              </div>
+            )}
+          </PopoverContent>
+        </Popover>
+
+        <Popover
+          open={assetIndexOpen}
+          onOpenChange={setAssetIndexOpen}
+          container={popupContainer}
         >
-          Reset
-        </button>
-        <button
-          type="button"
-          className="sbx-btn sbx-btn-xs"
-          aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-          aria-pressed={isFullscreen}
-          onClick={() => void handleToggleFullscreen()}
-        >
-          {isFullscreen ? <IconMinimize size={12} /> : <IconMaximize size={12} />}
-          <span className="sbx-map-fs-label">{isFullscreen ? 'Exit' : 'Fullscreen'}</span>
-        </button>
+          <PopoverTrigger
+            {...toolbarRoving.getItemProps<HTMLButtonElement>('assets', {
+              props: {
+                onClick: () => toolbarRoving.remember('assets'),
+              },
+            })}
+            render={(triggerProps) => (
+              <Tooltip content="Keyboard-navigable asset directory (typeahead enabled)">
+                <button
+                  type="button"
+                  {...triggerProps}
+                  className="sbx-btn sbx-btn-xs"
+                  aria-label={`Assets (${visibleNodes.length}) — Browse map assets`}
+                >
+                  Assets ({visibleNodes.length})
+                </button>
+              </Tooltip>
+            )}
+          />
+          <PopoverContent
+            align="end"
+            side="bottom"
+            container={popupContainer}
+            className="sbx-m2a-card"
+          >
+            <PopoverArrow />
+            <div className="sbx-m2a-card-head">
+              <PopoverTitle>Map Asset Directory</PopoverTitle>
+              <PopoverClose aria-label="Close asset directory">Close</PopoverClose>
+            </div>
+            <PopoverDescription>
+              Use Arrow keys or type a service name to jump directly to an asset.
+            </PopoverDescription>
+            <div
+              className="sbx-m2a-asset-index-list"
+              role="listbox"
+              aria-label="Graph assets"
+              onKeyDown={(e) => {
+                const labels = visibleNodes.map((n) => n.label);
+                const curIdx = Math.max(
+                  0,
+                  visibleNodes.findIndex((n) => n.id === assetIndexRoving.activeKey)
+                );
+                assetIndexTypeahead.handleKeyDown(e, labels, curIdx, (idx) => {
+                  const matched = visibleNodes[idx];
+                  if (matched) assetIndexRoving.focus(matched.id);
+                });
+              }}
+            >
+              {visibleNodes.map((n) => {
+                const isSelected = selectedNodeId === n.id;
+                return (
+                  <button
+                    key={n.id}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    className="sbx-m2a-asset-index-btn"
+                    data-selected={isSelected ? 'true' : 'false'}
+                    {...assetIndexRoving.getItemProps<HTMLButtonElement>(n.id, {
+                      preferred: isSelected,
+                      props: {
+                        onClick: () => {
+                          assetIndexRoving.remember(n.id);
+                          selectNodeWithTelemetry(n, 'asset-directory');
+                          setAssetIndexOpen(false);
+                        },
+                      },
+                    })}
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          width: 7,
+                          height: 7,
+                          borderRadius: 99,
+                          background: statusDotFill(n),
+                          flexShrink: 0,
+                        }}
+                      />
+                      <span className="sbx-cell-truncate">{n.label}</span>
+                    </span>
+                    <span className={`sbx-badge ${statusBadgeClass(n.status)} tabular`}>
+                      {n.toxic_score > 0 ? `R${n.toxic_score}` : n.asset_type}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </PopoverContent>
+        </Popover>
+
+        {activeToolbarNode && (
+          <Menu container={popupContainer}>
+            <MenuTrigger
+              {...toolbarRoving.getItemProps<HTMLButtonElement>('node-menu', {
+                props: {
+                  onClick: () => toolbarRoving.remember('node-menu'),
+                },
+              })}
+              render={(triggerProps) => (
+                <Tooltip content={`Quick pivot actions for ${activeToolbarNode.label}`}>
+                  <button
+                    type="button"
+                    {...triggerProps}
+                    className="sbx-btn sbx-btn-xs"
+                    aria-label="Selected asset actions"
+                  >
+                    Actions
+                  </button>
+                </Tooltip>
+              )}
+            />
+            <MenuContent align="end" side="bottom" container={popupContainer}>
+              <MenuGroup>
+                <MenuGroupLabel>{activeToolbarNode.label}</MenuGroupLabel>
+                <MenuItem onSelect={() => selectNodeWithTelemetry(activeToolbarNode, 'toolbar-menu')}>
+                  Inspect Asset Dossier
+                </MenuItem>
+                <MenuItem onSelect={() => toggleNeighborFocus(activeToolbarNode)}>
+                  {focusedNeighborsNodeId === activeToolbarNode.id
+                    ? 'Show All Neighbors'
+                    : 'Focus 1-Hop Neighbors'}
+                </MenuItem>
+                <MenuSeparator />
+                {onPivotTraces && (
+                  <MenuItem onSelect={() => onPivotTraces(activeToolbarNode)}>
+                    Pivot to Traces
+                  </MenuItem>
+                )}
+                {onPivotExplorer && (
+                  <MenuItem onSelect={() => onPivotExplorer(activeToolbarNode)}>
+                    Pivot to Explorer Logs
+                  </MenuItem>
+                )}
+                {onPivotScans && (
+                  <MenuItem onSelect={() => onPivotScans(activeToolbarNode)}>
+                    Open Posture Scans
+                  </MenuItem>
+                )}
+                {customPositions[activeToolbarNode.id] && (
+                  <>
+                    <MenuSeparator />
+                    <MenuItem
+                      onSelect={() =>
+                        setCustomPositions((prev) => {
+                          const next = { ...prev };
+                          delete next[activeToolbarNode.id];
+                          return next;
+                        })
+                      }
+                    >
+                      Reset Node Position
+                    </MenuItem>
+                  </>
+                )}
+              </MenuGroup>
+            </MenuContent>
+          </Menu>
+        )}
+
+        <Tooltip content={isFullscreen ? 'Exit fullscreen' : 'Expand map fullscreen'} shortcut="Esc">
+          <button
+            type="button"
+            className="sbx-btn sbx-btn-xs"
+            aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+            aria-pressed={isFullscreen}
+            {...toolbarRoving.getItemProps<HTMLButtonElement>('fullscreen', {
+              props: {
+                onClick: () => {
+                  toolbarRoving.remember('fullscreen');
+                  void handleToggleFullscreen();
+                },
+              },
+            })}
+          >
+            {isFullscreen ? <IconMinimize size={12} /> : <IconMaximize size={12} />}
+            <span className="sbx-map-fs-label">{isFullscreen ? 'Exit' : 'Fullscreen'}</span>
+          </button>
+        </Tooltip>
       </div>
+
+      {/* Node Context Menu (opened on right-click on any graph node) */}
+      <Menu
+        open={contextMenu.open}
+        onOpenChange={(open) => {
+          if (!open) setContextMenu((prev) => ({ ...prev, open: false }));
+        }}
+        container={popupContainer}
+      >
+        {contextMenu.node && contextMenu.point && (
+          <MenuContent
+            anchor={contextMenu.point}
+            side="right"
+            align="start"
+            container={popupContainer}
+            stopPropagation
+          >
+            <MenuGroup>
+              <MenuGroupLabel>
+                {contextMenu.node.asset_type.toUpperCase()} · {contextMenu.node.label}
+              </MenuGroupLabel>
+              <MenuItem
+                onSelect={() => selectNodeWithTelemetry(contextMenu.node!, 'context-menu')}
+              >
+                Inspect Asset
+              </MenuItem>
+              <MenuItem onSelect={() => toggleNeighborFocus(contextMenu.node!)}>
+                {focusedNeighborsNodeId === contextMenu.node.id
+                  ? 'Clear Neighbor Focus'
+                  : 'Focus Neighbors'}
+              </MenuItem>
+              <MenuSeparator />
+              {onPivotTraces && (
+                <MenuItem onSelect={() => onPivotTraces(contextMenu.node!)}>
+                  Pivot to Traces
+                </MenuItem>
+              )}
+              {onPivotExplorer && (
+                <MenuItem onSelect={() => onPivotExplorer(contextMenu.node!)}>
+                  Pivot to Explorer
+                </MenuItem>
+              )}
+              {onPivotScans && (
+                <MenuItem onSelect={() => onPivotScans(contextMenu.node!)}>
+                  Open Findings in Scans
+                </MenuItem>
+              )}
+              {customPositions[contextMenu.node.id] && (
+                <>
+                  <MenuSeparator />
+                  <MenuItem
+                    onSelect={() => {
+                      const id = contextMenu.node!.id;
+                      setCustomPositions((prev) => {
+                        const next = { ...prev };
+                        delete next[id];
+                        return next;
+                      });
+                    }}
+                  >
+                    Reset Node Position
+                  </MenuItem>
+                </>
+              )}
+            </MenuGroup>
+          </MenuContent>
+        )}
+      </Menu>
+
+      {/* Rich Node HoverCard (risk score, blast radius, findings, quick pivots) */}
+      <HoverCard
+        open={Boolean(
+          hoverCardNode &&
+            !draggingId &&
+            !panning &&
+            !contextMenu.open &&
+            !selectedEdgeId
+        )}
+        onOpenChange={(open) => {
+          if (!open) setHoverCardNodeId(null);
+        }}
+        delay={180}
+        closeDelay={150}
+        container={popupContainer}
+      >
+        {hoverCardNode && hoverCardAnchor && (
+          <HoverCardContent
+            anchor={hoverCardAnchor}
+            side="top"
+            align="center"
+            container={popupContainer}
+            stopPropagation
+            className="sbx-m2a-card"
+            onMouseEnter={cancelHoverClose}
+            onMouseLeave={() => scheduleHoverClose(hoverCardNode.id)}
+          >
+            <HoverCardArrow />
+            <div className="sbx-m2a-card-head">
+              <div style={{ minWidth: 0 }}>
+                <div className="sbx-m2a-card-title">{hoverCardNode.label}</div>
+                <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                  {hoverCardNode.asset_type}
+                  {hoverCardNode.environment ? ` · ${hoverCardNode.environment}` : ''}
+                  {hoverCardNode.internet_facing ? ' · internet-facing' : ''}
+                </div>
+              </div>
+              <span className={`sbx-badge ${statusBadgeClass(hoverCardNode.status)} tabular`}>
+                {hoverCardNode.toxic_score > 0
+                  ? `RISK ${hoverCardNode.toxic_score}/100`
+                  : hoverCardNode.status.toUpperCase()}
+              </span>
+            </div>
+
+            <div className="sbx-m2a-kv-grid">
+              <div className="sbx-m2a-kv">
+                <span className="sbx-m2a-kv-k">Blast Radius</span>
+                <span className="sbx-m2a-kv-v tabular">
+                  {(neighborIdsMap.get(hoverCardNode.id)?.size ?? 0)} connected
+                </span>
+              </div>
+              <div className="sbx-m2a-kv">
+                <span className="sbx-m2a-kv-k">Stories / Anomalies</span>
+                <span className="sbx-m2a-kv-v tabular">
+                  {hoverCardNode.active_stories} stories · {hoverCardNode.anomaly_count} anom
+                </span>
+              </div>
+              <div className="sbx-m2a-kv">
+                <span className="sbx-m2a-kv-k">Throughput / Errors</span>
+                <span className="sbx-m2a-kv-v tabular">
+                  {formatCompactCount(hoverCardNode.calls)} req ({hoverCardNode.error_rate.toFixed(1)}% err)
+                </span>
+              </div>
+              <div className="sbx-m2a-kv">
+                <span className="sbx-m2a-kv-k">Latency / Integrity</span>
+                <span className="sbx-m2a-kv-v tabular">
+                  p95 {formatCompactMs(hoverCardNode.p95_ms)} · {hoverCardNode.drift_status ?? 'ok'}
+                </span>
+              </div>
+            </div>
+
+            {postureEntries(hoverCardNode.posture_counts).length > 0 && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                {postureEntries(hoverCardNode.posture_counts).map((p) => (
+                  <span key={p.key} className="sbx-badge sbx-badge-high tabular">
+                    {p.label} {p.count}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {renderNodeQuickActions(hoverCardNode)}
+          </HoverCardContent>
+        )}
+      </HoverCard>
+
+      {/* Edge Telemetry Popover */}
+      <Popover
+        open={Boolean(selectedEdge)}
+        onOpenChange={(open) => {
+          if (!open) setSelectedEdgeId(null);
+        }}
+        container={popupContainer}
+      >
+        {selectedEdge && selectedEdgeAnchor && (
+          <PopoverContent
+            anchor={selectedEdgeAnchor}
+            side="top"
+            align="center"
+            container={popupContainer}
+            stopPropagation
+            className="sbx-m2a-card"
+          >
+            <PopoverArrow />
+            <div className="sbx-m2a-card-head">
+              <div>
+                <PopoverTitle>
+                  {nodeById.get(selectedEdge.source)?.label ?? selectedEdge.source} →{' '}
+                  {nodeById.get(selectedEdge.target)?.label ?? selectedEdge.target}
+                </PopoverTitle>
+                <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                  Edge kind: {selectedEdge.kind}
+                  {selectedEdge.anomalous ? ' · ANOMALOUS' : ''}
+                </div>
+              </div>
+              <PopoverClose aria-label="Close edge details">Close</PopoverClose>
+            </div>
+            <div className="sbx-m2a-kv-grid">
+              <div className="sbx-m2a-kv">
+                <span className="sbx-m2a-kv-k">Requests / Calls</span>
+                <span className="sbx-m2a-kv-v tabular">
+                  {formatCompactCount(selectedEdge.calls ?? 0)}
+                </span>
+              </div>
+              <div className="sbx-m2a-kv">
+                <span className="sbx-m2a-kv-k">Errors / Blocked</span>
+                <span className="sbx-m2a-kv-v tabular">
+                  {formatCompactCount(selectedEdge.errors ?? 0)} err ·{' '}
+                  {formatCompactCount(selectedEdge.blocked_count ?? 0)} blk
+                </span>
+              </div>
+              <div className="sbx-m2a-kv">
+                <span className="sbx-m2a-kv-k">p95 Latency</span>
+                <span className="sbx-m2a-kv-v tabular">
+                  {formatCompactMs(selectedEdge.p95_ms ?? 0)}
+                </span>
+              </div>
+              <div className="sbx-m2a-kv">
+                <span className="sbx-m2a-kv-k">p99 Latency</span>
+                <span className="sbx-m2a-kv-v tabular">
+                  {formatCompactMs(selectedEdge.p99_ms ?? 0)}
+                </span>
+              </div>
+            </div>
+            <div className="sbx-m2a-card-actions">
+              {nodeById.get(selectedEdge.source) && (
+                <button
+                  type="button"
+                  className="sbx-btn sbx-btn-xs"
+                  onClick={() => {
+                    const src = nodeById.get(selectedEdge.source);
+                    if (src) selectNodeWithTelemetry(src, 'edge-popover');
+                    setSelectedEdgeId(null);
+                  }}
+                >
+                  Inspect Source
+                </button>
+              )}
+              {nodeById.get(selectedEdge.target) && (
+                <button
+                  type="button"
+                  className="sbx-btn sbx-btn-xs sbx-btn-primary"
+                  onClick={() => {
+                    const dst = nodeById.get(selectedEdge.target);
+                    if (dst) selectNodeWithTelemetry(dst, 'edge-popover');
+                    setSelectedEdgeId(null);
+                  }}
+                >
+                  Inspect Target
+                </button>
+              )}
+              {onPivotExplorer && nodeById.get(selectedEdge.target) && (
+                <button
+                  type="button"
+                  className="sbx-btn sbx-btn-xs"
+                  onClick={() => {
+                    const dst = nodeById.get(selectedEdge.target);
+                    if (dst) onPivotExplorer(dst);
+                    setSelectedEdgeId(null);
+                  }}
+                >
+                  Explorer
+                </button>
+              )}
+            </div>
+          </PopoverContent>
+        )}
+      </Popover>
 
       <div
         ref={viewportRef}
@@ -963,7 +1892,20 @@ export function TacticalGraph({
       >
         {resolvedGraph.positioned.length === 0 ? (
           <div className="sbx-map-empty">
-            No runtime assets or telemetry graph edges discovered in this window.
+            {nodes.length > 0 ? (
+              <div style={{ display: 'grid', gap: 8, justifyItems: 'center' }}>
+                <span>No assets match the active map filter.</span>
+                <button
+                  type="button"
+                  className="sbx-btn sbx-btn-xs"
+                  onClick={handleReset}
+                >
+                  Reset Map Filter
+                </button>
+              </div>
+            ) : (
+              'No runtime assets or telemetry graph edges discovered in this window.'
+            )}
           </div>
         ) : (
           <div
@@ -984,299 +1926,389 @@ export function TacticalGraph({
               height={resolvedGraph.height}
               style={{ width: resolvedGraph.width, height: resolvedGraph.height, display: 'block' }}
             >
-            <defs>
-              <marker
-                id="sbx-tac-arrow-cyan"
-                viewBox="0 0 10 10"
-                refX="9"
-                refY="5"
-                markerWidth="6"
-                markerHeight="6"
-                orient="auto-start-reverse"
-              >
-                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)" />
-              </marker>
-              <marker
-                id="sbx-tac-arrow-err"
-                viewBox="0 0 10 10"
-                refX="9"
-                refY="5"
-                markerWidth="6"
-                markerHeight="6"
-                orient="auto-start-reverse"
-              >
-                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--sev-critical)" />
-              </marker>
-              <marker
-                id="sbx-tac-arrow-warn"
-                viewBox="0 0 10 10"
-                refX="9"
-                refY="5"
-                markerWidth="6"
-                markerHeight="6"
-                orient="auto-start-reverse"
-              >
-                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--sev-high)" />
-              </marker>
-            </defs>
-
-            {/* Subtle Layer Column Headers */}
-            <g className="sbx-tactical-headers">
-              {baseLayout.columnHeaders.map((col) => (
-                <text
-                  key={`${col.x}-${col.label}`}
-                  x={col.x + 2}
-                  y={22}
-                  fontSize={10.5}
-                  fontWeight={600}
-                  letterSpacing="0.04em"
-                  fill="var(--text-muted)"
+              <defs>
+                <marker
+                  id="sbx-tac-arrow-cyan"
+                  viewBox="0 0 10 10"
+                  refX="9"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
                 >
-                  {col.label.toUpperCase()}
-                </text>
-              ))}
-            </g>
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)" />
+                </marker>
+                <marker
+                  id="sbx-tac-arrow-err"
+                  viewBox="0 0 10 10"
+                  refX="9"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--sev-critical)" />
+                </marker>
+                <marker
+                  id="sbx-tac-arrow-warn"
+                  viewBox="0 0 10 10"
+                  refX="9"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--sev-high)" />
+                </marker>
+              </defs>
 
-            {/* Layer 1: Directed Tactical Edges */}
-            <g className="sbx-topo-edges">
-              {resolvedGraph.renderedEdges.map(({ edge, path }) => {
-                const isAnom = Boolean(edge.anomalous || edge.kind === 'tls_anomaly');
-                const isWafBlk = (edge.blocked_count ?? 0) > 0;
-                const hasErr = (edge.errors ?? 0) > 0;
-                const stroke = isAnom || hasErr
-                  ? 'var(--sev-critical)'
-                  : isWafBlk
-                  ? 'var(--sev-high)'
-                  : 'var(--accent-cyan)';
-                const marker = isAnom || hasErr
-                  ? 'url(#sbx-tac-arrow-err)'
-                  : isWafBlk
-                  ? 'url(#sbx-tac-arrow-warn)'
-                  : 'url(#sbx-tac-arrow-cyan)';
-                const dimmed =
-                  activeFocusId !== null &&
-                  edge.source !== activeFocusId &&
-                  edge.target !== activeFocusId;
-                return (
-                  <g
-                    key={edge.id}
-                    className="sbx-topo-edge-group"
-                    data-dimmed={dimmed ? 'true' : 'false'}
+              {/* Subtle Layer Column Headers */}
+              <g className="sbx-tactical-headers">
+                {baseLayout.columnHeaders.map((col) => (
+                  <text
+                    key={`${col.x}-${col.label}`}
+                    x={col.x + 2}
+                    y={22}
+                    fontSize={10.5}
+                    fontWeight={600}
+                    letterSpacing="0.04em"
+                    fill="var(--text-muted)"
                   >
-                    <path
-                      d={path}
-                      fill="none"
-                      stroke={stroke}
-                      strokeWidth={isAnom ? 2.2 : 1.7}
-                      strokeDasharray={isAnom ? '6 4' : undefined}
-                      strokeOpacity={0.88}
-                      markerEnd={marker}
-                    />
-                  </g>
-                );
-              })}
-            </g>
+                    {col.label.toUpperCase()}
+                  </text>
+                ))}
+              </g>
 
-            {/* Layer 2: Draggable Code-to-Runtime Asset Nodes */}
-            <g className="sbx-topo-nodes">
-              {resolvedGraph.positioned.map(({ node, x, y }) => {
-                const isSelected = selectedNodeId === node.id;
-                const isDragging = draggingId === node.id;
-                const dimmed = connectedIds !== null && !connectedIds.has(node.id);
-                const rightTag = nodeRightTag(node);
-                const posture = postureSummary(node.posture_counts);
-
-                return (
-                  <g
-                    key={node.id}
-                    data-testid={`tactical-node-${node.id}`}
-                    className="sbx-topo-node sbx-tactical-node"
-                    data-selected={isSelected ? 'true' : 'false'}
-                    data-dragging={isDragging ? 'true' : 'false'}
-                    data-dimmed={dimmed ? 'true' : 'false'}
-                    role="button"
-                    tabIndex={0}
-                    aria-label={`Inspect ${node.asset_type} ${node.label}`}
-                    transform={`translate(${x}, ${y})`}
-                    onMouseEnter={() => setHoveredId(node.id)}
-                    onMouseLeave={() => setHoveredId((prev) => (prev === node.id ? null : prev))}
-                    onPointerDown={(e) => handlePointerDown(e, node, x, y)}
-                    onPointerMove={handlePointerMove}
-                    onPointerUp={(e) => handlePointerUp(e, node)}
-                    onPointerCancel={handlePointerCancel}
-                    onClick={(e) => {
-                      if (e.detail === 0) {
-                        onSelectNode(node);
-                      }
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        onSelectNode(node);
-                      } else if (e.altKey && e.key.startsWith('Arrow')) {
-                        e.preventDefault();
-                        const step = 20;
-                        const dx =
-                          e.key === 'ArrowRight' ? step : e.key === 'ArrowLeft' ? -step : 0;
-                        const dy =
-                          e.key === 'ArrowDown' ? step : e.key === 'ArrowUp' ? -step : 0;
-                        setCustomPositions((prev) => ({
-                          ...prev,
-                          [node.id]: {
-                            x: Math.max(16, x + dx),
-                            y: Math.max(24, y + dy),
-                          },
-                        }));
-                      }
-                    }}
-                  >
-                    {node.label.length > 18 && <title>{node.label}</title>}
-                    <rect
-                      className="sbx-topo-card"
-                      width={NODE_W}
-                      height={NODE_H}
-                      rx={7}
-                      fill={isSelected ? 'var(--bg-hover)' : 'var(--bg-elevated)'}
-                      stroke={statusStroke(node, isSelected)}
-                      strokeWidth={isSelected ? 2 : 1.3}
-                    />
-
-                    {/* Live status indicator */}
-                    <circle cx={14} cy={20} r={4} fill={statusDotFill(node)} />
-
-                    {/* Asset name */}
-                    <text
-                      x={25}
-                      y={24}
-                      fontSize={12}
-                      fontWeight={600}
-                      fill="var(--text-primary)"
+              {/* Layer 1: Directed Tactical Edges */}
+              <g className="sbx-topo-edges">
+                {resolvedGraph.renderedEdges.map(({ edge, path }) => {
+                  const isAnom = Boolean(edge.anomalous || edge.kind === 'tls_anomaly');
+                  const isWafBlk = (edge.blocked_count ?? 0) > 0;
+                  const hasErr = (edge.errors ?? 0) > 0;
+                  const stroke = isAnom || hasErr
+                    ? 'var(--sev-critical)'
+                    : isWafBlk
+                    ? 'var(--sev-high)'
+                    : 'var(--accent-cyan)';
+                  const marker = isAnom || hasErr
+                    ? 'url(#sbx-tac-arrow-err)'
+                    : isWafBlk
+                    ? 'url(#sbx-tac-arrow-warn)'
+                    : 'url(#sbx-tac-arrow-cyan)';
+                  const dimmed =
+                    activeFocusId !== null &&
+                    edge.source !== activeFocusId &&
+                    edge.target !== activeFocusId;
+                  return (
+                    <g
+                      key={edge.id}
+                      className="sbx-topo-edge-group"
+                      data-dimmed={dimmed ? 'true' : 'false'}
                     >
-                      {truncateText(node.label, rightTag ? 15 : 22)}
-                    </text>
+                      <path
+                        d={path}
+                        fill="none"
+                        stroke={stroke}
+                        strokeWidth={selectedEdgeId === edge.id ? 2.8 : isAnom ? 2.2 : 1.7}
+                        strokeDasharray={isAnom ? '6 4' : undefined}
+                        strokeOpacity={0.88}
+                        markerEnd={marker}
+                      />
+                      <path
+                        ref={(el) => {
+                          if (el) {
+                            edgeElsRef.current.set(edge.id, el);
+                          } else {
+                            edgeElsRef.current.delete(edge.id);
+                          }
+                        }}
+                        d={path}
+                        className="sbx-m2a-edge-hit"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedEdgeId((prev) => (prev === edge.id ? null : edge.id));
+                          recordAgentTelemetry({
+                            kind: 'action',
+                            name: 'tactical_graph.inspect_edge',
+                            detail: { edgeId: edge.id, source: edge.source, target: edge.target },
+                          });
+                        }}
+                      />
+                    </g>
+                  );
+                })}
+              </g>
 
-                    {/* Abnormal right-aligned status pill only */}
-                    {rightTag && (
-                      <g transform={`translate(${NODE_W - Math.max(46, rightTag.text.length * 6.2 + 12) - 8}, 10)`}>
-                        <rect
-                          width={Math.max(46, rightTag.text.length * 6.2 + 12)}
-                          height={17}
-                          rx={4}
-                          fill={rightTag.bg}
-                        />
+              {/* Layer 2: Draggable Code-to-Runtime Asset Nodes */}
+              <g className="sbx-topo-nodes">
+                {resolvedGraph.positioned.map(({ node, x, y }) => {
+                  const isSelected = selectedNodeId === node.id;
+                  const isDragging = draggingId === node.id;
+                  const dimmed = connectedIds !== null && !connectedIds.has(node.id);
+                  const rightTag = nodeRightTag(node);
+                  const posture = postureSummary(node.posture_counts);
+
+                  return (
+                    <g
+                      key={node.id}
+                      ref={(el) => {
+                        if (el) {
+                          nodeElsRef.current.set(node.id, el);
+                        } else {
+                          nodeElsRef.current.delete(node.id);
+                        }
+                      }}
+                      data-testid={`tactical-node-${node.id}`}
+                      className="sbx-topo-node sbx-tactical-node"
+                      data-selected={isSelected ? 'true' : 'false'}
+                      data-dragging={isDragging ? 'true' : 'false'}
+                      data-dimmed={dimmed ? 'true' : 'false'}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Inspect ${node.asset_type} ${node.label}`}
+                      transform={`translate(${x}, ${y})`}
+                      onMouseEnter={() => {
+                        cancelHoverClose();
+                        setHoveredId(node.id);
+                        setHoverCardNodeId(node.id);
+                      }}
+                      onMouseLeave={() => {
+                        scheduleHoverClose(node.id);
+                      }}
+                      onFocus={() => {
+                        cancelHoverClose();
+                        setHoveredId(node.id);
+                      }}
+                      onBlur={() => {
+                        setHoveredId((prev) => (prev === node.id ? null : prev));
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setHoverCardNodeId(null);
+                        setContextMenu({
+                          open: true,
+                          node,
+                          point: { x: e.clientX, y: e.clientY },
+                        });
+                      }}
+                      onPointerDown={(e) => handlePointerDown(e, node, x, y)}
+                      onPointerMove={handlePointerMove}
+                      onPointerUp={(e) => handlePointerUp(e, node)}
+                      onPointerCancel={handlePointerCancel}
+                      onClick={(e) => {
+                        if (e.detail === 0) {
+                          selectNodeWithTelemetry(node, 'keyboard');
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          selectNodeWithTelemetry(node, 'keyboard');
+                        } else if (e.key === 'F10' && e.shiftKey) {
+                          e.preventDefault();
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          setContextMenu({
+                            open: true,
+                            node,
+                            point: { x: rect.left + 16, y: rect.top + 16 },
+                          });
+                        } else if (e.altKey && e.key.startsWith('Arrow')) {
+                          e.preventDefault();
+                          const step = 20;
+                          const dx =
+                            e.key === 'ArrowRight' ? step : e.key === 'ArrowLeft' ? -step : 0;
+                          const dy =
+                            e.key === 'ArrowDown' ? step : e.key === 'ArrowUp' ? -step : 0;
+                          setCustomPositions((prev) => ({
+                            ...prev,
+                            [node.id]: {
+                              x: Math.max(16, x + dx),
+                              y: Math.max(24, y + dy),
+                            },
+                          }));
+                        }
+                      }}
+                    >
+                      <rect
+                        className="sbx-topo-card"
+                        width={NODE_W}
+                        height={NODE_H}
+                        rx={7}
+                        fill={isSelected ? 'var(--bg-hover)' : 'var(--bg-elevated)'}
+                        stroke={statusStroke(node, isSelected)}
+                        strokeWidth={isSelected ? 2 : 1.3}
+                      />
+
+                      {/* Live status indicator */}
+                      <circle cx={14} cy={20} r={4} fill={statusDotFill(node)} />
+
+                      {/* Asset name */}
+                      <text
+                        aria-hidden="true"
+                        x={25}
+                        y={24}
+                        fontSize={12}
+                        fontWeight={600}
+                        fill="var(--text-primary)"
+                      >
+                        {truncateText(node.label, rightTag ? 15 : 22)}
+                      </text>
+
+                      {/* Abnormal right-aligned status pill only */}
+                      {rightTag && (
+                        <g
+                          aria-hidden="true"
+                          transform={`translate(${NODE_W - Math.max(46, rightTag.text.length * 6.2 + 12) - 8}, 10)`}
+                        >
+                          <rect
+                            width={Math.max(46, rightTag.text.length * 6.2 + 12)}
+                            height={17}
+                            rx={4}
+                            fill={rightTag.bg}
+                          />
+                          <text
+                            aria-hidden="true"
+                            x={Math.max(46, rightTag.text.length * 6.2 + 12) / 2}
+                            y={11.5}
+                            textAnchor="middle"
+                            fontSize={9.5}
+                            fontWeight={600}
+                            fontFamily="var(--font-mono)"
+                            fill={rightTag.color}
+                          >
+                            {rightTag.text}
+                          </text>
+                        </g>
+                      )}
+
+                      {/* Compact telemetry subline */}
+                      <text
+                        aria-hidden="true"
+                        x={14}
+                        y={46}
+                        fontSize={10.5}
+                        fontFamily="var(--font-mono)"
+                        fill="var(--text-secondary)"
+                      >
+                        {truncateText(nodeSubline(node), 29)}
+                      </text>
+
+                      {/* Bottom posture summary (only when critical/high findings exist) */}
+                      {posture ? (
                         <text
-                          x={Math.max(46, rightTag.text.length * 6.2 + 12) / 2}
-                          y={11.5}
-                          textAnchor="middle"
-                          fontSize={9.5}
+                          aria-hidden="true"
+                          x={14}
+                          y={67}
+                          fontSize={10}
                           fontWeight={600}
                           fontFamily="var(--font-mono)"
-                          fill={rightTag.color}
+                          fill="var(--sev-high)"
                         >
-                          {rightTag.text}
+                          {truncateText(posture, 30)}
                         </text>
-                      </g>
-                    )}
+                      ) : node.environment && node.asset_type === 'service' ? (
+                        <text
+                          aria-hidden="true"
+                          x={14}
+                          y={67}
+                          fontSize={10}
+                          fontFamily="var(--font-mono)"
+                          fill="var(--text-muted)"
+                        >
+                          {node.environment}
+                        </text>
+                      ) : null}
+                    </g>
+                  );
+                })}
+              </g>
 
-                    {/* Compact telemetry subline */}
-                    <text
-                      x={14}
-                      y={46}
-                      fontSize={10.5}
-                      fontFamily="var(--font-mono)"
-                      fill="var(--text-secondary)"
+              {/* Layer 3: Collision-Free Interactive Edge Pills */}
+              <g className="sbx-topo-pills">
+                {resolvedGraph.renderedEdges.map(({ edge, pillText, pillW, labelX, labelY }) => {
+                  if (!pillText || pillW === 0) return null;
+                  const isAnom = Boolean(edge.anomalous || edge.kind === 'tls_anomaly');
+                  const isWaf = (edge.blocked_count ?? 0) > 0;
+                  const dimmed =
+                    activeFocusId !== null &&
+                    edge.source !== activeFocusId &&
+                    edge.target !== activeFocusId;
+                  return (
+                    <g
+                      key={`pill-${edge.id}`}
+                      ref={(el) => {
+                        if (el) edgeElsRef.current.set(edge.id, el);
+                      }}
+                      className="sbx-topo-edge-pill sbx-m2a-edge-pill-btn"
+                      data-dimmed={dimmed ? 'true' : 'false'}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Inspect path ${edge.source} to ${edge.target}: ${pillText}`}
+                      transform={`translate(${labelX.toFixed(1)}, ${labelY.toFixed(1)})`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedEdgeId((prev) => (prev === edge.id ? null : edge.id));
+                        recordAgentTelemetry({
+                          kind: 'action',
+                          name: 'tactical_graph.inspect_edge',
+                          detail: { edgeId: edge.id, source: edge.source, target: edge.target },
+                        });
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setSelectedEdgeId((prev) => (prev === edge.id ? null : edge.id));
+                        }
+                      }}
                     >
-                      {truncateText(nodeSubline(node), 29)}
-                    </text>
-
-                    {/* Bottom posture summary (only when critical/high findings exist) */}
-                    {posture ? (
+                      <rect
+                        x={-pillW / 2}
+                        y={-PILL_H / 2}
+                        width={pillW}
+                        height={PILL_H}
+                        rx={10}
+                        fill={
+                          isAnom
+                            ? '#2b1219'
+                            : isWaf
+                            ? '#261d0e'
+                            : 'var(--bg-surface)'
+                        }
+                        stroke={
+                          selectedEdgeId === edge.id
+                            ? 'var(--accent-cyan)'
+                            : isAnom
+                            ? 'var(--sev-critical)'
+                            : isWaf
+                            ? 'var(--sev-high)'
+                            : 'var(--border-strong)'
+                        }
+                        strokeWidth={selectedEdgeId === edge.id ? 1.6 : 1}
+                      />
                       <text
-                        x={14}
-                        y={67}
-                        fontSize={10}
+                        aria-hidden="true"
+                        x={0}
+                        y={3.5}
+                        textAnchor="middle"
+                        fontSize={9.5}
                         fontWeight={600}
                         fontFamily="var(--font-mono)"
-                        fill="var(--sev-high)"
+                        fill={
+                          isAnom
+                            ? '#fda4af'
+                            : isWaf
+                            ? '#fcd34d'
+                            : 'var(--text-secondary)'
+                        }
                       >
-                        {truncateText(posture, 30)}
+                        {pillText}
                       </text>
-                    ) : node.environment && node.asset_type === 'service' ? (
-                      <text
-                        x={14}
-                        y={67}
-                        fontSize={10}
-                        fontFamily="var(--font-mono)"
-                        fill="var(--text-muted)"
-                      >
-                        {node.environment}
-                      </text>
-                    ) : null}
-                  </g>
-                );
-              })}
-            </g>
-
-            {/* Layer 3: Collision-Free Edge Pills */}
-            <g className="sbx-topo-pills" style={{ pointerEvents: 'none' }}>
-              {resolvedGraph.renderedEdges.map(({ edge, pillText, pillW, labelX, labelY }) => {
-                if (!pillText || pillW === 0) return null;
-                const isAnom = Boolean(edge.anomalous || edge.kind === 'tls_anomaly');
-                const isWaf = (edge.blocked_count ?? 0) > 0;
-                const dimmed =
-                  activeFocusId !== null &&
-                  edge.source !== activeFocusId &&
-                  edge.target !== activeFocusId;
-                return (
-                  <g
-                    key={`pill-${edge.id}`}
-                    className="sbx-topo-edge-pill"
-                    data-dimmed={dimmed ? 'true' : 'false'}
-                    transform={`translate(${labelX.toFixed(1)}, ${labelY.toFixed(1)})`}
-                  >
-                    <rect
-                      x={-pillW / 2}
-                      y={-PILL_H / 2}
-                      width={pillW}
-                      height={PILL_H}
-                      rx={10}
-                      fill={
-                        isAnom
-                          ? '#2b1219'
-                          : isWaf
-                          ? '#261d0e'
-                          : 'var(--bg-surface)'
-                      }
-                      stroke={
-                        isAnom
-                          ? 'var(--sev-critical)'
-                          : isWaf
-                          ? 'var(--sev-high)'
-                          : 'var(--border-strong)'
-                      }
-                      strokeWidth={1}
-                    />
-                    <text
-                      x={0}
-                      y={3.5}
-                      textAnchor="middle"
-                      fontSize={9.5}
-                      fontWeight={600}
-                      fontFamily="var(--font-mono)"
-                      fill={
-                        isAnom
-                          ? '#fda4af'
-                          : isWaf
-                          ? '#fcd34d'
-                          : 'var(--text-secondary)'
-                      }
-                    >
-                      {pillText}
-                    </text>
-                  </g>
-                );
-              })}
-            </g>
+                    </g>
+                  );
+                })}
+              </g>
             </svg>
           </div>
         )}
