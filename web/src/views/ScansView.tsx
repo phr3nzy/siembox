@@ -29,8 +29,8 @@ import {
   IconClock,
   IconClose,
   IconCopy,
+  IconExplorer,
   IconMoreVertical,
-  IconPlay,
   IconRefresh,
   IconRotateCcw,
   IconShieldCheck,
@@ -951,8 +951,8 @@ siembox --url https://ingest.siembox.com scan upload \\
                   : sortedFindings.slice(0, 14).map((f, index) => ({
                       index,
                       key: f.id,
-                      start: index * 78,
-                      size: 78,
+                      start: index * 58,
+                      size: 58,
                     }))
                 ).map((item) => {
                   const f = sortedFindings[item.index];
@@ -1161,17 +1161,21 @@ siembox --url https://ingest.siembox.com scan upload \\
                                   <button
                                     type="button"
                                     className="sbx-badge sbx-badge-critical"
-                                    style={{ cursor: 'pointer' }}
+                                    style={{
+                                      cursor: 'pointer',
+                                      maxWidth: '100%',
+                                      overflow: 'hidden',
+                                      justifyContent: 'flex-start',
+                                    }}
                                     aria-label={`LIVE: ${f.service}${f.runtime_signal_count ? ` (${formatCompactCount(f.runtime_signal_count)})` : ''} — Inspect live traces for ${f.id}`}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       onJumpToTraces(f.service, 'waterfall');
                                     }}
                                   >
-                                    LIVE: {f.service}
-                                    {f.runtime_signal_count
-                                      ? ` (${formatCompactCount(f.runtime_signal_count)})`
-                                      : ''}
+                                    <ExpandableSegment>
+                                      {`LIVE: ${f.service}${f.runtime_signal_count ? ` (${formatCompactCount(f.runtime_signal_count)})` : ''}`}
+                                    </ExpandableSegment>
                                   </button>
                                 </Tooltip>
                               ) : f.service ? (
@@ -1248,7 +1252,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                                 )}
                                 <button
                                   type="button"
-                                  className="sbx-btn sbx-btn-primary sbx-btn-xs"
+                                  className="sbx-btn sbx-btn-xs"
                                   aria-label={`Case from finding ${f.id} (${f.cve || f.rule_id})`}
                                   onClick={(e) => {
                                     e.stopPropagation();
@@ -1842,7 +1846,7 @@ siembox --url https://ingest.siembox.com scan upload \\
             className="sbx-btn sbx-btn-xs"
             onClick={() => onPivotExplorer(explorerPivotQuery)}
           >
-            <IconPlay size={11} /> Open in Explorer
+            <IconExplorer size={11} /> Open in Explorer
           </button>
         </div>
 
@@ -2033,17 +2037,17 @@ siembox --url https://ingest.siembox.com scan upload \\
               data-refreshing={runsLoading && runs !== null ? 'true' : 'false'}
             >
               <div className="sbx-table-wrap sbx-table-scroll" style={{ minHeight: 180 }}>
-                <table className="sbx-table" style={{ minWidth: 960 }}>
+                <table className="sbx-table" style={{ minWidth: 1194 }}>
                   <colgroup>
-                    <col style={{ width: 172 }} />
+                    <col style={{ width: 226 }} />
                     <col style={{ width: 100 }} />
-                    <col style={{ width: 78 }} />
+                    <col style={{ width: 118 }} />
                     <col />
-                    <col style={{ width: 84 }} />
-                    <col style={{ width: 124 }} />
-                    <col style={{ width: 112 }} />
-                    <col style={{ width: 106 }} />
-                    <col style={{ width: 82 }} />
+                    <col style={{ width: 86 }} />
+                    <col style={{ width: 132 }} />
+                    <col style={{ width: 154 }} />
+                    <col style={{ width: 116 }} />
+                    <col style={{ width: 86 }} />
                   </colgroup>
                   <thead>
                     <tr>
@@ -2078,7 +2082,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                       runList.map((r) => (
                         <tr key={r.id}>
                           <td className="mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
-                            {formatNsTimestamp(r.timestamp)}
+                            <ExpandableSegment>{formatNsTimestamp(r.timestamp)}</ExpandableSegment>
                           </td>
                           <td className="mono" style={{ fontWeight: 600 }}>
                             <HoverCard>

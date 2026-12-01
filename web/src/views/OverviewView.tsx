@@ -1492,7 +1492,7 @@ export function OverviewView({
 
             <TabsPanel value="streams">
               <div className="sbx-table-wrap sbx-table-scroll-sm" style={{ minHeight: 220 }}>
-                <table className="sbx-table sbx-table-compact" style={{ minWidth: 500 }}>
+                <table className="sbx-table sbx-table-compact" style={{ minWidth: 512 }}>
                   <colgroup>
                     <col style={{ width: 78 }} />
                     <col style={{ width: 60 }} />
@@ -1500,8 +1500,8 @@ export function OverviewView({
                     <col style={{ width: 58 }} />
                     <col style={{ width: 58 }} />
                     <col style={{ width: 48 }} />
-                    <col style={{ width: 52 }} />
-                    <col style={{ width: 106 }} />
+                    <col style={{ width: 64 }} />
+                    <col style={{ width: 108 }} />
                   </colgroup>
                   <thead>
                     <tr>
@@ -2261,6 +2261,7 @@ export function OverviewView({
                                     >
                                       <span
                                         style={{
+                                          minWidth: 0,
                                           overflow: 'hidden',
                                           textOverflow: 'ellipsis',
                                           whiteSpace: 'nowrap',
@@ -2271,7 +2272,7 @@ export function OverviewView({
                                       {run.commit_sha && (
                                         <>
                                           {' '}
-                                          <span style={{ color: 'var(--text-muted)' }}>
+                                          <span style={{ color: 'var(--text-muted)', flexShrink: 0 }}>
                                             {run.commit_sha.slice(0, 7)}
                                           </span>
                                         </>
@@ -2657,7 +2658,7 @@ export function OverviewView({
                       className="sbx-m2b-icon-btn sbx-m2b-mitre-menu-btn"
                       aria-label={`Quick pivots for ${tactic.id} ${tactic.name}`}
                     >
-                      ⋯
+                      <IconMoreHorizontal size={12} />
                     </MenuTrigger>
                     <MenuContent align="end" sideOffset={4} stopPropagation>
                       <MenuGroup>
@@ -2819,6 +2820,7 @@ export function OverviewView({
                       <button
                         type="button"
                         role="checkbox"
+                        data-slot="data-grid-checkbox"
                         className="sbx-ui-data-grid-checkbox"
                         aria-label="Toggle all risky entities"
                         aria-checked={
@@ -3101,7 +3103,7 @@ export function OverviewView({
                           </DataGridCell>
                           <DataGridCell>
                             {primaryRule ? (
-                              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, maxWidth: '100%', minWidth: 0 }}>
                                 <HoverCard delay={240} closeDelay={100}>
                                   <HoverCardTrigger
                                     render={
@@ -3110,9 +3112,10 @@ export function OverviewView({
                                         className="sbx-badge sbx-badge-high"
                                         aria-label={`${formatCompactRuleLabel(primaryRule)} — rule ${primaryRule} for ${ent.entity_id}`}
                                         style={{
-                                          maxWidth: 80,
+                                          maxWidth: '100%',
                                           overflow: 'hidden',
                                           textOverflow: 'ellipsis',
+                                          whiteSpace: 'nowrap',
                                           display: 'inline-block',
                                           verticalAlign: 'middle',
                                         }}
@@ -3347,6 +3350,7 @@ export function OverviewView({
                       <button
                         type="button"
                         role="checkbox"
+                        data-slot="data-grid-checkbox"
                         className="sbx-ui-data-grid-checkbox"
                         aria-label="Toggle all services"
                         aria-checked={

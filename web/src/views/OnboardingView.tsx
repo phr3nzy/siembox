@@ -11,7 +11,7 @@ import {
   updateConsoleAgentContext,
 } from '../agent/consoleAgent';
 import { toast } from '../components/ToastHost';
-import { IconCheck, IconChevronDown, IconClose, IconCopy, IconLock, IconSettings, IconTrash } from '../components/Icons';
+import { IconCheck, IconChevronDown, IconClose, IconCopy, IconLock, IconSettings, IconTrash, IconZap } from '../components/Icons';
 import { ExpandableSegment } from '../components/ExpandableSegment';
 import { Select } from '../components/Select';
 import { Tooltip } from '../components/Tooltip';
@@ -356,7 +356,7 @@ action(
                 className="sbx-btn sbx-btn-xs"
                 onClick={onOpenWizard}
               >
-                Guided Setup
+                <IconZap size={12} /> Guided Setup
               </button>
             </Tooltip>
           )}
@@ -700,7 +700,7 @@ action(
                 mintSourceRef.current = details.source;
               }}
             >
-              Generate Scoped API Key
+              <IconLock size={12} /> Generate Scoped API Key
             </Button>
           </form>
 
@@ -741,12 +741,12 @@ action(
             <ScrollAreaViewport style={{ maxHeight: 260 }}>
               <ScrollAreaContent>
                 <div className="sbx-table-wrap" style={{ border: 'none' }}>
-                  <table className="sbx-table" style={{ minWidth: 680 }}>
+                  <table className="sbx-table" style={{ minWidth: 710 }}>
                     <colgroup>
                       <col />
                       <col style={{ width: 132 }} />
                       <col style={{ width: 96 }} />
-                      <col style={{ width: 196 }} />
+                      <col style={{ width: 222 }} />
                       <col style={{ width: 190 }} />
                     </colgroup>
                     <thead>
@@ -813,7 +813,9 @@ action(
                                   </HoverCardContent>
                                 </HoverCard>
                               </td>
-                              <td className="mono">{formatNsTimestamp(k.created_at)}</td>
+                              <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                                <ExpandableSegment>{formatNsTimestamp(k.created_at)}</ExpandableSegment>
+                              </td>
                               <td style={{ textAlign: 'right' }}>
                                 <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
                                   <Menu>

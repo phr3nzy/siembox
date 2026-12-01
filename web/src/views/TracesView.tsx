@@ -2245,7 +2245,7 @@ export function TracesView({
                                         side="left"
                                         align="center"
                                         container={resolvedContainer}
-                                        style={{ width: 'min(340px, calc(100vw - 24px))' }}
+                                        style={{ width: 'min(340px, var(--available-width, calc(100vw - 24px)))' }}
                                       >
                                         <PopoverArrow />
                                         <div className="sbx-topbar-popover-head">
@@ -2427,12 +2427,12 @@ export function TracesView({
                           className="sbx-table-wrap sbx-tab-stage"
                           data-instant={tabInstant ? 'true' : 'false'}
                         >
-                          <table className="sbx-table" style={{ minWidth: 680 }}>
+                          <table className="sbx-table" style={{ minWidth: 756 }}>
                             <colgroup>
-                              <col style={{ width: 176 }} />
+                              <col style={{ width: 226 }} />
                               <col style={{ width: 84 }} />
-                              <col style={{ width: 124 }} />
-                              <col style={{ width: 112 }} />
+                              <col style={{ width: 128 }} />
+                              <col style={{ width: 144 }} />
                               <col />
                             </colgroup>
                             <thead>
@@ -2461,7 +2461,9 @@ export function TracesView({
                               ) : (
                                 (traceDetail.logs ?? []).map((lg, i) => (
                                   <tr key={lg.seq ?? i}>
-                                    <td className="mono">{formatNsTimestamp(lg.timestamp)}</td>
+                                    <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                                      <ExpandableSegment>{formatNsTimestamp(lg.timestamp)}</ExpandableSegment>
+                                    </td>
                                     <td>
                                       <span
                                         className={`sbx-badge sbx-badge-${severityRank(lg.severity)}`}
@@ -2469,12 +2471,15 @@ export function TracesView({
                                         {lg.severity}
                                       </span>
                                     </td>
-                                    <td className="mono">{lg.service}</td>
+                                    <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                                      <ExpandableSegment>{lg.service}</ExpandableSegment>
+                                    </td>
                                     <td className="mono">
                                       {lg.span_id ? (
                                         <button
                                           type="button"
                                           className="sbx-link-btn"
+                                          style={{ width: '100%', textAlign: 'left', overflow: 'hidden', display: 'block' }}
                                           onClick={() => {
                                             const targetSpanId = lg.span_id!;
                                             desiredSpanRef.current = targetSpanId;
@@ -2496,7 +2501,7 @@ export function TracesView({
                                             });
                                           }}
                                         >
-                                          {lg.span_id}
+                                          <ExpandableSegment>{lg.span_id}</ExpandableSegment>
                                         </button>
                                       ) : (
                                         '—'
@@ -2601,7 +2606,7 @@ export function TracesView({
           side="bottom"
           align="center"
           container={resolvedContainer}
-          style={{ width: 'min(340px, calc(100vw - 24px))' }}
+          style={{ width: 'min(340px, var(--available-width, calc(100vw - 24px)))' }}
         >
           {(state) => {
             const p = state.payload;

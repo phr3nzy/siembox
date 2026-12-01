@@ -1662,14 +1662,14 @@ export function SettingsModal({
                 <>
                   {whError && <div className="sbx-toast" role="alert">{whError}</div>}
                   <div className="sbx-table-wrap">
-                    <table className="sbx-table sbx-table-compact" style={{ minWidth: 660 }}>
+                    <table className="sbx-table sbx-table-compact" style={{ minWidth: 720 }}>
                       <colgroup>
                         <col style={{ width: 120 }} />
                         <col style={{ width: 88 }} />
                         <col />
                         <col style={{ width: 78 }} />
                         <col style={{ width: 108 }} />
-                        <col style={{ width: 132 }} />
+                        <col style={{ width: 172 }} />
                       </colgroup>
                       <thead>
                         <tr>
@@ -3068,13 +3068,13 @@ export function SettingsModal({
                   {usersError && <div className="sbx-toast" role="alert">{usersError}</div>}
 
               <div className="sbx-table-wrap">
-                <table className="sbx-table sbx-table-compact" style={{ minWidth: 600 }}>
+                <table className="sbx-table sbx-table-compact" style={{ minWidth: 680 }}>
                   <colgroup>
                     <col />
-                    <col style={{ width: 156 }} />
+                    <col style={{ width: 148 }} />
                     <col style={{ width: 84 }} />
-                    <col style={{ width: 120 }} />
-                    <col style={{ width: 92 }} />
+                    <col style={{ width: 140 }} />
+                    <col style={{ width: 164 }} />
                   </colgroup>
                   <thead>
                     <tr>
@@ -3504,13 +3504,13 @@ export function SettingsModal({
 
                     {agentKeys.length > 0 && (
                       <div className="sbx-table-wrap">
-                        <table className="sbx-table sbx-table-compact" style={{ minWidth: 520 }}>
+                        <table className="sbx-table sbx-table-compact" style={{ minWidth: 540 }}>
                           <colgroup>
                             <col />
                             <col style={{ width: 124 }} />
                             <col style={{ width: 78 }} />
                             <col style={{ width: 64 }} />
-                            <col style={{ width: 92 }} />
+                            <col style={{ width: 108 }} />
                           </colgroup>
                           <thead>
                             <tr>
@@ -3678,23 +3678,19 @@ export function SettingsModal({
                                     }}
                                   >
                                     <span className="mono tabular">#{ev.seq}</span>
-                                    <span
-                                      className="mono sbx-cell-truncate"
-                                      title={`${ev.actor_type} ${ev.actor_name || ev.actor_id}`}
-                                    >
-                                      <span className={`sbx-badge ${ev.actor_type === 'agent' ? 'sbx-badge-high' : 'sbx-badge-low'}`}>
-                                        {ev.actor_type}
-                                      </span>{' '}
-                                      {ev.actor_name || ev.actor_id}
+                                    <span className="mono sbx-cell-truncate">
+                                      <ExpandableSegment>
+                                        <span className={`sbx-badge ${ev.actor_type === 'agent' ? 'sbx-badge-high' : 'sbx-badge-low'}`}>
+                                          {ev.actor_type}
+                                        </span>{' '}
+                                        {ev.actor_name || ev.actor_id}
+                                      </ExpandableSegment>
                                     </span>
-                                    <span className="mono sbx-cell-truncate" title={ev.action}>
-                                      {ev.action}
+                                    <span className="mono sbx-cell-truncate">
+                                      <ExpandableSegment>{ev.action}</ExpandableSegment>
                                     </span>
-                                    <span
-                                      className="mono sbx-cell-truncate"
-                                      title={`${ev.resource_type}:${ev.resource_id}`}
-                                    >
-                                      {ev.resource_type}:{ev.resource_id}
+                                    <span className="mono sbx-cell-truncate">
+                                      <ExpandableSegment>{ev.resource_type}:{ev.resource_id}</ExpandableSegment>
                                     </span>
                                     <span>
                                       <span className={`sbx-badge ${ev.status === 'ok' ? 'sbx-badge-ok' : 'sbx-badge-critical'}`}>
@@ -3854,13 +3850,13 @@ export function SettingsModal({
                   )}
 
                   <div className="sbx-table-wrap">
-                    <table className="sbx-table sbx-table-compact" style={{ minWidth: 560 }}>
+                    <table className="sbx-table sbx-table-compact" style={{ minWidth: 590 }}>
                       <colgroup>
                         <col />
                         <col style={{ width: 118 }} />
                         <col style={{ width: 78 }} />
-                        <col style={{ width: 158 }} />
-                        <col style={{ width: 92 }} />
+                        <col style={{ width: 178 }} />
+                        <col style={{ width: 108 }} />
                       </colgroup>
                       <thead>
                         <tr>

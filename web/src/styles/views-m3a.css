@@ -54,7 +54,7 @@
 }
 
 .sbx-m3a-grid-inner {
-  min-width: 1016px;
+  min-width: 1140px;
   width: 100%;
 }
 
@@ -67,11 +67,11 @@
 }
 
 [data-slot='data-grid'].sbx-m3a-data-grid .sbx-m3a-signals-cols {
-  grid-template-columns: 36px 108px 78px minmax(166px, 1.35fr) 106px 62px 80px 380px;
+  grid-template-columns: 36px 152px 78px minmax(180px, 1.35fr) 132px 62px 94px 396px;
 }
 
 [data-slot='data-grid'].sbx-m3a-data-grid .sbx-m3a-findings-cols {
-  grid-template-columns: 36px 78px 78px minmax(170px, 1.35fr) minmax(118px, 0.9fr) 136px 76px 324px;
+  grid-template-columns: 36px 78px 78px minmax(170px, 1.35fr) minmax(124px, 0.9fr) 168px 86px 336px;
 }
 
 [data-slot='data-grid'].sbx-m3a-data-grid .sbx-badge {
@@ -346,17 +346,32 @@
 /* Popover / HoverCard Metadata Key-Value Grid */
 .sbx-m3a-kv-grid {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr);
   column-gap: 12px;
   row-gap: 4px;
   font-size: 11.5px;
   margin-top: 6px;
 }
 
+.sbx-m3a-kv-grid > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 .sbx-m3a-kv-key {
   color: var(--text-muted);
   font-family: var(--font-mono);
   white-space: nowrap;
+}
+
+@media (max-width: 420px) {
+  .sbx-m3a-kv-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .sbx-m3a-kv-key {
+    white-space: normal;
+  }
 }
 
 .sbx-m3a-kv-val {

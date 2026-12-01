@@ -891,7 +891,7 @@ export function ExplorerView({
             >
               Columns ({columns.length}/{orderedColumns.length})
             </PopoverTrigger>
-            <PopoverContent side="bottom" align="end" style={{ width: 'min(300px, calc(100vw - 24px))' }}>
+            <PopoverContent side="bottom" align="end" style={{ width: 'min(300px, var(--available-width, calc(100vw - 24px)))' }}>
               <PopoverArrow />
               <div className="sbx-topbar-popover-head">
                 <PopoverTitle>Column Order & Visibility</PopoverTitle>
@@ -1298,10 +1298,10 @@ export function ExplorerView({
                                       }
                                       onKeyDown={handleRowKeyDown}
                                     >
-                                      {formatted}
+                                      <ExpandableSegment>{formatted}</ExpandableSegment>
                                     </button>
                                   ) : (
-                                    formatted
+                                    <ExpandableSegment>{formatted}</ExpandableSegment>
                                   )}
                                 </DataGridCell>
                               );
@@ -1346,10 +1346,11 @@ export function ExplorerView({
                                   <button
                                     type="button"
                                     className="sbx-link-btn"
+                                    style={{ width: '100%', textAlign: 'left', overflow: 'hidden', display: 'block' }}
                                     aria-label={`${val} — Open span ${val} (row ${rIdx + 1})`}
                                     onClick={() => onJumpToTrace(String(row.trace_id), val)}
                                   >
-                                    {val}
+                                    <ExpandableSegment>{val}</ExpandableSegment>
                                   </button>
                                 </DataGridCell>
                               );

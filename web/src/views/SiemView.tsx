@@ -1698,7 +1698,7 @@ export function SiemView({
                                         </button>
                                         <button
                                           type="button"
-                                          className="sbx-btn sbx-btn-primary sbx-btn-xs"
+                                          className="sbx-btn sbx-btn-xs"
                                           aria-label={`Promote to Case for signal ${sig.rule_title} (${sig.id})`}
                                           onClick={(e) => {
                                             e.stopPropagation();
@@ -2450,7 +2450,7 @@ export function SiemView({
                                       />
                                     }
                                   >
-                                    ⋮
+                                    <IconMoreVertical size={12} />
                                   </MenuTrigger>
                                 </div>
                               </div>

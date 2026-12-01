@@ -20,6 +20,24 @@
   flex: 1;
   width: 100%;
   min-width: 0;
+  min-height: 0;
+}
+
+@media (min-width: 1101px) {
+  .sbx-command-resizable {
+    height: clamp(460px, calc(100dvh - 280px), 620px);
+    overflow: hidden;
+  }
+
+  .sbx-command-resizable > [data-slot='resizable-panel'] {
+    height: 100%;
+    overflow: hidden;
+  }
+
+  .sbx-command-resizable > [data-slot='resizable-panel'] > .sbx-panel {
+    height: 100%;
+    max-height: 100%;
+  }
 }
 
 .sbx-command-resize-handle {
@@ -187,8 +205,6 @@
 
 /* Rich HoverCard & Popover Content Layout */
 .sbx-m2a-card {
-  display: grid;
-  gap: 8px;
   min-width: min(240px, var(--available-width, calc(100vw - 48px)));
   max-width: min(350px, var(--available-width, calc(100vw - 32px)));
 }

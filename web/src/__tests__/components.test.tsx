@@ -140,6 +140,7 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
     expect(tooltips[0]).toHaveAttribute('data-open', '');
     expect(tooltips[0]).not.toHaveAttribute('hidden');
     expect(tooltips[0]).not.toHaveAttribute('data-instant');
+    expect(tooltips[0].querySelector('[data-slot="tooltip-arrow"]')).toBeInTheDocument();
 
     // Leave A -> immediately hover B opens in 0ms (`data-instant=""`)
     fireEvent.pointerLeave(btnA, { pointerType: 'mouse' });
@@ -451,7 +452,9 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
 
   it('CodeEditor syntax-highlights YAML and JSON, validates JSON, and propagates edits', () => {
     function EditorHarness() {
-      const [yaml, setYaml] = useState('id: rule-1\nlevel: critical\ntags: [T1190]');
+      const [yaml, setYaml] = useState(
+        'id: rule-1\nlevel: critical\nexporters:\n  otlphttp/siembox:\n    endpoint: https://app.siembox.com/v1/logs\ntags:\n  - T1190',
+      );
       const [json, setJson] = useState('[{"service":"checkout-api","seq":2}]');
       return (
         <div>
@@ -465,6 +468,10 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
     const mirrors = screen.getAllByTestId('code-editor-mirror');
     expect(mirrors).toHaveLength(2);
     expect(mirrors[0].innerHTML).toContain('tok-key');
+    expect(mirrors[0].innerHTML).toContain('>otlphttp/siembox</span>');
+    expect(mirrors[0].innerHTML).toContain('tok-op');
+    expect(mirrors[0].innerHTML).toContain('>https://app.siembox.com/v1/logs</span>');
+    expect(mirrors[0].innerHTML).not.toContain('<span class="tok-key">https</span>');
     expect(mirrors[0].innerHTML).toContain('critical');
     expect(mirrors[1].innerHTML).toContain('tok-string');
     expect(mirrors[1].innerHTML).toContain('tok-number');
@@ -494,14 +501,17 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
 
     fireEvent.mouseEnter(wraps[0]);
     expect(wraps[0]).toHaveAttribute('data-truncated', 'true');
-    expect(wraps[0].querySelector('.sbx-seg-expanded')).toHaveTextContent(
+    const expanded = document.body.querySelector('.sbx-seg-expanded');
+    expect(expanded).toBeInTheDocument();
+    expect(expanded).toHaveTextContent(
       'services/checkout/very/deep/nested/handler.go',
     );
     fireEvent.mouseLeave(wraps[0]);
     expect(wraps[0]).not.toHaveAttribute('data-truncated');
+    expect(document.body.querySelector('.sbx-seg-expanded')).not.toBeInTheDocument();
 
     fireEvent.mouseEnter(wraps[1]);
     expect(wraps[1]).not.toHaveAttribute('data-truncated');
-    expect(wraps[1].querySelector('.sbx-seg-expanded')).not.toBeInTheDocument();
+    expect(document.body.querySelector('.sbx-seg-expanded')).not.toBeInTheDocument();
   });
 });
