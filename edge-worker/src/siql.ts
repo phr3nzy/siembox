@@ -1,3 +1,4 @@
+import { buildRuntimeExposureIndex, resolveFindingRuntimeTarget } from './scans';
 import {
   asNum,
   asStr,
@@ -999,36 +1000,48 @@ function loadSourceRows(
     case 'findings': {
       const raw = sql.exec(
         `SELECT id, scanner, category, rule_id, title, severity, status, cve, cwe, package,
-                file_path, start_line, repo, branch, service, environment, occurrences,
+                file_path, start_line, endpoint_url, resource_id, repo, branch, service, environment, occurrences,
                 first_seen_ts, last_seen_ts, attrs
          FROM scan_findings WHERE tenant_id = ? ORDER BY last_seen_ts DESC LIMIT 5000`,
         tenantId
       );
+      const exposureIndex = buildRuntimeExposureIndex(sql, tenantId);
       return {
         defaultCols: ['severity', 'status', 'scanner', 'category', 'rule_id', 'title', 'service', 'repo', 'file_path'],
-        rows: raw.map((r) => ({
-          id: asStr(r.id),
-          scanner: asStr(r.scanner),
-          category: asStr(r.category),
-          rule_id: asStr(r.rule_id),
-          title: asStr(r.title),
-          severity: asStr(r.severity),
-          status: asStr(r.status),
-          cve: asStr(r.cve),
-          cwe: asStr(r.cwe),
-          package: asStr(r.package),
-          file_path: asStr(r.file_path),
-          start_line: asNum(r.start_line),
-          repo: asStr(r.repo),
-          branch: asStr(r.branch),
-          service: asStr(r.service),
-          environment: asStr(r.environment),
-          occurrences: asNum(r.occurrences),
-          first_seen_ts: asNum(r.first_seen_ts),
-          last_seen_ts: asNum(r.last_seen_ts),
-          timestamp: asNum(r.last_seen_ts),
-          attrs: safeJsonParse<Record<string, string>>(r.attrs, {}),
-        })),
+        rows: raw.map((r) => {
+          const service = asStr(r.service);
+          const repo = asStr(r.repo);
+          const endpoint_url = asStr(r.endpoint_url);
+          const resource_id = asStr(r.resource_id);
+          const resolved = resolveFindingRuntimeTarget({ service, repo, endpoint_url, resource_id }, exposureIndex);
+          return {
+            id: asStr(r.id),
+            scanner: asStr(r.scanner),
+            category: asStr(r.category),
+            rule_id: asStr(r.rule_id),
+            title: asStr(r.title),
+            severity: asStr(r.severity),
+            status: asStr(r.status),
+            cve: asStr(r.cve),
+            cwe: asStr(r.cwe),
+            package: asStr(r.package),
+            file_path: asStr(r.file_path),
+            start_line: asNum(r.start_line),
+            endpoint_url,
+            resource_id,
+            repo,
+            branch: asStr(r.branch),
+            service,
+            environment: asStr(r.environment),
+            occurrences: asNum(r.occurrences),
+            runtime_exposed: Boolean(resolved),
+            runtime_signal_count: resolved ? exposureIndex.signalsByService.get(resolved) ?? 0 : 0,
+            first_seen_ts: asNum(r.first_seen_ts),
+            last_seen_ts: asNum(r.last_seen_ts),
+            timestamp: asNum(r.last_seen_ts),
+            attrs: safeJsonParse<Record<string, string>>(r.attrs, {}),
+          };
+        }),
       };
     }
 

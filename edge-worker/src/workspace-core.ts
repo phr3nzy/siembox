@@ -1,3 +1,4 @@
+import { ensureDemoWorkspaceSeeded, refreshDemoTimestamps } from './demo-seed';
 import {
   hashPasswordPBKDF2,
   randomId,
@@ -531,6 +532,11 @@ export function initWorkspaceSchema(sql: SqlAdapter): void {
       last_sent_ts INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL
     )`,
+    `CREATE TABLE IF NOT EXISTS demo_seed_meta (
+      tenant_id TEXT PRIMARY KEY,
+      seed_version TEXT NOT NULL,
+      seeded_at INTEGER NOT NULL
+    )`,
   ];
 
   for (const stmt of statements) {
@@ -595,6 +601,7 @@ export class WorkspaceCore {
   private readonly tailSubs = new Set<TailSubscriber>();
   private readonly filterCache = new Map<string, (row: Record<string, unknown>) => boolean>();
   private bootstrapPromise: Promise<void> | null = null;
+  private lastDemoFreshCheckMs = 0;
 
   constructor(opts: {
     sql: SqlAdapter;
@@ -736,30 +743,8 @@ export class WorkspaceCore {
 
     // 4. Optional demo workspace (strictly opt-in via SIEMBOX_DEMO_MODE === "true").
     if (this.demoEnabled) {
-      this.sql.exec(
-        `INSERT OR IGNORE INTO tenants (id, slug, name, quota_bytes, is_demo, created_at)
-         VALUES (?, 'demo', 'Siembox Live Demo', ?, 1, ?)`,
-        DEMO_TENANT_ID,
-        PLATFORM_QUOTA_BYTES,
-        now
-      );
-      this.sql.exec(
-        `INSERT OR IGNORE INTO tenant_settings (
-          tenant_id, retention_logs_days, retention_spans_days, retention_metrics_days,
-          onboarding_completed, updated_at
-        ) VALUES (?, 30, 30, 90, 1, ?)`,
-        DEMO_TENANT_ID,
-        now
-      );
-      const demoHash = await sha256Hex(DEMO_PUBLIC_API_KEY);
-      this.sql.exec(
-        `INSERT OR IGNORE INTO api_keys (
-          id, tenant_id, name, key_hash, prefix, scope, created_at, revoked_at, last_used_at
-        ) VALUES ('demo-public-key', ?, 'demo-public', ?, 'sbx_dem_00000000', 'readonly_demo', ?, 0, 0)`,
-        DEMO_TENANT_ID,
-        demoHash,
-        now
-      );
+      await ensureDemoWorkspaceSeeded(this.sql, this.blobs, now);
+      this.lastDemoFreshCheckMs = Date.now();
     }
   }
 
@@ -977,6 +962,10 @@ export class WorkspaceCore {
   async handleRequest(request: Request): Promise<Response> {
     const url = new URL(request.url);
     await this.ensureBootstrapped(url.hostname);
+    if (this.demoEnabled && Date.now() - this.lastDemoFreshCheckMs >= 5 * 60_000) {
+      this.lastDemoFreshCheckMs = Date.now();
+      refreshDemoTimestamps(this.sql);
+    }
 
     const path = url.pathname;
     const method = request.method.toUpperCase();
