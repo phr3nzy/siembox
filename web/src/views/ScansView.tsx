@@ -23,7 +23,20 @@ import {
 import { highlightCode } from '../utils/highlight';
 import { collectObservedSchema, evaluateSiqlFilter } from '../utils/siql';
 import { toast } from '../components/ToastHost';
-import { IconCheck, IconClose, IconCopy, IconPlay, IconRefresh } from '../components/Icons';
+import {
+  IconBriefcase,
+  IconCheck,
+  IconClock,
+  IconClose,
+  IconCopy,
+  IconExplorer,
+  IconMoreVertical,
+  IconRefresh,
+  IconRotateCcw,
+  IconShieldCheck,
+  IconWrench,
+} from '../components/Icons';
+import { ExpandableSegment } from '../components/ExpandableSegment';
 import { Select } from '../components/Select';
 import { SiqlEditor } from '../components/SiqlEditor';
 import {
@@ -146,6 +159,22 @@ function copyText(value: string, label: string): void {
     void navigator.clipboard.writeText(value);
   }
   toast.success(`${label} copied`);
+}
+
+function inferSnippetLang(filePath?: string, code?: string): string {
+  const lower = (filePath ?? '').toLowerCase();
+  if (lower.endsWith('.go')) return 'go';
+  if (lower.endsWith('.ts') || lower.endsWith('.tsx') || lower.endsWith('.js') || lower.endsWith('.jsx'))
+    return 'typescript';
+  if (lower.endsWith('.py')) return 'python';
+  if (lower.endsWith('.yaml') || lower.endsWith('.yml')) return 'yaml';
+  if (lower.endsWith('.json')) return 'json';
+  if (lower.endsWith('.tf') || lower.endsWith('.hcl')) return 'hcl';
+  if (lower.endsWith('.sh') || lower.endsWith('.bash')) return 'bash';
+  const trimmed = (code ?? '').trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) return 'json';
+  if (/^[a-zA-Z_][\w-]*:\s/m.test(trimmed)) return 'yaml';
+  return 'bash';
 }
 
 export function ScansView({
@@ -439,7 +468,7 @@ export function ScansView({
 
   const findingVirtual = useVirtualList({
     count: () => sortedFindings.length,
-    estimate: () => 78,
+    estimate: () => 58,
     key: (idx) => sortedFindings[idx]?.id ?? idx,
     overscan: 10,
     keep: () =>
@@ -922,8 +951,8 @@ siembox --url https://ingest.siembox.com scan upload \\
                   : sortedFindings.slice(0, 14).map((f, index) => ({
                       index,
                       key: f.id,
-                      start: index * 78,
-                      size: 78,
+                      start: index * 58,
+                      size: 58,
                     }))
                 ).map((item) => {
                   const f = sortedFindings[item.index];
@@ -1032,6 +1061,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                                         />
                                       }
                                     >
+                                      <IconWrench size={10} />
                                       Fix
                                     </PopoverTrigger>
                                     <PopoverContent stopPropagation side="bottom" align="start">
@@ -1062,9 +1092,13 @@ siembox --url https://ingest.siembox.com scan upload \\
                                         <pre
                                           className="sbx-pre"
                                           style={{ marginTop: 8, maxHeight: 110, fontSize: 10.5 }}
-                                        >
-                                          {f.code_snippet}
-                                        </pre>
+                                          dangerouslySetInnerHTML={{
+                                            __html: highlightCode(
+                                              inferSnippetLang(f.file_path, f.code_snippet),
+                                              f.code_snippet,
+                                            ),
+                                          }}
+                                        />
                                       )}
                                       <div className="sbx-m3a-popup-actions">
                                         <button
@@ -1093,42 +1127,33 @@ siembox --url https://ingest.siembox.com scan upload \\
                                   </Popover>
                                 </div>
 
-                                <div
-                                  className="mono"
-                                  style={{
-                                    fontSize: 11,
-                                    color: 'var(--text-muted)',
-                                    display: 'flex',
-                                    gap: 8,
-                                    flexWrap: 'wrap',
-                                  }}
-                                >
-                                  <span>{f.cve || f.rule_id}</span>
-                                  {f.cwe && <span>{f.cwe}</span>}
-                                  {typeof f.cvss_score === 'number' && f.cvss_score > 0 && (
-                                    <span>CVSS {f.cvss_score.toFixed(1)}</span>
-                                  )}
-                                </div>
+                                <ExpandableSegment className="mono" >
+                                  <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                                    {[
+                                      f.cve || f.rule_id,
+                                      f.cwe,
+                                      typeof f.cvss_score === 'number' && f.cvss_score > 0
+                                        ? `CVSS ${f.cvss_score.toFixed(1)}`
+                                        : null,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' · ')}
+                                  </span>
+                                </ExpandableSegment>
                               </div>
                             </DataGridCell>
                             <DataGridCell className="mono" style={{ fontSize: 11.5 }}>
-                              <span
-                                title={locLabel}
-                                style={{
-                                  display: 'block',
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                  whiteSpace: 'nowrap',
-                                }}
-                              >
-                                {locLabel}
-                              </span>
-                              {f.repo && (
-                                <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                                  {f.repo}
-                                  {f.commit_sha ? `@${f.commit_sha.slice(0, 7)}` : ''}
-                                </span>
-                              )}
+                              <div className="sbx-m3a-grid-cell-stack">
+                                <ExpandableSegment>{locLabel}</ExpandableSegment>
+                                {f.repo && (
+                                  <ExpandableSegment>
+                                    <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                                      {f.repo}
+                                      {f.commit_sha ? `@${f.commit_sha.slice(0, 7)}` : ''}
+                                    </span>
+                                  </ExpandableSegment>
+                                )}
+                              </div>
                             </DataGridCell>
                             <DataGridCell>
                               {f.runtime_exposed && f.service ? (
@@ -1136,26 +1161,29 @@ siembox --url https://ingest.siembox.com scan upload \\
                                   <button
                                     type="button"
                                     className="sbx-badge sbx-badge-critical"
-                                    style={{ cursor: 'pointer' }}
+                                    style={{
+                                      cursor: 'pointer',
+                                      maxWidth: '100%',
+                                      overflow: 'hidden',
+                                      justifyContent: 'flex-start',
+                                    }}
                                     aria-label={`LIVE: ${f.service}${f.runtime_signal_count ? ` (${formatCompactCount(f.runtime_signal_count)})` : ''} — Inspect live traces for ${f.id}`}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       onJumpToTraces(f.service, 'waterfall');
                                     }}
                                   >
-                                    LIVE: {f.service}
-                                    {f.runtime_signal_count
-                                      ? ` (${formatCompactCount(f.runtime_signal_count)})`
-                                      : ''}
+                                    <ExpandableSegment>
+                                      {`LIVE: ${f.service}${f.runtime_signal_count ? ` (${formatCompactCount(f.runtime_signal_count)})` : ''}`}
+                                    </ExpandableSegment>
                                   </button>
                                 </Tooltip>
                               ) : f.service ? (
-                                <span
-                                  className="mono"
-                                  style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}
-                                >
-                                  {f.service}
-                                </span>
+                                <ExpandableSegment className="mono">
+                                  <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                                    {f.service}
+                                  </span>
+                                </ExpandableSegment>
                               ) : (
                                 <span style={{ color: 'var(--text-muted)' }}>—</span>
                               )}
@@ -1181,7 +1209,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                                       void handleStatusChange(f.id, 'triaging');
                                     }}
                                   >
-                                    Triage
+                                    <IconClock size={11} /> Triage
                                   </button>
                                 )}
                                 {f.status !== 'resolved' ? (
@@ -1194,7 +1222,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                                       void handleStatusChange(f.id, 'resolved');
                                     }}
                                   >
-                                    Resolve
+                                    <IconCheck size={11} /> Resolve
                                   </button>
                                 ) : (
                                   <button
@@ -1206,7 +1234,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                                       void handleStatusChange(f.id, 'open');
                                     }}
                                   >
-                                    Reopen
+                                    <IconRotateCcw size={11} /> Reopen
                                   </button>
                                 )}
                                 {f.status !== 'accepted_risk' && (
@@ -1219,19 +1247,19 @@ siembox --url https://ingest.siembox.com scan upload \\
                                       void handleStatusChange(f.id, 'accepted_risk');
                                     }}
                                   >
-                                    Accept risk
+                                    <IconShieldCheck size={11} /> Accept risk
                                   </button>
                                 )}
                                 <button
                                   type="button"
-                                  className="sbx-btn sbx-btn-primary sbx-btn-xs"
+                                  className="sbx-btn sbx-btn-xs"
                                   aria-label={`Case from finding ${f.id} (${f.cve || f.rule_id})`}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     openPromoteModal(f);
                                   }}
                                 >
-                                  Case
+                                  <IconBriefcase size={11} /> Case
                                 </button>
                                 <MenuTrigger
                                   stopPropagation
@@ -1243,7 +1271,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                                     />
                                   }
                                 >
-                                  ⋮
+                                  <IconMoreVertical size={12} />
                                 </MenuTrigger>
                               </div>
                             </DataGridCell>
@@ -1818,7 +1846,7 @@ siembox --url https://ingest.siembox.com scan upload \\
             className="sbx-btn sbx-btn-xs"
             onClick={() => onPivotExplorer(explorerPivotQuery)}
           >
-            <IconPlay size={11} /> Open in Explorer
+            <IconExplorer size={11} /> Open in Explorer
           </button>
         </div>
 
@@ -2009,7 +2037,18 @@ siembox --url https://ingest.siembox.com scan upload \\
               data-refreshing={runsLoading && runs !== null ? 'true' : 'false'}
             >
               <div className="sbx-table-wrap sbx-table-scroll" style={{ minHeight: 180 }}>
-                <table className="sbx-table">
+                <table className="sbx-table" style={{ minWidth: 1194 }}>
+                  <colgroup>
+                    <col style={{ width: 226 }} />
+                    <col style={{ width: 100 }} />
+                    <col style={{ width: 118 }} />
+                    <col />
+                    <col style={{ width: 86 }} />
+                    <col style={{ width: 132 }} />
+                    <col style={{ width: 154 }} />
+                    <col style={{ width: 116 }} />
+                    <col style={{ width: 86 }} />
+                  </colgroup>
                   <thead>
                     <tr>
                       <th>Timestamp</th>
@@ -2043,7 +2082,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                       runList.map((r) => (
                         <tr key={r.id}>
                           <td className="mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
-                            {formatNsTimestamp(r.timestamp)}
+                            <ExpandableSegment>{formatNsTimestamp(r.timestamp)}</ExpandableSegment>
                           </td>
                           <td className="mono" style={{ fontWeight: 600 }}>
                             <HoverCard>
@@ -2082,16 +2121,18 @@ siembox --url https://ingest.siembox.com scan upload \\
                             <span className="sbx-badge sbx-badge-low">{r.format}</span>
                           </td>
                           <td className="mono" style={{ fontSize: 11.5 }}>
-                            {r.repo || '—'}
-                            {r.branch ? (
-                              <span style={{ color: 'var(--text-muted)' }}> ({r.branch})</span>
-                            ) : null}
+                            <ExpandableSegment>
+                              {r.repo || '—'}
+                              {r.branch ? (
+                                <span style={{ color: 'var(--text-muted)' }}> ({r.branch})</span>
+                              ) : null}
+                            </ExpandableSegment>
                           </td>
                           <td className="mono" style={{ fontSize: 11.5 }}>
                             {r.commit_sha ? r.commit_sha.slice(0, 8) : '—'}
                           </td>
                           <td className="mono" style={{ fontSize: 11.5 }}>
-                            {r.service || r.target || '—'}
+                            <ExpandableSegment>{r.service || r.target || '—'}</ExpandableSegment>
                           </td>
                           <td className="mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
                             <span

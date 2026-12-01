@@ -1294,4 +1294,55 @@ describe('Virtual Commander Command Center UI & SIEM Webhooks (Task 9)', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(frame).toHaveAttribute('data-fullscreen', 'false');
   });
+
+  it('bounds Asset Inspector findings pagination when an asset has 116 scan findings', async () => {
+    const manyFindings = Array.from({ length: 116 }, (_, idx) => ({
+      id: `fnd-bulk-${idx + 1}`,
+      tenant_id: 'acme',
+      fingerprint: `fp-${idx + 1}`,
+      scanner: 'semgrep',
+      category: 'sast' as const,
+      rule_id: `rule.sql.${idx + 1}`,
+      title: `Bulk Finding #${idx + 1}`,
+      severity: 'high' as const,
+      status: 'open' as const,
+      file_path: `services/api/file_${idx + 1}.go`,
+      start_line: 10 + idx,
+      code_snippet: `const q${idx + 1} = "SELECT *";`,
+      service: 'checkout-api',
+      occurrences: 1,
+      first_seen_ts: 1764345000000000000,
+      last_seen_ts: 1764350040000000000,
+    }));
+
+    const baseMock = createCommandMock();
+    const wrappedFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const raw = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url = new URL(raw, 'http://localhost');
+      if (url.pathname.includes('/api/v1/command/assets/service/checkout-api')) {
+        const res = await baseMock.fetchImpl(input, init);
+        const body = await res.json();
+        body.findings = manyFindings;
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return baseMock.fetchImpl(input, init);
+    });
+    vi.stubGlobal('fetch', wrappedFetch);
+
+    window.history.replaceState(null, '', '/posture?asset=service:checkout-api');
+    render(<App />);
+
+    const dossier = await screen.findByTestId('command-tactical-dossier');
+    const findingHeadings = await within(dossier).findAllByText('Findings (116)');
+    expect(findingHeadings.length).toBeGreaterThanOrEqual(1);
+    expect(within(dossier).getAllByText(/Bulk Finding #/)).toHaveLength(12);
+    expect(within(dossier).getByText('Showing 12 of 116 findings')).toBeInTheDocument();
+
+    fireEvent.click(within(dossier).getByRole('button', { name: 'Show 25 more' }));
+    expect(within(dossier).getByText('Showing 37 of 116 findings')).toBeInTheDocument();
+    expect(within(dossier).getAllByText(/Bulk Finding #/)).toHaveLength(37);
+  });
 });

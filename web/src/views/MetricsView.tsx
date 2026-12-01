@@ -6,7 +6,8 @@ import { recordAgentTelemetry, updateConsoleAgentContext } from '../agent/consol
 import type { MetricSamplePoint, MetricSeriesResponse } from '../types';
 import { escapeSiqlString, formatNsTimestamp, formatShortTime } from '../utils/format';
 import { useContainerWidth } from '../utils/useContainerWidth';
-import { IconCheck, IconChevronDown, IconRefresh } from '../components/Icons';
+import { IconCheck, IconChevronDown, IconEye, IconRefresh, IconTraces } from '../components/Icons';
+import { ExpandableSegment } from '../components/ExpandableSegment';
 import { Select } from '../components/Select';
 import { Switch } from '../components/Switch';
 import { toast } from '../components/ToastHost';
@@ -1170,6 +1171,7 @@ export function MetricsView({
             >
               {contextExemplar && (
                 <>
+                  <PopoverArrow />
                   <div className="sbx-topbar-popover-head">
                     <PopoverTitle>Exemplar Preview · {contextExemplar.service}</PopoverTitle>
                     <PopoverClose aria-label="Close exemplar diamond preview">×</PopoverClose>
@@ -1655,6 +1657,7 @@ export function MetricsView({
                     <button
                       type="button"
                       role="checkbox"
+                      data-slot="data-grid-checkbox"
                       className="sbx-ui-data-grid-checkbox"
                       aria-label="Toggle all trace exemplars"
                       aria-checked={
@@ -1722,9 +1725,11 @@ export function MetricsView({
                           </DataGridCheckbox>
                         </DataGridCell>
                         <DataGridCell className="mono">
-                          {formatNsTimestamp(ex.pt.timestamp)}
+                          <ExpandableSegment>{formatNsTimestamp(ex.pt.timestamp)}</ExpandableSegment>
                         </DataGridCell>
-                        <DataGridCell className="mono">{ex.service}</DataGridCell>
+                        <DataGridCell className="mono">
+                          <ExpandableSegment>{ex.service}</ExpandableSegment>
+                        </DataGridCell>
                         <DataGridCell className="mono">{ex.pt.value.toFixed(1)}</DataGridCell>
                         <DataGridCell className="mono">
                           {ex.pt.p95?.toFixed(1) ?? '—'} / {ex.pt.p99?.toFixed(1) ?? '—'}
@@ -1736,13 +1741,14 @@ export function MetricsView({
                                 <button
                                   type="button"
                                   className="sbx-link-btn"
+                                  style={{ width: '100%', textAlign: 'left' }}
                                   aria-label={`${traceId} — Jump to trace row ${i + 1}`}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     jumpToTraceWithTelemetry(traceId, ex.pt.exemplar_span_id);
                                   }}
                                 >
-                                  {traceId}
+                                  <ExpandableSegment>{traceId}</ExpandableSegment>
                                 </button>
                               }
                             />
@@ -1778,14 +1784,15 @@ export function MetricsView({
                           {ex.pt.exemplar_span_id ? (
                             <button
                               type="button"
-                              className="sbx-link-btn"
+                              className="sbx-link-btn mono"
+                              style={{ width: '100%', textAlign: 'left', overflow: 'hidden', display: 'block' }}
                               aria-label={`${ex.pt.exemplar_span_id} — Jump to span row ${i + 1}`}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 jumpToTraceWithTelemetry(traceId, ex.pt.exemplar_span_id);
                               }}
                             >
-                              {ex.pt.exemplar_span_id}
+                              <ExpandableSegment>{ex.pt.exemplar_span_id}</ExpandableSegment>
                             </button>
                           ) : (
                             '—'
@@ -1802,7 +1809,7 @@ export function MetricsView({
                                     className="sbx-btn sbx-btn-xs"
                                     aria-label={`Preview exemplar ${traceId} row ${i + 1}`}
                                   >
-                                    Preview
+                                    <IconEye size={11} /> Preview
                                   </button>
                                 }
                               />
@@ -1881,7 +1888,7 @@ export function MetricsView({
                                 jumpToTraceWithTelemetry(traceId, ex.pt.exemplar_span_id);
                               }}
                             >
-                              Inspect Waterfall
+                              <IconTraces size={11} /> Inspect Waterfall
                             </button>
                           </div>
                         </DataGridCell>

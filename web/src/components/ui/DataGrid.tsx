@@ -1243,7 +1243,7 @@ const dataGridPrimitive = definePrimitive({
     header: slot({
       role: 'rowgroup',
     }),
-    headerRow: slot({
+    'header-row': slot({
       role: 'row',
     }),
     column: slot<DataGridColumnProps>({
@@ -1409,7 +1409,7 @@ const dataGridPrimitive = definePrimitive({
         };
       },
     }),
-    dragHandle: slot<DataGridDragHandleProps>({
+    'drag-handle': slot<DataGridDragHandleProps>({
       role: 'button',
       props: {
         value: 'key',
@@ -1448,13 +1448,13 @@ const dataGridPrimitive = definePrimitive({
 const parts = createParts(dataGridPrimitive, {
   root: 'div',
   header: 'div',
-  headerRow: 'div',
+  'header-row': 'div',
   column: 'div',
   body: 'div',
   row: 'div',
   cell: 'div',
   checkbox: 'button',
-  dragHandle: 'button',
+  'drag-handle': 'button',
   empty: 'div',
 });
 

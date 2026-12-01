@@ -76,11 +76,12 @@ export function Tooltip({
       <TooltipContent
         side={side}
         align={mappedAlign}
-        sideOffset={6}
+        sideOffset={7}
         collisionPadding={12}
         container={resolvedContainer}
         className="sbx-tooltip"
       >
+        <TooltipArrow />
         <span>{content}</span>
         {shortcut && <TooltipShortcut shortcut={shortcut} className="sbx-kbd" />}
       </TooltipContent>

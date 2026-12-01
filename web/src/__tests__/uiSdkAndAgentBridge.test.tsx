@@ -419,6 +419,8 @@ describe('Shared @ui-sdk Primitives (components/ui/* & Upgraded Primitives)', ()
     expect(screen.getByTestId('grid-selected')).toHaveTextContent('r1');
 
     const grid = screen.getByRole('grid', { name: 'Test DataGrid' });
+    expect(grid.querySelector('[data-slot="data-grid-header-row"]')).toBeInTheDocument();
+    expect(grid.querySelector('[data-slot="data-grid-drag-handle"]')).toBeInTheDocument();
     fireEvent.keyDown(grid, { key: 'a', ctrlKey: true });
     expect(screen.getByTestId('grid-selected')).toHaveTextContent('r1,r2,r3');
 

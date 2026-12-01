@@ -1,4 +1,4 @@
-import type * as React from 'react';
+import * as React from 'react';
 import type { PartProps } from '@ui-sdk/react/primitive';
 import {
   HoverCard as UiHoverCard,
@@ -79,15 +79,55 @@ export type SiemboxHoverCardContentProps<Payload = unknown> = PartProps<
     stopPropagation?: boolean;
   };
 
+function splitHoverArrow(
+  node: React.ReactNode,
+  arrows: React.ReactNode[],
+  rest: React.ReactNode[],
+): void {
+  React.Children.forEach(node, (child) => {
+    if (child === null || child === undefined || typeof child === 'boolean') return;
+    if (React.isValidElement(child)) {
+      if (child.type === React.Fragment) {
+        const fragProps = child.props as { children?: React.ReactNode };
+        splitHoverArrow(fragProps.children, arrows, rest);
+        return;
+      }
+      if (child.type === HoverCardArrow) {
+        arrows.push(child);
+        return;
+      }
+    }
+    rest.push(child);
+  });
+}
+
+function wrapHoverChildren(node: React.ReactNode): React.ReactNode {
+  const arrows: React.ReactNode[] = [];
+  const rest: React.ReactNode[] = [];
+  splitHoverArrow(node, arrows, rest);
+  return (
+    <>
+      {arrows}
+      <div className="sbx-popover-inner">{rest}</div>
+    </>
+  );
+}
+
 export function HoverCardContent<Payload = unknown>({
   className,
-  sideOffset = 6,
+  sideOffset = 8,
   collisionPadding = 12,
   stopPropagation,
   onClick,
   onPointerDown,
+  children,
   ...props
 }: SiemboxHoverCardContentProps<Payload>): React.JSX.Element | null {
+  const wrappedChildren: SiemboxHoverCardContentProps<Payload>['children'] =
+    typeof children === 'function'
+      ? (payload) => wrapHoverChildren(children(payload))
+      : wrapHoverChildren(children);
+
   return (
     <UiHoverCardContent<Payload>
       {...props}
@@ -96,7 +136,9 @@ export function HoverCardContent<Payload = unknown>({
       className={mergeSlotClass<HoverCardContentState<Payload>>('sbx-ui-hover-card', className)}
       onClick={stopPopupEvent(stopPropagation, onClick)}
       onPointerDown={stopPopupEvent(stopPropagation, onPointerDown)}
-    />
+    >
+      {wrappedChildren}
+    </UiHoverCardContent>
   );
 }
 

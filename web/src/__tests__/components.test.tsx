@@ -11,6 +11,8 @@ import {
 } from '../components/Tooltip';
 import { Modal, Drawer } from '../components/Dialog';
 import { ToastHost, toast } from '../components/ToastHost';
+import { CodeEditor } from '../components/CodeEditor';
+import { ExpandableSegment } from '../components/ExpandableSegment';
 
 describe('Custom Native Replacement Components & Motion Physics', () => {
   beforeEach(() => {
@@ -138,6 +140,7 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
     expect(tooltips[0]).toHaveAttribute('data-open', '');
     expect(tooltips[0]).not.toHaveAttribute('hidden');
     expect(tooltips[0]).not.toHaveAttribute('data-instant');
+    expect(tooltips[0].querySelector('[data-slot="tooltip-arrow"]')).toBeInTheDocument();
 
     // Leave A -> immediately hover B opens in 0ms (`data-instant=""`)
     fireEvent.pointerLeave(btnA, { pointerType: 'mouse' });
@@ -445,5 +448,70 @@ describe('Custom Native Replacement Components & Motion Physics', () => {
       vi.advanceTimersByTime(1000);
     });
     expect(within(region).queryByText('Syncing')).not.toBeInTheDocument();
+  });
+
+  it('CodeEditor syntax-highlights YAML and JSON, validates JSON, and propagates edits', () => {
+    function EditorHarness() {
+      const [yaml, setYaml] = useState(
+        'id: rule-1\nlevel: critical\nexporters:\n  otlphttp/siembox:\n    endpoint: https://app.siembox.com/v1/logs\ntags:\n  - T1190',
+      );
+      const [json, setJson] = useState('[{"service":"checkout-api","seq":2}]');
+      return (
+        <div>
+          <CodeEditor ariaLabel="Rule YAML" language="yaml" value={yaml} onChange={setYaml} rows={6} />
+          <CodeEditor ariaLabel="Sample JSON" language="json" value={json} onChange={setJson} rows={4} />
+        </div>
+      );
+    }
+
+    const { container } = render(<EditorHarness />);
+    const mirrors = screen.getAllByTestId('code-editor-mirror');
+    expect(mirrors).toHaveLength(2);
+    expect(mirrors[0].innerHTML).toContain('tok-key');
+    expect(mirrors[0].innerHTML).toContain('>otlphttp/siembox</span>');
+    expect(mirrors[0].innerHTML).toContain('tok-op');
+    expect(mirrors[0].innerHTML).toContain('>https://app.siembox.com/v1/logs</span>');
+    expect(mirrors[0].innerHTML).not.toContain('<span class="tok-key">https</span>');
+    expect(mirrors[0].innerHTML).toContain('critical');
+    expect(mirrors[1].innerHTML).toContain('tok-string');
+    expect(mirrors[1].innerHTML).toContain('tok-number');
+    expect(screen.getByText('Valid JSON')).toBeInTheDocument();
+
+    const jsonInput = screen.getByLabelText('Sample JSON') as HTMLTextAreaElement;
+    fireEvent.change(jsonInput, { target: { value: '{broken' } });
+    expect(screen.getByText('Invalid JSON')).toBeInTheDocument();
+    expect(container.querySelector('.sbx-code-editor-status.is-invalid')).toBeInTheDocument();
+  });
+
+  it('ExpandableSegment reveals expanded overlay only when truncated on hover', () => {
+    const { container } = render(
+      <div>
+        <ExpandableSegment>services/checkout/very/deep/nested/handler.go</ExpandableSegment>
+        <ExpandableSegment>short</ExpandableSegment>
+      </div>,
+    );
+    const wraps = container.querySelectorAll('.sbx-seg-wrap');
+    const ell0 = wraps[0].querySelector('.sbx-seg-ellipsis') as HTMLElement;
+    const ell1 = wraps[1].querySelector('.sbx-seg-ellipsis') as HTMLElement;
+
+    Object.defineProperty(ell0, 'scrollWidth', { configurable: true, value: 320 });
+    Object.defineProperty(ell0, 'clientWidth', { configurable: true, value: 140 });
+    Object.defineProperty(ell1, 'scrollWidth', { configurable: true, value: 42 });
+    Object.defineProperty(ell1, 'clientWidth', { configurable: true, value: 140 });
+
+    fireEvent.mouseEnter(wraps[0]);
+    expect(wraps[0]).toHaveAttribute('data-truncated', 'true');
+    const expanded = document.body.querySelector('.sbx-seg-expanded');
+    expect(expanded).toBeInTheDocument();
+    expect(expanded).toHaveTextContent(
+      'services/checkout/very/deep/nested/handler.go',
+    );
+    fireEvent.mouseLeave(wraps[0]);
+    expect(wraps[0]).not.toHaveAttribute('data-truncated');
+    expect(document.body.querySelector('.sbx-seg-expanded')).not.toBeInTheDocument();
+
+    fireEvent.mouseEnter(wraps[1]);
+    expect(wraps[1]).not.toHaveAttribute('data-truncated');
+    expect(document.body.querySelector('.sbx-seg-expanded')).not.toBeInTheDocument();
   });
 });

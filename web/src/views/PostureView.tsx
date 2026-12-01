@@ -41,7 +41,16 @@ import {
   recordAgentTelemetry,
   updateConsoleAgentContext,
 } from '../agent/consoleAgent';
-import { IconClose, IconRefresh } from '../components/Icons';
+import {
+  IconClose,
+  IconExplorer,
+  IconFilter,
+  IconRefresh,
+  IconScans,
+  IconTraces,
+  IconTrash,
+} from '../components/Icons';
+import { ExpandableSegment } from '../components/ExpandableSegment';
 import {
   AlertDialog,
   AlertDialogBackdrop,
@@ -538,6 +547,7 @@ export function PostureView({
   const [selectedStoryId, setSelectedStoryId] = useState<string | null>(initialStoryId ?? null);
   const [focus, setFocus] = useState<CommandFocus | undefined>(initialFocus);
   const [dossierTab, setDossierTab] = useState<DossierTabId>('all');
+  const [findingsLimit, setFindingsLimit] = useState<number>(12);
   const [isCompactSplit, setIsCompactSplit] = useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(max-width: 1100px)').matches
@@ -574,6 +584,10 @@ export function PostureView({
   const [mutating, setMutating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingBaselineConfirm | null>(null);
+
+  useEffect(() => {
+    setFindingsLimit(12);
+  }, [selectedAsset, dossierTab]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
@@ -1373,7 +1387,7 @@ export function PostureView({
                   className="sbx-m2a-info-chip"
                   aria-label="Inspect runtime integrity breakdown"
                 >
-                  Breakdown
+                  <IconFilter size={10} /> Breakdown
                 </PopoverTrigger>
                 <PopoverContent side="bottom" align="end" className="sbx-m2a-card">
                   <PopoverArrow />
@@ -1703,7 +1717,7 @@ export function PostureView({
                             className="sbx-btn sbx-btn-xs"
                             onClick={() => onJumpToTracesByService(dossierServiceScope, 'waterfall')}
                           >
-                            Traces
+                            <IconTraces size={11} /> Traces
                           </button>
                         </Tooltip>
                         <Tooltip content="Query asset logs in Explorer">
@@ -1712,7 +1726,7 @@ export function PostureView({
                             className="sbx-btn sbx-btn-xs"
                             onClick={() => onPivotExplorer(dossierLogsSiql)}
                           >
-                            Logs
+                            <IconExplorer size={11} /> Logs
                           </button>
                         </Tooltip>
                         <Tooltip content="View all open posture scan findings">
@@ -1721,7 +1735,7 @@ export function PostureView({
                             className="sbx-btn sbx-btn-xs"
                             onClick={() => onJumpToScans({ tab: 'findings' })}
                           >
-                            Scans
+                            <IconScans size={11} /> Scans
                           </button>
                         </Tooltip>
                       </div>
@@ -2015,13 +2029,11 @@ export function PostureView({
                           </div>
                         ) : (
                           <div style={{ display: 'grid', gap: 8, minWidth: 0 }}>
-                            {(dossier.findings ?? []).map((f, idx) => (
+                            {(dossier.findings ?? []).slice(0, findingsLimit).map((f, idx) => (
                               <FindingLocCard
                                 key={f.id}
                                 finding={f}
-                                defaultExpanded={
-                                  idx < 2 || Boolean(f.code_snippet || f.endpoint_url || f.resource_id)
-                                }
+                                defaultExpanded={idx < 2}
                                 onOpenScans={() =>
                                   onJumpToScans({
                                     tab: 'findings',
@@ -2031,6 +2043,34 @@ export function PostureView({
                                 }
                               />
                             ))}
+                            {(dossier.findings ?? []).length > findingsLimit && (
+                              <div className="sbx-dossier-findings-more">
+                                <span
+                                  className="mono tabular"
+                                  style={{ fontSize: 11, color: 'var(--text-muted)' }}
+                                >
+                                  Showing {Math.min(findingsLimit, (dossier.findings ?? []).length)} of{' '}
+                                  {(dossier.findings ?? []).length} findings
+                                </span>
+                                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                  <button
+                                    type="button"
+                                    className="sbx-btn sbx-btn-xs"
+                                    onClick={() => setFindingsLimit((n) => n + 25)}
+                                  >
+                                    Show{' '}
+                                    {Math.min(25, (dossier.findings ?? []).length - findingsLimit)} more
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="sbx-btn sbx-btn-xs"
+                                    onClick={() => onJumpToScans({ tab: 'findings' })}
+                                  >
+                                    <IconScans size={11} /> View in Scans
+                                  </button>
+                                </div>
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
@@ -3502,8 +3542,10 @@ export function PostureView({
                           </HoverCardContent>
                         </HoverCard>
                       </td>
-                      <td className="mono sbx-cell-truncate" style={{ fontSize: 11.5 }}>
-                        {m.target_asset_type}:{m.target_asset_id}
+                      <td className="mono" style={{ fontSize: 11.5 }}>
+                        <ExpandableSegment align="right">
+                          {m.target_asset_type}:{m.target_asset_id}
+                        </ExpandableSegment>
                       </td>
                       <td style={{ textAlign: 'right' }}>
                         <button
@@ -3513,7 +3555,7 @@ export function PostureView({
                           aria-label={`Delete mapping ${m.pattern}`}
                           onClick={() => void handleDeleteMapping(m.id)}
                         >
-                          Delete
+                          <IconTrash size={11} /> Delete
                         </button>
                       </td>
                     </tr>

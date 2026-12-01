@@ -37,10 +37,13 @@ import {
   IconClose,
   IconCopy,
   IconLock,
+  IconArrowUpRight,
   IconRefresh,
   IconSettings,
   IconShieldCheck,
+  IconTrash,
 } from './Icons';
+import { ExpandableSegment } from './ExpandableSegment';
 import {
   AlertDialog,
   AlertDialogBackdrop,
@@ -1659,7 +1662,15 @@ export function SettingsModal({
                 <>
                   {whError && <div className="sbx-toast" role="alert">{whError}</div>}
                   <div className="sbx-table-wrap">
-                    <table className="sbx-table sbx-table-compact">
+                    <table className="sbx-table sbx-table-compact" style={{ minWidth: 720 }}>
+                      <colgroup>
+                        <col style={{ width: 120 }} />
+                        <col style={{ width: 88 }} />
+                        <col />
+                        <col style={{ width: 78 }} />
+                        <col style={{ width: 108 }} />
+                        <col style={{ width: 172 }} />
+                      </colgroup>
                       <thead>
                         <tr>
                           <th>Name</th>
@@ -1721,8 +1732,8 @@ export function SettingsModal({
                                     </HoverCardContent>
                                   </HoverCard>
                                 </td>
-                                <td className="mono sbx-cell-truncate" style={{ maxWidth: 210, fontSize: 11 }}>
-                                  {hook.url}
+                                <td className="mono" style={{ fontSize: 11 }}>
+                                  <ExpandableSegment>{hook.url}</ExpandableSegment>
                                 </td>
                                 <td>
                                   <span className="sbx-badge sbx-badge-high">
@@ -1790,7 +1801,7 @@ export function SettingsModal({
                                       aria-label={`Test webhook ${hook.name}`}
                                       onClick={() => void handleTestWebhook(hook.id)}
                                     >
-                                      Test
+                                      <IconArrowUpRight size={11} /> Test
                                     </button>
                                     <Button
                                       type="button"
@@ -1800,7 +1811,7 @@ export function SettingsModal({
                                       data-agent-confirm={`Delete alert webhook ${hook.name}`}
                                       onClick={(_e, details) => void handleDeleteWebhook(hook, details)}
                                     >
-                                      Delete
+                                      <IconTrash size={11} /> Delete
                                     </Button>
                                   </div>
                                 </td>
@@ -3057,7 +3068,14 @@ export function SettingsModal({
                   {usersError && <div className="sbx-toast" role="alert">{usersError}</div>}
 
               <div className="sbx-table-wrap">
-                <table className="sbx-table sbx-table-compact">
+                <table className="sbx-table sbx-table-compact" style={{ minWidth: 680 }}>
+                  <colgroup>
+                    <col />
+                    <col style={{ width: 148 }} />
+                    <col style={{ width: 84 }} />
+                    <col style={{ width: 140 }} />
+                    <col style={{ width: 164 }} />
+                  </colgroup>
                   <thead>
                     <tr>
                       <th>Email</th>
@@ -3085,7 +3103,9 @@ export function SettingsModal({
                           ROLE_PERMISSIONS_MATRIX.viewer;
                         return (
                           <tr key={u.id} data-testid={`user-row-${u.email}`}>
-                            <td className="mono" style={{ fontSize: 11.5 }}>{u.email}</td>
+                            <td className="mono" style={{ fontSize: 11.5 }}>
+                              <ExpandableSegment>{u.email}</ExpandableSegment>
+                            </td>
                             <td>
                               {rowLocked ? (
                                 <HoverCard delay={250} closeDelay={120}>
@@ -3484,7 +3504,14 @@ export function SettingsModal({
 
                     {agentKeys.length > 0 && (
                       <div className="sbx-table-wrap">
-                        <table className="sbx-table sbx-table-compact">
+                        <table className="sbx-table sbx-table-compact" style={{ minWidth: 540 }}>
+                          <colgroup>
+                            <col />
+                            <col style={{ width: 124 }} />
+                            <col style={{ width: 78 }} />
+                            <col style={{ width: 64 }} />
+                            <col style={{ width: 108 }} />
+                          </colgroup>
                           <thead>
                             <tr>
                               <th>Agent</th>
@@ -3516,7 +3543,7 @@ export function SettingsModal({
                                     data-agent-confirm={`Revoke API key ${k.agent_name || k.name}`}
                                     onClick={(_e, details) => void handleRevokeKey(k, details)}
                                   >
-                                    Revoke
+                                    <IconTrash size={11} /> Revoke
                                   </Button>
                                 </td>
                               </tr>
@@ -3651,23 +3678,19 @@ export function SettingsModal({
                                     }}
                                   >
                                     <span className="mono tabular">#{ev.seq}</span>
-                                    <span
-                                      className="mono sbx-cell-truncate"
-                                      title={`${ev.actor_type} ${ev.actor_name || ev.actor_id}`}
-                                    >
-                                      <span className={`sbx-badge ${ev.actor_type === 'agent' ? 'sbx-badge-high' : 'sbx-badge-low'}`}>
-                                        {ev.actor_type}
-                                      </span>{' '}
-                                      {ev.actor_name || ev.actor_id}
+                                    <span className="mono sbx-cell-truncate">
+                                      <ExpandableSegment>
+                                        <span className={`sbx-badge ${ev.actor_type === 'agent' ? 'sbx-badge-high' : 'sbx-badge-low'}`}>
+                                          {ev.actor_type}
+                                        </span>{' '}
+                                        {ev.actor_name || ev.actor_id}
+                                      </ExpandableSegment>
                                     </span>
-                                    <span className="mono sbx-cell-truncate" title={ev.action}>
-                                      {ev.action}
+                                    <span className="mono sbx-cell-truncate">
+                                      <ExpandableSegment>{ev.action}</ExpandableSegment>
                                     </span>
-                                    <span
-                                      className="mono sbx-cell-truncate"
-                                      title={`${ev.resource_type}:${ev.resource_id}`}
-                                    >
-                                      {ev.resource_type}:{ev.resource_id}
+                                    <span className="mono sbx-cell-truncate">
+                                      <ExpandableSegment>{ev.resource_type}:{ev.resource_id}</ExpandableSegment>
                                     </span>
                                     <span>
                                       <span className={`sbx-badge ${ev.status === 'ok' ? 'sbx-badge-ok' : 'sbx-badge-critical'}`}>
@@ -3827,7 +3850,14 @@ export function SettingsModal({
                   )}
 
                   <div className="sbx-table-wrap">
-                    <table className="sbx-table sbx-table-compact">
+                    <table className="sbx-table sbx-table-compact" style={{ minWidth: 590 }}>
+                      <colgroup>
+                        <col />
+                        <col style={{ width: 118 }} />
+                        <col style={{ width: 78 }} />
+                        <col style={{ width: 178 }} />
+                        <col style={{ width: 108 }} />
+                      </colgroup>
                       <thead>
                         <tr>
                           <th>Name</th>
@@ -3851,7 +3881,9 @@ export function SettingsModal({
                             const revokeLocked = k.scope === 'admin' && !canManageOwners;
                             return (
                               <tr key={k.id}>
-                                <td className="mono" style={{ fontWeight: 500 }}>{k.name}</td>
+                                <td className="mono" style={{ fontWeight: 500 }}>
+                                  <ExpandableSegment>{k.name}</ExpandableSegment>
+                                </td>
                                 <td className="mono">{k.prefix}…</td>
                                 <td>
                                   <span className="sbx-badge sbx-badge-low mono">{k.scope}</span>
@@ -3868,7 +3900,7 @@ export function SettingsModal({
                                     data-agent-confirm={`Revoke API key ${k.name}`}
                                     onClick={(_e, details) => void handleRevokeKey(k, details)}
                                   >
-                                    Revoke
+                                    <IconTrash size={11} /> Revoke
                                   </Button>
                                 </td>
                               </tr>

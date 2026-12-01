@@ -15,11 +15,13 @@ const LANGS: Record<string, readonly Rule[]> = {
   ],
   yaml: [
     ['comment', HASH_COMMENT],
+    ['op', /^[ \t]*-(?=[ \t]|$)/],
     ['string', STRING],
-    ['key', /^[ \t]*(?:-[ \t]+)?[A-Za-z_][\w.|-]*(?=:)/],
-    ['bool', /\b(?:true|false|null)\b/],
-    ['number', /\b\d+(?:\.\d+)?[smhd]?\b/],
-    ['op', /[[\]{}]/],
+    ['string', /\bhttps?:\/\/[^\s'"#]+/],
+    ['key', /(?<=^|[ \t])[A-Za-z_@"][\w./|"@'-]*(?=:(?:[ \t]|$))/],
+    ['bool', /\b(?:true|false|null|yes|no|on|off)\b/i],
+    ['number', /\b\d+(?:\.\d+)?(?:ms|[smhd%])?\b/],
+    ['op', /[:[\]{},]|---|^\.\.\.$/],
   ],
   toml: [
     ['comment', HASH_COMMENT],

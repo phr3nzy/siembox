@@ -11,7 +11,8 @@ import {
   updateConsoleAgentContext,
 } from '../agent/consoleAgent';
 import { toast } from '../components/ToastHost';
-import { IconCheck, IconClose, IconCopy, IconLock, IconSettings } from '../components/Icons';
+import { IconCheck, IconChevronDown, IconClose, IconCopy, IconLock, IconSettings, IconTrash, IconZap } from '../components/Icons';
+import { ExpandableSegment } from '../components/ExpandableSegment';
 import { Select } from '../components/Select';
 import { Tooltip } from '../components/Tooltip';
 import { SectionSpinner, TableSkeleton } from '../components/Skeleton';
@@ -355,7 +356,7 @@ action(
                 className="sbx-btn sbx-btn-xs"
                 onClick={onOpenWizard}
               >
-                Guided Setup
+                <IconZap size={12} /> Guided Setup
               </button>
             </Tooltip>
           )}
@@ -699,7 +700,7 @@ action(
                 mintSourceRef.current = details.source;
               }}
             >
-              Generate Scoped API Key
+              <IconLock size={12} /> Generate Scoped API Key
             </Button>
           </form>
 
@@ -740,7 +741,14 @@ action(
             <ScrollAreaViewport style={{ maxHeight: 260 }}>
               <ScrollAreaContent>
                 <div className="sbx-table-wrap" style={{ border: 'none' }}>
-                  <table className="sbx-table">
+                  <table className="sbx-table" style={{ minWidth: 710 }}>
+                    <colgroup>
+                      <col />
+                      <col style={{ width: 132 }} />
+                      <col style={{ width: 96 }} />
+                      <col style={{ width: 222 }} />
+                      <col style={{ width: 190 }} />
+                    </colgroup>
                     <thead>
                       <tr>
                         <th>Name</th>
@@ -769,7 +777,7 @@ action(
                           return (
                             <tr key={k.id} className="sbx-fade-in">
                               <td className="mono" style={{ fontWeight: 600 }}>
-                                {k.name}
+                                <ExpandableSegment>{k.name}</ExpandableSegment>
                               </td>
                               <td className="mono">{k.prefix}…</td>
                               <td>
@@ -805,7 +813,9 @@ action(
                                   </HoverCardContent>
                                 </HoverCard>
                               </td>
-                              <td className="mono">{formatNsTimestamp(k.created_at)}</td>
+                              <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                                <ExpandableSegment>{formatNsTimestamp(k.created_at)}</ExpandableSegment>
+                              </td>
                               <td style={{ textAlign: 'right' }}>
                                 <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
                                   <Menu>
@@ -814,7 +824,7 @@ action(
                                       aria-label={`Actions for API key ${k.name}`}
                                       className="sbx-btn sbx-btn-xs"
                                     >
-                                      Actions <span aria-hidden="true">▾</span>
+                                      Actions <IconChevronDown size={10} />
                                     </MenuTrigger>
                                     <MenuContent align="end" sideOffset={4} stopPropagation>
                                       <MenuGroup>
@@ -846,7 +856,7 @@ action(
                                     data-agent-confirm={`Revoke API key ${k.name}`}
                                     onClick={() => setPendingAction({ kind: 'revoke', record: k })}
                                   >
-                                    Revoke
+                                    <IconTrash size={11} /> Revoke
                                   </Button>
                                 </div>
                               </td>
