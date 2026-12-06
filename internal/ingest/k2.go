@@ -311,7 +311,10 @@ func (c *K2Client) doJSON(ctx context.Context, method, reqPath string, reqBody a
 	}
 	relPath := strings.TrimRight(c.baseURL.Path, "/") + reqPath
 	targetURL := c.baseURL.ResolveReference(&url.URL{Path: relPath})
-	if !c.allowPrivate && !k2CloudflareHostRe.MatchString(strings.ToLower(targetURL.Hostname())) {
+	targetHost := strings.ToLower(targetURL.Hostname())
+	isCF := k2CloudflareHostRe.MatchString(targetHost)
+	isLocal := c.allowPrivate && (targetHost == "127.0.0.1" || targetHost == "localhost" || targetHost == "::1")
+	if !isCF && !isLocal {
 		return nil, 0, errors.New("ingest: k2 target host not allowed")
 	}
 	req, err := http.NewRequestWithContext(ctx, method, targetURL.String(), bodyReader)
