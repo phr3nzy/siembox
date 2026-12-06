@@ -1,4 +1,4 @@
-# SIEMbox v2.2.0 Opaque-Box E2E Suite
+# SIEMbox v2.2.1 Opaque-Box E2E Suite
 
 Pure Node 24 (`v24.22.2`) + headless `/usr/bin/google-chrome` Chrome DevTools Protocol (CDP) end-to-end verification suite with zero external npm dependencies.
 

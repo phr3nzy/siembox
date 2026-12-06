@@ -14,10 +14,7 @@ import (
 func (s *Server) handleListSignals(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	q := r.URL.Query()
-	limit := int(parseInt64Param(q.Get("limit"), 100))
-	if limit <= 0 {
-		limit = 100
-	}
+	limit := parseIntParam(q.Get("limit"), 100, 1000)
 	filter := model.SignalFilter{
 		Status:   strings.TrimSpace(q.Get("status")),
 		Severity: strings.TrimSpace(q.Get("severity")),
@@ -100,10 +97,7 @@ func (s *Server) handleGetMITRE(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListEntities(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
-	limit := int(parseInt64Param(r.URL.Query().Get("limit"), 50))
-	if limit <= 0 {
-		limit = 50
-	}
+	limit := parseIntParam(r.URL.Query().Get("limit"), 50, 500)
 	ents, err := s.coord.SIEM().TopRiskyEntities(r.Context(), p.TenantID, limit)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())

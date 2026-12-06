@@ -229,20 +229,23 @@ function shortDigest(digest?: string): string {
   return `${digest.slice(0, 19)}…`;
 }
 
+function escapeSiqlString(v: string): string {
+  return v.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
 function buildGraphNodeSiql(node: CommandGraphNode): string {
-  const esc = (v: string) => v.replace(/"/g, '\\"');
   if (node.asset_type === 'service') {
-    return `logs | where service == "${esc(node.asset_id)}" | sort by timestamp desc | limit 200`;
+    return `logs | where service == "${escapeSiqlString(node.asset_id)}" | sort by timestamp desc | limit 200`;
   }
   if (node.asset_type === 'actor') {
     if (node.asset_id.startsWith('ip:')) {
-      return `logs | where attrs.src_ip == "${esc(node.asset_id.slice(3))}" | sort by timestamp desc | limit 200`;
+      return `logs | where attrs.src_ip == "${escapeSiqlString(node.asset_id.slice(3))}" | sort by timestamp desc | limit 200`;
     }
     if (node.asset_id.startsWith('user:')) {
-      return `logs | where attrs.user.name == "${esc(node.asset_id.slice(5))}" | sort by timestamp desc | limit 200`;
+      return `logs | where attrs.user.name == "${escapeSiqlString(node.asset_id.slice(5))}" | sort by timestamp desc | limit 200`;
     }
   }
-  return `logs | search "${esc(node.asset_id)}" | sort by timestamp desc | limit 200`;
+  return `logs | search "${escapeSiqlString(node.asset_id)}" | sort by timestamp desc | limit 200`;
 }
 
 interface InspectorCardProps {
@@ -1079,24 +1082,23 @@ export function PostureView({
   const dossierLogsSiql = useMemo(() => {
     if (!dossier) return 'logs | sort by timestamp desc | limit 200';
     const rawId = dossier.asset_id;
-    const esc = (v: string) => v.replace(/"/g, '\\"');
     if (dossier.asset_type === 'actor') {
       if (rawId.startsWith('ip:')) {
-        return `logs | where attrs.src_ip == "${esc(rawId.slice(3))}" | sort by timestamp desc | limit 200`;
+        return `logs | where attrs.src_ip == "${escapeSiqlString(rawId.slice(3))}" | sort by timestamp desc | limit 200`;
       }
       if (rawId.startsWith('user:')) {
-        return `logs | where attrs.user.name == "${esc(rawId.slice(5))}" | sort by timestamp desc | limit 200`;
+        return `logs | where attrs.user.name == "${escapeSiqlString(rawId.slice(5))}" | sort by timestamp desc | limit 200`;
       }
-      return `logs | search "${esc(rawId)}" | sort by timestamp desc | limit 200`;
+      return `logs | search "${escapeSiqlString(rawId)}" | sort by timestamp desc | limit 200`;
     }
     if (dossier.asset_type === 'egress') {
-      return `logs | search "${esc(rawId)}" | sort by timestamp desc | limit 200`;
+      return `logs | search "${escapeSiqlString(rawId)}" | sort by timestamp desc | limit 200`;
     }
     if (dossier.asset_type === 'datastore') {
       const target = dossierServiceScope || rawId;
-      return `logs | search "${esc(target)}" | sort by timestamp desc | limit 200`;
+      return `logs | search "${escapeSiqlString(target)}" | sort by timestamp desc | limit 200`;
     }
-    return `logs | where service == "${esc(dossierServiceScope)}" | sort by timestamp desc | limit 200`;
+    return `logs | where service == "${escapeSiqlString(dossierServiceScope)}" | sort by timestamp desc | limit 200`;
   }, [dossier, dossierServiceScope]);
 
   const driftBadge = driftBadgeProps(dossier?.drift?.status);
@@ -2973,7 +2975,7 @@ export function PostureView({
                     className="sbx-btn sbx-btn-xs sbx-btn-primary"
                     onClick={() => {
                       const quoted = storySelection.selected
-                        .map((id) => `"${id.replace(/"/g, '\\"')}"`)
+                        .map((id) => `"${escapeSiqlString(id)}"`)
                         .join(', ');
                       onPivotExplorer(`stories | where id in (${quoted})`);
                     }}

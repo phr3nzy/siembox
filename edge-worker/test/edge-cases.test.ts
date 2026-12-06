@@ -360,12 +360,13 @@ describe('edge cases: scan lifecycle, MCP 13 tools, SiQL ops, demo mode, webhook
           { status: 200 }
         );
       }
-      if (url.includes('/k2/streams')) {
+      const parsedUrl = new URL(url);
+      if (parsedUrl.pathname.endsWith('/k2/streams')) {
         return new Response(JSON.stringify({ result: [{ id: 'k2-edge', name: 'k2-edge' }] }), {
           status: 200,
         });
       }
-      if (url.includes('ecs.us-east-1.amazonaws.com')) {
+      if (parsedUrl.hostname === 'ecs.us-east-1.amazonaws.com') {
         const auth = new Headers(init?.headers).get('Authorization') ?? '';
         expect(auth.startsWith('AWS4-HMAC-SHA256 ')).toBe(true);
         return new Response(
@@ -373,10 +374,10 @@ describe('edge cases: scan lifecycle, MCP 13 tools, SiQL ops, demo mode, webhook
           { status: 200 }
         );
       }
-      if (url.includes('wafv2.us-east-1.amazonaws.com')) {
+      if (parsedUrl.hostname === 'wafv2.us-east-1.amazonaws.com') {
         return new Response(JSON.stringify({ WebACLs: [] }), { status: 200 });
       }
-      if (url.includes('hooks.slack.com')) {
+      if (parsedUrl.hostname === 'hooks.slack.com') {
         return new Response('ok', { status: 200 });
       }
       return new Response('{}', { status: 200 });

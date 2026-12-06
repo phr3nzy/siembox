@@ -77,7 +77,14 @@ func (c K2Config) normalized() (K2Config, error) {
 		if out.StreamID == "" {
 			return out, errors.New("ingest: k2 stream_id or endpoint is required")
 		}
+		if sanitizeK2Name(out.StreamID) != out.StreamID {
+			return out, errors.New("ingest: invalid k2 stream_id")
+		}
 		out.Endpoint = fmt.Sprintf("https://%s.k2.cloudflarestorage.com", out.StreamID)
+	}
+	parsedEndpoint, err := url.Parse(out.Endpoint)
+	if err != nil || (parsedEndpoint.Scheme != "https" && parsedEndpoint.Scheme != "http") || parsedEndpoint.Host == "" || parsedEndpoint.User != nil || parsedEndpoint.RawQuery != "" || parsedEndpoint.Fragment != "" {
+		return out, errors.New("ingest: invalid k2 endpoint URL")
 	}
 	if out.StartAt != "earliest" && out.StartAt != "latest" {
 		out.StartAt = "latest"
@@ -213,14 +220,18 @@ type k2CFEnvelope[T any] struct {
 
 // K2Client implements the official Cloudflare K2 Streams HTTP produce & consume APIs.
 type K2Client struct {
-	endpoint string
-	token    string
-	client   *http.Client
+	baseURL *url.URL
+	token   string
+	client  *http.Client
 }
 
 // NewK2Client constructs a pooled HTTP client targeting a Cloudflare K2 stream endpoint.
 func NewK2Client(cfg K2Config) (*K2Client, error) {
 	norm, err := cfg.normalized()
+	if err != nil {
+		return nil, err
+	}
+	baseURL, err := url.Parse(norm.Endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -242,9 +253,9 @@ func NewK2Client(cfg K2Config) (*K2Client, error) {
 		}
 	}
 	return &K2Client{
-		endpoint: norm.Endpoint,
-		token:    norm.Token,
-		client:   httpClient,
+		baseURL: baseURL,
+		token:   norm.Token,
+		client:  httpClient,
 	}, nil
 }
 
@@ -257,7 +268,9 @@ func (c *K2Client) doJSON(ctx context.Context, method, reqPath string, reqBody a
 		}
 		bodyReader = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.endpoint+reqPath, bodyReader)
+	relPath := strings.TrimRight(c.baseURL.Path, "/") + reqPath
+	targetURL := c.baseURL.ResolveReference(&url.URL{Path: relPath})
+	req, err := http.NewRequestWithContext(ctx, method, targetURL.String(), bodyReader)
 	if err != nil {
 		return nil, 0, err
 	}

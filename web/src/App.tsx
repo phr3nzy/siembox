@@ -892,7 +892,7 @@ export function App() {
           <SiemboxLogo size={22} alt="" />
           <span>Siembox</span>
         </div>
-        <span className="sbx-version-tag">v2.2.0</span>
+        <span className="sbx-version-tag">v2.2.1</span>
       </div>
 
       <ConsoleNavList

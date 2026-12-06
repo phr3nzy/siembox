@@ -683,6 +683,10 @@ func (p *parser) parseLimitStage() (Stage, error) {
 	if tok.intVal <= 0 {
 		return nil, p.syntaxErr(tok, "limit must be > 0, got %d", tok.intVal)
 	}
+	const maxSiqlLimit = 1_000_000
+	if tok.intVal > maxSiqlLimit {
+		return nil, p.syntaxErr(tok, "limit must be <= %d, got %d", maxSiqlLimit, tok.intVal)
+	}
 	return LimitStage{Limit: int(tok.intVal)}, nil
 }
 

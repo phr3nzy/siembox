@@ -158,8 +158,13 @@ function selectTests(opts) {
     tests = tests.filter((t) => ids.has(t.id));
   }
   if (opts.feature) {
-    const fRegex = new RegExp(`(^|\\+)${opts.feature}(\\+|$)`, 'i');
-    tests = tests.filter((t) => fRegex.test(t.feature));
+    const targetFeature = String(opts.feature).toLowerCase();
+    tests = tests.filter((t) =>
+      String(t.feature || '')
+        .toLowerCase()
+        .split('+')
+        .includes(targetFeature)
+    );
   }
   if (opts.readOnly) {
     tests = tests.filter((t) => t.readOnlySafe !== false);

@@ -296,10 +296,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 
 	topEntities := []model.EntityRisk{}
 	if wantEntities {
-		entLimit := int(parseInt64Param(r.URL.Query().Get("limit"), 10))
-		if entLimit <= 0 {
-			entLimit = 10
-		}
+		entLimit := parseIntParam(r.URL.Query().Get("limit"), 10, 500)
 		if loaded, err := s.coord.SIEM().TopRiskyEntities(ctx, p.TenantID, entLimit); err == nil && loaded != nil {
 			topEntities = loaded
 		}
@@ -408,10 +405,7 @@ func (s *Server) handleListTraces(w http.ResponseWriter, r *http.Request) {
 
 	startNS := parseInt64Param(q.Get("start_ns"), 0)
 	endNS := parseInt64Param(q.Get("end_ns"), 0)
-	limit := int(parseInt64Param(q.Get("limit"), 50))
-	if limit <= 0 {
-		limit = 50
-	}
+	limit := parseIntParam(q.Get("limit"), 50, 1000)
 	serviceFilter := strings.TrimSpace(q.Get("service"))
 	statusFilter := strings.ToLower(strings.TrimSpace(q.Get("status")))
 	minDurMS := parseFloat64Param(q.Get("min_duration_ms"), 0)
@@ -634,6 +628,21 @@ func (s *Server) handleMetricSeries(w http.ResponseWriter, r *http.Request) {
 		"name":   name,
 		"series": out,
 	})
+}
+
+func parseIntParam(raw string, def, max int) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return def
+	}
+	if max > 0 && v > max {
+		return max
+	}
+	return v
 }
 
 func parseInt64Param(raw string, def int64) int64 {

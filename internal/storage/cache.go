@@ -76,10 +76,11 @@ func NewCachedBlobStore(inner BlobStore, cacheDir string, maxBytes int64) (*Cach
 	if maxBytes <= 0 {
 		maxBytes = DefaultObjectCacheBytes
 	}
-	absDir, err := filepath.Abs(cacheDir)
+	absDir, err := filepath.Abs(filepath.Clean(cacheDir))
 	if err != nil {
 		return nil, fmt.Errorf("storage: abs cacheDir %s: %w", cacheDir, err)
 	}
+	absDir = filepath.Clean(absDir)
 	if err := os.MkdirAll(absDir, 0o750); err != nil {
 		return nil, fmt.Errorf("storage: mkdir cacheDir %s: %w", absDir, err)
 	}
@@ -185,6 +186,22 @@ func (c *CachedBlobStore) evictLocked() {
 	}
 }
 
+func safeCachePath(cacheDir, fileName string) (string, bool) {
+	if fileName == "" || fileName == "." || fileName == ".." {
+		return "", false
+	}
+	if strings.ContainsAny(fileName, "/\\") || strings.Contains(fileName, "..") {
+		return "", false
+	}
+	cleanBase := filepath.Clean(cacheDir)
+	fullPath := filepath.Join(cleanBase, fileName)
+	rel, err := filepath.Rel(cleanBase, fullPath)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return fullPath, true
+}
+
 func (c *CachedBlobStore) removeElementLocked(el *list.Element) {
 	ent := el.Value.(*diskCacheEntry)
 	c.ll.Remove(el)
@@ -199,7 +216,9 @@ func (c *CachedBlobStore) removeElementLocked(el *list.Element) {
 			delete(c.byObjHash, ent.objHash)
 		}
 	}
-	_ = os.Remove(filepath.Join(c.cacheDir, ent.fileName))
+	if target, ok := safeCachePath(c.cacheDir, ent.fileName); ok {
+		_ = os.Remove(target)
+	}
 }
 
 func (c *CachedBlobStore) invalidateKey(key string) {
