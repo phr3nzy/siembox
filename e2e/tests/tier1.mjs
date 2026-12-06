@@ -45,12 +45,12 @@ export function buildTier1Tests() {
       id: 'T1-F1-02',
       tier: 1,
       feature: 'F1',
-      name: 'Console brand version tag displays v2.1.0',
+      name: 'Console brand version tag displays v2.2.0',
       readOnlySafe: true,
       async run({ cdp, baseUrl }) {
         await cdp.goto(baseUrl, { waitSelector: '.sbx-version-tag' });
         const version = await cdp.evalJs(() => document.querySelector('.sbx-version-tag')?.textContent?.trim());
-        assertEqual(version, 'v2.1.0', '.sbx-version-tag text');
+        assertEqual(version, 'v2.2.0', '.sbx-version-tag text');
       },
     },
     {

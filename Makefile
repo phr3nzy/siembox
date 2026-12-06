@@ -1,11 +1,11 @@
 export CGO_ENABLED := 0
 
 GO ?= go
-VERSION ?= v2.1.0
+VERSION ?= v2.2.0
 LDFLAGS ?= -s -w -X main.version=$(VERSION)
 BIN_DIR := bin
 
-.PHONY: all build build-ui test lint clean bench
+.PHONY: all build build-ui test lint clean bench release
 
 all: lint test build
 
@@ -34,3 +34,6 @@ lint:
 
 clean:
 	rm -rf $(BIN_DIR) dist coverage.txt
+
+release:
+	./scripts/release.sh $(VERSION)
