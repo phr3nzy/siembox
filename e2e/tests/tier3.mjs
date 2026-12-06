@@ -222,8 +222,13 @@ export function buildTier3Tests() {
         await cdp.goto(`${baseUrl}/siem`, { waitSelector: '[data-testid="view-stage-siem"]' });
         if (mockServer) mockServer.clearMutations();
         await cdp.evalJs(() => {
-          const btn = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('Promote to Case'));
-          if (!btn) throw new Error('Promote to Case button missing');
+          const btn = Array.from(document.querySelectorAll('button')).find(
+            (b) =>
+              b.textContent?.includes('Promote to Case') ||
+              b.getAttribute('aria-label')?.startsWith('Case from signal') ||
+              b.textContent?.trim() === 'Case'
+          );
+          if (!btn) throw new Error('Case / Promote to Case button missing');
           btn.click();
         });
         await cdp.waitForSelector('[role="dialog"][aria-label="Promote Signal to Case"]', { visible: true });

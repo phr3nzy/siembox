@@ -575,7 +575,7 @@ export class MCPHandler {
               tools: { listChanged: false },
               resources: { subscribe: false, listChanged: false },
             },
-            serverInfo: { name: 'siembox-mcp', version: '2.2.1' },
+            serverInfo: { name: 'siembox-mcp', version: '2.3.0' },
           },
         };
 

@@ -44,9 +44,9 @@ import {
 import {
   IconClose,
   IconExplorer,
-  IconFilter,
   IconRefresh,
   IconScans,
+  IconShieldCheck,
   IconTraces,
   IconTrash,
 } from '../components/Icons';
@@ -1150,15 +1150,18 @@ export function PostureView({
     (dossier?.recent_signals ?? []).length +
     (dossier?.recent_traces ?? []).length;
 
-  const showOverviewCards = dossierTab === 'all';
-  const showFindingsSection = dossierTab === 'all' || dossierTab === 'findings';
-  const showRuntimeSection = dossierTab === 'all' || dossierTab === 'runtime';
-  const showActivitySection = dossierTab === 'all' || dossierTab === 'activity';
+  const hasRuntimeTelemetry = Boolean(
+    summary &&
+      (summary.verified_services > 0 ||
+        summary.drifted_services > 0 ||
+        summary.unscanned_services > 0 ||
+        summary.anomalies_24h > 0),
+  );
 
   return (
     <div
       data-testid="command-center-root"
-      style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}
+      style={{ display: 'flex', flexDirection: 'column', gap: 16, minWidth: 0 }}
     >
       {/* Top Toolbar */}
       <div className="sbx-view-header">
@@ -1281,7 +1284,7 @@ export function PostureView({
                 <button
                   type="button"
                   className="sbx-link-btn"
-                  style={{ fontSize: 11.5 }}
+                  style={{ fontSize: 12 }}
                   onClick={() => selectStory(stories[0].id)}
                 >
                   Inspect lead story
@@ -1299,9 +1302,12 @@ export function PostureView({
                   {summary?.high_stories} high
                 </span>
               )}
-              {(summary?.active_stories ?? 0) === 0 && (
-                <span className="sbx-badge sbx-badge-ok">No active kill chains</span>
-              )}
+              {(summary?.active_stories ?? 0) === 0 &&
+                (hasRuntimeTelemetry ? (
+                  <span className="sbx-badge sbx-badge-ok">No active kill chains</span>
+                ) : (
+                  <span className="sbx-badge sbx-badge-low">Unknown</span>
+                ))}
             </div>
           </div>
 
@@ -1359,7 +1365,7 @@ export function PostureView({
                 <button
                   type="button"
                   className="sbx-link-btn mono"
-                  style={{ fontSize: 11.5 }}
+                  style={{ fontSize: 12 }}
                   aria-label={`${summary.top_toxic_service} — Top toxic service`}
                   onClick={() => selectAsset(`service:${summary.top_toxic_service}`)}
                 >
@@ -1370,8 +1376,8 @@ export function PostureView({
                 </span>
               </div>
             ) : (
-              <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                No high-risk paths detected
+              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                {hasRuntimeTelemetry ? 'No high-risk paths detected' : 'Telemetry uninstrumented'}
               </div>
             )}
           </div>
@@ -1386,7 +1392,7 @@ export function PostureView({
                   className="sbx-m2a-info-chip"
                   aria-label="Inspect runtime integrity breakdown"
                 >
-                  <IconFilter size={10} /> Breakdown
+                  <IconShieldCheck size={10} /> Breakdown
                 </PopoverTrigger>
                 <PopoverContent side="bottom" align="end" className="sbx-m2a-card">
                   <PopoverArrow />
@@ -1435,9 +1441,18 @@ export function PostureView({
                 </PopoverContent>
               </Popover>
             </div>
-            {(summary?.drifted_services ?? 0) === 0 &&
-            (summary?.unscanned_services ?? 0) === 0 &&
-            (summary?.anomalies_24h ?? 0) === 0 ? (
+            {!hasRuntimeTelemetry ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <span className="sbx-badge sbx-badge-low" style={{ width: 'fit-content' }}>
+                  Uninstrumented
+                </span>
+                <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                  0 verified services
+                </span>
+              </div>
+            ) : (summary?.drifted_services ?? 0) === 0 &&
+              (summary?.unscanned_services ?? 0) === 0 &&
+              (summary?.anomalies_24h ?? 0) === 0 ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                 <span className="sbx-badge sbx-badge-ok" style={{ width: 'fit-content' }}>
                   All verified
@@ -1474,10 +1489,10 @@ export function PostureView({
 
           {/* Cell 4: 7-Pillar Posture + WAF */}
           <div className="sbx-posture-cell">
-            <div className="sbx-posture-label">
-              7-Pillar Posture
+            <div className="sbx-m2a-posture-head">
+              <span className="sbx-posture-label">7-Pillar Posture</span>
               {(summary?.posture?.waf_blocks ?? 0) > 0 && (
-                <span className="mono" style={{ marginLeft: 8, color: 'var(--sev-high)' }}>
+                <span className="sbx-badge sbx-badge-high mono tabular">
                   WAF {formatCompactCount(summary?.posture?.waf_blocks ?? 0)} blk
                 </span>
               )}
@@ -1741,284 +1756,279 @@ export function PostureView({
                     </div>
 
                     {/* Dossier Sub-View Tabs (Roving Focus; "All" default keeps all slices visible) */}
-                    <Tabs<DossierTabId>
-                      value={dossierTab}
-                      onValueChange={(val) => {
-                        if (!val) return;
-                        setDossierTab(val);
-                        recordAgentTelemetry({
-                          kind: 'action',
-                          name: 'posture.dossier_tab',
-                          detail: { tab: val, asset: selectedAsset },
-                        });
-                      }}
-                    >
-                      <TabsList aria-label="Asset dossier sections" className="sbx-m2a-tabs-list">
-                        <TabsTab value="all">Overview</TabsTab>
-                        <TabsTab value="findings">
-                          Findings ({(dossier.findings ?? []).length})
-                        </TabsTab>
-                        <TabsTab value="runtime">Runtime ({dossierRuntimeCount})</TabsTab>
-                        <TabsTab value="activity">Activity ({dossierActivityCount})</TabsTab>
-                        <TabsIndicator />
-                      </TabsList>
-                      <TabsPanel value="all" />
-                      <TabsPanel value="findings" />
-                      <TabsPanel value="runtime" />
-                      <TabsPanel value="activity" />
-                    </Tabs>
-
-                    {/* Equal-Height Expandable Asset Metadata Cards */}
-                    {showOverviewCards && (
-                      <div
-                        className="sbx-inspector-card-grid"
-                        data-testid="asset-inspector-cards"
-                      >
-                        <InspectorCard
-                          id="runtime-telemetry"
-                          label="Runtime Telemetry"
-                          badge={
-                            <span className="sbx-badge sbx-badge-low mono tabular">
-                              {formatCompactCount(Number(dossier.red?.calls ?? 0))} req
-                            </span>
-                          }
-                          hoverContent={
-                            <>
-                              <div className="sbx-m2a-card-head">
-                                <span className="sbx-m2a-card-title">RED &amp; WAF Telemetry</span>
-                              </div>
-                              <div className="sbx-m2a-card-sub">
-                                Request rate, error percentage, tail latency percentiles, and edge
-                                WAF block volume over the selected window.
-                              </div>
-                            </>
-                          }
-                          summary={
-                            <span className="mono tabular">
-                              Err {Number(dossier.red?.error_rate ?? 0).toFixed(1)}% · p95{' '}
-                              {Number(dossier.red?.p95_ms ?? 0).toFixed(0)}ms
-                              {Number(dossier.waf?.blocked_count ?? 0) > 0
-                                ? ` · WAF ${formatCompactCount(Number(dossier.waf?.blocked_count ?? 0))} blk`
-                                : ''}
-                            </span>
-                          }
-                          expandedContent={
-                            <div className="mono tabular" style={{ display: 'grid', gap: 4 }}>
-                              <div>
-                                Calls: {formatCompactCount(Number(dossier.red?.calls ?? 0))} · Errors:{' '}
-                                {formatCompactCount(Number(dossier.red?.errors ?? 0))} (
-                                {Number(dossier.red?.error_rate ?? 0).toFixed(1)}%)
-                              </div>
-                              <div>
-                                Latency: p95 {Number(dossier.red?.p95_ms ?? 0).toFixed(1)}ms · p99{' '}
-                                {Number(dossier.red?.p99_ms ?? 0).toFixed(1)}ms
-                              </div>
-                              <div>
-                                WAF: {formatCompactCount(Number(dossier.waf?.blocked_count ?? 0))}{' '}
-                                blocked / {formatCompactCount(Number(dossier.waf?.allowed_count ?? 0))}{' '}
-                                allowed
-                              </div>
-                              <div>Containers: {(dossier.containers ?? []).length}</div>
-                            </div>
-                          }
-                        />
-
-                        <InspectorCard
-                          id="image-integrity"
-                          label="Image & Integrity"
-                          badge={
-                            <span className="sbx-badge sbx-badge-low mono tabular">
-                              {dossier.drift?.active_containers ?? (dossier.containers ?? []).length}{' '}
-                              {(dossier.drift?.active_containers ?? (dossier.containers ?? []).length) === 1
-                                ? 'ctr'
-                                : 'ctrs'}
-                            </span>
-                          }
-                          hoverContent={
-                            <>
-                              <div className="sbx-m2a-card-head">
-                                <span className="sbx-m2a-card-title">Digest Drift Verification</span>
-                              </div>
-                              <div className="sbx-m2a-card-sub">
-                                Verifies live container SHA-256 digests against the latest CI image
-                                scan to detect unverified or drifted deployments.
-                              </div>
-                            </>
-                          }
-                          summary={
-                            <span className="mono">
-                              {dossier.drift?.reason
-                                ? `${shortDigest(dossier.drift.running_digest) || 'no digest'}: ${dossier.drift.reason}`
-                                : shortDigest(dossier.drift?.running_digest || dossier.asset?.image_digest) ||
-                                  'No container image digest observed.'}
-                            </span>
-                          }
-                          expandedContent={
-                            <div className="mono" style={{ display: 'grid', gap: 4 }}>
-                              <div>
-                                Running: {dossier.drift?.running_digest || dossier.asset?.image_digest || 'none'}
-                              </div>
-                              {dossier.drift?.expected_digest && (
-                                <div style={{ color: 'var(--sev-ok)' }}>
-                                  Expected: {dossier.drift.expected_digest}
-                                </div>
-                              )}
-                              {dossier.asset?.commit_sha && (
-                                <div>Commit: {dossier.asset.commit_sha}</div>
-                              )}
-                              {dossier.drift?.reason && (
-                                <div style={{ color: 'var(--text-secondary)' }}>
-                                  {dossier.drift.reason}
-                                </div>
-                              )}
-                            </div>
-                          }
-                        />
-
-                        {dossier.toxic && (dossier.toxic.factors ?? []).length > 0 && (
+                    {(() => {
+                      const overviewCardsBlock = (
+                        <div
+                          className="sbx-inspector-card-grid"
+                          data-testid="asset-inspector-cards"
+                        >
                           <InspectorCard
-                            id="toxic-risk"
-                            label="Toxic Risk Score"
+                            id="runtime-telemetry"
+                            label="Runtime Telemetry"
                             badge={
-                              <span
-                                className={`sbx-badge ${sevBadgeClass(dossier.toxic.severity)} tabular`}
-                              >
-                                {dossier.toxic.score}/100
+                              <span className="sbx-badge sbx-badge-low mono tabular">
+                                {formatCompactCount(Number(dossier.red?.calls ?? 0))} req
                               </span>
                             }
                             hoverContent={
                               <>
                                 <div className="sbx-m2a-card-head">
-                                  <span className="sbx-m2a-card-title">Toxic Score Drivers</span>
-                                  <span
-                                    className={`sbx-badge ${sevBadgeClass(dossier.toxic.severity)} tabular`}
-                                  >
-                                    {dossier.toxic.score}/100
-                                  </span>
+                                  <span className="sbx-m2a-card-title">RED &amp; WAF Telemetry</span>
                                 </div>
-                                <div className="sbx-m2a-factor-list">
-                                  {(dossier.toxic.factors ?? []).map((f) => (
-                                    <div key={`hc-${f.kind}-${f.label}`} className="sbx-m2a-factor-item">
-                                      <span>{f.label}</span>
-                                      <span className="mono tabular">+{f.points} pts</span>
-                                    </div>
-                                  ))}
+                                <div className="sbx-m2a-card-sub">
+                                  Request rate, error percentage, tail latency percentiles, and edge
+                                  WAF block volume over the selected window.
                                 </div>
                               </>
                             }
                             summary={
-                              <span>
-                                {(dossier.toxic.factors ?? [])
-                                  .map((f) => `${f.label} +${f.points}`)
-                                  .join(' · ')}
+                              <span className="mono tabular">
+                                Err {Number(dossier.red?.error_rate ?? 0).toFixed(1)}% · p95{' '}
+                                {Number(dossier.red?.p95_ms ?? 0).toFixed(0)}ms
+                                {Number(dossier.waf?.blocked_count ?? 0) > 0
+                                  ? ` · WAF ${formatCompactCount(Number(dossier.waf?.blocked_count ?? 0))} blk`
+                                  : ''}
                               </span>
                             }
                             expandedContent={
-                              <div style={{ display: 'grid', gap: 6 }}>
-                                <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
-                                  {(dossier.toxic.factors ?? []).map((f) => (
-                                    <HoverCard key={`${f.kind}-${f.label}`}>
-                                      <HoverCardTrigger
-                                        render={
-                                          <button
-                                            type="button"
-                                            className={`sbx-badge ${
-                                              f.points >= 20 ? 'sbx-badge-critical' : 'sbx-badge-high'
-                                            } tabular`}
-                                          >
-                                            {f.label} +{f.points}
-                                          </button>
-                                        }
-                                      />
-                                      <HoverCardContent side="top" align="start" className="sbx-m2a-card">
-                                        <HoverCardArrow />
-                                        <div className="sbx-m2a-card-head">
-                                          <span className="sbx-m2a-card-title">{f.label}</span>
-                                          <span className="sbx-badge sbx-badge-critical tabular">
-                                            +{f.points} pts
-                                          </span>
-                                        </div>
-                                        <div className="sbx-m2a-card-sub">
-                                          {f.detail ?? `Factor category: ${f.kind}`}
-                                        </div>
-                                      </HoverCardContent>
-                                    </HoverCard>
-                                  ))}
+                              <dl className="sbx-m2a-kv-grid">
+                                <div className="sbx-m2a-kv">
+                                  <dt className="sbx-m2a-kv-k">Requests</dt>
+                                  <dd className="sbx-m2a-kv-v tabular">
+                                    {formatCompactCount(Number(dossier.red?.calls ?? 0))}
+                                  </dd>
                                 </div>
-                                {(dossier.toxic.factors ?? []).some((f) => f.detail) && (
-                                  <div style={{ display: 'grid', gap: 3, fontSize: 11 }}>
-                                    {(dossier.toxic.factors ?? [])
-                                      .filter((f) => f.detail)
-                                      .map((f) => (
-                                        <div key={`det-${f.kind}-${f.label}`}>
-                                          {f.label}: {f.detail}
-                                        </div>
-                                      ))}
-                                  </div>
-                                )}
-                              </div>
+                                <div className="sbx-m2a-kv">
+                                  <dt className="sbx-m2a-kv-k">Errors</dt>
+                                  <dd className="sbx-m2a-kv-v tabular">
+                                    {formatCompactCount(Number(dossier.red?.errors ?? 0))} (
+                                    {Number(dossier.red?.error_rate ?? 0).toFixed(1)}%)
+                                  </dd>
+                                </div>
+                                <div className="sbx-m2a-kv">
+                                  <dt className="sbx-m2a-kv-k">Latency (p95 / p99)</dt>
+                                  <dd className="sbx-m2a-kv-v tabular">
+                                    {Number(dossier.red?.p95_ms ?? 0).toFixed(1)}ms /{' '}
+                                    {Number(dossier.red?.p99_ms ?? 0).toFixed(1)}ms
+                                  </dd>
+                                </div>
+                                <div className="sbx-m2a-kv">
+                                  <dt className="sbx-m2a-kv-k">WAF (Blocked / Allowed)</dt>
+                                  <dd className="sbx-m2a-kv-v tabular">
+                                    {formatCompactCount(Number(dossier.waf?.blocked_count ?? 0))} /{' '}
+                                    {formatCompactCount(Number(dossier.waf?.allowed_count ?? 0))}
+                                  </dd>
+                                </div>
+                                <div className="sbx-m2a-kv">
+                                  <dt className="sbx-m2a-kv-k">Containers</dt>
+                                  <dd className="sbx-m2a-kv-v tabular">
+                                    {(dossier.containers ?? []).length}
+                                  </dd>
+                                </div>
+                              </dl>
                             }
                           />
-                        )}
 
-                        <InspectorCard
-                          id="asset-context"
-                          label="Identity & Mappings"
-                          badge={
-                            <span className="sbx-badge sbx-badge-low mono tabular">
-                              {(dossier.mappings ?? []).length} linked
-                            </span>
-                          }
-                          hoverContent={
-                            <>
-                              <div className="sbx-m2a-card-head">
-                                <span className="sbx-m2a-card-title">Asset Correlation Keys</span>
-                              </div>
-                              <div className="sbx-m2a-card-sub">
-                                Links repositories, WAF hosts, DAST targets, cloud ARNs, and DB
-                                hosts to this runtime entity.
-                              </div>
-                            </>
-                          }
-                          summary={
-                            <span className="mono">
-                              {dossier.asset_type}:{dossier.asset_id}
-                              {(dossier.mappings ?? []).length > 0
-                                ? ` · ${(dossier.mappings ?? [])
-                                    .map((m) => `${m.match_kind}:${m.pattern}`)
-                                    .join(', ')}`
-                                : ''}
-                            </span>
-                          }
-                          expandedContent={
-                            <div className="mono" style={{ display: 'grid', gap: 4 }}>
-                              <div>
-                                Asset: {dossier.asset_type}:{dossier.asset_id}
-                              </div>
-                              {dossier.resolved_target && (
-                                <div>Resolved target: {dossier.resolved_target}</div>
-                              )}
-                              {dossier.asset?.region && <div>Region: {dossier.asset.region}</div>}
-                              {(dossier.mappings ?? []).length > 0 ? (
-                                (dossier.mappings ?? []).map((m) => (
-                                  <div key={m.id}>
-                                    {m.match_kind}: {m.pattern}
-                                  </div>
-                                ))
-                              ) : (
-                                <div style={{ color: 'var(--text-muted)' }}>
-                                  No explicit asset mappings linked.
+                          <InspectorCard
+                            id="image-integrity"
+                            label="Image & Integrity"
+                            badge={
+                              <span className="sbx-badge sbx-badge-low mono tabular">
+                                {dossier.drift?.active_containers ?? (dossier.containers ?? []).length}{' '}
+                                {(dossier.drift?.active_containers ?? (dossier.containers ?? []).length) === 1
+                                  ? 'ctr'
+                                  : 'ctrs'}
+                              </span>
+                            }
+                            hoverContent={
+                              <>
+                                <div className="sbx-m2a-card-head">
+                                  <span className="sbx-m2a-card-title">Digest Drift Verification</span>
                                 </div>
-                              )}
-                            </div>
-                          }
-                        />
-                      </div>
-                    )}
+                                <div className="sbx-m2a-card-sub">
+                                  Verifies live container SHA-256 digests against the latest CI image
+                                  scan to detect unverified or drifted deployments.
+                                </div>
+                              </>
+                            }
+                            summary={
+                              <span className="mono">
+                                {dossier.drift?.reason
+                                  ? `${shortDigest(dossier.drift.running_digest) || 'no digest'} · ${dossier.drift.reason}`
+                                  : shortDigest(dossier.drift?.running_digest || dossier.asset?.image_digest) ||
+                                    'No container image digest observed.'}
+                              </span>
+                            }
+                            expandedContent={
+                              <dl className="sbx-m2a-kv-grid">
+                                <div className="sbx-m2a-kv">
+                                  <dt className="sbx-m2a-kv-k">Running Digest</dt>
+                                  <dd className="sbx-m2a-kv-v">
+                                    {dossier.drift?.running_digest || dossier.asset?.image_digest || '—'}
+                                  </dd>
+                                </div>
+                                {dossier.drift?.expected_digest && (
+                                  <div className="sbx-m2a-kv">
+                                    <dt className="sbx-m2a-kv-k">Expected Digest</dt>
+                                    <dd className="sbx-m2a-kv-v" style={{ color: 'var(--sev-ok)' }}>
+                                      {dossier.drift.expected_digest}
+                                    </dd>
+                                  </div>
+                                )}
+                                {dossier.asset?.commit_sha && (
+                                  <div className="sbx-m2a-kv">
+                                    <dt className="sbx-m2a-kv-k">Commit SHA</dt>
+                                    <dd className="sbx-m2a-kv-v">{dossier.asset.commit_sha}</dd>
+                                  </div>
+                                )}
+                                {dossier.drift?.reason && (
+                                  <div className="sbx-m2a-kv">
+                                    <dt className="sbx-m2a-kv-k">Verification Status</dt>
+                                    <dd className="sbx-m2a-kv-v" style={{ color: 'var(--text-secondary)' }}>
+                                      {dossier.drift.reason}
+                                    </dd>
+                                  </div>
+                                )}
+                              </dl>
+                            }
+                          />
 
-                    {/* Code-to-Runtime Findings (7 Pillars + LoC Viewer) */}
-                    {showFindingsSection && (
-                      <div style={{ display: 'grid', gap: 8, minWidth: 0 }}>
+                          {dossier.toxic && (dossier.toxic.factors ?? []).length > 0 && (
+                            <InspectorCard
+                              id="toxic-risk"
+                              label="Toxic Risk Score"
+                              badge={
+                                <span
+                                  className={`sbx-badge ${sevBadgeClass(dossier.toxic.severity)} tabular`}
+                                >
+                                  {dossier.toxic.score}/100
+                                </span>
+                              }
+                              hoverContent={
+                                <>
+                                  <div className="sbx-m2a-card-head">
+                                    <span className="sbx-m2a-card-title">Toxic Score Drivers</span>
+                                    <span
+                                      className={`sbx-badge ${sevBadgeClass(dossier.toxic.severity)} tabular`}
+                                    >
+                                      {dossier.toxic.score}/100
+                                    </span>
+                                  </div>
+                                  <div className="sbx-m2a-factor-list">
+                                    {(dossier.toxic.factors ?? []).map((f) => (
+                                      <div key={`hc-${f.kind}-${f.label}`} className="sbx-m2a-factor-item">
+                                        <span>{f.label}</span>
+                                        <span className="mono tabular">+{f.points} pts</span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </>
+                              }
+                              summary={
+                                <span>
+                                  {(dossier.toxic.factors ?? [])
+                                    .map((f) => `${f.label} +${f.points}`)
+                                    .join(' · ')}
+                                </span>
+                              }
+                              expandedContent={
+                                <div className="sbx-m2a-factor-list">
+                                  {(dossier.toxic.factors ?? []).map((f) => (
+                                    <div key={`det-${f.kind}-${f.label}`} className="sbx-m2a-factor-item">
+                                      <div>
+                                        <div style={{ fontWeight: 500, color: 'var(--text-primary)' }}>
+                                          {f.label}
+                                        </div>
+                                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                                          {f.detail ?? f.kind}
+                                        </div>
+                                      </div>
+                                      <span
+                                        className={`sbx-badge ${
+                                          f.points >= 20 ? 'sbx-badge-critical' : 'sbx-badge-high'
+                                        } tabular`}
+                                      >
+                                        +{f.points}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              }
+                            />
+                          )}
+
+                          <InspectorCard
+                            id="asset-context"
+                            label="Identity & Mappings"
+                            badge={
+                              <span className="sbx-badge sbx-badge-low mono tabular">
+                                {(dossier.mappings ?? []).length} linked
+                              </span>
+                            }
+                            hoverContent={
+                              <>
+                                <div className="sbx-m2a-card-head">
+                                  <span className="sbx-m2a-card-title">Asset Correlation Keys</span>
+                                </div>
+                                <div className="sbx-m2a-card-sub">
+                                  Links repositories, WAF hosts, DAST targets, cloud ARNs, and DB
+                                  hosts to this runtime entity.
+                                </div>
+                              </>
+                            }
+                            summary={
+                              <span className="mono">
+                                {dossier.asset_type}:{dossier.asset_id}
+                                {(dossier.mappings ?? []).length > 0
+                                  ? ` · ${(dossier.mappings ?? [])
+                                      .map((m) => `${m.match_kind} ${m.pattern}`)
+                                      .join(', ')}`
+                                  : ''}
+                              </span>
+                            }
+                            expandedContent={
+                              <dl className="sbx-m2a-kv-grid">
+                                <div className="sbx-m2a-kv">
+                                  <dt className="sbx-m2a-kv-k">Asset</dt>
+                                  <dd className="sbx-m2a-kv-v">
+                                    {dossier.asset_type}:{dossier.asset_id}
+                                  </dd>
+                                </div>
+                                {dossier.resolved_target && (
+                                  <div className="sbx-m2a-kv">
+                                    <dt className="sbx-m2a-kv-k">Resolved Target</dt>
+                                    <dd className="sbx-m2a-kv-v">{dossier.resolved_target}</dd>
+                                  </div>
+                                )}
+                                {dossier.asset?.region && (
+                                  <div className="sbx-m2a-kv">
+                                    <dt className="sbx-m2a-kv-k">Region</dt>
+                                    <dd className="sbx-m2a-kv-v">{dossier.asset.region}</dd>
+                                  </div>
+                                )}
+                                {(dossier.mappings ?? []).length > 0 ? (
+                                  (dossier.mappings ?? []).map((m) => (
+                                    <div key={m.id} className="sbx-m2a-kv">
+                                      <dt className="sbx-m2a-kv-k">{m.match_kind}</dt>
+                                      <dd className="sbx-m2a-kv-v">{m.pattern}</dd>
+                                    </div>
+                                  ))
+                                ) : (
+                                  <div className="sbx-m2a-kv">
+                                    <dt className="sbx-m2a-kv-k">Mappings</dt>
+                                    <dd className="sbx-m2a-kv-v" style={{ color: 'var(--text-muted)' }}>
+                                      None linked
+                                    </dd>
+                                  </div>
+                                )}
+                              </dl>
+                            }
+                          />
+                        </div>
+                      );
+
+                      const findingsBlock = (
+                        <div style={{ display: 'grid', gap: 8, minWidth: 0 }}>
                         <div className="sbx-dossier-section-title">
                           Findings ({(dossier.findings ?? []).length})
                         </div>
@@ -2073,13 +2083,12 @@ export function PostureView({
                           </div>
                         )}
                       </div>
-                    )}
+                      );
 
-                    {/* Runtime Context: Egress & TLS Issuers with 1-Click Trust & AlertDialog Bulk Trust */}
-                    {showRuntimeSection &&
-                      ((dossier.observed_egress ?? []).length > 0 ||
-                        (dossier.observed_tls_issuers ?? []).length > 0) && (
-                        <div style={{ display: 'grid', gap: 8, minWidth: 0 }}>
+                      const runtimeBlock =
+                        (dossier.observed_egress ?? []).length > 0 ||
+                        (dossier.observed_tls_issuers ?? []).length > 0 ? (
+                          <div style={{ display: 'grid', gap: 8, minWidth: 0 }}>
                           <div
                             style={{
                               display: 'flex',
@@ -2174,7 +2183,7 @@ export function PostureView({
                                     </span>
                                   )}
                                   {eg.state === 'anomalous' && (
-                                    <span className="sbx-badge sbx-badge-critical">NEW</span>
+                                    <span className="sbx-badge sbx-badge-critical">Anomalous</span>
                                   )}
                                   {eg.state === 'trusted' && (
                                     <span className="sbx-badge sbx-badge-ok">TRUSTED</span>
@@ -2269,7 +2278,7 @@ export function PostureView({
                                     </span>
                                   )}
                                   {tls.state === 'anomalous' && (
-                                    <span className="sbx-badge sbx-badge-critical">NEW TLS CA</span>
+                                    <span className="sbx-badge sbx-badge-critical">Anomalous TLS CA</span>
                                   )}
                                   {tls.state === 'trusted' && (
                                     <span className="sbx-badge sbx-badge-ok">TRUSTED</span>
@@ -2293,10 +2302,16 @@ export function PostureView({
                             );
                           })}
                         </div>
-                      )}
+                        ) : null;
 
-                    {/* Linked Attack Stories */}
-                    {showActivitySection && (dossier.stories ?? []).length > 0 && (
+                      const hasActivity =
+                        (dossier.stories ?? []).length > 0 ||
+                        (dossier.recent_signals ?? []).length > 0 ||
+                        (dossier.recent_traces ?? []).length > 0;
+
+                      const activityBlock = hasActivity ? (
+                        <>
+                          {(dossier.stories ?? []).length > 0 && (
                       <div
                         style={{ display: 'grid', gap: 6, minWidth: 0 }}
                         data-testid="dossier-linked-stories"
@@ -2358,7 +2373,7 @@ export function PostureView({
                     )}
 
                     {/* Recent Security Signals */}
-                    {showActivitySection && (dossier.recent_signals ?? []).length > 0 && (
+                    {(dossier.recent_signals ?? []).length > 0 && (
                       <div
                         style={{ display: 'grid', gap: 6, minWidth: 0 }}
                         data-testid="dossier-recent-signals"
@@ -2424,7 +2439,7 @@ export function PostureView({
                     )}
 
                     {/* Recent Traces */}
-                    {showActivitySection && (dossier.recent_traces ?? []).length > 0 && (
+                    {(dossier.recent_traces ?? []).length > 0 && (
                       <div style={{ display: 'grid', gap: 6, minWidth: 0 }}>
                         <div className="sbx-dossier-section-title">Recent Traces</div>
                         {(dossier.recent_traces ?? []).slice(0, 5).map((tr) => (
@@ -2483,6 +2498,63 @@ export function PostureView({
                         ))}
                       </div>
                     )}
+                        </>
+                      ) : null;
+
+                      return (
+                        <Tabs<DossierTabId>
+                          value={dossierTab}
+                          onValueChange={(val) => {
+                            if (!val) return;
+                            setDossierTab(val);
+                            recordAgentTelemetry({
+                              kind: 'action',
+                              name: 'posture.dossier_tab',
+                              detail: { tab: val, asset: selectedAsset },
+                            });
+                          }}
+                        >
+                          <TabsList aria-label="Asset dossier sections" className="sbx-m2a-tabs-list">
+                            <TabsTab value="all">Overview</TabsTab>
+                            <TabsTab value="findings">
+                              Findings ({(dossier.findings ?? []).length})
+                            </TabsTab>
+                            <TabsTab value="runtime">Runtime ({dossierRuntimeCount})</TabsTab>
+                            <TabsTab value="activity">Activity ({dossierActivityCount})</TabsTab>
+                            <TabsIndicator />
+                          </TabsList>
+                          <TabsPanel value="all" className="sbx-m2a-tabs-panel">
+                            {dossierTab === 'all' && (
+                              <>
+                                {overviewCardsBlock}
+                                {findingsBlock}
+                                {runtimeBlock}
+                                {activityBlock}
+                              </>
+                            )}
+                          </TabsPanel>
+                          <TabsPanel value="findings" className="sbx-m2a-tabs-panel">
+                            {dossierTab === 'findings' && findingsBlock}
+                          </TabsPanel>
+                          <TabsPanel value="runtime" className="sbx-m2a-tabs-panel">
+                            {dossierTab === 'runtime' &&
+                              (runtimeBlock ?? (
+                                <div className="sbx-m2a-empty-note">
+                                  No runtime drift or anomaly baselines recorded for this asset.
+                                </div>
+                              ))}
+                          </TabsPanel>
+                          <TabsPanel value="activity" className="sbx-m2a-tabs-panel">
+                            {dossierTab === 'activity' &&
+                              (activityBlock ?? (
+                                <div className="sbx-m2a-empty-note">
+                                  No recent stories, signals, or traces recorded for this asset.
+                                </div>
+                              ))}
+                          </TabsPanel>
+                        </Tabs>
+                      );
+                    })()}
                   </div>
                 )}
               </div>
@@ -2517,12 +2589,18 @@ export function PostureView({
                         </span>
                         <span className="sbx-badge sbx-badge-low">{activeStory.status}</span>
                         {activeStory.primary_actor && (
-                          <span
-                            className="mono sbx-wrap-anywhere"
-                            style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}
-                          >
-                            Actor {activeStory.primary_actor}
-                          </span>
+                          <Tooltip content={`Search logs for ${activeStory.primary_actor} in Explorer`}>
+                            <button
+                              type="button"
+                              className="sbx-link-btn mono sbx-wrap-anywhere"
+                              style={{ fontSize: 12 }}
+                              onClick={() =>
+                                onPivotExplorer(`logs | search "${activeStory.primary_actor}"`)
+                              }
+                            >
+                              <IconExplorer size={11} /> {activeStory.primary_actor}
+                            </button>
+                          </Tooltip>
                         )}
                       </div>
                       <h2 className="sbx-wrap-anywhere" style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
@@ -2568,68 +2646,89 @@ export function PostureView({
                     </div>
 
                     {/* MITRE & Affected Services */}
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                      {(activeStory.mitre_tactics ?? []).map((tac) => (
-                        <HoverCard key={tac}>
-                          <HoverCardTrigger
-                            render={
+                    <dl className="sbx-m2a-meta-rows">
+                      {(activeStory.mitre_tactics ?? []).length > 0 && (
+                        <div className="sbx-m2a-meta-row">
+                          <dt className="sbx-m2a-meta-k">Tactics</dt>
+                          <dd className="sbx-m2a-meta-v">
+                            {(activeStory.mitre_tactics ?? []).map((tac) => (
+                              <HoverCard key={tac}>
+                                <HoverCardTrigger
+                                  render={
+                                    <button
+                                      type="button"
+                                      className="sbx-badge sbx-badge-high mono"
+                                      onClick={() => onJumpToSiem({ tab: 'mitre' })}
+                                    >
+                                      {tac}
+                                    </button>
+                                  }
+                                />
+                                <HoverCardContent side="top" align="start" className="sbx-m2a-card">
+                                  <HoverCardArrow />
+                                  <div className="sbx-m2a-card-head">
+                                    <span className="sbx-m2a-card-title">MITRE ATT&amp;CK Tactic</span>
+                                    <span className="sbx-badge sbx-badge-high mono">{tac}</span>
+                                  </div>
+                                  <div className="sbx-m2a-card-sub">
+                                    Observed stage in kill-chain correlation. Open in the SIEM
+                                    ATT&amp;CK Matrix for full coverage.
+                                  </div>
+                                </HoverCardContent>
+                              </HoverCard>
+                            ))}
+                          </dd>
+                        </div>
+                      )}
+                      {(activeStory.mitre_techniques ?? []).length > 0 && (
+                        <div className="sbx-m2a-meta-row">
+                          <dt className="sbx-m2a-meta-k">Techniques</dt>
+                          <dd className="sbx-m2a-meta-v">
+                            {(activeStory.mitre_techniques ?? []).map((tech) => (
+                              <HoverCard key={tech}>
+                                <HoverCardTrigger
+                                  render={
+                                    <button
+                                      type="button"
+                                      className="sbx-badge sbx-badge-low mono"
+                                      onClick={() => onJumpToSiem({ tab: 'mitre', technique: tech })}
+                                    >
+                                      {tech}
+                                    </button>
+                                  }
+                                />
+                                <HoverCardContent side="top" align="start" className="sbx-m2a-card">
+                                  <HoverCardArrow />
+                                  <div className="sbx-m2a-card-head">
+                                    <span className="sbx-m2a-card-title">Technique {tech}</span>
+                                  </div>
+                                  <div className="sbx-m2a-card-sub">
+                                    Open {tech} detection rules and active signals in SIEM.
+                                  </div>
+                                </HoverCardContent>
+                              </HoverCard>
+                            ))}
+                          </dd>
+                        </div>
+                      )}
+                      {(activeStory.affected_services ?? []).length > 0 && (
+                        <div className="sbx-m2a-meta-row">
+                          <dt className="sbx-m2a-meta-k">Services</dt>
+                          <dd className="sbx-m2a-meta-v">
+                            {(activeStory.affected_services ?? []).map((svc) => (
                               <button
+                                key={svc}
                                 type="button"
-                                className="sbx-badge sbx-badge-high mono"
-                                onClick={() => onJumpToSiem({ tab: 'mitre' })}
+                                className="sbx-m2a-info-chip"
+                                onClick={() => selectAsset(`service:${svc}`)}
                               >
-                                {tac}
+                                {svc}
                               </button>
-                            }
-                          />
-                          <HoverCardContent side="top" align="start" className="sbx-m2a-card">
-                            <HoverCardArrow />
-                            <div className="sbx-m2a-card-head">
-                              <span className="sbx-m2a-card-title">MITRE ATT&amp;CK Tactic</span>
-                              <span className="sbx-badge sbx-badge-high mono">{tac}</span>
-                            </div>
-                            <div className="sbx-m2a-card-sub">
-                              Observed stage in kill-chain correlation. Click to inspect full
-                              coverage in the SIEM ATT&amp;CK Matrix.
-                            </div>
-                          </HoverCardContent>
-                        </HoverCard>
-                      ))}
-                      {(activeStory.mitre_techniques ?? []).map((tech) => (
-                        <HoverCard key={tech}>
-                          <HoverCardTrigger
-                            render={
-                              <button
-                                type="button"
-                                className="sbx-badge sbx-badge-low mono"
-                                onClick={() => onJumpToSiem({ tab: 'mitre', technique: tech })}
-                              >
-                                {tech}
-                              </button>
-                            }
-                          />
-                          <HoverCardContent side="top" align="start" className="sbx-m2a-card">
-                            <HoverCardArrow />
-                            <div className="sbx-m2a-card-head">
-                              <span className="sbx-m2a-card-title">Technique {tech}</span>
-                            </div>
-                            <div className="sbx-m2a-card-sub">
-                              Click to pivot directly to {tech} detection rules and active signals.
-                            </div>
-                          </HoverCardContent>
-                        </HoverCard>
-                      ))}
-                      {(activeStory.affected_services ?? []).map((svc) => (
-                        <button
-                          key={svc}
-                          type="button"
-                          className="sbx-btn sbx-btn-xs mono"
-                          onClick={() => selectAsset(`service:${svc}`)}
-                        >
-                          {svc}
-                        </button>
-                      ))}
-                    </div>
+                            ))}
+                          </dd>
+                        </div>
+                      )}
+                    </dl>
 
                     {/* Chronological Kill-Chain Timeline (@ui-sdk/react/timeline) */}
                     <div style={{ display: 'grid', gap: 8, minWidth: 0 }}>
@@ -2673,13 +2772,18 @@ export function PostureView({
                                   </div>
                                 )}
                                 {ev.file_path && (
-                                  <div
-                                    className="mono sbx-wrap-anywhere"
-                                    style={{ fontSize: 10.5, color: 'var(--accent-cyan)', marginTop: 2 }}
+                                  <button
+                                    type="button"
+                                    className="sbx-link-btn mono sbx-wrap-anywhere"
+                                    style={{ fontSize: 11, marginTop: 4 }}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onJumpToScans({ tab: 'findings' });
+                                    }}
                                   >
-                                    {ev.file_path}
+                                    <IconScans size={10} /> {ev.file_path}
                                     {ev.start_line ? `:${ev.start_line}` : ''}
-                                  </div>
+                                  </button>
                                 )}
                                 <div className="sbx-m2a-timeline-actions">
                                   {ev.trace_id && (
@@ -2764,8 +2868,10 @@ export function PostureView({
                           <span className={`sbx-badge ${sevBadgeClass(stories[0].severity)}`}>
                             {stories[0].severity.toUpperCase()}
                           </span>
-                        ) : (
+                        ) : hasRuntimeTelemetry ? (
                           <span className="sbx-badge sbx-badge-ok">CLEAR</span>
+                        ) : (
+                          <span className="sbx-badge sbx-badge-low">UNKNOWN</span>
                         )
                       }
                       hoverContent={
@@ -2785,26 +2891,42 @@ export function PostureView({
                       summary={
                         stories[0]
                           ? stories[0].title
-                          : 'No active multi-stage kill chains detected in this window.'
+                          : hasRuntimeTelemetry
+                            ? 'No active multi-stage kill chains detected in this window.'
+                            : 'Telemetry uninstrumented — connect runtime sensors to detect kill chains.'
                       }
                       expandedContent={
                         stories[0] ? (
-                          <div style={{ display: 'grid', gap: 4 }}>
-                            <div style={{ fontWeight: 500, color: 'var(--text-primary)' }}>
-                              {stories[0].title}
+                          <dl className="sbx-m2a-kv-grid">
+                            <div className="sbx-m2a-kv" style={{ gridColumn: '1 / -1' }}>
+                              <dt className="sbx-m2a-kv-k">Story</dt>
+                              <dd className="sbx-m2a-kv-v">{stories[0].title}</dd>
                             </div>
-                            <div className="mono" style={{ fontSize: 11 }}>
-                              Actor: {stories[0].primary_actor || 'unknown'} ·{' '}
-                              {stories[0].signal_count} correlated signals
+                            <div className="sbx-m2a-kv">
+                              <dt className="sbx-m2a-kv-k">Primary Actor</dt>
+                              <dd className="sbx-m2a-kv-v">
+                                {stories[0].primary_actor || 'unknown'}
+                              </dd>
+                            </div>
+                            <div className="sbx-m2a-kv">
+                              <dt className="sbx-m2a-kv-k">Signals</dt>
+                              <dd className="sbx-m2a-kv-v tabular">{stories[0].signal_count}</dd>
                             </div>
                             {(stories[0].affected_services ?? []).length > 0 && (
-                              <div className="mono" style={{ fontSize: 11 }}>
-                                Services: {stories[0].affected_services.join(', ')}
+                              <div className="sbx-m2a-kv" style={{ gridColumn: '1 / -1' }}>
+                                <dt className="sbx-m2a-kv-k">Affected Services</dt>
+                                <dd className="sbx-m2a-kv-v">
+                                  {stories[0].affected_services.join(', ')}
+                                </dd>
                               </div>
                             )}
-                          </div>
+                          </dl>
                         ) : (
-                          <span>No active multi-stage kill chains detected in this window.</span>
+                          <span>
+                            {hasRuntimeTelemetry
+                              ? 'No active multi-stage kill chains detected in this window.'
+                              : 'Telemetry uninstrumented — connect runtime sensors to detect kill chains.'}
+                          </span>
                         )
                       }
                       actionLabel={stories[0] ? 'Open story' : undefined}
@@ -2821,8 +2943,10 @@ export function PostureView({
                           >
                             {toxicList[0].score}/100
                           </span>
-                        ) : (
+                        ) : hasRuntimeTelemetry ? (
                           <span className="sbx-badge sbx-badge-ok">LOW</span>
+                        ) : (
+                          <span className="sbx-badge sbx-badge-low">UNKNOWN</span>
                         )
                       }
                       hoverContent={
@@ -3026,7 +3150,7 @@ export function PostureView({
                   <th>Severity</th>
                   <th>Story</th>
                   <th>Actor</th>
-                  <th style={{ textAlign: 'right' }}>Sig</th>
+                  <th style={{ textAlign: 'right' }}>Signals</th>
                   <th style={{ textAlign: 'right' }}>Age</th>
                 </tr>
               </thead>
@@ -3037,7 +3161,7 @@ export function PostureView({
                   <tr>
                     <td
                       colSpan={6}
-                      style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 18 }}
+                      style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 16 }}
                     >
                       No active attack stories in this window.
                     </td>
@@ -3126,7 +3250,7 @@ export function PostureView({
                             </HoverCardContent>
                           </HoverCard>
                         </td>
-                        <td className="mono sbx-cell-truncate" style={{ fontSize: 11.5 }}>
+                        <td className="mono sbx-cell-truncate" style={{ fontSize: 12 }}>
                           <HoverCard>
                             <HoverCardTrigger
                               render={
@@ -3135,6 +3259,14 @@ export function PostureView({
                                   className="sbx-m2a-inline-trigger sbx-cell-truncate"
                                   style={{ width: '100%' }}
                                   aria-label={`Actor details for ${st.primary_actor || st.affected_services[0] || st.title} (story ${idx + 1})`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (st.primary_actor) {
+                                      onPivotExplorer(`logs | search "${st.primary_actor}"`);
+                                    } else if (st.affected_services[0]) {
+                                      selectAsset(`service:${st.affected_services[0]}`);
+                                    }
+                                  }}
                                 >
                                   {st.primary_actor || (st.affected_services[0] ?? '—')}
                                 </button>
@@ -3151,6 +3283,19 @@ export function PostureView({
                                 First seen {formatRelativeAge(st.first_seen_ts)} · Last seen{' '}
                                 {formatRelativeAge(st.last_seen_ts)}
                               </div>
+                              {st.primary_actor && (
+                                <div className="sbx-m2a-card-actions">
+                                  <button
+                                    type="button"
+                                    className="sbx-btn sbx-btn-xs sbx-btn-primary"
+                                    onClick={() =>
+                                      onPivotExplorer(`logs | search "${st.primary_actor}"`)
+                                    }
+                                  >
+                                    <IconExplorer size={11} /> Query in Explorer
+                                  </button>
+                                </div>
+                              )}
                             </HoverCardContent>
                           </HoverCard>
                         </td>
@@ -3324,7 +3469,22 @@ export function PostureView({
                                 <div className="sbx-m2a-kv">
                                   <span className="sbx-m2a-kv-k">Datastores</span>
                                   <span className="sbx-m2a-kv-v">
-                                    {(tc.datastores ?? []).join(', ') || '—'}
+                                    {(tc.datastores ?? []).length > 0 ? (
+                                      <span style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                                        {(tc.datastores ?? []).map((ds) => (
+                                          <button
+                                            key={ds}
+                                            type="button"
+                                            className="sbx-m2a-info-chip"
+                                            onClick={() => selectAsset(`datastore:${ds}`)}
+                                          >
+                                            {ds}
+                                          </button>
+                                        ))}
+                                      </span>
+                                    ) : (
+                                      '—'
+                                    )}
                                   </span>
                                 </div>
                               </div>
@@ -3535,9 +3695,18 @@ export function PostureView({
                             <div className="sbx-m2a-card-head">
                               <span className="sbx-m2a-card-title">{m.match_kind}</span>
                             </div>
-                            <div className="mono sbx-wrap-anywhere" style={{ fontSize: 11.5 }}>
-                              {m.pattern} → {m.target_asset_type}:{m.target_asset_id}
-                            </div>
+                            <dl className="sbx-m2a-kv-grid">
+                              <div className="sbx-m2a-kv">
+                                <dt className="sbx-m2a-kv-k">Pattern</dt>
+                                <dd className="sbx-m2a-kv-v">{m.pattern}</dd>
+                              </div>
+                              <div className="sbx-m2a-kv">
+                                <dt className="sbx-m2a-kv-k">Target Asset</dt>
+                                <dd className="sbx-m2a-kv-v">
+                                  {m.target_asset_type}:{m.target_asset_id}
+                                </dd>
+                              </div>
+                            </dl>
                           </HoverCardContent>
                         </HoverCard>
                       </td>

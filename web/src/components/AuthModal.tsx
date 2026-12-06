@@ -221,15 +221,6 @@ export function AuthModal({
                   <FieldLabel htmlFor="sbx-auth-email" className="sbx-m3b-label">
                     Email
                   </FieldLabel>
-                  <Tooltip content="Workspace account email assigned an owner, admin, operator, analyst, or viewer role">
-                    <button
-                      type="button"
-                      className="sbx-m3b-info-btn"
-                      aria-label="RBAC hint — Email sign-in help"
-                    >
-                      RBAC hint
-                    </button>
-                  </Tooltip>
                 </div>
                 <input
                   id="sbx-auth-email"
@@ -248,16 +239,6 @@ export function AuthModal({
                   <FieldLabel htmlFor="sbx-auth-password" className="sbx-m3b-label">
                     Password
                   </FieldLabel>
-                  <Tooltip content="Secret input is automatically redacted from Agent Bridge telemetry and snapshots">
-                    <button
-                      type="button"
-                      className="sbx-badge sbx-badge-low mono"
-                      style={{ fontSize: 10 }}
-                      aria-label="Secret input redaction active"
-                    >
-                      secret
-                    </button>
-                  </Tooltip>
                 </div>
                 <PasswordInput
                   value={password}
@@ -269,7 +250,6 @@ export function AuthModal({
                     id="sbx-auth-password"
                     className="sbx-input"
                     data-agent-secret=""
-                    placeholder="Enter workspace password"
                     onChange={(e) => setPassword(e.target.value)}
                   />
                   <PasswordInputToggle aria-label="Show / Hide masked field (auth-pass)">

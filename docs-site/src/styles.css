@@ -10,7 +10,7 @@
 
   --text-primary: #f1f5f9;
   --text-secondary: #94a3b8;
-  --text-muted: #64748b;
+  --text-muted: #8b9bb4;
 
   --accent-primary: #38bdf8;
   --accent-primary-subtle: rgba(56, 189, 248, 0.12);
@@ -317,6 +317,11 @@ input {
   display: none;
 }
 
+/* Desktop already displays the right-hand "On this page" TOC; avoid duplicating it in the left rail. */
+.docs-sidebar .nav-sublist {
+  display: none;
+}
+
 .nav-subitem {
   display: block;
   padding: 4px 8px;
@@ -383,7 +388,34 @@ input {
 }
 
 .heading-anchor {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.heading-anchor-hash {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  font-weight: 500;
+  color: var(--accent-primary);
+  opacity: 0;
+  transition: opacity var(--dur-press) var(--ease-out-strong);
+}
+
+.heading-anchor:focus-visible .heading-anchor-hash,
+.heading-anchor[data-copied='true'] .heading-anchor-hash {
+  opacity: 1;
+}
+
+.heading-anchor-copied {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent-primary);
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--accent-primary-border);
+  background: var(--accent-primary-subtle);
 }
 
 .doc-p {
@@ -837,7 +869,7 @@ input {
 }
 
 /* Syntax tokens */
-.tok-comment { color: #64748b; font-style: italic; }
+.tok-comment { color: #8b9bb4; font-style: italic; }
 .tok-string { color: #86efac; }
 .tok-keyword { color: #f472b6; }
 .tok-source { color: #38bdf8; font-weight: 600; }
@@ -854,6 +886,9 @@ input {
 
 /* Touch-safe hover only */
 @media (hover: hover) and (pointer: fine) {
+  .heading-anchor:hover .heading-anchor-hash {
+    opacity: 1;
+  }
   .header-links a:not(.btn):hover,
   .toc-link:hover {
     color: var(--text-primary);
@@ -903,6 +938,9 @@ input {
   }
   .docs-toc {
     display: none;
+  }
+  .docs-sidebar .nav-sublist:not([hidden]) {
+    display: flex;
   }
   .docs-main {
     padding: 32px 28px 64px;

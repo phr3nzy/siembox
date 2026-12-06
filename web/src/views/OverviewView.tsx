@@ -31,7 +31,7 @@ import {
   IconChevronDown,
   IconExplorer,
   IconMetrics,
-  IconMoreHorizontal,
+  IconMoreVertical,
   IconRefresh,
   IconSiem,
   IconTraces,
@@ -56,7 +56,6 @@ import {
   MenuGroup,
   MenuGroupLabel,
   MenuItem,
-  MenuSeparator,
   MenuTrigger,
   Popover,
   PopoverArrow,
@@ -400,7 +399,8 @@ export function OverviewView({
     0
   );
 
-  const healthyServices = (services ?? []).filter((s) => s.errors === 0).length;
+  const instrumentedServices = (services ?? []).filter((s) => s.requests > 0);
+  const healthyServices = instrumentedServices.filter((s) => s.errors === 0).length;
   const scanRecentRuns = (scans?.recent_runs ?? []).slice(0, 4);
   const scannerEntries = Object.entries(scans?.by_scanner ?? {}).sort((a, b) => b[1] - a[1]);
 
@@ -555,7 +555,6 @@ export function OverviewView({
                       <span>Active signals</span>
                       <span className="mono">{formatNumber(totalOpenSignals, 0)}</span>
                     </div>
-                    <div className="sbx-m2b-card-note">Click to inspect YAML rules &amp; replay studio.</div>
                   </div>
                 </HoverCardContent>
               </HoverCard>
@@ -579,7 +578,7 @@ export function OverviewView({
                   render={
                     <button
                       type="button"
-                      className="sbx-m2b-kpi-trigger sbx-kpi-hero-value sbx-fade-in"
+                      className="sbx-m2b-kpi-trigger sbx-kpi-hero-value"
                       aria-label={`${formatCompactCount(totalOpenSignals)} open signals (${formatNumber(totalOpenSignals, 0)})`}
                       {...kpiRoving.getItemProps<HTMLButtonElement>('signals', {
                         preferred: true,
@@ -590,7 +589,9 @@ export function OverviewView({
                                 ? 'var(--sev-critical-text)'
                                 : totalOpenSignals > 0
                                 ? 'var(--sev-high)'
-                                : 'var(--sev-ok)',
+                                : (posture?.enabled_rules ?? posture?.total_rules ?? 0) > 0
+                                ? 'var(--sev-ok)'
+                                : 'var(--text-muted)',
                           },
                           onClick: () => {
                             kpiRoving.remember('signals');
@@ -628,9 +629,6 @@ export function OverviewView({
                       <span className="mono">
                         {formatNumber(triagingSignals, 0)} / {formatNumber(escalatedSignals, 0)}
                       </span>
-                    </div>
-                    <div className="sbx-m2b-card-note">
-                      Press Enter or click to open SIEM Signals queue.
                     </div>
                   </div>
                 </HoverCardContent>
@@ -675,9 +673,6 @@ export function OverviewView({
                           <div className="sbx-ui-card-row">
                             <span>Share of active</span>
                             <span className="mono">{share}%</span>
-                          </div>
-                          <div className="sbx-m2b-card-note">
-                            Click to filter SIEM Signals by {sev}.
                           </div>
                         </div>
                       </HoverCardContent>
@@ -788,7 +783,7 @@ export function OverviewView({
         </div>
 
         {/* Cell 2: Ingest rate & durability buffer */}
-        <div className="sbx-posture-cell" style={{ minHeight: 136 }}>
+        <div className="sbx-posture-cell sbx-m2b-supporting-cell" style={{ minHeight: 136 }}>
           <div className="sbx-kpi-head">
             <span className="sbx-kpi-label">Ingest rate</span>
             {(posture?.live_subscribers ?? 0) > 0 && (
@@ -831,7 +826,7 @@ export function OverviewView({
             <>
               <Popover>
                 <PopoverTrigger
-                  className="sbx-m2b-kpi-trigger sbx-kpi-value sbx-fade-in"
+                  className="sbx-m2b-kpi-trigger sbx-kpi-value"
                   aria-label={`${posture ? formatNumber(posture.ingest_eps, 1) : '—'} EPS — Ingest rate details`}
                   {...kpiRoving.getItemProps<HTMLButtonElement>('ingest', {
                     props: {
@@ -1005,7 +1000,7 @@ export function OverviewView({
         </div>
 
         {/* Cell 3: Storage, Zstd Parquet Compression & Tiering */}
-        <div className="sbx-posture-cell" style={{ minHeight: 136 }}>
+        <div className="sbx-posture-cell sbx-m2b-supporting-cell" style={{ minHeight: 136 }}>
           <div className="sbx-kpi-head">
             <span className="sbx-kpi-label">Storage</span>
             {posture && posture.quota_bytes > 0 && (
@@ -1028,7 +1023,7 @@ export function OverviewView({
                   render={
                     <button
                       type="button"
-                      className="sbx-m2b-kpi-trigger sbx-kpi-value sbx-fade-in"
+                      className="sbx-m2b-kpi-trigger sbx-kpi-value"
                       aria-label={`${posture ? `${formatBytes(posture.storage_bytes)} / ${formatBytes(posture.quota_bytes)}` : '— / —'} — Storage used`}
                       {...kpiRoving.getItemProps<HTMLButtonElement>('storage', {
                         props: {
@@ -1278,7 +1273,7 @@ export function OverviewView({
         </div>
 
         {/* Cell 4: Open cases & active topology footprint */}
-        <div className="sbx-posture-cell" style={{ minHeight: 136 }}>
+        <div className="sbx-posture-cell sbx-m2b-supporting-cell" style={{ minHeight: 136 }}>
           <div className="sbx-kpi-head">
             <span className="sbx-kpi-label">Open cases</span>
             {posture?.tracked_entities !== undefined && (
@@ -1311,7 +1306,6 @@ export function OverviewView({
                         {formatNumber(posture.active_hosts ?? 0, 0)}
                       </span>
                     </div>
-                    <div className="sbx-m2b-card-note">Click to inspect entity risk leaderboard.</div>
                   </div>
                 </HoverCardContent>
               </HoverCard>
@@ -1327,7 +1321,7 @@ export function OverviewView({
             <>
               <Popover>
                 <PopoverTrigger
-                  className="sbx-m2b-kpi-trigger sbx-kpi-value sbx-fade-in"
+                  className="sbx-m2b-kpi-trigger sbx-kpi-value"
                   aria-label={`${posture ? formatNumber(posture.open_cases, 0) : '—'} — Open cases and topology breakdown`}
                   {...kpiRoving.getItemProps<HTMLButtonElement>('cases', {
                     props: {
@@ -1492,16 +1486,16 @@ export function OverviewView({
 
             <TabsPanel value="streams">
               <div className="sbx-table-wrap sbx-table-scroll-sm" style={{ minHeight: 220 }}>
-                <table className="sbx-table sbx-table-compact" style={{ minWidth: 530 }}>
+                <table className="sbx-table sbx-table-compact" style={{ minWidth: 552 }}>
                   <colgroup>
-                    <col style={{ width: 78 }} />
+                    <col style={{ width: 92 }} />
                     <col style={{ width: 60 }} />
-                    <col style={{ width: 38 }} />
-                    <col style={{ width: 58 }} />
-                    <col style={{ width: 58 }} />
                     <col style={{ width: 48 }} />
-                    <col style={{ width: 64 }} />
-                    <col style={{ width: 126 }} />
+                    <col style={{ width: 68 }} />
+                    <col style={{ width: 68 }} />
+                    <col style={{ width: 48 }} />
+                    <col style={{ width: 52 }} />
+                    <col style={{ width: 116 }} />
                   </colgroup>
                   <thead>
                     <tr>
@@ -1535,7 +1529,7 @@ export function OverviewView({
                           }
                         };
                         return (
-                          <tr key={st.signal} className="sbx-fade-in">
+                            <tr key={st.signal}>
                             <td style={{ fontWeight: 500 }}>
                               <HoverCard delay={240} closeDelay={100}>
                                 <HoverCardTrigger
@@ -1810,7 +1804,7 @@ export function OverviewView({
                                     className="sbx-m2b-icon-btn"
                                     aria-label={`Actions for ${st.signal} stream`}
                                   >
-                                    <IconMoreHorizontal size={12} />
+                                    <IconMoreVertical size={12} />
                                   </MenuTrigger>
                                   <MenuContent align="end" sideOffset={4} stopPropagation>
                                     <MenuGroup>
@@ -1990,239 +1984,121 @@ export function OverviewView({
             </div>
           ) : (
             <div style={{ minHeight: 220, display: 'flex', flexDirection: 'column' }}>
-              <div
-                style={{
-                  padding: '8px 12px',
-                  borderBottom: '1px solid var(--border-hairline)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 6,
-                }}
-              >
-                <div
-                  style={{
-                    display: 'flex',
-                    flexWrap: 'wrap',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 6,
-                  }}
-                >
-                  <div className="sbx-pill-row">
-                    <HoverCard delay={240} closeDelay={100}>
-                      <HoverCardTrigger
-                        render={
-                          <button
-                            type="button"
-                            className="sbx-m2b-inline-btn mono"
-                            style={{ fontSize: 11.5, fontWeight: 600, marginRight: 2 }}
-                            aria-label={`${formatCompactCount(scans?.open_findings ?? 0)} open — ${formatNumber(scans?.open_findings ?? 0, 0)} CI security findings`}
-                            onClick={() => onJumpToScans?.({ tab: 'findings' })}
-                          >
-                            {formatCompactCount(scans?.open_findings ?? 0)} open
-                          </button>
-                        }
-                      />
-                      <HoverCardContent side="bottom" align="start">
-                        <HoverCardArrow />
-                        <div className="sbx-ui-card-meta">
-                          <div className="sbx-ui-card-title">CI Security Posture</div>
-                          <div className="sbx-ui-card-row">
-                            <span>Open findings</span>
-                            <span className="mono">{formatNumber(scans?.open_findings ?? 0, 0)}</span>
-                          </div>
-                          <div className="sbx-ui-card-row">
-                            <span>Fixable / Resolved</span>
-                            <span className="mono">
-                              {formatNumber(scans?.fixable_open ?? 0, 0)} /{' '}
-                              {formatNumber(scans?.resolved_total ?? 0, 0)}
-                            </span>
-                          </div>
-                          <div className="sbx-ui-card-row">
-                            <span>Repos monitored</span>
-                            <span className="mono">{formatNumber(scans?.repos_monitored ?? 0, 0)}</span>
-                          </div>
+              <div className="sbx-m2b-scan-summary">
+                <div className="sbx-pill-row">
+                  <HoverCard delay={240} closeDelay={100}>
+                    <HoverCardTrigger
+                      render={
+                        <button
+                          type="button"
+                          className="sbx-m2b-inline-btn mono"
+                          style={{ fontSize: 11.5, fontWeight: 600 }}
+                          aria-label={`${formatCompactCount(scans?.open_findings ?? 0)} open — ${formatNumber(scans?.open_findings ?? 0, 0)} CI security findings`}
+                          onClick={() => onJumpToScans?.({ tab: 'findings' })}
+                        >
+                          {formatCompactCount(scans?.open_findings ?? 0)} open
+                        </button>
+                      }
+                    />
+                    <HoverCardContent side="bottom" align="start">
+                      <HoverCardArrow />
+                      <div className="sbx-ui-card-meta">
+                        <div className="sbx-ui-card-title">CI Security Posture</div>
+                        <div className="sbx-ui-card-row">
+                          <span>Open findings</span>
+                          <span className="mono">{formatNumber(scans?.open_findings ?? 0, 0)}</span>
                         </div>
-                      </HoverCardContent>
-                    </HoverCard>
-
-                    {(
-                      [
-                        ['critical', scans?.critical_open ?? 0],
-                        ['high', scans?.high_open ?? 0],
-                        ['medium', scans?.medium_open ?? 0],
-                        ['low', scans?.low_open ?? 0],
-                      ] as const
-                    ).map(([sev, cnt]) => (
-                      <HoverCard key={sev} delay={250} closeDelay={100}>
-                        <HoverCardTrigger
-                          render={
-                            <button
-                              type="button"
-                              className={`sbx-badge sbx-badge-${severityRank(sev)}`}
-                              aria-label={`${sev[0].toUpperCase()} ${formatCompactCount(cnt)} — ${formatNumber(cnt, 0)} open ${sev} scan findings`}
-                              onClick={() => onJumpToScans?.({ tab: 'findings', severity: sev })}
-                            >
-                              {sev[0].toUpperCase()} {formatCompactCount(cnt)}
-                            </button>
-                          }
-                        />
-                        <HoverCardContent side="bottom" align="start">
-                          <HoverCardArrow />
-                          <div className="sbx-ui-card-meta">
-                            <div className="sbx-ui-card-title" style={{ textTransform: 'capitalize' }}>
-                              {sev} Scan Findings
-                            </div>
-                            <div className="sbx-ui-card-row">
-                              <span>Open count</span>
-                              <span className="mono">{formatNumber(cnt, 0)}</span>
-                            </div>
-                            <div className="sbx-m2b-card-note">
-                              Click to filter Scans findings by {sev}.
-                            </div>
-                          </div>
-                        </HoverCardContent>
-                      </HoverCard>
-                    ))}
-                  </div>
-                  <div className="sbx-pill-row">
-                    {(scans?.runtime_exposed_count ?? 0) > 0 && (
-                      <HoverCard delay={250} closeDelay={100}>
-                        <HoverCardTrigger
-                          render={
-                            <button
-                              type="button"
-                              className="sbx-badge sbx-badge-critical"
-                              onClick={() => onJumpToScans?.({ tab: 'findings', runtime: true })}
-                            >
-                              {formatCompactCount(scans?.runtime_exposed_count ?? 0)} runtime
-                            </button>
-                          }
-                        />
-                        <HoverCardContent side="bottom" align="end">
-                          <HoverCardArrow />
-                          <div className="sbx-ui-card-meta">
-                            <div className="sbx-ui-card-title">Runtime-Exposed Findings</div>
-                            <div className="sbx-ui-card-row">
-                              <span>Active services affected</span>
-                              <span className="mono">
-                                {formatNumber(scans?.runtime_exposed_count ?? 0, 0)}
-                              </span>
-                            </div>
-                            <div className="sbx-m2b-card-note">
-                              Vulnerabilities correlated with live service traffic.
-                            </div>
-                          </div>
-                        </HoverCardContent>
-                      </HoverCard>
+                        <div className="sbx-ui-card-row">
+                          <span>Critical / High / Med / Low</span>
+                          <span className="mono">
+                            {formatNumber(scans?.critical_open ?? 0, 0)} /{' '}
+                            {formatNumber(scans?.high_open ?? 0, 0)} /{' '}
+                            {formatNumber(scans?.medium_open ?? 0, 0)} /{' '}
+                            {formatNumber(scans?.low_open ?? 0, 0)}
+                          </span>
+                        </div>
+                        <div className="sbx-ui-card-row">
+                          <span>Fixable / Resolved</span>
+                          <span className="mono">
+                            {formatNumber(scans?.fixable_open ?? 0, 0)} /{' '}
+                            {formatNumber(scans?.resolved_total ?? 0, 0)}
+                          </span>
+                        </div>
+                        <div className="sbx-ui-card-row">
+                          <span>Repos monitored</span>
+                          <span className="mono">{formatNumber(scans?.repos_monitored ?? 0, 0)}</span>
+                        </div>
+                      </div>
+                    </HoverCardContent>
+                  </HoverCard>
+                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                    {(scans?.critical_open ?? 0) > 0 && (
+                      <span style={{ color: 'var(--sev-critical-text)', marginRight: 6 }}>
+                        C {formatCompactCount(scans?.critical_open ?? 0)}
+                      </span>
                     )}
-                    {(scans?.secrets_open ?? 0) > 0 && (
-                      <HoverCard delay={250} closeDelay={100}>
-                        <HoverCardTrigger
-                          render={
-                            <button
-                              type="button"
-                              className="sbx-badge sbx-badge-high"
-                              aria-label={`${formatCompactCount(scans?.secrets_open ?? 0)} ${(scans?.secrets_open ?? 0) === 1 ? 'secret' : 'secrets'} — Open leaked credentials or API tokens`}
-                              onClick={() => onJumpToScans?.({ tab: 'findings', category: 'secret' })}
-                            >
-                              {formatCompactCount(scans?.secrets_open ?? 0)}{' '}
-                              {(scans?.secrets_open ?? 0) === 1 ? 'secret' : 'secrets'}
-                            </button>
-                          }
-                        />
-                        <HoverCardContent side="bottom" align="end">
-                          <HoverCardArrow />
-                          <div className="sbx-ui-card-meta">
-                            <div className="sbx-ui-card-title">Exposed Secrets</div>
-                            <div className="sbx-ui-card-row">
-                              <span>Open credential findings</span>
-                              <span className="mono">{formatNumber(scans?.secrets_open ?? 0, 0)}</span>
-                            </div>
-                            <div className="sbx-m2b-card-note">
-                              Click to inspect leaked keys &amp; tokens in Scans.
-                            </div>
-                          </div>
-                        </HoverCardContent>
-                      </HoverCard>
+                    {(scans?.high_open ?? 0) > 0 && (
+                      <span style={{ color: 'var(--sev-high)', marginRight: 6 }}>
+                        H {formatCompactCount(scans?.high_open ?? 0)}
+                      </span>
                     )}
-                    <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      {formatCompactCount(scans?.fixable_open ?? 0)} fixable,{' '}
-                      {formatCompactCount(scans?.resolved_total ?? 0)} resolved
+                    <span style={{ color: 'var(--text-muted)' }}>
+                      M {formatCompactCount(scans?.medium_open ?? 0)} · L{' '}
+                      {formatCompactCount(scans?.low_open ?? 0)}
                     </span>
-                  </div>
+                  </span>
+                  {(scans?.runtime_exposed_count ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      className="sbx-badge sbx-badge-critical"
+                      onClick={() => onJumpToScans?.({ tab: 'findings', runtime: true })}
+                    >
+                      {formatCompactCount(scans?.runtime_exposed_count ?? 0)} runtime
+                    </button>
+                  )}
+                  {(scans?.secrets_open ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      className="sbx-badge sbx-badge-high"
+                      aria-label={`${formatCompactCount(scans?.secrets_open ?? 0)} ${(scans?.secrets_open ?? 0) === 1 ? 'secret' : 'secrets'} — Open leaked credentials or API tokens`}
+                      onClick={() => onJumpToScans?.({ tab: 'findings', category: 'secret' })}
+                    >
+                      {formatCompactCount(scans?.secrets_open ?? 0)}{' '}
+                      {(scans?.secrets_open ?? 0) === 1 ? 'secret' : 'secrets'}
+                    </button>
+                  )}
                 </div>
 
-                {scannerEntries.length > 0 && (
-                  <div
-                    style={{
-                      display: 'flex',
-                      flexWrap: 'wrap',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 6,
-                    }}
+                <div className="sbx-pill-row" data-testid="overview-scanner-pills">
+                  {scannerEntries.map(([scanner, cnt]) => (
+                    <button
+                      key={scanner}
+                      type="button"
+                      className="sbx-m2b-inline-btn mono"
+                      style={{ fontSize: 11, color: 'var(--text-secondary)' }}
+                      onClick={() => onJumpToScans?.({ tab: 'findings', scanner })}
+                    >
+                      {scanner} {formatCompactCount(cnt)}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="sbx-link-btn"
+                    style={{ fontSize: 11 }}
+                    onClick={() => onJumpToScans?.({ tab: 'runs' })}
                   >
-                    <div className="sbx-pill-row" data-testid="overview-scanner-pills">
-                      {scannerEntries.map(([scanner, cnt]) => (
-                        <HoverCard key={scanner} delay={250} closeDelay={100}>
-                          <HoverCardTrigger
-                            render={
-                              <button
-                                type="button"
-                                className="sbx-badge sbx-badge-low"
-                                onClick={() => onJumpToScans?.({ tab: 'findings', scanner })}
-                              >
-                                {scanner} {formatCompactCount(cnt)}
-                              </button>
-                            }
-                          />
-                          <HoverCardContent side="bottom" align="start">
-                            <HoverCardArrow />
-                            <div className="sbx-ui-card-meta">
-                              <div className="sbx-ui-card-title">Scanner: {scanner}</div>
-                              <div className="sbx-ui-card-row">
-                                <span>Open findings</span>
-                                <span className="mono">{formatNumber(cnt, 0)}</span>
-                              </div>
-                              <div className="sbx-ui-card-row">
-                                <span>Share of open</span>
-                                <span className="mono">
-                                  {(scans?.open_findings ?? 0) > 0
-                                    ? `${Math.round((cnt / (scans?.open_findings ?? 1)) * 100)}%`
-                                    : '0%'}
-                                </span>
-                              </div>
-                            </div>
-                          </HoverCardContent>
-                        </HoverCard>
-                      ))}
-                    </div>
-                    <div className="sbx-pill-row">
-                      <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                        {formatCompactCount(scans?.repos_monitored ?? 0)}{' '}
-                        {(scans?.repos_monitored ?? 0) === 1 ? 'repo' : 'repos'}
-                      </span>
-                      <button
-                        type="button"
-                        className="sbx-link-btn"
-                        style={{ fontSize: 11 }}
-                        onClick={() => onJumpToScans?.({ tab: 'runs' })}
-                      >
-                        Scan runs
-                      </button>
-                    </div>
-                  </div>
-                )}
+                    Scan runs
+                  </button>
+                </div>
               </div>
 
               {scanRecentRuns.length > 0 ? (
                 <div className="sbx-table-wrap sbx-table-scroll-sm">
-                  <table className="sbx-table sbx-table-compact" style={{ minWidth: 460 }}>
+                  <table className="sbx-table sbx-table-compact sbx-m2b-scans-table" style={{ minWidth: 460 }}>
                     <colgroup>
                       <col />
                       <col style={{ width: 116 }} />
-                      <col style={{ width: 84 }} />
+                      <col style={{ width: 104 }} />
                       <col style={{ width: 80 }} />
                     </colgroup>
                     <thead>
@@ -2237,7 +2113,7 @@ export function OverviewView({
                       {scanRecentRuns.map((run) => {
                         const repoLabel = run.repo || run.target || 'scan';
                         return (
-                          <tr key={run.id} className="sbx-fade-in">
+                          <tr key={run.id}>
                             <td
                               className="mono"
                               style={{
@@ -2510,7 +2386,7 @@ export function OverviewView({
                         <button
                           type="button"
                           data-testid={`overview-tactic-${tactic.id}`}
-                          className="sbx-mitre-cell sbx-m2b-mitre-btn sbx-fade-in"
+                          className="sbx-mitre-cell sbx-m2b-mitre-btn"
                           aria-label={`${tactic.id} ${active > 0 ? `${formatCompactCount(active)} active ` : ''}${tactic.name} ${formatCompactCount(rules)} ${rules === 1 ? 'rule' : 'rules'} ${coveredTechs}/${tactic.techniques.length} tech (${formatNumber(rules, 0)} rules, ${coveredTechs} of ${tactic.techniques.length} techniques, ${formatNumber(active, 0)} active signals)`}
                           {...mitreRoving.getItemProps<HTMLButtonElement>(tactic.id, {
                             preferred: idx === 0,
@@ -2651,73 +2527,6 @@ export function OverviewView({
                       </div>
                     </HoverCardContent>
                   </HoverCard>
-
-                  <Menu>
-                    <MenuTrigger
-                      stopPropagation
-                      className="sbx-m2b-icon-btn sbx-m2b-mitre-menu-btn"
-                      aria-label={`Quick pivots for ${tactic.id} ${tactic.name}`}
-                    >
-                      <IconMoreHorizontal size={12} />
-                    </MenuTrigger>
-                    <MenuContent align="end" sideOffset={4} stopPropagation>
-                      <MenuGroup>
-                        <MenuGroupLabel>{tactic.id} Pivots</MenuGroupLabel>
-                        <MenuItem
-                          onSelect={() => {
-                            recordAgentTelemetry({
-                              kind: 'action',
-                              name: 'overview_mitre_pivot_siem',
-                              detail: { tacticId: tactic.id },
-                            });
-                            onJumpToSiem({ tab: 'mitre', technique: firstTechId });
-                          }}
-                        >
-                          Pivot to SIEM Matrix
-                        </MenuItem>
-                        <MenuItem
-                          onSelect={() =>
-                            onJumpToSiem({
-                              tab: 'signals',
-                              technique: firstTechId,
-                            })
-                          }
-                        >
-                          Pivot to SIEM Signals
-                        </MenuItem>
-                        <MenuItem
-                          onSelect={() =>
-                            onPivotExplorer(
-                              `signals | where mitre_tactics == "${escapeSiqlString(tactic.id)}" | sort by timestamp desc | limit 200`
-                            )
-                          }
-                        >
-                          Pivot to Explorer SiQL
-                        </MenuItem>
-                        <MenuItem onSelect={() => pivotToPosture({ focus: 'stories' })}>
-                          Pivot to Posture
-                        </MenuItem>
-                      </MenuGroup>
-                      {topTechs.length > 0 && (
-                        <>
-                          <MenuSeparator />
-                          <MenuGroup>
-                            <MenuGroupLabel>Top Techniques</MenuGroupLabel>
-                            {topTechs.slice(0, 3).map((tech) => (
-                              <MenuItem
-                                key={tech.id}
-                                onSelect={() =>
-                                  onJumpToSiem({ tab: 'mitre', technique: tech.id })
-                                }
-                              >
-                                {tech.id} ({tech.rule_count}r / {tech.active_signals}h)
-                              </MenuItem>
-                            ))}
-                          </MenuGroup>
-                        </>
-                      )}
-                    </MenuContent>
-                  </Menu>
                 </div>
               );
             })
@@ -2736,19 +2545,9 @@ export function OverviewView({
               <h2 className="sbx-panel-title">Risky entities</h2>
               {entitiesLoading && <SectionSpinner label="Loading" />}
             </div>
-            <button
-              type="button"
-              className="sbx-btn sbx-btn-xs"
-              onClick={() => onJumpToSiem({ tab: 'entities' })}
-            >
-              Entity risk
-            </button>
-          </div>
-
-          {entitySelection.selected.length > 0 && (
-            <div className="sbx-m2b-bulk-bar">
-              <span className="mono">{entitySelection.selected.length} selected</span>
-              <div className="sbx-pill-row">
+            {entitySelection.selected.length > 0 ? (
+              <div className="sbx-m2b-header-bulk">
+                <span className="mono">{entitySelection.selected.length} selected</span>
                 <button
                   type="button"
                   className="sbx-btn sbx-btn-compact"
@@ -2762,12 +2561,13 @@ export function OverviewView({
                       name: 'overview_entities_bulk_explorer',
                       detail: { count: ids.length },
                     });
-                    onPivotExplorer(
-                      `signals | search "${escapeSiqlString(ids[0])}" | sort by timestamp desc | limit 200`
-                    );
+                    const pred = ids
+                      .map((id) => `entity_id == "${escapeSiqlString(id)}"`)
+                      .join(' or ');
+                    onPivotExplorer(`signals | where ${pred} | sort by timestamp desc | limit 200`);
                   }}
                 >
-                  Explorer SiQL
+                  Open in Explorer
                 </button>
                 <button
                   type="button"
@@ -2777,8 +2577,16 @@ export function OverviewView({
                   Clear
                 </button>
               </div>
-            </div>
-          )}
+            ) : (
+              <button
+                type="button"
+                className="sbx-btn sbx-btn-xs"
+                onClick={() => onJumpToSiem({ tab: 'entities' })}
+              >
+                Entity risk
+              </button>
+            )}
+          </div>
 
           <div className="sbx-m2b-grid-wrap sbx-scroll-x" style={{ minHeight: 248 }}>
             {entities === null && entitiesLoading ? (
@@ -2879,7 +2687,7 @@ export function OverviewView({
                         ent.score >= 75 ? 'Critical' : ent.score >= 45 ? 'High' : 'Elevated';
 
                       return (
-                        <DataGridRow key={rowKey} value={rowKey} className="sbx-fade-in">
+                        <DataGridRow key={rowKey} value={rowKey}>
                           <DataGridCell>
                             <DataGridCheckbox
                               value={rowKey}
@@ -3109,16 +2917,8 @@ export function OverviewView({
                                     render={
                                       <button
                                         type="button"
-                                        className="sbx-badge sbx-badge-high"
+                                        className="sbx-m2b-rule-link"
                                         aria-label={`${formatCompactRuleLabel(primaryRule)} — rule ${primaryRule} for ${ent.entity_id}`}
-                                        style={{
-                                          maxWidth: '100%',
-                                          overflow: 'hidden',
-                                          textOverflow: 'ellipsis',
-                                          whiteSpace: 'nowrap',
-                                          display: 'inline-block',
-                                          verticalAlign: 'middle',
-                                        }}
                                         onClick={(e) => {
                                           e.stopPropagation();
                                           onJumpToSiem({ tab: 'rules', ruleId: primaryRule });
@@ -3204,7 +3004,7 @@ export function OverviewView({
                                   className="sbx-m2b-icon-btn"
                                   aria-label={`Quick pivots for entity ${ent.entity_type} ${ent.entity_id}`}
                                 >
-                                  <IconMoreHorizontal size={12} />
+                                  <IconMoreVertical size={12} />
                                 </MenuTrigger>
                                 <MenuContent align="end" sideOffset={4} stopPropagation>
                                   <MenuGroup>
@@ -3268,36 +3068,28 @@ export function OverviewView({
               {servicesLoading && <SectionSpinner label="Loading" />}
               {services && services.length > 0 && (
                 <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  {healthyServices}/{services.length} error-free
+                  {instrumentedServices.length > 0
+                    ? `${healthyServices}/${instrumentedServices.length} error-free`
+                    : `${services.length} uninstrumented`}
                   {serviceEdges > 0 ? `, ${serviceEdges} edges` : ''}
                 </span>
               )}
             </div>
-            <button
-              type="button"
-              className="sbx-btn sbx-btn-xs"
-              onClick={() => onJumpToTraces(undefined, 'topology')}
-            >
-              Service map
-            </button>
-          </div>
-
-          {serviceSelection.selected.length > 0 && (
-            <div className="sbx-m2b-bulk-bar">
-              <span className="mono">{serviceSelection.selected.length} selected</span>
-              <div className="sbx-pill-row">
+            {serviceSelection.selected.length > 0 ? (
+              <div className="sbx-m2b-header-bulk">
+                <span className="mono">{serviceSelection.selected.length} selected</span>
                 <button
                   type="button"
                   className="sbx-btn sbx-btn-compact"
                   onClick={() => {
-                    const first = serviceSelection.selected[0];
-                    if (!first) return;
-                    onPivotExplorer(
-                      `spans | where service == "${escapeSiqlString(first)}" | sort by timestamp desc | limit 200`
-                    );
+                    if (serviceSelection.selected.length === 0) return;
+                    const pred = serviceSelection.selected
+                      .map((svc) => `service == "${escapeSiqlString(svc)}"`)
+                      .join(' or ');
+                    onPivotExplorer(`spans | where ${pred} | sort by timestamp desc | limit 200`);
                   }}
                 >
-                  Spans SiQL
+                  Open in Explorer
                 </button>
                 <button
                   type="button"
@@ -3307,8 +3099,16 @@ export function OverviewView({
                   Clear
                 </button>
               </div>
-            </div>
-          )}
+            ) : (
+              <button
+                type="button"
+                className="sbx-btn sbx-btn-xs"
+                onClick={() => onJumpToTraces(undefined, 'topology')}
+              >
+                Service map
+              </button>
+            )}
+          </div>
 
           <div className="sbx-m2b-grid-wrap sbx-scroll-x" style={{ minHeight: 248 }}>
             {services === null && servicesLoading ? (
@@ -3411,7 +3211,7 @@ export function OverviewView({
                           : '—';
 
                       return (
-                        <DataGridRow key={svc.service} value={svc.service} className="sbx-fade-in">
+                        <DataGridRow key={svc.service} value={svc.service}>
                           <DataGridCell>
                             <DataGridCheckbox
                               value={svc.service}
@@ -3478,17 +3278,23 @@ export function OverviewView({
                           </DataGridCell>
                           <DataGridCell className="mono">{formatCompactCount(svc.requests)}</DataGridCell>
                           <DataGridCell>
-                            <span
-                              className={`sbx-badge ${
-                                errPct >= 2
-                                  ? 'sbx-badge-critical'
-                                  : errPct > 0
-                                  ? 'sbx-badge-high'
-                                  : 'sbx-badge-ok'
-                              }`}
-                            >
-                              {errPct >= 10 ? errPct.toFixed(1) : errPct.toFixed(2)}%
-                            </span>
+                            {svc.requests === 0 ? (
+                              <span className="sbx-badge sbx-badge-low" title="No requests observed">
+                                —
+                              </span>
+                            ) : (
+                              <span
+                                className={`sbx-badge ${
+                                  errPct >= 2
+                                    ? 'sbx-badge-critical'
+                                    : errPct > 0
+                                    ? 'sbx-badge-high'
+                                    : 'sbx-badge-ok'
+                                }`}
+                              >
+                                {errPct >= 10 ? errPct.toFixed(1) : errPct.toFixed(2)}%
+                              </span>
+                            )}
                           </DataGridCell>
                           <DataGridCell className="mono">
                             {svc.p50_ms !== undefined ? formatDurationMs(svc.p50_ms) : '—'}
@@ -3631,7 +3437,7 @@ export function OverviewView({
                                   className="sbx-m2b-icon-btn"
                                   aria-label={`Quick pivots for service ${svc.service}`}
                                 >
-                                  <IconMoreHorizontal size={12} />
+                                  <IconMoreVertical size={12} />
                                 </MenuTrigger>
                                 <MenuContent align="end" sideOffset={4} stopPropagation>
                                   <MenuGroup>

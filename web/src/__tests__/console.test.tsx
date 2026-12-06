@@ -843,8 +843,29 @@ describe('Siembox Operator Web Console (Task 6)', () => {
   });
 
   it('renders Scans posture, filters findings with inline SiQL, triages findings optimistically, and pivots to live Traces or Explorer', async () => {
+    const baseFetch = window.fetch;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (new URL(url, 'http://localhost').pathname === '/api/v1/auth/status') {
+        return new Response(
+          JSON.stringify({
+            demo_enabled: true,
+            single_org: true,
+            principal: {
+              tenant_id: 'acme-sec',
+              scope: 'admin',
+              email: 'soc@acme.io',
+              role: 'admin',
+              is_demo: false,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return baseFetch(input, init);
+    });
     render(<App />);
-    await screen.findByText(/READ-ONLY DEMO/i);
+    await screen.findByText('Connected');
 
     // Navigate to Scans via G -> C chord
     fireEvent.keyDown(window, { key: 'g' });
@@ -885,7 +906,7 @@ describe('Siembox Operator Web Console (Task 6)', () => {
 
     // Switch back to Findings and click LIVE runtime correlation badge -> jumps to Traces
     fireEvent.click(screen.getByRole('tab', { name: /^Findings/i }));
-    const liveBadge = await screen.findByRole('button', { name: /LIVE: api-gateway/i });
+    const liveBadge = await screen.findByRole('button', { name: /Inspect runtime traces for api-gateway/i });
     fireEvent.click(liveBadge);
     expect(await screen.findByText('POST /checkout')).toBeInTheDocument();
 

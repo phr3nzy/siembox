@@ -239,6 +239,49 @@ function compareValues(a: unknown, b: unknown): number {
   return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function formatCellSummary(val: unknown): string {
+  if (val === null || val === undefined || val === '') return '—';
+  if (Array.isArray(val)) {
+    if (val.length === 0) return '[]';
+    const preview = val.slice(0, 2).map((item) => (typeof item === 'object' ? '…' : String(item))).join(', ');
+    return val.length > 2 ? `[${preview}, +${val.length - 2}]` : `[${preview}]`;
+  }
+  if (isPlainObject(val)) {
+    const entries = Object.entries(val).filter(([, v]) => v !== undefined && v !== null && v !== '');
+    if (entries.length === 0) return '{}';
+    const preview = entries
+      .slice(0, 2)
+      .map(([k, v]) => `${k}=${typeof v === 'object' ? '…' : String(v)}`)
+      .join(', ');
+    return entries.length > 2 ? `${preview} (+${entries.length - 2})` : preview;
+  }
+  return String(val);
+}
+
+function summarizeRecord(rec: Record<string, unknown>): string {
+  const preferred = [
+    rec.body,
+    rec.title,
+    rec.message,
+    rec.operation,
+    rec.http_path,
+    rec.rule_id,
+    rec.cve,
+  ].find((v) => typeof v === 'string' && v.trim() !== '');
+  if (typeof preferred === 'string') return preferred;
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(rec)) {
+    if (k === 'attrs' || v === null || v === undefined || v === '' || typeof v === 'object') continue;
+    parts.push(`${k}=${String(v)}`);
+    if (parts.length >= 4) break;
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'Event record';
+}
+
 export function ExplorerView({
   api,
   initialQuery,
@@ -903,6 +946,42 @@ export function ExplorerView({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          {selection.selected.length > 0 && (
+            <div className="sbx-explorer-bulk-inline" role="region" aria-label="Bulk selection actions">
+              <span className="sbx-badge sbx-badge-low">{selection.selected.length} selected</span>
+              {commonSelectedService && (
+                <>
+                  <button
+                    type="button"
+                    className="sbx-btn sbx-btn-xs"
+                    onClick={() => handleApplyFilter('service', commonSelectedService, 'eq')}
+                  >
+                    Include {commonSelectedService}
+                  </button>
+                  <button
+                    type="button"
+                    className="sbx-btn sbx-btn-xs"
+                    onClick={() => handleApplyFilter('service', commonSelectedService, 'neq')}
+                  >
+                    Exclude {commonSelectedService}
+                  </button>
+                </>
+              )}
+              <button type="button" className="sbx-btn sbx-btn-xs" onClick={handleBulkCopyJson}>
+                <IconCopy size={11} /> Copy JSON
+              </button>
+              <button type="button" className="sbx-btn sbx-btn-xs" onClick={handleBulkExportNdjson}>
+                Export NDJSON
+              </button>
+              <button
+                type="button"
+                className="sbx-btn sbx-btn-xs"
+                onClick={() => selection.setSelected([])}
+              >
+                Clear
+              </button>
+            </div>
+          )}
           <Popover container={resolvedContainer}>
             <PopoverTrigger
               aria-label={`Columns (${columns.length}/${orderedColumns.length}) — Manage columns`}
@@ -957,7 +1036,7 @@ export function ExplorerView({
                           {col}
                         </span>
                       </label>
-                      <div style={{ display: 'flex', gap: 3, flexShrink: 0 }}>
+                      <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
                         <button
                           type="button"
                           className="sbx-btn sbx-btn-xs"
@@ -968,7 +1047,7 @@ export function ExplorerView({
                             columnReorder.move(col, Math.max(0, idx - 1));
                           }}
                         >
-                          ↑
+                          ←
                         </button>
                         <button
                           type="button"
@@ -980,7 +1059,7 @@ export function ExplorerView({
                             columnReorder.move(col, Math.min(orderedColumns.length - 1, idx + 1));
                           }}
                         >
-                          ↓
+                          →
                         </button>
                       </div>
                     </div>
@@ -1004,48 +1083,6 @@ export function ExplorerView({
         </div>
       </div>
 
-      {/* Multi-row Selection Bulk Bar */}
-      {selection.selected.length > 0 && (
-        <div className="sbx-explorer-bulk-bar" role="region" aria-label="Bulk selection actions">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span className="sbx-badge sbx-badge-ok">{selection.selected.length} selected</span>
-            {commonSelectedService && (
-              <>
-                <button
-                  type="button"
-                  className="sbx-btn sbx-btn-xs"
-                  onClick={() => handleApplyFilter('service', commonSelectedService, 'eq')}
-                >
-                  Include {commonSelectedService}
-                </button>
-                <button
-                  type="button"
-                  className="sbx-btn sbx-btn-xs"
-                  onClick={() => handleApplyFilter('service', commonSelectedService, 'neq')}
-                >
-                  Exclude {commonSelectedService}
-                </button>
-              </>
-            )}
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <button type="button" className="sbx-btn sbx-btn-xs" onClick={handleBulkCopyJson}>
-              <IconCopy size={11} /> Copy Selected JSON
-            </button>
-            <button type="button" className="sbx-btn sbx-btn-xs" onClick={handleBulkExportNdjson}>
-              Export NDJSON
-            </button>
-            <button
-              type="button"
-              className="sbx-btn sbx-btn-xs"
-              onClick={() => selection.setSelected([])}
-            >
-              Clear selection
-            </button>
-          </div>
-        </div>
-      )}
-
       {/* Live Tail Follow Stream (ScrollArea with stickToEnd) */}
       {tailActive && tailRows.length > 0 && (
         <ScrollArea
@@ -1056,9 +1093,16 @@ export function ExplorerView({
           <ScrollAreaViewport role="log" aria-label="Live tail events">
             <ScrollAreaContent>
               {tailRows.map((rec, idx) => {
-                const sev = String(rec.severity ?? rec.status_code ?? 'INFO');
-                const svc = String(rec.service ?? 'unknown');
-                const body = String(rec.body ?? rec.title ?? JSON.stringify(rec));
+                const rawSev = rec.severity ?? rec.status_code;
+                const sev =
+                  rawSev !== undefined && rawSev !== null && String(rawSev).trim() !== ''
+                    ? String(rawSev).trim()
+                    : '';
+                const svc =
+                  rec.service !== undefined && rec.service !== null && String(rec.service).trim() !== ''
+                    ? String(rec.service)
+                    : '—';
+                const body = summarizeRecord(rec);
                 return (
                   <div
                     key={getStableRowKey(rec, idx)}
@@ -1071,7 +1115,9 @@ export function ExplorerView({
                     <span style={{ color: 'var(--text-muted)', flexShrink: 0 }}>
                       {formatShortTime(Number(rec.timestamp))}
                     </span>
-                    <span className={`sbx-badge sbx-badge-${severityRank(sev)}`}>{sev}</span>
+                    <span className={`sbx-badge sbx-badge-${sev ? severityRank(sev) : 'low'}`}>
+                      {sev || '—'}
+                    </span>
                     <span style={{ color: 'var(--accent-cyan)', flexShrink: 0 }}>{svc}</span>
                     <span
                       style={{
@@ -1208,7 +1254,32 @@ export function ExplorerView({
                       colSpan={columns.length + 2}
                       style={{ textAlign: 'center', padding: 24, color: 'var(--text-muted)' }}
                     >
-                      No telemetry events matched query.
+                      <div style={{ display: 'grid', gap: 8, justifyItems: 'center' }}>
+                        <div>No telemetry events matched query.</div>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                          <button
+                            type="button"
+                            className="sbx-btn sbx-btn-xs"
+                            onClick={() => {
+                              const resetQ = 'logs | limit 200';
+                              setQuery(resetQ);
+                              void runQuery(resetQ, { range: 'all', syncUrl: true });
+                            }}
+                          >
+                            Clear filters
+                          </button>
+                          <button
+                            type="button"
+                            className="sbx-btn sbx-btn-xs"
+                            onClick={() => {
+                              setTimeWindow('all');
+                              void runQuery(query, { range: 'all', syncUrl: true });
+                            }}
+                          >
+                            Widen range
+                          </button>
+                        </div>
+                      </div>
                     </td>
                   </tr>
                 ) : (
@@ -1330,11 +1401,13 @@ export function ExplorerView({
                               );
                             }
                             if (col === 'severity' || col === 'status_code') {
-                              const s = String(val ?? '');
+                              const s = String(val ?? '').trim();
                               return (
                                 <DataGridCell key={col} render={<td />}>
-                                  <span className={`sbx-badge sbx-badge-${severityRank(s)}`}>
-                                    {s || 'INFO'}
+                                  <span
+                                    className={`sbx-badge sbx-badge-${s ? severityRank(s) : 'low'}`}
+                                  >
+                                    {s || '—'}
                                   </span>
                                 </DataGridCell>
                               );
@@ -1378,10 +1451,16 @@ export function ExplorerView({
                                 </DataGridCell>
                               );
                             }
-                            const textVal =
-                              typeof val === 'object' && val !== null
-                                ? JSON.stringify(val)
-                                : String(val ?? '—');
+                            const textVal = formatCellSummary(val);
+                            const isPivotEntity =
+                              col !== primaryCol &&
+                              typeof val === 'string' &&
+                              val.trim() !== '' &&
+                              (col === 'service' ||
+                                col === 'host' ||
+                                col === 'src_ip' ||
+                                col === 'cve' ||
+                                col === 'rule_id');
                             return (
                               <DataGridCell
                                 key={col}
@@ -1409,6 +1488,17 @@ export function ExplorerView({
                                     <ExpandableSegment align={col === 'body' ? 'right' : 'left'}>
                                       {textVal}
                                     </ExpandableSegment>
+                                  </button>
+                                ) : isPivotEntity ? (
+                                  <button
+                                    type="button"
+                                    className="sbx-link-btn"
+                                    style={{ width: '100%', textAlign: 'left', overflow: 'hidden', display: 'block' }}
+                                    aria-label={`${textVal} — filter ${col} (row ${rIdx + 1})`}
+                                    title={`Filter ${col} == "${val}"`}
+                                    onClick={() => handleApplyFilter(col, String(val), 'eq')}
+                                  >
+                                    <ExpandableSegment>{textVal}</ExpandableSegment>
                                   </button>
                                 ) : (
                                   <ExpandableSegment>{textVal}</ExpandableSegment>
@@ -1538,67 +1628,149 @@ export function ExplorerView({
             </TabsList>
 
             <TabsPanel value="attributes">
-              <div style={{ display: 'grid', gap: 6, minWidth: 0, maxWidth: '100%' }}>
-                <div style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-muted)' }}>
-                  Fields
-                </div>
-                <div className="sbx-explorer-attr-grid">
-                  {(
-                    [
-                      'service',
-                      'severity',
-                      'host',
-                      'trace_id',
-                      'span_id',
-                      'scanner',
-                      'category',
-                      'rule_id',
-                      'cve',
-                      'package',
-                      'repo',
-                      'branch',
-                    ] as const
-                  )
-                    .filter((k) => selectedRow[k] !== undefined && selectedRow[k] !== '')
-                    .map((k) => {
-                      const v = String(selectedRow[k]);
-                      const occurrences = attrOccurrenceMap.get(`${k}=${v}`) ?? 1;
-                      return (
-                        <AttributeChip
-                          key={k}
-                          field={k}
-                          value={v}
-                          occurrences={occurrences}
-                          totalRows={displayedRows.length}
-                          container={resolvedContainer}
-                          onInclude={() => handleApplyFilter(k, v, 'eq')}
-                          onExclude={() => handleApplyFilter(k, v, 'neq')}
-                          onContains={() => handleApplyFilter(k, v, 'contains')}
-                        />
-                      );
-                    })}
-                  {Object.entries(
-                    (selectedRow.attrs as Record<string, unknown> | undefined) ?? {},
-                  ).map(([ak, av]) => {
-                    const fieldPath = `attrs.${ak}`;
-                    const v = String(av);
-                    const occurrences = attrOccurrenceMap.get(`${fieldPath}=${v}`) ?? 1;
-                    return (
-                      <AttributeChip
-                        key={fieldPath}
-                        field={fieldPath}
-                        value={v}
-                        occurrences={occurrences}
-                        totalRows={displayedRows.length}
-                        container={resolvedContainer}
-                        onInclude={() => handleApplyFilter(fieldPath, v, 'eq')}
-                        onExclude={() => handleApplyFilter(fieldPath, v, 'neq')}
-                        onContains={() => handleApplyFilter(fieldPath, v, 'contains')}
-                      />
-                    );
-                  })}
-                </div>
-              </div>
+              {(() => {
+                const identityKeys = new Set([
+                  'service',
+                  'host',
+                  'user',
+                  'trace_id',
+                  'span_id',
+                  'scanner',
+                  'category',
+                  'rule_id',
+                  'cve',
+                  'package',
+                  'repo',
+                  'branch',
+                ]);
+                const timingKeys = new Set([
+                  'timestamp',
+                  'last_seen_ts',
+                  'first_seen_ts',
+                  'duration_ns',
+                  'duration_ms',
+                ]);
+                const networkKeys = new Set([
+                  'src_ip',
+                  'dst_ip',
+                  'client_ip',
+                  'http_method',
+                  'http_path',
+                  'status_code',
+                  'url',
+                  'port',
+                  'protocol',
+                ]);
+                const scalarEntries = Object.entries(selectedRow).filter(
+                  ([k, v]) =>
+                    k !== 'attrs' &&
+                    v !== undefined &&
+                    v !== null &&
+                    v !== '' &&
+                    !isPlainObject(v),
+                );
+                const groups: Array<{ title: string; entries: Array<[string, unknown]> }> = [
+                  {
+                    title: 'Identity',
+                    entries: scalarEntries.filter(([k]) => identityKeys.has(k)),
+                  },
+                  {
+                    title: 'Timing',
+                    entries: scalarEntries.filter(([k]) => timingKeys.has(k)),
+                  },
+                  {
+                    title: 'Network / HTTP',
+                    entries: scalarEntries.filter(([k]) => networkKeys.has(k)),
+                  },
+                  {
+                    title: 'Record Fields',
+                    entries: scalarEntries.filter(
+                      ([k]) => !identityKeys.has(k) && !timingKeys.has(k) && !networkKeys.has(k),
+                    ),
+                  },
+                ].filter((g) => g.entries.length > 0);
+                const attrEntries = Object.entries(
+                  (selectedRow.attrs as Record<string, unknown> | undefined) ?? {},
+                );
+
+                return (
+                  <div style={{ display: 'grid', gap: 12, minWidth: 0, maxWidth: '100%' }}>
+                    {groups.map((grp) => (
+                      <div key={grp.title} style={{ display: 'grid', gap: 6, minWidth: 0 }}>
+                        <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-muted)' }}>
+                          {grp.title}
+                        </div>
+                        <div className="sbx-explorer-attr-grid">
+                          {grp.entries.map(([k, rawV]) => {
+                            const v =
+                              (k === 'timestamp' || k === 'last_seen_ts' || k === 'first_seen_ts') &&
+                              typeof rawV === 'number'
+                                ? formatNsTimestamp(rawV)
+                                : formatCellSummary(rawV);
+                            const filterVal = String(rawV);
+                            const occurrences = attrOccurrenceMap.get(`${k}=${filterVal}`) ?? 1;
+                            return (
+                              <AttributeChip
+                                key={k}
+                                field={k}
+                                value={v}
+                                occurrences={occurrences}
+                                totalRows={displayedRows.length}
+                                container={resolvedContainer}
+                                onInclude={() => handleApplyFilter(k, filterVal, 'eq')}
+                                onExclude={() => handleApplyFilter(k, filterVal, 'neq')}
+                                onContains={() => handleApplyFilter(k, filterVal, 'contains')}
+                                onJumpToTrace={
+                                  k === 'trace_id'
+                                    ? () =>
+                                        onJumpToTrace(
+                                          filterVal,
+                                          typeof selectedRow.span_id === 'string'
+                                            ? selectedRow.span_id
+                                            : undefined,
+                                        )
+                                    : undefined
+                                }
+                              />
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                    {attrEntries.length > 0 && (
+                      <div style={{ display: 'grid', gap: 6, minWidth: 0 }}>
+                        <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-muted)' }}>
+                          Attributes
+                        </div>
+                        <div className="sbx-explorer-attr-grid">
+                          {attrEntries.map(([ak, av]) => {
+                            const fieldPath = `attrs.${ak}`;
+                            const v = formatCellSummary(av);
+                            const filterVal = String(av);
+                            const occurrences =
+                              attrOccurrenceMap.get(`${fieldPath}=${filterVal}`) ?? 1;
+                            return (
+                              <AttributeChip
+                                key={fieldPath}
+                                field={fieldPath}
+                                value={v}
+                                occurrences={occurrences}
+                                totalRows={displayedRows.length}
+                                container={resolvedContainer}
+                                onInclude={() => handleApplyFilter(fieldPath, filterVal, 'eq')}
+                                onExclude={() => handleApplyFilter(fieldPath, filterVal, 'neq')}
+                                onContains={() =>
+                                  handleApplyFilter(fieldPath, filterVal, 'contains')
+                                }
+                              />
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </TabsPanel>
 
             <TabsPanel value="json">
@@ -1758,7 +1930,7 @@ export function ExplorerView({
       <div className="sbx-panel">
         <div className="sbx-panel-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span className="sbx-panel-title">SiQL explorer</span>
+            <span className="sbx-panel-title">Query</span>
             <div className="sbx-pill-row">
               {SIQL_PRESETS.map((p) => (
                 <button
@@ -1820,7 +1992,7 @@ export function ExplorerView({
             </>
           ) : (
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <span className="sbx-badge sbx-badge-ok">
+              <span className={`sbx-badge ${tailConnected ? 'sbx-badge-ok' : 'sbx-badge-medium'}`}>
                 {tailConnected ? 'WS STREAMING' : 'CONNECTING / IDLE'}
               </span>
               <Select
@@ -1877,11 +2049,11 @@ export function ExplorerView({
                 flexWrap: 'wrap',
                 gap: 10,
                 minHeight: 30,
-                padding: '6px 10px',
-                borderRadius: 5,
+                padding: '8px 12px',
+                borderRadius: 4,
                 background: 'var(--bg-canvas)',
                 border: '1px solid var(--border-hairline)',
-                fontSize: 11.5,
+                fontSize: 12,
                 color: 'var(--text-secondary)',
               }}
             >
@@ -1892,7 +2064,7 @@ export function ExplorerView({
                 </>
               ) : result?.stats ? (
                 <>
-                  <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
                     <span>
                       Latency:{' '}
                       <strong style={{ color: 'var(--accent-cyan)' }}>
@@ -1966,7 +2138,7 @@ export function ExplorerView({
           <div
             ref={histWrapRef}
             className="sbx-panel-body"
-            style={{ padding: '10px 14px' }}
+            style={{ padding: '12px 16px' }}
             onPointerUp={() => setIsDraggingBrush(false)}
             onMouseLeave={() => setHoverBinIdx(null)}
           >
@@ -2035,6 +2207,15 @@ export function ExplorerView({
                   <line x1={0} y1={67} x2={histWidth} y2={67} stroke="var(--border-hairline)" />
                   <text
                     x={4}
+                    y={10}
+                    fill="var(--text-muted)"
+                    fontSize={10}
+                    fontFamily="var(--font-mono)"
+                  >
+                    {histogram.maxCount}
+                  </text>
+                  <text
+                    x={4}
                     y={81}
                     fill="var(--text-muted)"
                     fontSize={10}
@@ -2054,8 +2235,15 @@ export function ExplorerView({
                   </text>
                 </svg>
 
-                {/* Keyboard-accessible 24-bin interactive overlay with HoverCard + Popover */}
-                <div className="sbx-hist-hit-grid" role="group" aria-label="Histogram time bins">
+                {/* Keyboard-accessible dynamic-bin interactive overlay with HoverCard + Popover */}
+                <div
+                  className="sbx-hist-hit-grid"
+                  style={{
+                    gridTemplateColumns: `repeat(${Math.max(1, histogram.bins.length)}, minmax(0, 1fr))`,
+                  }}
+                  role="group"
+                  aria-label="Histogram time bins"
+                >
                   {histogram.bins.map((b) => {
                     const binKey = `bin-${b.idx}`;
                     const binLabel = `Histogram bin ${b.idx + 1} (${formatShortTime(b.startTs)}): ${b.total} events, ${b.errors} errors`;
@@ -2252,8 +2440,21 @@ export function ExplorerView({
                 </div>
               ))
             ) : facets.length === 0 ? (
-              <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                No facetable fields in current result set.
+              <div style={{ fontSize: 12, color: 'var(--text-muted)', display: 'grid', gap: 8 }}>
+                <div>No facetable fields in current result set.</div>
+                <button
+                  type="button"
+                  className="sbx-btn sbx-btn-xs"
+                  style={{ justifySelf: 'start' }}
+                  onClick={() => {
+                    const resetQ = 'logs | limit 200';
+                    setQuery(resetQ);
+                    setTimeWindow('all');
+                    void runQuery(resetQ, { range: 'all', syncUrl: true });
+                  }}
+                >
+                  Widen range & reset query
+                </button>
               </div>
             ) : (
               facets.map((grp) => (
@@ -2267,10 +2468,10 @@ export function ExplorerView({
                     </span>
                     <Popover container={resolvedContainer}>
                       <PopoverTrigger
-                        aria-label={`${grp.totalCardinality} vals — Inspect ${grp.field} cardinality`}
+                        aria-label={`${grp.totalCardinality} values — Inspect ${grp.field} cardinality`}
                         className="sbx-facet-group-trigger"
                       >
-                        {grp.totalCardinality} vals
+                        {grp.totalCardinality} values
                       </PopoverTrigger>
                       <PopoverContent
                         side="right"
@@ -2588,6 +2789,7 @@ function AttributeChip({
   onInclude,
   onExclude,
   onContains,
+  onJumpToTrace,
 }: {
   field: string;
   value: string;
@@ -2597,8 +2799,16 @@ function AttributeChip({
   onInclude: () => void;
   onExclude: () => void;
   onContains: () => void;
+  onJumpToTrace?: () => void;
 }): React.ReactElement {
   const pct = totalRows > 0 ? ((occurrences / totalRows) * 100).toFixed(1) : '0.0';
+  const pivotTarget =
+    field === 'service' || field === 'host'
+      ? { label: 'Open Posture', href: `/posture?asset=${encodeURIComponent(`${field}:${value}`)}` }
+      : field === 'cve'
+      ? { label: 'Open Scans', href: `/scans?q=${encodeURIComponent(value)}` }
+      : null;
+
   return (
     <div className="sbx-explorer-attr-chip">
       <HoverCard delay={350} closeDelay={120} container={container}>
@@ -2640,6 +2850,23 @@ function AttributeChip({
               <button type="button" className="sbx-btn sbx-btn-xs" onClick={onContains}>
                 contains
               </button>
+              {onJumpToTrace && (
+                <button type="button" className="sbx-btn sbx-btn-xs" onClick={onJumpToTrace}>
+                  Open Trace
+                </button>
+              )}
+              {pivotTarget && (
+                <button
+                  type="button"
+                  className="sbx-btn sbx-btn-xs"
+                  onClick={() => {
+                    window.history.pushState(null, '', pivotTarget.href);
+                    window.dispatchEvent(new PopStateEvent('popstate'));
+                  }}
+                >
+                  {pivotTarget.label}
+                </button>
+              )}
             </div>
           </div>
         </HoverCardContent>

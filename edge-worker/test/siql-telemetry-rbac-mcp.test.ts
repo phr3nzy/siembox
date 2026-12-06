@@ -351,7 +351,7 @@ describe('SiQL, 5-role RBAC, MCP confinement, SSRF & settings/cleanup', () => {
       discovery: { resources: Array<{ id: string; name: string; kind: string }> };
     }>(core, 'POST', `/api/v1/integrations/${id}/discover`, { token: ownerToken });
     expect(discRes.status).toBe(200);
-    expect(capturedUA).toBe('siembox-edge/2.2.1');
+    expect(capturedUA).toBe('siembox-edge/2.3.0');
     expect(discRes.data.discovery.resources[0].name).toBe('phr3nzy/siembox');
 
     // Sync selected repo -> asset_mappings (match_kind = "repo")

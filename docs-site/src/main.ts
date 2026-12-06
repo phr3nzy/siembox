@@ -40,6 +40,35 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  const selector =
+    'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+  return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter(
+    (el) => !el.hasAttribute('hidden') && el.closest('[hidden]') === null && el.offsetParent !== null
+  );
+}
+
+function trapFocus(container: HTMLElement, e: KeyboardEvent): void {
+  if (e.key !== 'Tab') return;
+  const focusables = getFocusableElements(container);
+  if (focusables.length === 0) {
+    e.preventDefault();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  if (e.shiftKey) {
+    if (active === first || !container.contains(active)) {
+      e.preventDefault();
+      last.focus();
+    }
+  } else if (active === last || !container.contains(active)) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+
 function renderInlineCode(raw: string): string {
   const escaped = escapeHtml(raw);
   return escaped.replace(/`([^`]+)`/g, '<code>$1</code>');
@@ -265,7 +294,7 @@ function renderDocsApp(): void {
             class="search-input"
             type="search"
             role="combobox"
-            aria-expanded="true"
+            aria-expanded="false"
             aria-autocomplete="list"
             aria-controls="search-results"
             autocomplete="off"
@@ -294,6 +323,7 @@ function renderDocsApp(): void {
   const searchResultsEl = root.querySelector<HTMLElement>('#search-results')!;
 
   const drawerBackdrop = root.querySelector<HTMLElement>('#mobile-drawer-backdrop')!;
+  const drawerPanelEl = root.querySelector<HTMLElement>('#mobile-drawer')!;
   const drawerOpenBtn = root.querySelector<HTMLButtonElement>('#mobile-nav-open')!;
   const drawerCloseBtn = root.querySelector<HTMLButtonElement>('#mobile-nav-close')!;
 
@@ -407,8 +437,9 @@ function renderDocsApp(): void {
         (sec) => `
       <section class="doc-section" id="${escapeHtml(sec.id)}">
         <h2 class="doc-h2">
-          <a class="heading-anchor" href="#${escapeHtml(sec.id)}" data-section-anchor="${escapeHtml(sec.id)}">
-            ${escapeHtml(sec.heading)}
+          <a class="heading-anchor" href="#${escapeHtml(sec.id)}" data-section-anchor="${escapeHtml(sec.id)}" aria-label="Copy link to ${escapeHtml(sec.heading)}">
+            <span>${escapeHtml(sec.heading)}</span>
+            <span class="heading-anchor-hash" aria-hidden="true">#</span>
           </a>
         </h2>
         ${sec.blocks.map((b) => renderBlock(b, codeStore, codeIdxRef)).join('')}
@@ -481,6 +512,7 @@ function renderDocsApp(): void {
     searchActiveIdx = 0;
 
     if (searchResults.length === 0) {
+      searchInput.setAttribute('aria-expanded', 'false');
       searchInput.removeAttribute('aria-activedescendant');
       searchResultsEl.innerHTML = `
         <div class="search-empty">
@@ -490,6 +522,7 @@ function renderDocsApp(): void {
       return;
     }
 
+    searchInput.setAttribute('aria-expanded', String(searchOpen));
     searchInput.setAttribute('aria-activedescendant', 'search-opt-0');
     searchResultsEl.innerHTML = searchResults
       .map(
@@ -535,9 +568,12 @@ function renderDocsApp(): void {
       renderSearchResults(searchInput.value);
       searchInput.focus();
       searchInput.select();
-    } else if (searchPrevFocus && document.contains(searchPrevFocus)) {
-      searchPrevFocus.focus();
-      searchPrevFocus = null;
+    } else {
+      searchInput.setAttribute('aria-expanded', 'false');
+      if (searchPrevFocus && document.contains(searchPrevFocus)) {
+        searchPrevFocus.focus();
+        searchPrevFocus = null;
+      }
     }
   };
 
@@ -596,10 +632,38 @@ function renderDocsApp(): void {
       if (secEl) {
         secEl.scrollIntoView({ behavior: 'auto', block: 'start' });
         syncTocActive(secId);
+        const nextPath = `/${activeSlug}#${secId}`;
         try {
-          window.history.replaceState({ slug: activeSlug, sectionId: secId }, '', `/${activeSlug}#${secId}`);
+          window.history.replaceState({ slug: activeSlug, sectionId: secId }, '', nextPath);
         } catch {
           // ignore
+        }
+        if (tocLink.hasAttribute('data-section-anchor')) {
+          const shareUrl = `${window.location.origin}${nextPath}`;
+          void copyText(shareUrl).then((ok) => {
+            if (!ok || !document.contains(tocLink)) return;
+            tocLink.dataset.copied = 'true';
+            let badge = tocLink.querySelector<HTMLElement>('.heading-anchor-copied');
+            if (!badge) {
+              badge = document.createElement('span');
+              badge.className = 'heading-anchor-copied';
+              tocLink.appendChild(badge);
+            }
+            badge.textContent = 'Copied link';
+            const timerKey = `anchor:${secId}`;
+            const prev = copyTimers.get(timerKey);
+            if (prev !== undefined) window.clearTimeout(prev);
+            copyTimers.set(
+              timerKey,
+              window.setTimeout(() => {
+                if (document.contains(tocLink)) {
+                  delete tocLink.dataset.copied;
+                  badge?.remove();
+                }
+                copyTimers.delete(timerKey);
+              }, 1400)
+            );
+          });
         }
       }
     }
@@ -616,7 +680,9 @@ function renderDocsApp(): void {
   });
 
   searchModalEl.addEventListener('keydown', (e) => {
-    if (e.key === 'ArrowDown') {
+    if (e.key === 'Tab') {
+      trapFocus(searchModalEl, e);
+    } else if (e.key === 'ArrowDown') {
       e.preventDefault();
       syncSearchActive(searchActiveIdx + 1);
     } else if (e.key === 'ArrowUp') {
@@ -628,6 +694,12 @@ function renderDocsApp(): void {
     } else if (e.key === 'Escape') {
       e.preventDefault();
       setSearchOpen(false);
+    }
+  });
+
+  drawerPanelEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Tab') {
+      trapFocus(drawerPanelEl, e);
     }
   });
 

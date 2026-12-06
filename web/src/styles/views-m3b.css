@@ -24,7 +24,7 @@
   justify-content: center;
   min-height: 22px;
   min-width: 44px;
-  padding: 2px 7px;
+  padding: 2px 6px;
   border-radius: 4px;
   border: 1px solid var(--border-hairline);
   background: var(--bg-elevated);
@@ -84,7 +84,7 @@
   align-items: center;
   gap: 4px;
   min-height: 24px;
-  padding: 2px 7px;
+  padding: 2px 6px;
   border-radius: 999px;
   border: 1px solid var(--border-hairline);
   background: var(--bg-surface);
@@ -118,7 +118,7 @@
   gap: 6px;
   max-width: 100%;
   min-width: 0;
-  padding: 3px 7px;
+  padding: 4px 8px;
   border-radius: 5px;
   border: 1px solid var(--border-hairline);
   background: var(--bg-canvas);
@@ -222,7 +222,7 @@
   align-items: center;
   gap: 4px;
   min-height: 24px;
-  padding: 1px 6px;
+  padding: 2px 6px;
   border-radius: 4px;
   border: 1px solid var(--border-hairline);
   background: var(--bg-surface);
@@ -241,7 +241,7 @@
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-  margin-top: 14px;
+  margin-top: 16px;
   flex-wrap: wrap;
 }
 

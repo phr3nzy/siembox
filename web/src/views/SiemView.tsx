@@ -37,7 +37,6 @@ import { formatCompactCount, formatNsTimestamp, formatNumber, severityRank } fro
 import { collectObservedSchema, evaluateSiqlFilter } from '../utils/siql';
 import { toast } from '../components/ToastHost';
 import {
-  IconAlertTriangle,
   IconArrowUpRight,
   IconBan,
   IconBriefcase,
@@ -794,6 +793,10 @@ export function SiemView({
 
   // Optimistic <50ms triage update with rollback on error
   const handleTriage = async (sigId: string, nextStatus: SignalStatus) => {
+    if (isDemo) {
+      toast.info('Read-only demo: sign in as admin to triage signals.');
+      return;
+    }
     setError(null);
     const snapshot = signals;
     setSignals((prev) =>
@@ -821,6 +824,10 @@ export function SiemView({
     opts?: { suppress?: boolean }
   ) => {
     if (ids.length === 0) return;
+    if (isDemo) {
+      toast.info('Read-only demo: sign in as admin to triage signals.');
+      return;
+    }
     setError(null);
     const snapshot = signals;
     const idSet = new Set(ids);
@@ -856,6 +863,10 @@ export function SiemView({
 
   const openPromoteModal = (items: SecuritySignal[]) => {
     if (items.length === 0) return;
+    if (isDemo) {
+      toast.info('Read-only demo: sign in as admin to create cases.');
+      return;
+    }
     setPromoteSignals(items);
     if (items.length === 1) {
       setCaseTitle(`Incident: ${items[0].rule_title}`);
@@ -872,7 +883,7 @@ export function SiemView({
 
   const handlePromoteSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (promoteSignals.length === 0) return;
+    if (promoteSignals.length === 0 || isDemo) return;
     setError(null);
     try {
       const iocs = Array.from(
@@ -943,6 +954,10 @@ export function SiemView({
   };
 
   const handleSaveRule = async (enabled = true) => {
+    if (isDemo) {
+      toast.info('Read-only demo: sign in as admin to modify rules.');
+      return;
+    }
     setError(null);
     try {
       const res = await api.saveRule(ruleYaml, enabled);
@@ -966,6 +981,10 @@ export function SiemView({
   };
 
   const handleCaseStatus = async (id: string, status: CaseStatus) => {
+    if (isDemo) {
+      toast.info('Read-only demo: sign in as admin to update case status.');
+      return;
+    }
     setError(null);
     const prevCases = cases;
     const prevDetail = caseDetail;
@@ -992,6 +1011,10 @@ export function SiemView({
 
   const handleAddComment = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isDemo) {
+      toast.info('Read-only demo: sign in as admin to add case notes.');
+      return;
+    }
     if (!selectedCaseId || !commentText.trim()) return;
     setError(null);
     try {
@@ -1209,173 +1232,183 @@ export function SiemView({
               data-refreshing={signalsLoading && signals !== null ? 'true' : 'false'}
             >
               <div className="sbx-panel-header">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <span className="sbx-panel-title">Streaming detection signals</span>
-                  <Select
-                    ariaLabel="Signal Severity Filter"
-                    value={severityFilter}
-                    options={[
-                      { value: 'all', label: 'All Severities' },
-                      { value: 'critical', label: 'Critical' },
-                      { value: 'high', label: 'High' },
-                      { value: 'medium', label: 'Medium' },
-                      { value: 'low', label: 'Low' },
-                    ]}
-                    onChange={(val) => {
-                      setSeverityFilter(val);
-                      onSyncRoute?.({ severity: val, replace: true });
-                    }}
-                  />
-                  <Select
-                    ariaLabel="Signal Status Filter"
-                    value={statusFilter}
-                    options={[
-                      { value: 'all', label: 'All Statuses' },
-                      { value: 'open', label: 'Open' },
-                      { value: 'triaging', label: 'Triaging' },
-                      { value: 'escalated', label: 'Escalated' },
-                      { value: 'benign', label: 'Benign' },
-                    ]}
-                    onChange={(val) => {
-                      setStatusFilter(val);
-                      onSyncRoute?.({ status: val, replace: true });
-                    }}
-                  />
-                  {techniqueFilter && (
-                    <span className="sbx-badge sbx-badge-critical" style={{ gap: 6 }}>
-                      MITRE: {techniqueFilter}
+                {signalSelection.selected.length > 0 ? (
+                  <div className="sbx-m3a-bulk-inline" role="region" aria-label="Bulk signal triage actions">
+                    <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
+                      {signalSelection.selected.length} signal
+                      {signalSelection.selected.length === 1 ? '' : 's'} selected
+                    </span>
+                    <div className="sbx-m3a-bulk-actions">
                       <button
                         type="button"
-                        className="sbx-inline-dismiss"
-                        aria-label="Clear MITRE filter"
+                        className="sbx-btn sbx-btn-xs"
+                        disabled={isDemo}
+                        title={isDemo ? 'Read-only demo: sign in as admin to triage signals' : undefined}
+                        onClick={() => void handleBulkTriage(signalSelection.selected, 'triaging')}
+                      >
+                        Acknowledge selected
+                      </button>
+                      <button
+                        type="button"
+                        className="sbx-btn sbx-btn-xs"
+                        disabled={isDemo}
+                        title={isDemo ? 'Read-only demo: sign in as admin to triage signals' : undefined}
+                        onClick={() =>
+                          setPendingBulkSignalAction({
+                            ids: [...signalSelection.selected],
+                            action: 'resolve',
+                          })
+                        }
+                      >
+                        Resolve selected
+                      </button>
+                      <button
+                        type="button"
+                        className="sbx-btn sbx-btn-xs"
+                        disabled={isDemo}
+                        title={isDemo ? 'Read-only demo: sign in as admin to suppress signals' : undefined}
+                        onClick={() =>
+                          setPendingBulkSignalAction({
+                            ids: [...signalSelection.selected],
+                            action: 'suppress',
+                          })
+                        }
+                      >
+                        Suppress selected
+                      </button>
+                      <button
+                        type="button"
+                        className="sbx-btn sbx-btn-primary sbx-btn-xs"
+                        disabled={isDemo}
+                        title={isDemo ? 'Read-only demo: sign in as admin to create cases' : undefined}
                         onClick={() => {
-                          setTechniqueFilter(null);
-                          onSyncRoute?.({ technique: null, replace: true });
+                          const selectedSet = new Set(signalSelection.selected);
+                          openPromoteModal(sortedSignals.filter((s) => selectedSet.has(s.id)));
                         }}
                       >
-                        <IconClose size={10} />
+                        Promote selected to Case
                       </button>
-                    </span>
-                  )}
-                  {suppressedSignalIds.length > 0 && (
-                    <button
-                      type="button"
-                      className="sbx-chip"
-                      onClick={() => setSuppressedSignalIds([])}
-                    >
-                      Show {suppressedSignalIds.length} suppressed
-                    </button>
-                  )}
-                  {signalsLoading && signals !== null && <SectionSpinner label="Loading" />}
-                </div>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    flexWrap: 'wrap',
-                    gap: 6,
-                    flex: '1 1 220px',
-                    minWidth: 0,
-                    maxWidth: 460,
-                    width: '100%',
-                  }}
-                >
-                  <SiqlEditor
-                    ariaLabel="Filter Signals SiQL"
-                    mode="filter"
-                    compact
-                    defaultSignal="signals"
-                    invalid={!signalFilterState.valid}
-                    observedFields={signalObservedSchema.fields}
-                    observedValues={signalObservedSchema.values}
-                    placeholder='Filter signals, e.g. entity_type == "ip" or summary contains "SSH"'
-                    value={signalSiqlFilter}
-                    onChange={(val) => {
-                      setSignalSiqlFilter(val);
-                      onSyncRoute?.({ filter: val, replace: true });
-                    }}
-                    onSubmit={() => {
-                      if (signalSiqlFilter.trim()) {
-                        onPivotExplorer(
-                          `signals | where ${signalSiqlFilter.trim()} | limit 200`
-                        );
-                      }
-                    }}
-                  />
-                  {signalSiqlFilter.trim() && (
-                    <button
-                      type="button"
-                      className="sbx-btn sbx-btn-xs"
-                      onClick={() =>
-                        onPivotExplorer(
-                          `signals | where ${signalSiqlFilter.trim()} | limit 200`
-                        )
-                      }
-                    >
-                      Open in Explorer
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {signalSelection.selected.length > 0 && (
-                <div className="sbx-m3a-bulk-bar" role="region" aria-label="Bulk signal triage actions">
-                  <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
-                    {signalSelection.selected.length} signal
-                    {signalSelection.selected.length === 1 ? '' : 's'} selected
-                  </span>
-                  <div className="sbx-m3a-bulk-actions">
-                    <button
-                      type="button"
-                      className="sbx-btn sbx-btn-xs"
-                      onClick={() => void handleBulkTriage(signalSelection.selected, 'triaging')}
-                    >
-                      Acknowledge selected
-                    </button>
-                    <button
-                      type="button"
-                      className="sbx-btn sbx-btn-xs"
-                      onClick={() =>
-                        setPendingBulkSignalAction({
-                          ids: [...signalSelection.selected],
-                          action: 'resolve',
-                        })
-                      }
-                    >
-                      Resolve selected
-                    </button>
-                    <button
-                      type="button"
-                      className="sbx-btn sbx-btn-xs"
-                      onClick={() =>
-                        setPendingBulkSignalAction({
-                          ids: [...signalSelection.selected],
-                          action: 'suppress',
-                        })
-                      }
-                    >
-                      Suppress selected
-                    </button>
-                    <button
-                      type="button"
-                      className="sbx-btn sbx-btn-primary sbx-btn-xs"
-                      onClick={() => {
-                        const selectedSet = new Set(signalSelection.selected);
-                        openPromoteModal(sortedSignals.filter((s) => selectedSet.has(s.id)));
+                      <button
+                        type="button"
+                        className="sbx-btn sbx-btn-xs"
+                        onClick={() => signalSelection.setSelected([])}
+                      >
+                        Clear selection
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span className="sbx-panel-title">Streaming detection signals</span>
+                      <Select
+                        ariaLabel="Signal Severity Filter"
+                        value={severityFilter}
+                        options={[
+                          { value: 'all', label: 'All Severities' },
+                          { value: 'critical', label: 'Critical' },
+                          { value: 'high', label: 'High' },
+                          { value: 'medium', label: 'Medium' },
+                          { value: 'low', label: 'Low' },
+                        ]}
+                        onChange={(val) => {
+                          setSeverityFilter(val);
+                          onSyncRoute?.({ severity: val, replace: true });
+                        }}
+                      />
+                      <Select
+                        ariaLabel="Signal Status Filter"
+                        value={statusFilter}
+                        options={[
+                          { value: 'all', label: 'All Statuses' },
+                          { value: 'open', label: 'Open' },
+                          { value: 'triaging', label: 'Triaging' },
+                          { value: 'escalated', label: 'Escalated' },
+                          { value: 'benign', label: 'Benign' },
+                        ]}
+                        onChange={(val) => {
+                          setStatusFilter(val);
+                          onSyncRoute?.({ status: val, replace: true });
+                        }}
+                      />
+                      {techniqueFilter && (
+                        <span className="sbx-badge sbx-badge-critical" style={{ gap: 6 }}>
+                          MITRE: {techniqueFilter}
+                          <button
+                            type="button"
+                            className="sbx-inline-dismiss"
+                            aria-label="Clear MITRE filter"
+                            onClick={() => {
+                              setTechniqueFilter(null);
+                              onSyncRoute?.({ technique: null, replace: true });
+                            }}
+                          >
+                            <IconClose size={10} />
+                          </button>
+                        </span>
+                      )}
+                      {suppressedSignalIds.length > 0 && (
+                        <button
+                          type="button"
+                          className="sbx-chip"
+                          onClick={() => setSuppressedSignalIds([])}
+                        >
+                          Show {suppressedSignalIds.length} suppressed
+                        </button>
+                      )}
+                      {signalsLoading && signals !== null && <SectionSpinner label="Loading" />}
+                    </div>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 6,
+                        flex: '1 1 220px',
+                        minWidth: 0,
+                        maxWidth: 460,
+                        width: '100%',
                       }}
                     >
-                      Promote selected to Case
-                    </button>
-                    <button
-                      type="button"
-                      className="sbx-btn sbx-btn-xs"
-                      onClick={() => signalSelection.setSelected([])}
-                    >
-                      Clear selection
-                    </button>
-                  </div>
-                </div>
-              )}
+                      <SiqlEditor
+                        ariaLabel="Filter Signals SiQL"
+                        mode="filter"
+                        compact
+                        defaultSignal="signals"
+                        invalid={!signalFilterState.valid}
+                        observedFields={signalObservedSchema.fields}
+                        observedValues={signalObservedSchema.values}
+                        placeholder='Filter signals, e.g. entity_type == "ip" or summary contains "SSH"'
+                        value={signalSiqlFilter}
+                        onChange={(val) => {
+                          setSignalSiqlFilter(val);
+                          onSyncRoute?.({ filter: val, replace: true });
+                        }}
+                        onSubmit={() => {
+                          if (signalSiqlFilter.trim()) {
+                            onPivotExplorer(
+                              `signals | where ${signalSiqlFilter.trim()} | limit 200`
+                            );
+                          }
+                        }}
+                      />
+                      {signalSiqlFilter.trim() && (
+                        <button
+                          type="button"
+                          className="sbx-btn sbx-btn-xs"
+                          onClick={() =>
+                            onPivotExplorer(
+                              `signals | where ${signalSiqlFilter.trim()} | limit 200`
+                            )
+                          }
+                        >
+                          Open in Explorer
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
 
               <DataGrid
                 aria-label="Streaming detection signals grid"
@@ -1384,7 +1417,7 @@ export function SiemView({
                 value={signalSelection.selected}
                 order={sortedSignalIds}
                 onValueChange={(next, details) => {
-                  if (!guardAgentChange(details, { allowAgent: true, label: 'Select signals' })) {
+                  if (!guardAgentChange(details, { allowAgent: true, isDemo, label: 'Select signals' })) {
                     return;
                   }
                   signalSelection.setSelected(next);
@@ -1436,7 +1469,35 @@ export function SiemView({
                         <ListSkeleton rows={5} />
                       </div>
                     ) : sortedSignals.length === 0 ? (
-                      <DataGridEmpty>No signals match active filters.</DataGridEmpty>
+                      <DataGridEmpty>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <span>No signals match active filters.</span>
+                          {(severityFilter !== 'all' ||
+                            statusFilter !== 'all' ||
+                            techniqueFilter !== null ||
+                            signalSiqlFilter.trim() !== '') && (
+                            <button
+                              type="button"
+                              className="sbx-btn sbx-btn-xs"
+                              onClick={() => {
+                                setSeverityFilter('all');
+                                setStatusFilter('all');
+                                setTechniqueFilter(null);
+                                setSignalSiqlFilter('');
+                                onSyncRoute?.({
+                                  severity: 'all',
+                                  status: 'all',
+                                  technique: null,
+                                  filter: '',
+                                  replace: true,
+                                });
+                              }}
+                            >
+                              Reset filters
+                            </button>
+                          )}
+                        </div>
+                      </DataGridEmpty>
                     ) : (
                       <DataGridBody
                         className="sbx-m3a-grid-virtual-body"
@@ -1660,13 +1721,27 @@ export function SiemView({
                                       </div>
                                     </DataGridCell>
                                     <DataGridCell>
-                                      <span className="sbx-badge sbx-badge-high">{sig.status}</span>
+                                      <span
+                                        className={`sbx-badge ${
+                                          sig.status === 'benign'
+                                            ? 'sbx-badge-ok'
+                                            : sig.status === 'escalated'
+                                            ? 'sbx-badge-critical'
+                                            : sig.status === 'triaging'
+                                            ? 'sbx-badge-medium'
+                                            : 'sbx-badge-high'
+                                        }`}
+                                      >
+                                        {sig.status}
+                                      </span>
                                     </DataGridCell>
                                     <DataGridCell>
                                       <div className="sbx-m3a-grid-actions">
                                         <button
                                           type="button"
                                           className="sbx-btn sbx-btn-xs"
+                                          disabled={isDemo}
+                                          title={isDemo ? 'Read-only demo: sign in as admin to triage signals' : undefined}
                                           aria-label={`Triaging signal ${sig.rule_title} (${sig.id})`}
                                           onClick={(e) => {
                                             e.stopPropagation();
@@ -1678,35 +1753,15 @@ export function SiemView({
                                         <button
                                           type="button"
                                           className="sbx-btn sbx-btn-xs"
-                                          aria-label={`Benign signal ${sig.rule_title} (${sig.id})`}
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            void handleTriage(sig.id, 'benign');
-                                          }}
-                                        >
-                                          <IconBan size={11} /> Benign
-                                        </button>
-                                        <button
-                                          type="button"
-                                          className="sbx-btn sbx-btn-xs"
-                                          aria-label={`Escalate signal ${sig.rule_title} (${sig.id})`}
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            void handleTriage(sig.id, 'escalated');
-                                          }}
-                                        >
-                                          <IconAlertTriangle size={11} /> Escalate
-                                        </button>
-                                        <button
-                                          type="button"
-                                          className="sbx-btn sbx-btn-xs"
+                                          disabled={isDemo}
+                                          title={isDemo ? 'Read-only demo: sign in as admin to create cases' : undefined}
                                           aria-label={`Promote to Case for signal ${sig.rule_title} (${sig.id})`}
                                           onClick={(e) => {
                                             e.stopPropagation();
                                             openPromoteModal([sig]);
                                           }}
                                         >
-                                          <IconBriefcase size={11} /> Promote to Case
+                                          <IconBriefcase size={11} /> Case
                                         </button>
                                         <MenuTrigger
                                           stopPropagation
@@ -1714,6 +1769,7 @@ export function SiemView({
                                             <button
                                               type="button"
                                               className="sbx-btn sbx-btn-xs"
+                                              title="More signal actions"
                                               aria-label={`Signal actions menu for ${sig.rule_title} (${sig.id})`}
                                             />
                                           }
@@ -1728,23 +1784,24 @@ export function SiemView({
                               <MenuContent stopPropagation>
                                 <MenuGroup>
                                   <MenuGroupLabel>Signal Triage</MenuGroupLabel>
-                                  <MenuItem onSelect={() => void handleTriage(sig.id, 'triaging')}>
+                                  <MenuItem disabled={isDemo} onSelect={() => void handleTriage(sig.id, 'triaging')}>
                                     Acknowledge (Triaging)
                                   </MenuItem>
-                                  <MenuItem onSelect={() => void handleTriage(sig.id, 'escalated')}>
+                                  <MenuItem disabled={isDemo} onSelect={() => void handleTriage(sig.id, 'escalated')}>
                                     Escalate Severity
                                   </MenuItem>
-                                  <MenuItem onSelect={() => void handleTriage(sig.id, 'benign')}>
+                                  <MenuItem disabled={isDemo} onSelect={() => void handleTriage(sig.id, 'benign')}>
                                     Mark Benign / Resolve
                                   </MenuItem>
                                   <MenuItem
+                                    disabled={isDemo}
                                     onSelect={() =>
                                       setPendingBulkSignalAction({ ids: [sig.id], action: 'suppress' })
                                     }
                                   >
                                     Suppress Signal
                                   </MenuItem>
-                                  <MenuItem onSelect={() => openPromoteModal([sig])}>
+                                  <MenuItem disabled={isDemo} onSelect={() => openPromoteModal([sig])}>
                                     Promote to Case
                                   </MenuItem>
                                 </MenuGroup>
@@ -2184,8 +2241,11 @@ export function SiemView({
                     <SkeletonBar key={idx} width="100%" height={134} radius={7} />
                   ))
                 ) : entityList.length === 0 ? (
-                  <div style={{ color: 'var(--text-muted)', fontSize: 12 }}>
-                    No elevated-risk entities.
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--text-muted)', fontSize: 12 }}>
+                    <span>No elevated-risk entities.</span>
+                    <button type="button" className="sbx-btn sbx-btn-xs" onClick={() => switchTab('signals')}>
+                      View signals
+                    </button>
                   </div>
                 ) : (
                   entityList.map((ent) => {
@@ -2243,7 +2303,7 @@ export function SiemView({
                                   >
                                     {ent.entity_id}
                                   </div>
-                                  <Tooltip content={`${formatNumber(ent.signal_count, 0)} correlated signals`}>
+                                  <Tooltip content={`Filter signals for ${ent.entity_id}`}>
                                     <button
                                       type="button"
                                       className="sbx-m3a-kpi-hover-trigger mono"
@@ -2251,7 +2311,12 @@ export function SiemView({
                                         fontSize: 11,
                                         color: 'var(--text-muted)',
                                         minHeight: 20,
-                                        cursor: 'default',
+                                        cursor: 'pointer',
+                                      }}
+                                      onClick={() => {
+                                        const q = `entity_id == "${ent.entity_id}"`;
+                                        setSignalSiqlFilter(q);
+                                        switchTab('signals', false, { filter: q });
                                       }}
                                     >
                                       {formatCompactCount(ent.signal_count)} correlated{' '}
@@ -2328,18 +2393,19 @@ export function SiemView({
 
                               <div className="sbx-pill-row">
                                 {(ent.recent_rules ?? []).map((r) => (
-                                  <Tooltip key={r} content={r}>
+                                  <Tooltip key={r} content={`Inspect rule ${r} in Studio`}>
                                     <button
                                       type="button"
                                       className="sbx-badge sbx-badge-high"
-                                      aria-label={`${r} — Rule for ${entKey}`}
+                                      aria-label={`${r} — Inspect rule in Studio for ${entKey}`}
                                       style={{
                                         maxWidth: '100%',
                                         overflow: 'hidden',
                                         textOverflow: 'ellipsis',
                                         display: 'inline-block',
-                                        cursor: 'default',
+                                        cursor: 'pointer',
                                       }}
+                                      onClick={() => switchTab('rules', false, { ruleId: r })}
                                     >
                                       {r}
                                     </button>
@@ -2672,6 +2738,8 @@ export function SiemView({
                         <button
                           type="button"
                           className="sbx-btn sbx-btn-danger sbx-btn-xs"
+                          disabled={isDemo}
+                          title={isDemo ? 'Read-only demo: sign in as admin to disable rules' : undefined}
                           onClick={() => setPendingDisableRule(selectedRuleObj)}
                         >
                           <IconBan size={11} /> Disable Rule
@@ -2680,6 +2748,8 @@ export function SiemView({
                       <button
                         type="button"
                         className="sbx-btn sbx-btn-xs"
+                        disabled={isDemo}
+                        title={isDemo ? 'Read-only demo: sign in as admin to save rules' : undefined}
                         onClick={() => void handleSaveRule(true)}
                       >
                         <IconCheck size={11} /> Save Rule
@@ -2839,8 +2909,11 @@ export function SiemView({
                     {cases === null && casesLoading ? (
                       <ListSkeleton rows={4} />
                     ) : caseList.length === 0 ? (
-                      <div style={{ padding: 24, textAlign: 'center', color: 'var(--text-muted)' }}>
-                        No incident cases open.
+                      <div style={{ padding: 24, textAlign: 'center', color: 'var(--text-muted)', display: 'grid', gap: 8, justifyItems: 'center' }}>
+                        <span>No incident cases open.</span>
+                        <button type="button" className="sbx-btn sbx-btn-xs" onClick={() => switchTab('signals')}>
+                          Triage signals
+                        </button>
                       </div>
                     ) : (
                       caseList.map((c) => {
@@ -2955,6 +3028,8 @@ export function SiemView({
                             <button
                               key={st.id}
                               type="button"
+                              disabled={isDemo}
+                              title={isDemo ? 'Read-only demo: sign in as admin to update case status' : undefined}
                               className={`sbx-btn sbx-btn-xs ${
                                 caseDetail.case.status === st.id ? 'sbx-btn-primary' : ''
                               }`}
@@ -3077,11 +3152,17 @@ export function SiemView({
                             aria-label="Add case note"
                             className="sbx-input"
                             style={{ flex: '1 1 180px' }}
-                            placeholder="Add case note..."
+                            placeholder={isDemo ? 'Sign in as admin to add case notes' : 'Add case note...'}
+                            disabled={isDemo}
                             value={commentText}
                             onChange={(e) => setCommentText(e.target.value)}
                           />
-                          <button type="submit" className="sbx-btn sbx-btn-primary">
+                          <button
+                            type="submit"
+                            className="sbx-btn sbx-btn-primary"
+                            disabled={isDemo || !commentText.trim()}
+                            title={isDemo ? 'Read-only demo: sign in as admin to add case notes' : undefined}
+                          >
                             Add case note
                           </button>
                         </form>
@@ -3216,7 +3297,7 @@ export function SiemView({
                                   <ExpandableSegment>{hook.url}</ExpandableSegment>
                                 </td>
                                 <td>
-                                  <span className="sbx-badge sbx-badge-high">
+                                  <span className={`sbx-badge sbx-badge-${severityRank(hook.min_severity)}`}>
                                     {hook.min_severity.toUpperCase()}
                                   </span>
                                 </td>

@@ -18,7 +18,7 @@ Single-binary Go (`CGO_ENABLED=0`) observability, security posture, streaming SI
 
 ## Verified v2.0.0 Benchmarks (`v1.6.1 -> v2.0.0`)
 
-Measured with `go test -bench` across all five hot paths:
+Measured with `go test -bench` across seven hot paths:
 
 | Subsystem | v1.6.1 | v2.0.0 | Speedup | Allocation Delta |
 |---|---:|---:|---:|---:|
