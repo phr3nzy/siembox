@@ -133,7 +133,6 @@
   box-sizing: border-box;
 }
 
-.sbx-m3a-virtual-row:hover,
 .sbx-m3a-virtual-row:focus-within {
   z-index: 20;
 }
@@ -191,10 +190,6 @@
   white-space: nowrap;
 }
 
-.sbx-m3a-title-btn:hover {
-  color: var(--accent-cyan);
-}
-
 .sbx-m3a-info-chip-btn {
   display: inline-flex;
   align-items: center;
@@ -216,7 +211,6 @@
     background-color var(--dur-press) var(--ease-out-strong);
 }
 
-.sbx-m3a-info-chip-btn:hover,
 .sbx-m3a-info-chip-btn[data-open] {
   border-color: var(--accent-cyan);
   color: var(--text-primary);
@@ -258,7 +252,6 @@
   cursor: pointer;
 }
 
-.sbx-m3a-mitre-inspect-btn:hover,
 .sbx-m3a-mitre-inspect-btn[data-open] {
   border-color: var(--accent-cyan);
   color: var(--accent-cyan);
@@ -297,7 +290,6 @@
   flex-shrink: 0;
 }
 
-.sbx-m3a-gauge-btn:hover,
 .sbx-m3a-gauge-btn[data-open] {
   border-color: var(--border-strong);
   background: var(--bg-elevated);
@@ -422,8 +414,46 @@
   min-height: 24px;
 }
 
-.sbx-m3a-kpi-hover-trigger:hover {
-  color: var(--text-primary);
+@media (hover: hover) and (pointer: fine) {
+  .sbx-m3a-virtual-row:hover {
+    z-index: 20;
+  }
+  .sbx-m3a-title-btn:hover {
+    color: var(--accent-cyan);
+  }
+  .sbx-m3a-info-chip-btn:hover {
+    border-color: var(--accent-cyan);
+    color: var(--text-primary);
+    background: var(--accent-cyan-dim);
+  }
+  .sbx-m3a-mitre-inspect-btn:hover {
+    border-color: var(--accent-cyan);
+    color: var(--accent-cyan);
+    background: var(--bg-hover);
+  }
+  .sbx-m3a-gauge-btn:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-elevated);
+  }
+  .sbx-m3a-kpi-hover-trigger:hover {
+    color: var(--text-primary);
+  }
+}
+
+@media (pointer: coarse) {
+  .sbx-m3a-grid-inner {
+    min-width: 1148px;
+  }
+  [data-slot='data-grid'].sbx-m3a-data-grid .sbx-m3a-signals-cols {
+    grid-template-columns: 44px 152px 78px minmax(180px, 1.35fr) 132px 62px 94px 396px;
+  }
+  [data-slot='data-grid'].sbx-m3a-data-grid .sbx-m3a-findings-cols {
+    grid-template-columns: 44px 78px 78px minmax(170px, 1.35fr) minmax(124px, 0.9fr) 168px 86px 336px;
+  }
+  [data-slot='data-grid'].sbx-m3a-data-grid .sbx-m3a-signals-cols > :first-child,
+  [data-slot='data-grid'].sbx-m3a-data-grid .sbx-m3a-findings-cols > :first-child {
+    padding: 0;
+  }
 }
 
 @media (max-width: 1100px) {

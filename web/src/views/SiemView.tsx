@@ -1272,6 +1272,7 @@ export function SiemView({
                   style={{
                     display: 'flex',
                     alignItems: 'center',
+                    flexWrap: 'wrap',
                     gap: 6,
                     flex: '1 1 220px',
                     minWidth: 0,
