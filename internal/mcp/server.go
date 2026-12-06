@@ -333,7 +333,7 @@ func (s *Server) dispatchRPC(r *http.Request, p *tenant.Principal, req jsonRPCRe
 				},
 				"serverInfo": map[string]any{
 					"name":    "siembox-mcp",
-					"version": "2.1.0",
+					"version": "2.2.0",
 				},
 			},
 		}

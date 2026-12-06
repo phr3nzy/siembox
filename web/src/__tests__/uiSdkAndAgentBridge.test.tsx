@@ -773,7 +773,7 @@ describe('Console Shell Version Tag (App.tsx)', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders .sbx-version-tag as v2.1.0 inside the console rail', async () => {
+  it('renders .sbx-version-tag as v2.2.0 inside the console rail', async () => {
     vi.stubGlobal('fetch', createShellFetchMock());
     window.history.replaceState(null, '', '/posture');
     const { container } = render(<App />);
@@ -781,7 +781,7 @@ describe('Console Shell Version Tag (App.tsx)', () => {
 
     const tag = container.querySelector('.sbx-version-tag');
     expect(tag).not.toBeNull();
-    expect(tag).toHaveTextContent('v2.1.0');
+    expect(tag).toHaveTextContent('v2.2.0');
     expect(window.__SIEMBOX_AGENT__).toBeDefined();
   });
 
