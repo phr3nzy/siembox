@@ -1686,7 +1686,7 @@ func (s *Server) buildAssetDossier(ctx context.Context, tenantID, assetType, raw
 func (s *Server) handleListCommandStories(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	q := r.URL.Query()
-	limit := int(parseInt64Param(q.Get("limit"), 100))
+	limit := parseIntParam(q.Get("limit"), 100, 1000)
 	stories, err := s.coord.Meta().ListAttackStories(r.Context(), p.TenantID, model.StoryFilter{
 		Status:   strings.TrimSpace(q.Get("status")),
 		Severity: strings.TrimSpace(q.Get("severity")),

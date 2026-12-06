@@ -337,10 +337,7 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	q := r.URL.Query()
-	limit := int(parseInt64Param(q.Get("limit"), 200))
-	if limit <= 0 {
-		limit = 200
-	}
+	limit := parseIntParam(q.Get("limit"), 200, 2000)
 	entries, err := s.coord.Meta().ListAuditLogs(r.Context(), p.TenantID, model.AuditFilter{
 		ActorType:    strings.TrimSpace(q.Get("actor_type")),
 		ActorID:      strings.TrimSpace(q.Get("actor_id")),

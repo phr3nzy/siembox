@@ -31,12 +31,20 @@ function isLoopbackHost(host: string): boolean {
   return h === 'localhost' || h.endsWith('.localhost') || h === '127.0.0.1' || h === '::1';
 }
 
+function stripTrailingSlashes(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) {
+    end--;
+  }
+  return end === s.length ? s : s.slice(0, end);
+}
+
 function resolveCorsOrigin(request: Request, env: Env): string | null {
   const origin = (request.headers.get('Origin') ?? '').trim();
   if (!origin) return null;
   const raw = (env.SIEMBOX_ALLOWED_ORIGINS ?? '').trim();
   const allowed = raw
-    ? raw.split(',').map((s) => s.trim().replace(/\/+$/, '').toLowerCase())
+    ? raw.split(',').map((s) => stripTrailingSlashes(s.trim()).toLowerCase())
     : [
         'https://app.siembox.com',
         'http://localhost:5173',
@@ -44,7 +52,7 @@ function resolveCorsOrigin(request: Request, env: Env): string | null {
         'http://localhost:18787',
         'http://127.0.0.1:18787',
       ];
-  const norm = origin.replace(/\/+$/, '').toLowerCase();
+  const norm = stripTrailingSlashes(origin).toLowerCase();
   if (allowed.includes('*') || allowed.includes(norm)) return origin;
   try {
     const reqUrl = new URL(request.url);
@@ -124,7 +132,7 @@ export default {
       return applyCors(res, corsOrigin);
     }
 
-    // Full v2.2.0 React Console SPA served via Cloudflare Workers Static Assets
+    // Full v2.2.1 React Console SPA served via Cloudflare Workers Static Assets
     if (env.ASSETS) {
       return env.ASSETS.fetch(request);
     }

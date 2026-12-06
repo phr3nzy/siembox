@@ -76,10 +76,11 @@ func NewCachedBlobStore(inner BlobStore, cacheDir string, maxBytes int64) (*Cach
 	if maxBytes <= 0 {
 		maxBytes = DefaultObjectCacheBytes
 	}
-	absDir, err := filepath.Abs(cacheDir)
+	absDir, err := filepath.Abs(filepath.Clean(cacheDir))
 	if err != nil {
 		return nil, fmt.Errorf("storage: abs cacheDir %s: %w", cacheDir, err)
 	}
+	absDir = filepath.Clean(absDir)
 	if err := os.MkdirAll(absDir, 0o750); err != nil {
 		return nil, fmt.Errorf("storage: mkdir cacheDir %s: %w", absDir, err)
 	}
@@ -199,7 +200,12 @@ func (c *CachedBlobStore) removeElementLocked(el *list.Element) {
 			delete(c.byObjHash, ent.objHash)
 		}
 	}
-	_ = os.Remove(filepath.Join(c.cacheDir, ent.fileName))
+	if targetName := filepath.Base(ent.fileName); targetName == ent.fileName {
+		if root, err := os.OpenRoot(c.cacheDir); err == nil {
+			_ = root.Remove(targetName)
+			_ = root.Close()
+		}
+	}
 }
 
 func (c *CachedBlobStore) invalidateKey(key string) {

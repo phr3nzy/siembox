@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -20,7 +21,7 @@ import (
 	"github.com/phr3nzy/siembox/internal/tenant"
 )
 
-var version = "v2.2.0"
+var version = "v2.2.1"
 
 func main() {
 	for _, arg := range os.Args[1:] {
@@ -50,11 +51,20 @@ func main() {
 
 	if res := coord.BootstrapResult(); res != nil && res.Created {
 		fmt.Printf("siemboxd: provisioned single-org tenant %q (%s)\n", res.Tenant.Slug, res.Tenant.ID)
-		if res.AdminAPIKey != "" {
-			fmt.Printf("siemboxd: bootstrap admin key  = %s\n", res.AdminAPIKey)
-		}
-		if res.IngestAPIKey != "" {
-			fmt.Printf("siemboxd: bootstrap ingest key = %s\n", res.IngestAPIKey)
+		if res.AdminAPIKey != "" || res.IngestAPIKey != "" {
+			keysPath := filepath.Join(cfg.DataDir, "bootstrap.keys")
+			var lines []string
+			if res.AdminAPIKey != "" {
+				lines = append(lines, "ADMIN_API_KEY="+res.AdminAPIKey)
+			}
+			if res.IngestAPIKey != "" {
+				lines = append(lines, "INGEST_API_KEY="+res.IngestAPIKey)
+			}
+			if wErr := os.WriteFile(keysPath, []byte(strings.Join(lines, "\n")+"\n"), 0o600); wErr != nil {
+				log.Printf("siemboxd: warning: failed writing bootstrap keys file: %v", wErr)
+			} else {
+				fmt.Printf("siemboxd: bootstrap keys written to %s (mode 0600)\n", keysPath)
+			}
 		}
 	}
 	if cfg.DemoWorkspace {

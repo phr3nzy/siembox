@@ -203,6 +203,7 @@ func TestK2ConsumerAckExtendNackQuotaBackoffAndEchoGuard(t *testing.T) {
 	consumer, err := ingest.NewK2Consumer(ingest.K2Config{
 		StreamID:         "0123456789abcdef0123456789abcdef",
 		Endpoint:         srv.URL,
+		AllowPrivate:     true,
 		Token:            "cf-k2-test-token",
 		TenantID:         "tenant-k2",
 		StartAt:          "earliest",
@@ -297,6 +298,7 @@ func TestK2ConsumerAckExtendNackQuotaBackoffAndEchoGuard(t *testing.T) {
 	qConsumer, err := ingest.NewK2Consumer(ingest.K2Config{
 		StreamID:       "0123456789abcdef0123456789abcdef",
 		Endpoint:       srv.URL,
+		AllowPrivate:   true,
 		Token:          "cf-k2-test-token",
 		TenantID:       "tenant-quota",
 		PollMinBackoff: 5 * time.Millisecond,
@@ -319,6 +321,7 @@ func TestK2ConsumerAckExtendNackQuotaBackoffAndEchoGuard(t *testing.T) {
 	prod, err := ingest.NewK2Producer(ingest.K2Config{
 		StreamID:      "0123456789abcdef0123456789abcdef",
 		Endpoint:      srv.URL,
+		AllowPrivate:  true,
 		Token:         "cf-k2-test-token",
 		MirrorSignals: []string{"signals"},
 	})
@@ -437,7 +440,7 @@ func TestK2ProducerBase64BatchCapSuccessFalseAndSubscription10215Recovery(t *tes
 	mu.Lock()
 	failSuccess200 = true
 	mu.Unlock()
-	cli, err := ingest.NewK2Client(ingest.K2Config{Endpoint: srv.URL, Token: "tok"})
+	cli, err := ingest.NewK2Client(ingest.K2Config{Endpoint: srv.URL, AllowPrivate: true, Token: "tok"})
 	if err != nil {
 		t.Fatalf("NewK2Client: %v", err)
 	}
@@ -451,6 +454,7 @@ func TestK2ProducerBase64BatchCapSuccessFalseAndSubscription10215Recovery(t *tes
 	// 2. K2Producer with four ~950 KiB records (~3.8 MiB raw -> >5.06 MiB base64 JSON!) must split batches <= 5 MB.
 	prod, err := ingest.NewK2Producer(ingest.K2Config{
 		Endpoint:      srv.URL,
+		AllowPrivate:  true,
 		Token:         "tok",
 		MirrorSignals: []string{"logs"},
 	})
@@ -493,6 +497,7 @@ func TestK2ProducerBase64BatchCapSuccessFalseAndSubscription10215Recovery(t *tes
 	sink := &mockK2Sink{}
 	cons, err := ingest.NewK2Consumer(ingest.K2Config{
 		Endpoint:       srv.URL,
+		AllowPrivate:   true,
 		StreamID:       "stream-10215",
 		Token:          "tok",
 		TenantID:       "tenant-10215",

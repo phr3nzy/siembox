@@ -105,7 +105,7 @@ func (s *Server) handleGetScanSummary(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListScanRuns(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	q := r.URL.Query()
-	limit := int(parseInt64Param(q.Get("limit"), 50))
+	limit := parseIntParam(q.Get("limit"), 50, 500)
 	runs, err := s.coord.Meta().ListScanRuns(
 		r.Context(),
 		p.TenantID,
@@ -127,7 +127,7 @@ func (s *Server) handleListScanFindings(w http.ResponseWriter, r *http.Request) 
 	p := principalFromContext(r.Context())
 	ctx := r.Context()
 	q := r.URL.Query()
-	limit := int(parseInt64Param(q.Get("limit"), 200))
+	limit := parseIntParam(q.Get("limit"), 200, 2000)
 
 	filter := model.FindingFilter{
 		Status:   strings.TrimSpace(q.Get("status")),
