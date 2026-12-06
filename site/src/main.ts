@@ -1,6 +1,9 @@
 import './styles.css';
+import pkg from '../package.json';
 import { cloudflareConfig } from '../cloudflare.config';
 import { escapeHtml, highlight, highlightAll } from './highlight';
+
+const SIEMBOX_VERSION = `v${pkg.version}`;
 
 interface PathHop {
   kind: string;
@@ -437,7 +440,7 @@ make build
   s3r2: {
     label: 'S3 / R2 + K2',
     lang: 'bash',
-    code: `# Cold Zstd Parquet on Cloudflare R2 ($0 egress) + 1 GiB aligned LRU Range Cache
+    code: `# Cold Zstd Parquet on Cloudflare R2 ($0 egress) + 256 KiB aligned LRU Range Cache (1 GiB default cap)
 export SIEMBOX_STORAGE_BACKEND="r2"
 export SIEMBOX_S3_ENDPOINT="https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
 export SIEMBOX_S3_REGION="auto"
@@ -521,6 +524,62 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  const selector =
+    'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+  return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter(
+    (el) => !el.hasAttribute('hidden') && el.closest('[hidden]') === null && el.offsetParent !== null
+  );
+}
+
+function trapFocus(container: HTMLElement, e: KeyboardEvent): void {
+  if (e.key !== 'Tab') return;
+  const focusables = getFocusableElements(container);
+  if (focusables.length === 0) {
+    e.preventDefault();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  if (e.shiftKey) {
+    if (active === first || !container.contains(active)) {
+      e.preventDefault();
+      last.focus();
+    }
+  } else if (active === last || !container.contains(active)) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+
+function bindTablistKeyboard(
+  tablist: HTMLElement | null,
+  onActivate: (btn: HTMLButtonElement) => void
+): void {
+  if (!tablist) return;
+  tablist.addEventListener('keydown', (e: KeyboardEvent) => {
+    const tabs = Array.from(tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    if (tabs.length === 0) return;
+    const currentIdx = tabs.findIndex((tab) => tab === document.activeElement || tab.getAttribute('aria-selected') === 'true');
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      nextIdx = (currentIdx + 1) % tabs.length;
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+      nextIdx = (currentIdx - 1 + tabs.length) % tabs.length;
+    } else if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = tabs.length - 1;
+    }
+    if (nextIdx === -1) return;
+    e.preventDefault();
+    const target = tabs[nextIdx];
+    target.focus();
+    onActivate(target);
+  });
+}
+
 function renderSite(): void {
   const root = document.getElementById('site-app');
   if (!root) return;
@@ -560,7 +619,7 @@ function renderSite(): void {
             GitHub ↗
           </a>
           <a class="btn btn-primary" href="${cloudflareConfig.vars.CONSOLE_URL}">
-            Live demo
+            Open live demo
           </a>
           <button type="button" class="btn btn-sm mobile-menu-btn" id="mobile-menu-open" aria-label="Open navigation menu" aria-expanded="false">
             ${MENU_SVG}
@@ -598,10 +657,9 @@ function renderSite(): void {
     <main>
       <section class="hero">
         <div class="container">
-          <h1>One binary. Code to runtime. Built for engineers and AI agents.</h1>
+          <h1>Trace live attacks from edge to source line in one 26 MiB binary.</h1>
           <p class="hero-lead">
-            OTLP logs, traces, metrics, 7-pillar security posture, streaming Sigma SIEM, tiered S3/R2/K2 storage,
-            and an auditable MCP server in one 26 MiB static Go binary.
+            Siembox unifies OTLP telemetry, 7-pillar Posture, streaming Sigma SIEM, and a governed MCP server in a single static Go binary with zero cluster tax.
           </p>
 
           <div class="hero-actions">
@@ -619,10 +677,10 @@ function renderSite(): void {
             </a>
           </div>
 
-          <div class="proof-ledger" aria-label="Verified v2.0.0 engineering specifications">
+          <div class="proof-ledger" aria-label="Verified ${SIEMBOX_VERSION} engineering specifications">
             <div class="proof-primary">
               <div class="proof-primary-val">1,654x</div>
-              <div class="proof-primary-lbl">Posture fleet build (<code>11.15 ms</code> to <code>6.74 µs</code> in v2.0.0)</div>
+              <div class="proof-primary-lbl">Posture fleet build (<code>11.15 ms</code> to <code>6.74 µs</code> in v2.x)</div>
             </div>
             <div class="proof-cell">
               <div class="proof-val">26 MiB</div>
@@ -651,13 +709,16 @@ function renderSite(): void {
 
           <div class="panel">
             <div class="panel-head">
-              <div class="tab-bar" role="tablist" aria-label="Attack scenarios">
+              <div class="tab-bar" role="tablist" aria-label="Attack scenarios" id="scenario-tablist">
                 ${ATTACK_SCENARIOS.map(
                   (sc, idx) => `
                   <button
                     type="button"
                     role="tab"
+                    id="scenario-tab-${idx}"
+                    aria-controls="scenario-tabpanel"
                     aria-selected="${idx === activeScenarioIdx}"
+                    tabindex="${idx === activeScenarioIdx ? 0 : -1}"
                     class="tab-btn scenario-tab"
                     data-scenario-idx="${idx}"
                   >
@@ -670,7 +731,7 @@ function renderSite(): void {
               <span class="mono path-meta" id="path-mitre"></span>
             </div>
 
-            <div class="panel-body path-body">
+            <div class="panel-body path-body" id="scenario-tabpanel" role="tabpanel" aria-labelledby="scenario-tab-${activeScenarioIdx}">
               <div class="path-summary-bar">
                 <span class="path-summary-text" id="path-summary"></span>
                 <span class="state-pill" id="path-drift-pill"></span>
@@ -678,7 +739,7 @@ function renderSite(): void {
 
               <div class="hop-grid" id="hop-grid" role="tablist" aria-label="Attack path hops"></div>
 
-              <div class="inspector-card">
+              <div class="inspector-card" id="hop-tabpanel" role="tabpanel" aria-labelledby="hop-tab-${activeHopIdx}">
                 <div class="inspector-head">
                   <div>
                     <div class="inspector-title" id="hop-detail-title"></div>
@@ -707,9 +768,9 @@ function renderSite(): void {
       <section id="benchmarks" class="section">
         <div class="container">
           <div class="section-head">
-            <h2>Measured v2.0.0 performance</h2>
+            <h2>Measured v2.x performance</h2>
             <p class="section-sub">
-              Exact <code>go test -bench</code> deltas comparing v1.6.1 against v2.0.0 across all five hot paths.
+              Exact <code>go test -bench</code> deltas comparing v1.6.1 against v2.x across seven hot paths.
             </p>
           </div>
 
@@ -730,7 +791,7 @@ function renderSite(): void {
                     <tr>
                       <th>Subsystem</th>
                       <th>v1.6.1</th>
-                      <th>v2.0.0</th>
+                      <th>v2.x</th>
                       <th>Speedup</th>
                       <th>Alloc delta</th>
                     </tr>
@@ -776,9 +837,9 @@ function renderSite(): void {
             <div class="panel">
               <div class="panel-head">
                 <span class="panel-title">Workload inputs</span>
-                <div class="tab-bar" role="tablist" aria-label="Cold storage backend">
-                  <button type="button" role="tab" aria-selected="true" class="tab-btn" data-backend="r2">Cloudflare R2 ($0 egress)</button>
-                  <button type="button" role="tab" aria-selected="false" class="tab-btn" data-backend="s3">AWS S3</button>
+                <div class="tab-bar" role="tablist" aria-label="Cold storage backend" id="backend-tablist">
+                  <button type="button" role="tab" id="backend-tab-r2" aria-controls="cost-output-panel" aria-selected="true" tabindex="0" class="tab-btn" data-backend="r2">Cloudflare R2 ($0 egress)</button>
+                  <button type="button" role="tab" id="backend-tab-s3" aria-controls="cost-output-panel" aria-selected="false" tabindex="-1" class="tab-btn" data-backend="s3">AWS S3</button>
                 </div>
               </div>
               <div class="panel-body cost-controls">
@@ -813,7 +874,7 @@ function renderSite(): void {
               </div>
             </div>
 
-            <div class="panel cost-output-panel">
+            <div class="panel cost-output-panel" id="cost-output-panel" role="tabpanel" aria-labelledby="backend-tab-r2">
               <div class="cost-headline-row">
                 <div>
                   <div class="cost-kicker">Siembox monthly estimate</div>
@@ -851,13 +912,16 @@ function renderSite(): void {
 
           <div class="panel">
             <div class="panel-head">
-              <div class="tab-bar" role="tablist" aria-label="MCP and audit examples">
+              <div class="tab-bar" role="tablist" aria-label="MCP and audit examples" id="mcp-tablist">
                 ${MCP_TABS.map(
                   (t) => `
                   <button
                     type="button"
                     role="tab"
+                    id="mcp-tab-${t.id}"
+                    aria-controls="mcp-tabpanel"
                     aria-selected="${t.id === activeMcpId}"
+                    tabindex="${t.id === activeMcpId ? 0 : -1}"
                     class="tab-btn"
                     data-mcp-tab="${t.id}"
                   >
@@ -868,7 +932,7 @@ function renderSite(): void {
               </div>
               <button type="button" class="btn btn-sm" data-copy-slot="mcp">Copy</button>
             </div>
-            <div class="panel-body mcp-body">
+            <div class="panel-body mcp-body" id="mcp-tabpanel" role="tabpanel" aria-labelledby="mcp-tab-${activeMcpId}">
               <div class="mono mcp-subtitle" id="mcp-code-title"></div>
               <pre class="code-block" id="mcp-code"></pre>
               <div class="mcp-facts">
@@ -932,7 +996,7 @@ function renderSite(): void {
                 <thead>
                   <tr>
                     <th>Capability</th>
-                    <th>Siembox v2.0</th>
+                    <th>Siembox ${SIEMBOX_VERSION}</th>
                     <th>OpenObserve</th>
                     <th>Datadog + Cloud SIEM</th>
                     <th>Elastic / Wazuh</th>
@@ -947,7 +1011,7 @@ function renderSite(): void {
                     <td>Multi-node JVM cluster</td>
                   </tr>
                   <tr>
-                    <td>Service &amp; Threat Map + LoC Asset Inspector</td>
+                    <td>Posture: Service &amp; Threat Map + Asset Inspector</td>
                     <td class="cmp-highlight">Built-in (7 pillars + drift)</td>
                     <td>Not included</td>
                     <td>Separate AppSec + CSM SKUs</td>
@@ -993,14 +1057,17 @@ function renderSite(): void {
 
           <div class="panel">
             <div class="panel-head">
-              <div class="tab-bar" role="tablist" aria-label="Deployment methods">
+              <div class="tab-bar" role="tablist" aria-label="Deployment methods" id="quickstart-tablist">
                 ${Object.entries(QUICKSTART_TABS)
                   .map(
                     ([key, item]) => `
                   <button
                     type="button"
                     role="tab"
+                    id="quick-tab-${key}"
+                    aria-controls="quick-tabpanel"
                     aria-selected="${key === activeQuickTab}"
+                    tabindex="${key === activeQuickTab ? 0 : -1}"
                     class="tab-btn"
                     data-quick-tab="${key}"
                   >
@@ -1012,7 +1079,7 @@ function renderSite(): void {
               </div>
               <button type="button" class="btn btn-sm" data-copy-slot="quickstart">Copy</button>
             </div>
-            <div class="panel-body">
+            <div class="panel-body" id="quick-tabpanel" role="tabpanel" aria-labelledby="quick-tab-${activeQuickTab}">
               <pre id="quickstart-code" class="code-block"></pre>
             </div>
           </div>
@@ -1024,12 +1091,12 @@ function renderSite(): void {
       <div class="container site-footer-inner">
         <div class="footer-brand">
           <img src="/siembox-logo.svg" alt="Siembox" class="brand-logo" width="22" height="22" />
-          <span class="footer-meta">Siembox v2.0 · Apache-2.0</span>
+          <span class="footer-meta">Siembox ${SIEMBOX_VERSION} · Apache-2.0</span>
         </div>
         <div class="footer-actions">
-          <a class="btn" href="${cloudflareConfig.vars.DOCS_URL}" target="_blank" rel="noreferrer">Docs ↗</a>
+          <a class="btn" href="${cloudflareConfig.vars.DOCS_URL}" target="_blank" rel="noreferrer">Read docs ↗</a>
           <a class="btn" href="${cloudflareConfig.vars.GITHUB_REPO_URL}" target="_blank" rel="noreferrer">GitHub ↗</a>
-          <a class="btn btn-primary" href="${cloudflareConfig.vars.CONSOLE_URL}">Live demo</a>
+          <a class="btn btn-primary" href="${cloudflareConfig.vars.CONSOLE_URL}">Open live demo</a>
         </div>
       </div>
     </footer>
@@ -1038,6 +1105,9 @@ function renderSite(): void {
   highlightAll(root);
 
   // 1. Code-to-Runtime Path Explorer bindings
+  const scenarioTablistEl = root.querySelector<HTMLElement>('#scenario-tablist');
+  const scenarioTabpanelEl = root.querySelector<HTMLElement>('#scenario-tabpanel');
+  const hopTabpanelEl = root.querySelector<HTMLElement>('#hop-tabpanel');
   const scenarioBtns = root.querySelectorAll<HTMLButtonElement>('[data-scenario-idx]');
   const pathMitreEl = root.querySelector<HTMLElement>('#path-mitre')!;
   const pathSummaryEl = root.querySelector<HTMLElement>('#path-summary')!;
@@ -1056,8 +1126,11 @@ function renderSite(): void {
     const hop = scenario.hops[activeHopIdx];
 
     hopGridEl.querySelectorAll<HTMLButtonElement>('[data-hop-idx]').forEach((btn, idx) => {
-      btn.setAttribute('aria-selected', String(idx === activeHopIdx));
+      const selected = idx === activeHopIdx;
+      btn.setAttribute('aria-selected', String(selected));
+      btn.setAttribute('tabindex', selected ? '0' : '-1');
     });
+    hopTabpanelEl?.setAttribute('aria-labelledby', `hop-tab-${activeHopIdx}`);
 
     hopTitleEl.textContent = `${hop.kind}: ${hop.name}`;
     hopMetaEl.textContent = hop.meta;
@@ -1075,8 +1148,11 @@ function renderSite(): void {
 
     scenarioBtns.forEach((btn) => {
       const idx = Number(btn.dataset.scenarioIdx ?? 0);
-      btn.setAttribute('aria-selected', String(idx === activeScenarioIdx));
+      const selected = idx === activeScenarioIdx;
+      btn.setAttribute('aria-selected', String(selected));
+      btn.setAttribute('tabindex', selected ? '0' : '-1');
     });
+    scenarioTabpanelEl?.setAttribute('aria-labelledby', `scenario-tab-${activeScenarioIdx}`);
 
     pathMitreEl.textContent = sc.mitre;
     pathSummaryEl.textContent = sc.summary;
@@ -1090,7 +1166,10 @@ function renderSite(): void {
       <button
         type="button"
         role="tab"
+        id="hop-tab-${idx}"
+        aria-controls="hop-tabpanel"
         aria-selected="${idx === activeHopIdx}"
+        tabindex="${idx === activeHopIdx ? 0 : -1}"
         class="hop-btn"
         data-hop-idx="${idx}"
       >
@@ -1121,11 +1200,21 @@ function renderSite(): void {
     });
   });
 
+  bindTablistKeyboard(scenarioTablistEl, (btn) => {
+    syncScenario(Number(btn.dataset.scenarioIdx ?? 0));
+  });
+  bindTablistKeyboard(hopGridEl, (btn) => {
+    activeHopIdx = Number(btn.dataset.hopIdx ?? 0);
+    syncHopDetail();
+  });
+
   // 2. S3 / R2 / K2 Cost Estimator bindings
   const dailyInput = root.querySelector<HTMLInputElement>('#cost-daily-gb')!;
   const retentionInput = root.querySelector<HTMLInputElement>('#cost-retention')!;
   const compressionInput = root.querySelector<HTMLInputElement>('#cost-compression')!;
   const k2Checkbox = root.querySelector<HTMLInputElement>('#cost-k2-toggle')!;
+  const backendTablistEl = root.querySelector<HTMLElement>('#backend-tablist');
+  const costOutputPanelEl = root.querySelector<HTMLElement>('#cost-output-panel');
   const backendBtns = root.querySelectorAll<HTMLButtonElement>('[data-backend]');
 
   const dailyValEl = root.querySelector<HTMLElement>('#cost-daily-gb-val')!;
@@ -1147,8 +1236,11 @@ function renderSite(): void {
     compressionValEl.textContent = `${compressionRatio}x`;
 
     backendBtns.forEach((btn) => {
-      btn.setAttribute('aria-selected', String(btn.dataset.backend === coldBackend));
+      const selected = btn.dataset.backend === coldBackend;
+      btn.setAttribute('aria-selected', String(selected));
+      btn.setAttribute('tabindex', selected ? '0' : '-1');
     });
+    costOutputPanelEl?.setAttribute('aria-labelledby', `backend-tab-${coldBackend}`);
 
     const monthlyRawGB = dailyGB * 30;
     const retainedRawGB = dailyGB * retentionDays;
@@ -1200,8 +1292,14 @@ function renderSite(): void {
       syncCostEstimator();
     });
   });
+  bindTablistKeyboard(backendTablistEl, (btn) => {
+    coldBackend = btn.dataset.backend === 's3' ? 's3' : 'r2';
+    syncCostEstimator();
+  });
 
   // 3. MCP AI-Agent & Audit Terminal Preview bindings
+  const mcpTablistEl = root.querySelector<HTMLElement>('#mcp-tablist');
+  const mcpTabpanelEl = root.querySelector<HTMLElement>('#mcp-tabpanel');
   const mcpTabBtns = root.querySelectorAll<HTMLButtonElement>('[data-mcp-tab]');
   const mcpTitleEl = root.querySelector<HTMLElement>('#mcp-code-title')!;
   const mcpCodeEl = root.querySelector<HTMLElement>('#mcp-code')!;
@@ -1210,8 +1308,11 @@ function renderSite(): void {
     const found = MCP_TABS.find((t) => t.id === id) ?? MCP_TABS[0];
     activeMcpId = found.id;
     mcpTabBtns.forEach((btn) => {
-      btn.setAttribute('aria-selected', String(btn.dataset.mcpTab === found.id));
+      const selected = btn.dataset.mcpTab === found.id;
+      btn.setAttribute('aria-selected', String(selected));
+      btn.setAttribute('tabindex', selected ? '0' : '-1');
     });
+    mcpTabpanelEl?.setAttribute('aria-labelledby', `mcp-tab-${found.id}`);
     mcpTitleEl.textContent = found.title;
     mcpCodeEl.innerHTML = highlight(found.lang, found.code);
   };
@@ -1219,8 +1320,13 @@ function renderSite(): void {
   mcpTabBtns.forEach((btn) => {
     btn.addEventListener('click', () => syncMcpTab(btn.dataset.mcpTab ?? MCP_TABS[0].id));
   });
+  bindTablistKeyboard(mcpTablistEl, (btn) => {
+    syncMcpTab(btn.dataset.mcpTab ?? MCP_TABS[0].id);
+  });
 
   // 4. Quickstart tabs
+  const quickTablistEl = root.querySelector<HTMLElement>('#quickstart-tablist');
+  const quickTabpanelEl = root.querySelector<HTMLElement>('#quick-tabpanel');
   const quickTabs = root.querySelectorAll<HTMLButtonElement>('[data-quick-tab]');
   const quickCode = root.querySelector<HTMLElement>('#quickstart-code')!;
 
@@ -1229,13 +1335,19 @@ function renderSite(): void {
     activeQuickTab = key;
     const item = QUICKSTART_TABS[key];
     quickTabs.forEach((btn) => {
-      btn.setAttribute('aria-selected', String(btn.dataset.quickTab === key));
+      const selected = btn.dataset.quickTab === key;
+      btn.setAttribute('aria-selected', String(selected));
+      btn.setAttribute('tabindex', selected ? '0' : '-1');
     });
+    quickTabpanelEl?.setAttribute('aria-labelledby', `quick-tab-${key}`);
     quickCode.innerHTML = highlight(item.lang, item.code);
   };
 
   quickTabs.forEach((btn) => {
     btn.addEventListener('click', () => syncQuickTab(btn.dataset.quickTab ?? 'binary'));
+  });
+  bindTablistKeyboard(quickTablistEl, (btn) => {
+    syncQuickTab(btn.dataset.quickTab ?? 'binary');
   });
 
   // Copy handler
@@ -1268,6 +1380,7 @@ function renderSite(): void {
 
   // Mobile drawer
   const drawerBackdrop = root.querySelector<HTMLElement>('#mobile-drawer-backdrop')!;
+  const drawerPanelEl = root.querySelector<HTMLElement>('#mobile-drawer')!;
   const drawerOpenBtn = root.querySelector<HTMLButtonElement>('#mobile-menu-open')!;
   const drawerCloseBtn = root.querySelector<HTMLButtonElement>('#mobile-menu-close')!;
   let drawerPrevFocus: HTMLElement | null = null;
@@ -1291,6 +1404,11 @@ function renderSite(): void {
     }
   };
 
+  drawerPanelEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Tab') {
+      trapFocus(drawerPanelEl, e);
+    }
+  });
   drawerOpenBtn.addEventListener('click', () => setDrawerOpen(true));
   drawerCloseBtn.addEventListener('click', () => setDrawerOpen(false));
   drawerBackdrop.addEventListener('click', (e) => {

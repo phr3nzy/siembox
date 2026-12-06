@@ -1,6 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@ui-sdk/react/collapsible';
-import { Meter, MeterIndicator, MeterTrack } from '@ui-sdk/react/meter';
 import type { SiemboxApiClient } from '../api/client';
 import { recordAgentTelemetry, updateConsoleAgentContext } from '../agent/consoleAgent';
 import type { MetricSamplePoint, MetricSeriesResponse } from '../types';
@@ -32,8 +30,6 @@ import {
   MenuGroup,
   MenuGroupLabel,
   MenuItem,
-  MenuRadioGroup,
-  MenuRadioItem,
   MenuSeparator,
   MenuTrigger,
   Popover,
@@ -160,7 +156,6 @@ export function MetricsView({
   const [step, setStep] = useState(initialStep ?? '1m');
   const [showQuantiles, setShowQuantiles] = useState(initialShowQuantiles ?? true);
   const [showExemplarsOverlay, setShowExemplarsOverlay] = useState(true);
-  const [statsOpen, setStatsOpen] = useState(false);
 
   const [seriesRes, setSeriesRes] = useState<MetricSeriesResponse | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -592,16 +587,6 @@ export function MetricsView({
     });
   };
 
-  const isolateService = (svc: string) => {
-    const next = new Set(chart.series.map((s) => s.service).filter((name) => name !== svc));
-    setHiddenServices(next);
-    recordAgentTelemetry({
-      kind: 'action',
-      name: 'metrics_isolate_series',
-      detail: { service: svc, metric: selectedName },
-    });
-  };
-
   const showAllSeries = () => {
     setHiddenServices(new Set());
     recordAgentTelemetry({
@@ -793,39 +778,7 @@ export function MetricsView({
             </MenuTrigger>
             <MenuContent align="end" sideOffset={6}>
               <MenuGroup>
-                <MenuGroupLabel>Rollup Step</MenuGroupLabel>
-                <MenuRadioGroup
-                  value={step}
-                  onValueChange={(nextStep) => {
-                    if (!nextStep) return;
-                    setStep(nextStep);
-                    updateRouteParams({ step: nextStep });
-                    recordAgentTelemetry({
-                      kind: 'action',
-                      name: 'metrics_menu_step',
-                      detail: { step: nextStep },
-                    });
-                  }}
-                >
-                  <MenuRadioItem value="10s">10s step</MenuRadioItem>
-                  <MenuRadioItem value="1m">1m step</MenuRadioItem>
-                  <MenuRadioItem value="5m">5m step</MenuRadioItem>
-                  <MenuRadioItem value="1h">1h step</MenuRadioItem>
-                </MenuRadioGroup>
-              </MenuGroup>
-              <MenuSeparator />
-              <MenuGroup>
                 <MenuGroupLabel>Display</MenuGroupLabel>
-                <MenuCheckboxItem
-                  value="quantiles"
-                  checked={showQuantiles}
-                  onCheckedChange={(checked) => {
-                    setShowQuantiles(checked);
-                    updateRouteParams({ quantiles: checked });
-                  }}
-                >
-                  Overlay p95 / p99 Quantiles
-                </MenuCheckboxItem>
                 <MenuCheckboxItem
                   value="exemplars"
                   checked={showExemplarsOverlay}
@@ -850,7 +803,7 @@ export function MetricsView({
                   Copy PromQL Expression
                 </MenuItem>
                 <MenuItem onSelect={() => pivotToExplorer(buildSiqlQuery())}>
-                  Pivot to Explorer SiQL
+                  Open in Explorer
                 </MenuItem>
                 <MenuItem onSelect={() => exportSeries('json')}>Export Series JSON</MenuItem>
                 <MenuItem onSelect={() => exportSeries('csv')}>Export Series CSV</MenuItem>
@@ -868,6 +821,39 @@ export function MetricsView({
 
           {seriesRes === null && loading ? (
             <ChartSkeleton height={CHART_HEIGHT} variant="line" />
+          ) : chart.series.length === 0 ? (
+            <div
+              style={{
+                minHeight: CHART_HEIGHT,
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 8,
+                color: 'var(--text-muted)',
+                fontSize: 12,
+                textAlign: 'center',
+              }}
+            >
+              <span>No metric samples recorded for {selectedName} at {step} rollup.</span>
+              <div className="sbx-pill-row">
+                {step !== '1h' && (
+                  <button
+                    type="button"
+                    className="sbx-btn sbx-btn-xs"
+                    onClick={() => {
+                      setStep('1h');
+                      updateRouteParams({ step: '1h' });
+                    }}
+                  >
+                    Switch to 1h step
+                  </button>
+                )}
+                <button type="button" className="sbx-btn sbx-btn-xs" onClick={loadSeries}>
+                  Refresh
+                </button>
+              </div>
+            </div>
           ) : (
             <svg
               ref={svgRef}
@@ -897,7 +883,7 @@ export function MetricsView({
                       x2={chart.padL + chart.plotW}
                       y2={y}
                       stroke="var(--border-hairline)"
-                      strokeDasharray={frac === 0 ? undefined : '3 3'}
+                      strokeOpacity={frac === 0 ? 1 : 0.45}
                     />
                     <text
                       x={chart.padL - 6}
@@ -925,31 +911,75 @@ export function MetricsView({
               />
 
               {/* Multi-series Lines */}
-              {chart.series
-                .filter((s) => !hiddenServices.has(s.service))
-                .map((s) => (
-                  <g key={s.service} pointerEvents="none">
-                    <path d={s.valPath} fill="none" stroke={s.color} strokeWidth={2.2} />
-                    {showQuantiles && s.p95Path && (
-                      <path
-                        d={s.p95Path}
-                        fill="none"
-                        stroke="var(--sev-high)"
-                        strokeWidth={1.5}
-                        strokeDasharray="5 3"
-                      />
-                    )}
-                    {showQuantiles && s.p99Path && (
-                      <path
-                        d={s.p99Path}
-                        fill="none"
-                        stroke="var(--sev-critical)"
-                        strokeWidth={1.5}
-                        strokeDasharray="2 3"
-                      />
-                    )}
-                  </g>
-                ))}
+              {(() => {
+                const visibleSeries = chart.series.filter((s) => !hiddenServices.has(s.service));
+                const showDirectLabels =
+                  svgWidth >= 420 && visibleSeries.length > 0 && visibleSeries.length <= 4;
+                const labelYByService = new Map<string, number>();
+                if (showDirectLabels && chart.toY) {
+                  const minY = chart.padT + 11;
+                  const maxY = chart.padT + chart.plotH - 4;
+                  const minGap = 14;
+                  const candidates = visibleSeries
+                    .map((s) => {
+                      const lastPt = s.points[s.points.length - 1];
+                      if (!lastPt || !chart.toY) return null;
+                      return {
+                        service: s.service,
+                        y: Math.max(minY, Math.min(maxY, chart.toY(lastPt.value) - 5)),
+                      };
+                    })
+                    .filter((item): item is { service: string; y: number } => item !== null)
+                    .sort((a, b) => a.y - b.y);
+                  let prevY = -Infinity;
+                  for (const item of candidates) {
+                    const placedY = Math.max(item.y, prevY + minGap);
+                    if (placedY <= maxY) {
+                      labelYByService.set(item.service, placedY);
+                      prevY = placedY;
+                    }
+                  }
+                }
+                return visibleSeries.map((s) => {
+                  const placedY = labelYByService.get(s.service);
+                  return (
+                    <g key={s.service} pointerEvents="none">
+                      <path d={s.valPath} fill="none" stroke={s.color} strokeWidth={2.2} />
+                      {showQuantiles && s.p95Path && (
+                        <path
+                          d={s.p95Path}
+                          fill="none"
+                          stroke="var(--sev-high)"
+                          strokeWidth={1.5}
+                          strokeDasharray="5 3"
+                        />
+                      )}
+                      {showQuantiles && s.p99Path && (
+                        <path
+                          d={s.p99Path}
+                          fill="none"
+                          stroke="var(--sev-critical)"
+                          strokeWidth={1.5}
+                          strokeDasharray="2 3"
+                        />
+                      )}
+                      {placedY !== undefined && (
+                        <text
+                          x={chart.padL + chart.plotW - 4}
+                          y={placedY}
+                          textAnchor="end"
+                          fill={s.color}
+                          fontSize={10}
+                          fontWeight={600}
+                          fontFamily="var(--font-mono)"
+                        >
+                          {s.service} {s.stats.latest.toFixed(1)}
+                        </text>
+                      )}
+                    </g>
+                  );
+                });
+              })()}
 
               {/* Interactive Crosshair Scrub Readout */}
               {scrubPoint && (() => {
@@ -1227,160 +1257,82 @@ export function MetricsView({
             </PopoverContent>
           </Popover>
 
-          {/* Interactive Series Legend Strip with Roving Focus, HoverCard Stats & Popover/Menu Controls */}
+          {/* Interactive Series Legend Strip with Roving Focus & HoverCard Stats */}
           <div className="sbx-m2b-chip-strip" role="group" aria-label="Chart series legend">
             {chart.series.map((s, idx) => {
               const isHidden = hiddenServices.has(s.service);
               const { stats } = s;
               return (
-                <div key={s.service} className="sbx-m2b-chip-group">
-                  <HoverCard delay={240} closeDelay={110}>
-                    <HoverCardTrigger
-                      render={
-                        <button
-                          type="button"
-                          className="sbx-chip"
-                          aria-pressed={!isHidden}
-                          aria-label={`${s.service}${s.points.length > 0 ? ` ${stats.latest.toFixed(1)}` : ''} — Toggle series visibility`}
-                          {...seriesRoving.getItemProps<HTMLButtonElement>(s.service, {
-                            preferred: idx === 0,
-                            props: {
-                              style: { opacity: isHidden ? 0.45 : 1 },
-                              onClick: () => {
-                                seriesRoving.remember(s.service);
-                                toggleServiceVisibility(s.service);
-                              },
+                <HoverCard key={s.service} delay={240} closeDelay={110}>
+                  <HoverCardTrigger
+                    render={
+                      <button
+                        type="button"
+                        className="sbx-chip"
+                        aria-pressed={!isHidden}
+                        aria-label={`${s.service}${s.points.length > 0 ? ` ${stats.latest.toFixed(1)}` : ''} — Toggle series visibility`}
+                        {...seriesRoving.getItemProps<HTMLButtonElement>(s.service, {
+                          preferred: idx === 0,
+                          props: {
+                            style: { opacity: isHidden ? 0.45 : 1 },
+                            onClick: () => {
+                              seriesRoving.remember(s.service);
+                              toggleServiceVisibility(s.service);
                             },
-                          })}
-                        >
-                          <span
-                            style={{ width: 8, height: 8, borderRadius: 2, background: s.color }}
-                          />
-                          <span>{s.service}</span>{' '}
-                          {s.points.length > 0 && <span>{stats.latest.toFixed(1)}</span>}
-                        </button>
-                      }
-                    />
-                    <HoverCardContent side="top" align="start" className="sbx-m2b-popover-wide">
-                      <HoverCardArrow />
-                      <div className="sbx-ui-card-meta">
-                        <div className="sbx-ui-card-title">
-                          {s.service} · {selectedName}
-                        </div>
-                        <div className="sbx-ui-card-row">
-                          <span>min / avg / max</span>
-                          <span className="mono">
-                            {stats.min.toFixed(1)} / {stats.avg.toFixed(1)} / {stats.max.toFixed(1)}
-                          </span>
-                        </div>
-                        <div className="sbx-ui-card-row">
-                          <span>p50 / p95 / p99</span>
-                          <span className="mono">
-                            {stats.p50 !== null ? stats.p50.toFixed(1) : '—'} /{' '}
-                            {stats.p95 !== null ? stats.p95.toFixed(1) : '—'} /{' '}
-                            {stats.p99 !== null ? stats.p99.toFixed(1) : '—'}
-                          </span>
-                        </div>
-                        <div className="sbx-ui-card-row">
-                          <span>Rate / Cadence</span>
-                          <span className="mono">
-                            {stats.ratePerSec !== null
-                              ? `${stats.ratePerSec >= 0 ? '+' : ''}${stats.ratePerSec.toFixed(2)}/s`
-                              : '—'}{' '}
-                            ·{' '}
-                            {stats.samplesPerMin !== null
-                              ? `${stats.samplesPerMin.toFixed(1)} samp/m`
-                              : `${s.points.length} pts`}
-                          </span>
-                        </div>
-                        <div className="sbx-ui-card-row">
-                          <span>Trace exemplars</span>
-                          <span className="mono">{stats.exemplarCount}</span>
-                        </div>
-                        <div className="sbx-m2b-card-note">
-                          Click chip to {isHidden ? 'show' : 'hide'} series; use menu for pivots.
-                        </div>
+                          },
+                        })}
+                      >
+                        <span
+                          style={{ width: 8, height: 8, borderRadius: 2, background: s.color }}
+                        />
+                        <span>{s.service}</span>{' '}
+                        {s.points.length > 0 && <span>{stats.latest.toFixed(1)}</span>}
+                      </button>
+                    }
+                  />
+                  <HoverCardContent side="top" align="start" className="sbx-m2b-popover-wide">
+                    <HoverCardArrow />
+                    <div className="sbx-ui-card-meta">
+                      <div className="sbx-ui-card-title">
+                        {s.service} · {selectedName}
                       </div>
-                    </HoverCardContent>
-                  </HoverCard>
-
-                  <Popover>
-                    <PopoverTrigger
-                      stopPropagation
-                      className="sbx-m2b-chip-menu-btn"
-                      aria-label={`Chart series menu for ${s.service}`}
-                    >
-                      ⋯
-                    </PopoverTrigger>
-                    <PopoverContent side="top" align="start" className="sbx-m2b-popover-wide">
-                      <PopoverArrow />
-                      <div className="sbx-topbar-popover-head">
-                        <PopoverTitle>{s.service} Series Breakdown</PopoverTitle>
-                        <PopoverClose aria-label={`Close series options for ${s.service}`}>
-                          ×
-                        </PopoverClose>
+                      <div className="sbx-ui-card-row">
+                        <span>min / avg / max</span>
+                        <span className="mono">
+                          {stats.min.toFixed(1)} / {stats.avg.toFixed(1)} / {stats.max.toFixed(1)}
+                        </span>
                       </div>
-                      <div className="sbx-ui-card-meta">
-                        <div className="sbx-ui-card-row">
-                          <span>Min / Max</span>
-                          <span className="mono">
-                            {stats.min.toFixed(2)} / {stats.max.toFixed(2)}
-                          </span>
-                        </div>
-                        <div className="sbx-ui-card-row">
-                          <span>Avg / Latest</span>
-                          <span className="mono">
-                            {stats.avg.toFixed(2)} / {stats.latest.toFixed(2)}
-                          </span>
-                        </div>
-                        <div className="sbx-ui-card-row">
-                          <span>p50 / p95 / p99</span>
-                          <span className="mono">
-                            {stats.p50 !== null ? stats.p50.toFixed(1) : '—'} /{' '}
-                            {stats.p95 !== null ? stats.p95.toFixed(1) : '—'} /{' '}
-                            {stats.p99 !== null ? stats.p99.toFixed(1) : '—'}
-                          </span>
-                        </div>
-                        <div className="sbx-ui-card-row">
-                          <span>Rate delta</span>
-                          <span className="mono">
-                            {stats.ratePerSec !== null
-                              ? `${stats.ratePerSec >= 0 ? '+' : ''}${stats.ratePerSec.toFixed(3)}/s`
-                              : '—'}
-                          </span>
-                        </div>
-                        <Meter
-                          value={stats.latest}
-                          min={0}
-                          max={Math.max(1, chart.maxVal)}
-                          aria-label={`${s.service} latest value relative to window max`}
-                        >
-                          <MeterTrack className="sbx-progress-track">
-                            <MeterIndicator className="sbx-progress-fill" />
-                          </MeterTrack>
-                        </Meter>
+                      <div className="sbx-ui-card-row">
+                        <span>p50 / p95 / p99</span>
+                        <span className="mono">
+                          {stats.p50 !== null ? stats.p50.toFixed(1) : '—'} /{' '}
+                          {stats.p95 !== null ? stats.p95.toFixed(1) : '—'} /{' '}
+                          {stats.p99 !== null ? stats.p99.toFixed(1) : '—'}
+                        </span>
+                      </div>
+                      <div className="sbx-ui-card-row">
+                        <span>Rate / Cadence</span>
+                        <span className="mono">
+                          {stats.ratePerSec !== null
+                            ? `${stats.ratePerSec >= 0 ? '+' : ''}${stats.ratePerSec.toFixed(2)}/s`
+                            : '—'}{' '}
+                          ·{' '}
+                          {stats.samplesPerMin !== null
+                            ? `${stats.samplesPerMin.toFixed(1)} samp/m`
+                            : `${s.points.length} pts`}
+                        </span>
+                      </div>
+                      <div className="sbx-ui-card-row">
+                        <span>Trace exemplars</span>
+                        <span className="mono">{stats.exemplarCount}</span>
                       </div>
                       <div className="sbx-m2b-popover-actions">
                         <button
                           type="button"
                           className="sbx-btn sbx-btn-xs"
-                          onClick={() => toggleServiceVisibility(s.service)}
-                        >
-                          {isHidden ? 'Show' : 'Hide'}
-                        </button>
-                        <button
-                          type="button"
-                          className="sbx-btn sbx-btn-xs"
-                          onClick={() => isolateService(s.service)}
-                        >
-                          Isolate
-                        </button>
-                        <button
-                          type="button"
-                          className="sbx-btn sbx-btn-xs"
                           onClick={() => pivotToExplorer(buildSiqlQuery(s.service))}
                         >
-                          Explorer SiQL
+                          Open in Explorer
                         </button>
                         <button
                           type="button"
@@ -1390,9 +1342,9 @@ export function MetricsView({
                           Traces
                         </button>
                       </div>
-                    </PopoverContent>
-                  </Popover>
-                </div>
+                    </div>
+                  </HoverCardContent>
+                </HoverCard>
               );
             })}
 
@@ -1537,49 +1489,6 @@ export function MetricsView({
             </div>
           )}
         </div>
-
-        {chart.series.length > 0 && (
-          <Collapsible open={statsOpen} onOpenChange={setStatsOpen}>
-            <CollapsibleTrigger>
-              <span>Series statistics matrix ({chart.series.length} services)</span>
-              <IconChevronDown size={12} className="sbx-m2b-collapse-chevron" />
-            </CollapsibleTrigger>
-            <CollapsiblePanel>
-              <div className="sbx-m2b-series-stats-grid">
-                {chart.series.map((s) => (
-                  <div key={s.service} className="sbx-m2b-series-stat-card">
-                    <div className="sbx-ui-card-row">
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                        <span
-                          style={{
-                            width: 8,
-                            height: 8,
-                            borderRadius: 2,
-                            background: s.color,
-                          }}
-                        />
-                        <strong className="mono" style={{ fontSize: 11.5 }}>
-                          {s.service}
-                        </strong>
-                      </span>
-                      <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                        {s.points.length} pts · {s.stats.exemplarCount} ex
-                      </span>
-                    </div>
-                    <div className="sbx-m2b-stat-kv">
-                      <span>min {s.stats.min.toFixed(1)}</span>
-                      <span>avg {s.stats.avg.toFixed(1)}</span>
-                      <span>max {s.stats.max.toFixed(1)}</span>
-                      <span>p50 {s.stats.p50 !== null ? s.stats.p50.toFixed(1) : '—'}</span>
-                      <span>p95 {s.stats.p95 !== null ? s.stats.p95.toFixed(1) : '—'}</span>
-                      <span>p99 {s.stats.p99 !== null ? s.stats.p99.toFixed(1) : '—'}</span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </CollapsiblePanel>
-          </Collapsible>
-        )}
       </div>
 
       {/* Captured Exemplars Table (Sortable & Selectable DataGrid with HoverCard & Popover previews) */}
@@ -1591,27 +1500,27 @@ export function MetricsView({
           <span className="sbx-panel-title">
             Trace exemplars ({seriesRes === null && loading ? '…' : chart.exemplars.length})
           </span>
-        </div>
-
-        {exemplarSelection.selected.length > 0 && (
-          <div className="sbx-m2b-bulk-bar">
-            <span className="mono">{exemplarSelection.selected.length} exemplars selected</span>
-            <div className="sbx-pill-row">
+          {exemplarSelection.selected.length > 0 && (
+            <div className="sbx-m2b-header-bulk">
+              <span className="mono">{exemplarSelection.selected.length} selected</span>
               <button
                 type="button"
                 className="sbx-btn sbx-btn-compact"
                 onClick={() => {
-                  const firstKey = exemplarSelection.selected[0];
-                  const idx = exemplarRowKeys.indexOf(firstKey);
-                  const ex = idx >= 0 ? sortedExemplars[idx] : undefined;
-                  if (ex?.pt.exemplar_trace_id) {
-                    pivotToExplorer(
-                      `logs | where trace_id == "${escapeSiqlString(ex.pt.exemplar_trace_id)}" | sort by timestamp desc | limit 200`
-                    );
-                  }
+                  const traceIds = exemplarSelection.selected
+                    .map((key) => {
+                      const idx = exemplarRowKeys.indexOf(key);
+                      return idx >= 0 ? sortedExemplars[idx]?.pt.exemplar_trace_id : undefined;
+                    })
+                    .filter((id): id is string => Boolean(id));
+                  if (traceIds.length === 0) return;
+                  const pred = traceIds
+                    .map((id) => `trace_id == "${escapeSiqlString(id)}"`)
+                    .join(' or ');
+                  pivotToExplorer(`logs | where ${pred} | sort by timestamp desc | limit 200`);
                 }}
               >
-                Explorer Trace Logs
+                Open in Explorer
               </button>
               <button
                 type="button"
@@ -1621,8 +1530,8 @@ export function MetricsView({
                 Clear
               </button>
             </div>
-          </div>
-        )}
+          )}
+        </div>
 
         <div className="sbx-m2b-grid-wrap sbx-scroll-x" style={{ minHeight: 168 }}>
           {seriesRes === null && loading ? (
@@ -1707,7 +1616,20 @@ export function MetricsView({
               <DataGridBody>
                 {sortedExemplars.length === 0 ? (
                   <DataGridEmpty>
-                    No trace exemplars attached to current metric window.
+                    <span>No trace exemplars in current window.</span>
+                    {step !== '1h' && (
+                      <button
+                        type="button"
+                        className="sbx-btn sbx-btn-xs"
+                        style={{ marginLeft: 8 }}
+                        onClick={() => {
+                          setStep('1h');
+                          updateRouteParams({ step: '1h' });
+                        }}
+                      >
+                        Switch to 1h step
+                      </button>
+                    )}
                   </DataGridEmpty>
                 ) : (
                   sortedExemplars.map((ex, i) => {
@@ -1715,7 +1637,7 @@ export function MetricsView({
                     const traceId = ex.pt.exemplar_trace_id ?? '';
                     const seriesStats = seriesStatsByService.get(ex.service);
                     return (
-                      <DataGridRow key={rowKey} value={rowKey} className="sbx-fade-in">
+                      <DataGridRow key={rowKey} value={rowKey}>
                         <DataGridCell>
                           <DataGridCheckbox
                             value={rowKey}
@@ -1728,7 +1650,18 @@ export function MetricsView({
                           <ExpandableSegment>{formatNsTimestamp(ex.pt.timestamp)}</ExpandableSegment>
                         </DataGridCell>
                         <DataGridCell className="mono">
-                          <ExpandableSegment>{ex.service}</ExpandableSegment>
+                          <button
+                            type="button"
+                            className="sbx-m2b-inline-btn"
+                            style={{ maxWidth: '100%' }}
+                            aria-label={`${ex.service} — Traces for ${ex.service} row ${i + 1}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              pivotToTracesService(ex.service);
+                            }}
+                          >
+                            <ExpandableSegment>{ex.service}</ExpandableSegment>
+                          </button>
                         </DataGridCell>
                         <DataGridCell className="mono">{ex.pt.value.toFixed(1)}</DataGridCell>
                         <DataGridCell className="mono">

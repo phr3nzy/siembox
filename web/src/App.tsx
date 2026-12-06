@@ -95,7 +95,7 @@ function ConsoleNavList({
 }: {
   items: ConsoleNavItem[];
   activeView: ConsoleViewId;
-  onSelectView: (view: ConsoleViewId) => void;
+  onSelectView: (view: ConsoleViewId, instant?: boolean) => void;
   onAfterSelect?: () => void;
   ariaLabel: string;
 }) {
@@ -105,6 +105,7 @@ function ConsoleNavList({
     remember: true,
     defaultStop: activeView,
   });
+  const keyboardNavRef = useRef(false);
 
   return (
     <nav className="sbx-nav" aria-label={ariaLabel}>
@@ -119,9 +120,20 @@ function ConsoleNavList({
             className={`sbx-nav-btn ${isActive ? 'active' : ''}`}
             aria-current={isActive ? 'page' : undefined}
             {...itemProps}
+            onKeyDown={(e) => {
+              itemProps.onKeyDown?.(e);
+              if (e.key === 'Enter' || e.key === ' ') {
+                keyboardNavRef.current = true;
+              }
+            }}
+            onPointerDown={() => {
+              keyboardNavRef.current = false;
+            }}
             onClick={() => {
+              const viaKeyboard = keyboardNavRef.current;
+              keyboardNavRef.current = false;
               roving.remember(item.id);
-              onSelectView(item.id);
+              onSelectView(item.id, viaKeyboard);
               onAfterSelect?.();
             }}
           >
@@ -892,14 +904,14 @@ export function App() {
           <SiemboxLogo size={22} alt="" />
           <span>Siembox</span>
         </div>
-        <span className="sbx-version-tag">v2.2.1</span>
+        <span className="sbx-version-tag">v2.3.0</span>
       </div>
 
       <ConsoleNavList
         items={navItems}
         activeView={activeView}
         ariaLabel={variant === 'drawer' ? 'Mobile console views' : 'Console views'}
-        onSelectView={(view) => navigateView(view, false)}
+        onSelectView={(view, instant) => navigateView(view, Boolean(instant))}
         onAfterSelect={onSelect}
       />
 
@@ -1016,9 +1028,9 @@ export function App() {
                         ? 'sbx-demo-banner sbx-status-trigger'
                         : 'sbx-status-pill sbx-status-trigger'
                     }
-                    aria-label={isDemoMode ? 'READ-ONLY DEMO — Demo mode status' : 'LIVE — Connection status'}
+                    aria-label={isDemoMode ? 'READ-ONLY DEMO — Demo mode status' : 'Connected — Workspace status'}
                   >
-                    {isDemoMode ? 'READ-ONLY DEMO' : 'LIVE'}
+                    {isDemoMode ? 'READ-ONLY DEMO' : 'Connected'}
                   </button>
                 }
               />
@@ -1129,7 +1141,7 @@ export function App() {
               align="right"
             >
               <Button
-                className="sbx-btn"
+                className="sbx-btn sbx-topbar-settings-btn"
                 onClick={() => openSettings()}
                 aria-label="Workspace Settings"
               >
@@ -1273,6 +1285,7 @@ export function App() {
               {activeView === 'scans' && (
                 <ScansView
                   api={api}
+                  isDemo={isDemoMode}
                   initialTab={route.scansTab}
                   initialStatus={route.scansStatus}
                   initialSeverity={route.scansSeverity}

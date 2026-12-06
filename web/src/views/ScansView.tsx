@@ -26,14 +26,12 @@ import { toast } from '../components/ToastHost';
 import {
   IconBriefcase,
   IconCheck,
-  IconClock,
   IconClose,
   IconCopy,
   IconExplorer,
   IconMoreVertical,
   IconRefresh,
   IconRotateCcw,
-  IconShieldCheck,
   IconWrench,
 } from '../components/Icons';
 import { ExpandableSegment } from '../components/ExpandableSegment';
@@ -109,6 +107,7 @@ export interface ScansRouteSync {
 
 interface ScansViewProps {
   api: SiemboxApiClient;
+  isDemo?: boolean;
   initialTab?: ScansTabId;
   initialStatus?: string;
   initialSeverity?: string;
@@ -179,6 +178,7 @@ function inferSnippetLang(filePath?: string, code?: string): string {
 
 export function ScansView({
   api,
+  isDemo = false,
   initialTab = 'findings',
   initialStatus = 'open',
   initialSeverity = 'all',
@@ -201,11 +201,13 @@ export function ScansView({
 
   const [findings, setFindings] = useState<ScanFinding[] | null>(null);
   const [findingsLoading, setFindingsLoading] = useState(initialTab !== 'ci');
+  const [findingsError, setFindingsError] = useState<string | null>(null);
   const findingsGenRef = useRef(0);
   const findingsAbortRef = useRef<AbortController | null>(null);
 
   const [runs, setRuns] = useState<ScanRun[] | null>(null);
   const [runsLoading, setRunsLoading] = useState(initialTab === 'runs');
+  const [runsError, setRunsError] = useState<string | null>(null);
   const runsFetchedRef = useRef(false);
   const runsGenRef = useRef(0);
   const runsAbortRef = useRef<AbortController | null>(null);
@@ -311,6 +313,7 @@ export function ScansView({
     const gen = ++findingsGenRef.current;
 
     setFindingsLoading(true);
+    setFindingsError(null);
     try {
       const findRes = await api.listScanFindings({
         status: statusFilter,
@@ -324,8 +327,9 @@ export function ScansView({
       setFindings(findRes.findings ?? []);
     } catch (err) {
       if (ctrl.signal.aborted || findingsGenRef.current !== gen) return;
-      setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load findings.'));
-      setFindings((prev) => prev ?? []);
+      const msg = err instanceof Error ? err.message : 'Failed to load findings.';
+      setFindingsError(msg);
+      setError((prev) => prev ?? msg);
     } finally {
       if (!ctrl.signal.aborted && findingsGenRef.current === gen) {
         setFindingsLoading(false);
@@ -341,6 +345,7 @@ export function ScansView({
     runsFetchedRef.current = true;
 
     setRunsLoading(true);
+    setRunsError(null);
     try {
       const runRes = await api.listScanRuns({
         scanner: scannerFilter,
@@ -351,8 +356,9 @@ export function ScansView({
       setRuns(runRes.runs ?? []);
     } catch (err) {
       if (ctrl.signal.aborted || runsGenRef.current !== gen) return;
-      setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load scan runs.'));
-      setRuns((prev) => prev ?? []);
+      const msg = err instanceof Error ? err.message : 'Failed to load scan runs.';
+      setRunsError(msg);
+      setError((prev) => prev ?? msg);
     } finally {
       if (!ctrl.signal.aborted && runsGenRef.current === gen) {
         setRunsLoading(false);
@@ -498,6 +504,10 @@ export function ScansView({
   }, [findingList]);
 
   const handleStatusChange = async (findingId: string, nextStatus: FindingStatus) => {
+    if (isDemo) {
+      toast.info('Read-only demo: sign in as admin to update findings.');
+      return;
+    }
     setError(null);
     const prevFindings = findings;
     setFindings((prev) =>
@@ -525,6 +535,10 @@ export function ScansView({
 
   const handleBulkStatusChange = async (ids: string[], nextStatus: FindingStatus) => {
     if (ids.length === 0) return;
+    if (isDemo) {
+      toast.info('Read-only demo: sign in as admin to bulk-update findings.');
+      return;
+    }
     setError(null);
     const prevFindings = findings;
     const idSet = new Set(ids);
@@ -555,6 +569,10 @@ export function ScansView({
   };
 
   const openPromoteModal = (f: ScanFinding) => {
+    if (isDemo) {
+      toast.info('Read-only demo: sign in as admin to promote findings to cases.');
+      return;
+    }
     const loc = findingLocationLabel(f);
     setPromoteFinding(f);
     setCaseTitle(`[${f.scanner.toUpperCase()}] ${f.cve || f.rule_id}: ${f.title}`);
@@ -569,7 +587,7 @@ export function ScansView({
 
   const handlePromoteSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!promoteFinding) return;
+    if (!promoteFinding || isDemo) return;
     setError(null);
     try {
       const iocs: string[] = [`scanner:${promoteFinding.scanner}`];
@@ -725,159 +743,163 @@ siembox --url https://ingest.siembox.com scan upload \\
         className="sbx-panel-header"
         style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-start', gap: 8, flexWrap: 'wrap' }}
       >
-        <Select
-          ariaLabel="Filter Finding Status"
-          value={statusFilter}
-          options={[
-            { value: 'all', label: 'All statuses' },
-            { value: 'open', label: 'open' },
-            { value: 'triaging', label: 'triaging' },
-            { value: 'resolved', label: 'resolved' },
-            { value: 'accepted_risk', label: 'accepted_risk' },
-            { value: 'false_positive', label: 'false_positive' },
-          ]}
-          onChange={(val) => {
-            setStatusFilter(val);
-            onSyncRoute?.({ status: val, replace: true });
-          }}
-        />
-        <Select
-          ariaLabel="Filter Finding Severity"
-          value={severityFilter}
-          options={[
-            { value: 'all', label: 'All severities' },
-            { value: 'critical', label: 'critical' },
-            { value: 'high', label: 'high' },
-            { value: 'medium', label: 'medium' },
-            { value: 'low', label: 'low' },
-          ]}
-          onChange={(val) => {
-            setSeverityFilter(val);
-            onSyncRoute?.({ severity: val, replace: true });
-          }}
-        />
-        <Select
-          ariaLabel="Filter Scanner"
-          mono
-          value={scannerFilter}
-          options={[
-            { value: 'all', label: 'All scanners' },
-            { value: 'trivy', label: 'trivy' },
-            { value: 'semgrep', label: 'semgrep' },
-            { value: 'gitleaks', label: 'gitleaks' },
-            { value: 'codeql', label: 'codeql' },
-          ]}
-          onChange={(val) => {
-            setScannerFilter(val);
-            onSyncRoute?.({ scanner: val, replace: true });
-          }}
-        />
-        <Select
-          ariaLabel="Filter Category"
-          mono
-          value={categoryFilter}
-          options={[
-            { value: 'all', label: 'All categories' },
-            { value: 'sca', label: 'sca' },
-            { value: 'sast', label: 'sast' },
-            { value: 'secret', label: 'secret' },
-            { value: 'container', label: 'container' },
-            { value: 'iac', label: 'iac' },
-            { value: 'license', label: 'license' },
-          ]}
-          onChange={(val) => {
-            setCategoryFilter(val);
-            onSyncRoute?.({ category: val, replace: true });
-          }}
-        />
-
-        <SiqlEditor
-          ariaLabel="Filter Findings SiQL"
-          mode="filter"
-          compact
-          defaultSignal="findings"
-          value={findingSiqlFilter}
-          onChange={(val) => {
-            setFindingSiqlFilter(val);
-            onSyncRoute?.({ filter: val, replace: true });
-          }}
-          onSubmit={() => onPivotExplorer(explorerPivotQuery)}
-          observedFields={observedSchema.fields}
-          observedValues={observedSchema.values}
-          invalid={!findingFilterState.valid}
-          placeholder='Filter findings via SiQL, e.g. scanner == "trivy" and fixed_version != ""'
-          style={{ minWidth: 'min(220px, 100%)', flex: '1 1 220px' }}
-        />
-
-        {(runtimeOnly ||
-          findingSiqlFilter.trim() !== '' ||
-          severityFilter !== 'all' ||
-          scannerFilter !== 'all' ||
-          categoryFilter !== 'all') && (
-          <button
-            type="button"
-            className="sbx-btn sbx-btn-xs"
-            onClick={() => {
-              setRuntimeOnly(false);
-              setFindingSiqlFilter('');
-              setSeverityFilter('all');
-              setScannerFilter('all');
-              setCategoryFilter('all');
-              onSyncRoute?.({
-                runtime: false,
-                filter: '',
-                severity: 'all',
-                scanner: 'all',
-                category: 'all',
-                replace: true,
-              });
-            }}
-          >
-            <IconClose size={11} /> Reset filters
-          </button>
-        )}
-      </div>
-
-      {findingSelection.selected.length > 0 && (
-        <div className="sbx-m3a-bulk-bar" role="region" aria-label="Bulk finding actions">
-          <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
-            {findingSelection.selected.length} finding
-            {findingSelection.selected.length === 1 ? '' : 's'} selected
-          </span>
-          <div className="sbx-m3a-bulk-actions">
-            {(
-              [
-                { status: 'open', label: 'Open' },
-                { status: 'triaging', label: 'In-Progress (Triaging)' },
-                { status: 'resolved', label: 'Resolved' },
-                { status: 'false_positive', label: 'False-Positive' },
-              ] as const
-            ).map((opt) => (
+        {findingSelection.selected.length > 0 ? (
+          <div className="sbx-m3a-bulk-inline" role="region" aria-label="Bulk finding actions">
+            <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
+              {findingSelection.selected.length} finding
+              {findingSelection.selected.length === 1 ? '' : 's'} selected
+            </span>
+            <div className="sbx-m3a-bulk-actions">
+              {(
+                [
+                  { status: 'open', label: 'Open' },
+                  { status: 'triaging', label: 'Triaging' },
+                  { status: 'resolved', label: 'Resolved' },
+                  { status: 'false_positive', label: 'False positive' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.status}
+                  type="button"
+                  className="sbx-btn sbx-btn-xs"
+                  disabled={isDemo}
+                  title={isDemo ? 'Read-only demo: sign in as admin to update findings' : undefined}
+                  onClick={() =>
+                    setPendingBulkStatus({
+                      ids: [...findingSelection.selected],
+                      status: opt.status,
+                      label: opt.label,
+                    })
+                  }
+                >
+                  Mark {opt.label}
+                </button>
+              ))}
               <button
-                key={opt.status}
                 type="button"
                 className="sbx-btn sbx-btn-xs"
-                onClick={() =>
-                  setPendingBulkStatus({
-                    ids: [...findingSelection.selected],
-                    status: opt.status,
-                    label: opt.label,
-                  })
-                }
+                onClick={() => findingSelection.setSelected([])}
               >
-                Mark {opt.label}
+                Clear selection
               </button>
-            ))}
-            <button
-              type="button"
-              className="sbx-btn sbx-btn-xs"
-              onClick={() => findingSelection.setSelected([])}
-            >
-              Clear selection
-            </button>
+            </div>
           </div>
-        </div>
-      )}
+        ) : (
+          <>
+            <Select
+              ariaLabel="Filter Finding Status"
+              value={statusFilter}
+              options={[
+                { value: 'all', label: 'All statuses' },
+                { value: 'open', label: 'open' },
+                { value: 'triaging', label: 'triaging' },
+                { value: 'resolved', label: 'resolved' },
+                { value: 'accepted_risk', label: 'accepted_risk' },
+                { value: 'false_positive', label: 'false_positive' },
+              ]}
+              onChange={(val) => {
+                setStatusFilter(val);
+                onSyncRoute?.({ status: val, replace: true });
+              }}
+            />
+            <Select
+              ariaLabel="Filter Finding Severity"
+              value={severityFilter}
+              options={[
+                { value: 'all', label: 'All severities' },
+                { value: 'critical', label: 'critical' },
+                { value: 'high', label: 'high' },
+                { value: 'medium', label: 'medium' },
+                { value: 'low', label: 'low' },
+              ]}
+              onChange={(val) => {
+                setSeverityFilter(val);
+                onSyncRoute?.({ severity: val, replace: true });
+              }}
+            />
+            <Select
+              ariaLabel="Filter Scanner"
+              mono
+              value={scannerFilter}
+              options={[
+                { value: 'all', label: 'All scanners' },
+                { value: 'trivy', label: 'trivy' },
+                { value: 'semgrep', label: 'semgrep' },
+                { value: 'gitleaks', label: 'gitleaks' },
+                { value: 'codeql', label: 'codeql' },
+              ]}
+              onChange={(val) => {
+                setScannerFilter(val);
+                onSyncRoute?.({ scanner: val, replace: true });
+              }}
+            />
+            <Select
+              ariaLabel="Filter Category"
+              mono
+              value={categoryFilter}
+              options={[
+                { value: 'all', label: 'All categories' },
+                { value: 'sca', label: 'sca' },
+                { value: 'sast', label: 'sast' },
+                { value: 'secret', label: 'secret' },
+                { value: 'container', label: 'container' },
+                { value: 'iac', label: 'iac' },
+                { value: 'license', label: 'license' },
+              ]}
+              onChange={(val) => {
+                setCategoryFilter(val);
+                onSyncRoute?.({ category: val, replace: true });
+              }}
+            />
+
+            <SiqlEditor
+              ariaLabel="Filter Findings SiQL"
+              mode="filter"
+              compact
+              defaultSignal="findings"
+              value={findingSiqlFilter}
+              onChange={(val) => {
+                setFindingSiqlFilter(val);
+                onSyncRoute?.({ filter: val, replace: true });
+              }}
+              onSubmit={() => onPivotExplorer(explorerPivotQuery)}
+              observedFields={observedSchema.fields}
+              observedValues={observedSchema.values}
+              invalid={!findingFilterState.valid}
+              placeholder='Filter findings via SiQL, e.g. scanner == "trivy" and fixed_version != ""'
+              style={{ minWidth: 'min(220px, 100%)', flex: '1 1 220px' }}
+            />
+
+            {(runtimeOnly ||
+              findingSiqlFilter.trim() !== '' ||
+              severityFilter !== 'all' ||
+              scannerFilter !== 'all' ||
+              categoryFilter !== 'all') && (
+              <button
+                type="button"
+                className="sbx-btn sbx-btn-xs"
+                onClick={() => {
+                  setRuntimeOnly(false);
+                  setFindingSiqlFilter('');
+                  setSeverityFilter('all');
+                  setScannerFilter('all');
+                  setCategoryFilter('all');
+                  onSyncRoute?.({
+                    runtime: false,
+                    filter: '',
+                    severity: 'all',
+                    scanner: 'all',
+                    category: 'all',
+                    replace: true,
+                  });
+                }}
+              >
+                <IconClose size={11} /> Reset filters
+              </button>
+            )}
+          </>
+        )}
+      </div>
 
       <DataGrid
         aria-label="Deduplicated scan findings grid"
@@ -886,7 +908,7 @@ siembox --url https://ingest.siembox.com scan upload \\
         value={findingSelection.selected}
         order={sortedFindingIds}
         onValueChange={(next, details) => {
-          if (!guardAgentChange(details, { allowAgent: true, label: 'Select findings' })) {
+          if (!guardAgentChange(details, { allowAgent: true, isDemo, label: 'Select findings' })) {
             return;
           }
           findingSelection.setSelected(next);
@@ -939,8 +961,55 @@ siembox --url https://ingest.siembox.com scan upload \\
               <div style={{ padding: 12 }}>
                 <ListSkeleton rows={5} />
               </div>
+            ) : findingsError && findingList.length === 0 ? (
+              <DataGridEmpty>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span style={{ color: 'var(--sev-critical-text)' }}>{findingsError}</span>
+                  <button type="button" className="sbx-btn sbx-btn-xs" onClick={() => void loadFindings()}>
+                    Retry
+                  </button>
+                </div>
+              </DataGridEmpty>
             ) : sortedFindings.length === 0 ? (
-              <DataGridEmpty>No scan findings match active filters.</DataGridEmpty>
+              <DataGridEmpty>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span>No scan findings match active filters.</span>
+                  {(runtimeOnly ||
+                    findingSiqlFilter.trim() !== '' ||
+                    statusFilter !== 'open' ||
+                    severityFilter !== 'all' ||
+                    scannerFilter !== 'all' ||
+                    categoryFilter !== 'all') ? (
+                    <button
+                      type="button"
+                      className="sbx-btn sbx-btn-xs"
+                      onClick={() => {
+                        setRuntimeOnly(false);
+                        setFindingSiqlFilter('');
+                        setStatusFilter('all');
+                        setSeverityFilter('all');
+                        setScannerFilter('all');
+                        setCategoryFilter('all');
+                        onSyncRoute?.({
+                          runtime: false,
+                          filter: '',
+                          status: 'all',
+                          severity: 'all',
+                          scanner: 'all',
+                          category: 'all',
+                          replace: true,
+                        });
+                      }}
+                    >
+                      Reset filters
+                    </button>
+                  ) : (
+                    <button type="button" className="sbx-btn sbx-btn-xs" onClick={() => switchTab('ci')}>
+                      Open CI integration
+                    </button>
+                  )}
+                </div>
+              </DataGridEmpty>
             ) : (
               <DataGridBody
                 className="sbx-m3a-grid-virtual-body"
@@ -1157,27 +1226,27 @@ siembox --url https://ingest.siembox.com scan upload \\
                             </DataGridCell>
                             <DataGridCell>
                               {f.runtime_exposed && f.service ? (
-                                <Tooltip content={`Inspect live traces for ${f.service}`}>
-                                  <button
-                                    type="button"
-                                    className="sbx-badge sbx-badge-critical"
-                                    style={{
-                                      cursor: 'pointer',
-                                      maxWidth: '100%',
-                                      overflow: 'hidden',
-                                      justifyContent: 'flex-start',
-                                    }}
-                                    aria-label={`LIVE: ${f.service}${f.runtime_signal_count ? ` (${formatCompactCount(f.runtime_signal_count)})` : ''} — Inspect live traces for ${f.id}`}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onJumpToTraces(f.service, 'waterfall');
-                                    }}
-                                  >
-                                    <ExpandableSegment>
-                                      {`LIVE: ${f.service}${f.runtime_signal_count ? ` (${formatCompactCount(f.runtime_signal_count)})` : ''}`}
-                                    </ExpandableSegment>
-                                  </button>
-                                </Tooltip>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                                  <Tooltip content={`Inspect live traces for ${f.service}`}>
+                                    <button
+                                      type="button"
+                                      className="sbx-link-btn mono"
+                                      style={{ minWidth: 0, textAlign: 'left' }}
+                                      aria-label={`Inspect runtime traces for ${f.service} (${f.id})`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onJumpToTraces(f.service, 'waterfall');
+                                      }}
+                                    >
+                                      <ExpandableSegment>{f.service}</ExpandableSegment>
+                                    </button>
+                                  </Tooltip>
+                                  {typeof f.runtime_signal_count === 'number' && f.runtime_signal_count > 0 && (
+                                    <span className="sbx-badge sbx-badge-critical">
+                                      {formatCompactCount(f.runtime_signal_count)}
+                                    </span>
+                                  )}
+                                </div>
                               ) : f.service ? (
                                 <ExpandableSegment className="mono">
                                   <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
@@ -1199,23 +1268,12 @@ siembox --url https://ingest.siembox.com scan upload \\
                             </DataGridCell>
                             <DataGridCell>
                               <div className="sbx-m3a-grid-actions">
-                                {f.status !== 'triaging' && f.status !== 'resolved' && (
-                                  <button
-                                    type="button"
-                                    className="sbx-btn sbx-btn-xs"
-                                    aria-label={`Triage finding ${f.id} (${f.cve || f.rule_id})`}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void handleStatusChange(f.id, 'triaging');
-                                    }}
-                                  >
-                                    <IconClock size={11} /> Triage
-                                  </button>
-                                )}
                                 {f.status !== 'resolved' ? (
                                   <button
                                     type="button"
                                     className="sbx-btn sbx-btn-xs"
+                                    disabled={isDemo}
+                                    title={isDemo ? 'Read-only demo: sign in as admin to resolve findings' : undefined}
                                     aria-label={`Resolve finding ${f.id} (${f.cve || f.rule_id})`}
                                     onClick={(e) => {
                                       e.stopPropagation();
@@ -1228,6 +1286,8 @@ siembox --url https://ingest.siembox.com scan upload \\
                                   <button
                                     type="button"
                                     className="sbx-btn sbx-btn-xs"
+                                    disabled={isDemo}
+                                    title={isDemo ? 'Read-only demo: sign in as admin to reopen findings' : undefined}
                                     aria-label={`Reopen finding ${f.id} (${f.cve || f.rule_id})`}
                                     onClick={(e) => {
                                       e.stopPropagation();
@@ -1237,22 +1297,11 @@ siembox --url https://ingest.siembox.com scan upload \\
                                     <IconRotateCcw size={11} /> Reopen
                                   </button>
                                 )}
-                                {f.status !== 'accepted_risk' && (
-                                  <button
-                                    type="button"
-                                    className="sbx-btn sbx-btn-xs"
-                                    aria-label={`Accept risk for finding ${f.id} (${f.cve || f.rule_id})`}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void handleStatusChange(f.id, 'accepted_risk');
-                                    }}
-                                  >
-                                    <IconShieldCheck size={11} /> Accept risk
-                                  </button>
-                                )}
                                 <button
                                   type="button"
                                   className="sbx-btn sbx-btn-xs"
+                                  disabled={isDemo}
+                                  title={isDemo ? 'Read-only demo: sign in as admin to create cases' : undefined}
                                   aria-label={`Case from finding ${f.id} (${f.cve || f.rule_id})`}
                                   onClick={(e) => {
                                     e.stopPropagation();
@@ -1267,6 +1316,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                                     <button
                                       type="button"
                                       className="sbx-btn sbx-btn-xs"
+                                      title="More finding actions"
                                       aria-label={`Actions menu for finding ${f.id}`}
                                     />
                                   }
@@ -1296,13 +1346,16 @@ siembox --url https://ingest.siembox.com scan upload \\
                         <MenuSeparator />
                         <MenuGroup>
                           <MenuGroupLabel>Status &amp; Suppress</MenuGroupLabel>
-                          <MenuItem onSelect={() => void handleStatusChange(f.id, 'triaging')}>
+                          <MenuItem disabled={isDemo} onSelect={() => void handleStatusChange(f.id, 'triaging')}>
                             Mark In-Progress (Triaging)
                           </MenuItem>
-                          <MenuItem onSelect={() => void handleStatusChange(f.id, 'resolved')}>
+                          <MenuItem disabled={isDemo} onSelect={() => void handleStatusChange(f.id, 'resolved')}>
                             Mark Resolved
                           </MenuItem>
-                          <MenuItem onSelect={() => void handleStatusChange(f.id, 'false_positive')}>
+                          <MenuItem disabled={isDemo} onSelect={() => void handleStatusChange(f.id, 'accepted_risk')}>
+                            Accept Risk
+                          </MenuItem>
+                          <MenuItem disabled={isDemo} onSelect={() => void handleStatusChange(f.id, 'false_positive')}>
                             Suppress (False Positive)
                           </MenuItem>
                         </MenuGroup>
@@ -1460,18 +1513,24 @@ siembox --url https://ingest.siembox.com scan upload \\
             </>
           ) : (
             <>
-              <Tooltip content={`${formatNumber(openTotal, 0)} open findings`}>
+              <Tooltip content={`${formatNumber(openTotal, 0)} open findings — click to filter open queue`}>
                 <button
                   type="button"
                   className="sbx-kpi-hero-value sbx-fade-in"
                   data-testid="scans-open-hero"
+                  onClick={() => {
+                    setTab('findings');
+                    setStatusFilter('open');
+                    setSeverityFilter('all');
+                    onSyncRoute?.({ tab: 'findings', status: 'open', severity: 'all', replace: true });
+                  }}
                   style={{
                     background: 'transparent',
                     border: 'none',
                     padding: 0,
                     textAlign: 'left',
                     width: 'fit-content',
-                    cursor: 'default',
+                    cursor: 'pointer',
                     color:
                       critOpen > 0
                         ? 'var(--sev-critical-text)'
@@ -1552,50 +1611,6 @@ siembox --url https://ingest.siembox.com scan upload \\
                 </div>
               </HoverCardContent>
             </HoverCard>
-
-            <Popover>
-              <PopoverTrigger
-                stopPropagation
-                render={
-                  <button
-                    type="button"
-                    className="sbx-m3a-info-chip-btn"
-                    aria-label="Inspect runtime exposed services"
-                  />
-                }
-              >
-                Services
-              </PopoverTrigger>
-              <PopoverContent stopPropagation side="bottom" align="start">
-                <PopoverArrow />
-                <div className="sbx-m3a-popup-head">
-                  <PopoverTitle>Runtime-Exposed Services</PopoverTitle>
-                  <PopoverClose aria-label="Close runtime exposed services">
-                    <IconClose size={11} />
-                  </PopoverClose>
-                </div>
-                <PopoverDescription>
-                  Vulnerabilities correlated to active services receiving live traffic.
-                </PopoverDescription>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
-                  {exposedServices.slice(0, 5).map(([svc, cnt]) => (
-                    <button
-                      key={svc}
-                      type="button"
-                      className="sbx-chip"
-                      onClick={() => onJumpToTraces(svc, 'waterfall')}
-                    >
-                      {svc} ({cnt})
-                    </button>
-                  ))}
-                  {exposedServices.length === 0 && (
-                    <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      No exposed services in current view
-                    </span>
-                  )}
-                </div>
-              </PopoverContent>
-            </Popover>
           </div>
 
           {summary === null && summaryLoading ? (
@@ -1662,58 +1677,6 @@ siembox --url https://ingest.siembox.com scan upload \\
                 </div>
               </HoverCardContent>
             </HoverCard>
-
-            <Popover>
-              <PopoverTrigger
-                stopPropagation
-                render={
-                  <button
-                    type="button"
-                    className="sbx-m3a-info-chip-btn"
-                    aria-label="Filter — Inspect fixable findings options"
-                  />
-                }
-              >
-                Filter
-              </PopoverTrigger>
-              <PopoverContent stopPropagation side="bottom" align="start">
-                <PopoverArrow />
-                <div className="sbx-m3a-popup-head">
-                  <PopoverTitle>Fixable &amp; Secret Quick Filters</PopoverTitle>
-                  <PopoverClose aria-label="Close fixable filter popover">
-                    <IconClose size={11} />
-                  </PopoverClose>
-                </div>
-                <div className="sbx-m3a-popup-actions" style={{ marginTop: 6 }}>
-                  <button
-                    type="button"
-                    className="sbx-btn sbx-btn-xs"
-                    onClick={() => {
-                      setTab('findings');
-                      setFindingSiqlFilter('fixed_version != ""');
-                      onSyncRoute?.({
-                        tab: 'findings',
-                        filter: 'fixed_version != ""',
-                        replace: true,
-                      });
-                    }}
-                  >
-                    Has upstream fix
-                  </button>
-                  <button
-                    type="button"
-                    className="sbx-btn sbx-btn-xs"
-                    onClick={() => {
-                      setTab('findings');
-                      setCategoryFilter('secret');
-                      onSyncRoute?.({ tab: 'findings', category: 'secret', replace: true });
-                    }}
-                  >
-                    Only secrets
-                  </button>
-                </div>
-              </PopoverContent>
-            </Popover>
           </div>
 
           {summary === null && summaryLoading ? (
@@ -1915,15 +1878,17 @@ siembox --url https://ingest.siembox.com scan upload \\
                           </div>
 
                           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                            {selectedFinding.status !== 'false_positive' && (
-                              <button
-                                type="button"
-                                className="sbx-btn sbx-btn-xs"
-                                onClick={() => void handleStatusChange(selectedFinding.id, 'false_positive')}
-                              >
-                                Mark false positive
-                              </button>
-                            )}
+            {selectedFinding.status !== 'false_positive' && (
+              <button
+                type="button"
+                className="sbx-btn sbx-btn-xs"
+                disabled={isDemo}
+                title={isDemo ? 'Read-only demo: sign in as admin to update findings' : undefined}
+                onClick={() => void handleStatusChange(selectedFinding.id, 'false_positive')}
+              >
+                Mark false positive
+              </button>
+            )}
                             <button
                               type="button"
                               className="sbx-btn sbx-btn-xs"
@@ -2069,13 +2034,38 @@ siembox --url https://ingest.siembox.com scan upload \\
                           <ListSkeleton rows={4} />
                         </td>
                       </tr>
+                    ) : runsError && runList.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={9}
+                          style={{ textAlign: 'center', padding: 24, color: 'var(--sev-critical-text)' }}
+                        >
+                          <span>{runsError}</span>{' '}
+                          <button
+                            type="button"
+                            className="sbx-btn sbx-btn-xs"
+                            style={{ marginLeft: 8 }}
+                            onClick={() => void loadRuns()}
+                          >
+                            Retry
+                          </button>
+                        </td>
+                      </tr>
                     ) : runList.length === 0 ? (
                       <tr>
                         <td
                           colSpan={9}
                           style={{ textAlign: 'center', padding: 24, color: 'var(--text-muted)' }}
                         >
-                          No CI scan runs ingested yet.
+                          <span>No CI scan runs ingested yet.</span>{' '}
+                          <button
+                            type="button"
+                            className="sbx-btn sbx-btn-xs"
+                            style={{ marginLeft: 8 }}
+                            onClick={() => switchTab('ci')}
+                          >
+                            Open CI integration
+                          </button>
                         </td>
                       </tr>
                     ) : (
@@ -2324,6 +2314,7 @@ siembox --url https://ingest.siembox.com scan upload \\
               const allowed = guardAgentChange(details, {
                 requireConfirm: true,
                 confirmed: true,
+                isDemo,
                 label: `Bulk update ${pendingBulkStatus.ids.length} findings to ${pendingBulkStatus.status}`,
               });
               if (allowed) {

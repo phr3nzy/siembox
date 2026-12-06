@@ -34,7 +34,6 @@ import {
   MenuGroup,
   MenuGroupLabel,
   MenuItem,
-  MenuSeparator,
   MenuShortcut,
   MenuTrigger,
   Popover,
@@ -116,6 +115,7 @@ export function OnboardingView({
 }: OnboardingViewProps) {
   const [keys, setKeys] = useState<APIKeyRecord[] | null>(null);
   const [keysLoading, setKeysLoading] = useState(true);
+  const [keysError, setKeysError] = useState<string | null>(null);
   const [keyName, setKeyName] = useState('prod-otel-collector');
   const [keyScope, setKeyScope] = useState<KeyScope>('ingest');
   const [mintedPlainKey, setMintedPlainKey] = useState<string | null>(null);
@@ -147,11 +147,12 @@ export function OnboardingView({
 
   const loadKeys = useCallback(async () => {
     setKeysLoading(true);
+    setKeysError(null);
     try {
       const res = await api.listKeys();
       setKeys(res.keys ?? []);
-    } catch {
-      setKeys([]);
+    } catch (err) {
+      setKeysError(err instanceof Error ? err.message : 'Unable to load API keys.');
     } finally {
       setKeysLoading(false);
     }
@@ -202,6 +203,7 @@ export function OnboardingView({
 
   const handleCreateKeySubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isDemo) return;
     setError(null);
     const resolvedName = keyName.trim() || 'ingest-agent';
     const source = mintSourceRef.current;
@@ -222,18 +224,24 @@ export function OnboardingView({
     void executeMintKey(resolvedName, keyScope);
   };
 
-  const copyText = (id: string, text: string) => {
-    if (navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(text);
+  const copyText = async (id: string, text: string) => {
+    if (!navigator.clipboard?.writeText) {
+      toast.error('Clipboard access unavailable in this browser.');
+      return;
     }
-    setCopiedId(id);
-    toast.success('Copied to clipboard');
-    recordAgentTelemetry({
-      kind: 'action',
-      name: 'onboarding.copy',
-      detail: { target: id },
-    });
-    setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1800);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      toast.success('Copied to clipboard');
+      recordAgentTelemetry({
+        kind: 'action',
+        name: 'onboarding.copy',
+        detail: { target: id },
+      });
+      setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1800);
+    } catch {
+      toast.error('Unable to copy to clipboard.');
+    }
   };
 
   const tokenPlaceholder = mintedPlainKey ?? 'sbx_ing_YOUR_SCOPED_INGEST_KEY';
@@ -668,21 +676,42 @@ action(
           {keysLoading && <SectionSpinner label="Loading" />}
         </div>
         <div className="sbx-panel-body" style={{ display: 'grid', gap: 12 }}>
+          {isDemo && (
+            <div
+              className="sbx-readonly-notice"
+              style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}
+            >
+              <span>
+                <strong>Read-only demo.</strong> Sign in as admin to mint or revoke API keys.
+              </span>
+              <button type="button" className="sbx-btn sbx-btn-xs" onClick={onOpenAuthModal}>
+                Sign in as admin
+              </button>
+            </div>
+          )}
           <form
             onSubmit={handleCreateKeySubmit}
-            style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}
+            style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end' }}
           >
-            <input
-              aria-label="Key Name"
-              className="sbx-input mono"
-              style={{ flex: '1 1 200px', maxWidth: 280, minWidth: 0 }}
-              placeholder="Key name (e.g. prod-otel-collector)"
-              value={keyName}
-              onChange={(e) => setKeyName(e.target.value)}
-            />
+            <div style={{ display: 'grid', gap: 4, flex: '1 1 200px', maxWidth: 280, minWidth: 0 }}>
+              <label htmlFor="sbx-onboarding-key-name" className="sbx-m3b-label">
+                Key name
+              </label>
+              <input
+                id="sbx-onboarding-key-name"
+                aria-label="Key Name"
+                className="sbx-input mono"
+                style={{ width: '100%', minWidth: 0 }}
+                placeholder="prod-otel-collector"
+                disabled={isDemo || confirmBusy}
+                value={keyName}
+                onChange={(e) => setKeyName(e.target.value)}
+              />
+            </div>
             <Select
               ariaLabel="Key Scope"
               mono
+              disabled={isDemo || confirmBusy}
               value={keyScope}
               options={[
                 { value: 'ingest', label: 'ingest', hint: 'write-only' },
@@ -695,6 +724,8 @@ action(
             <Button
               type="submit"
               className="sbx-btn sbx-btn-primary"
+              disabled={isDemo || confirmBusy}
+              title={isDemo ? 'Sign in as admin to generate API keys' : undefined}
               data-agent-confirm="Generate scoped API key"
               onClick={(_e, details) => {
                 mintSourceRef.current = details.source;
@@ -761,13 +792,32 @@ action(
                     <tbody>
                       {keys === null && keysLoading ? (
                         <TableSkeleton columns={5} rows={2} />
+                      ) : keysError && keyList.length === 0 ? (
+                        <tr>
+                          <td
+                            colSpan={5}
+                            style={{ textAlign: 'center', color: 'var(--sev-critical-text)', padding: 16 }}
+                          >
+                            <span>{keysError}</span>{' '}
+                            <button
+                              type="button"
+                              className="sbx-btn sbx-btn-xs"
+                              style={{ marginLeft: 8 }}
+                              onClick={() => void loadKeys()}
+                            >
+                              Retry
+                            </button>
+                          </td>
+                        </tr>
                       ) : keyList.length === 0 ? (
                         <tr>
                           <td
                             colSpan={5}
                             style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 16 }}
                           >
-                            No scoped API keys visible in current session.
+                            {isDemo
+                              ? 'No demo API keys listed. Sign in as admin to mint scoped keys.'
+                              : 'No scoped API keys yet. Enter a key name above to mint one.'}
                           </td>
                         </tr>
                       ) : (
@@ -840,18 +890,13 @@ action(
                                           Copy test cURL snippet
                                         </MenuItem>
                                       </MenuGroup>
-                                      <MenuSeparator />
-                                      <MenuItem
-                                        destructive
-                                        onSelect={() => setPendingAction({ kind: 'revoke', record: k })}
-                                      >
-                                        Revoke key
-                                      </MenuItem>
                                     </MenuContent>
                                   </Menu>
                                   <Button
                                     type="button"
                                     className="sbx-btn sbx-btn-danger sbx-btn-xs"
+                                    disabled={isDemo || confirmBusy}
+                                    title={isDemo ? 'Sign in as admin to revoke API keys' : undefined}
                                     aria-label={`Revoke API key ${k.name}`}
                                     data-agent-confirm={`Revoke API key ${k.name}`}
                                     onClick={() => setPendingAction({ kind: 'revoke', record: k })}

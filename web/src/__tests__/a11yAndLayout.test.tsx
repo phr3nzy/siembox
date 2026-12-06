@@ -390,7 +390,28 @@ describe('Accessibility, Semantic Controls & Fixed-Layout Contracts', () => {
   });
 
   it('uses semantic row trigger buttons in Explorer & Scans, labels SIEM case note input, and exposes autoComplete in AuthModal', async () => {
-    vi.stubGlobal('fetch', createMinimalFetchMock());
+    const baseFetch = createMinimalFetchMock();
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (new URL(url, 'http://localhost').pathname === '/api/v1/auth/status') {
+        return new Response(
+          JSON.stringify({
+            demo_enabled: false,
+            single_org: false,
+            onboarding_completed: true,
+            principal: {
+              tenant_id: 'acme',
+              email: 'admin@siembox.local',
+              role: 'admin',
+              scope: 'admin',
+              is_demo: false,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return baseFetch(input);
+    });
     window.history.replaceState(null, '', '/explorer');
     render(<App />);
 
@@ -712,7 +733,7 @@ describe('Accessibility, Semantic Controls & Fixed-Layout Contracts', () => {
     window.history.replaceState(null, '', '/');
     const { container } = render(<App />);
 
-    await screen.findByText('LIVE');
+    await screen.findByText('Connected');
     await screen.findByRole('button', { name: /1\.2k open/i });
     assertLabelInName(container);
 
