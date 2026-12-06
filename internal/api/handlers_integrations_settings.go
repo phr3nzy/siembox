@@ -344,6 +344,7 @@ func (s *Server) applyIntegrationSelections(ctx context.Context, integ *model.In
 				_ = s.coord.StartK2Consumer("tenant:"+integ.TenantID+":"+streamID, ingest.K2Config{
 					StreamID:         streamID,
 					Endpoint:         endpoint,
+					AllowPrivate:     s.cfg.AllowPrivateWebhooks,
 					Token:            cfToken,
 					TenantID:         integ.TenantID,
 					SubscriptionName: ts.K2Subscription,
@@ -770,6 +771,7 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 			_ = s.coord.StartK2Consumer("tenant:"+p.TenantID+":"+savedTS.K2StreamID, ingest.K2Config{
 				StreamID:         savedTS.K2StreamID,
 				Endpoint:         savedTS.K2Endpoint,
+				AllowPrivate:     s.cfg.AllowPrivateWebhooks,
 				Token:            savedTS.K2Token,
 				TenantID:         p.TenantID,
 				SubscriptionName: savedTS.K2Subscription,
@@ -781,6 +783,7 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 				_ = s.coord.ConfigureK2Producer(ingest.K2Config{
 					StreamID:      savedTS.K2StreamID,
 					Endpoint:      savedTS.K2Endpoint,
+					AllowPrivate:  s.cfg.AllowPrivateWebhooks,
 					Token:         savedTS.K2Token,
 					MirrorSignals: savedTS.K2MirrorSignals,
 				})

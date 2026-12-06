@@ -351,6 +351,7 @@ func TestCoordinatorVaultAndK2SupervisorLifecycle(t *testing.T) {
 
 	k2Cfg := ingest.K2Config{
 		Endpoint:         k2Srv.URL,
+		AllowPrivate:     true,
 		StreamID:         "siembox-events",
 		Token:            "test-token",
 		TenantID:         ten.ID,

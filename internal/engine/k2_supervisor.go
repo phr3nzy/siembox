@@ -182,6 +182,7 @@ func (c *Coordinator) startConfiguredK2(ctx context.Context) error {
 			if err := c.ConfigureK2Producer(ingest.K2Config{
 				StreamID:      c.cfg.K2StreamID,
 				Endpoint:      c.cfg.K2Endpoint,
+				AllowPrivate:  c.cfg.AllowPrivateWebhooks,
 				Token:         c.cfg.K2Token,
 				MirrorSignals: c.cfg.K2MirrorSignals,
 			}); err != nil {
@@ -201,6 +202,7 @@ func (c *Coordinator) startConfiguredK2(ctx context.Context) error {
 					if err := c.StartK2Consumer("env:"+ten.ID+":"+c.cfg.K2StreamID, ingest.K2Config{
 						StreamID:         c.cfg.K2StreamID,
 						Endpoint:         c.cfg.K2Endpoint,
+						AllowPrivate:     c.cfg.AllowPrivateWebhooks,
 						Token:            c.cfg.K2Token,
 						TenantID:         ten.ID,
 						SubscriptionName: c.cfg.K2Subscription,
@@ -227,6 +229,7 @@ func (c *Coordinator) startConfiguredK2(ctx context.Context) error {
 					_ = c.StartK2Consumer("tenant:"+ts.TenantID+":"+ts.K2StreamID, ingest.K2Config{
 						StreamID:         ts.K2StreamID,
 						Endpoint:         ts.K2Endpoint,
+						AllowPrivate:     c.cfg.AllowPrivateWebhooks,
 						Token:            ts.K2Token,
 						TenantID:         ts.TenantID,
 						SubscriptionName: ts.K2Subscription,
@@ -237,6 +240,7 @@ func (c *Coordinator) startConfiguredK2(ctx context.Context) error {
 					if err := c.ConfigureK2Producer(ingest.K2Config{
 						StreamID:      ts.K2StreamID,
 						Endpoint:      ts.K2Endpoint,
+						AllowPrivate:  c.cfg.AllowPrivateWebhooks,
 						Token:         ts.K2Token,
 						MirrorSignals: ts.K2MirrorSignals,
 					}); err == nil {
