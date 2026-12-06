@@ -292,7 +292,6 @@ function InspectorCard({
                   aria-label={`Inspect ${label} details`}
                 >
                   <span>{label}</span>
-                  <span className="sbx-m2a-label-dot" aria-hidden="true" />
                 </button>
               }
             />
@@ -1230,7 +1229,6 @@ export function PostureView({
                     aria-label="Active attack stories correlation details"
                   >
                     <span>Active Attack Stories</span>
-                    <span className="sbx-m2a-label-dot" aria-hidden="true" />
                   </button>
                 }
               />
@@ -1316,7 +1314,6 @@ export function PostureView({
                     aria-label="Toxic combinations scoring details"
                   >
                     <span>Toxic Combinations</span>
-                    <span className="sbx-m2a-label-dot" aria-hidden="true" />
                   </button>
                 }
               />
@@ -3006,7 +3003,7 @@ export function PostureView({
           <div className="sbx-table-wrap sbx-table-scroll-sm">
             <table className="sbx-table sbx-table-compact sbx-command-table">
               <colgroup>
-                <col style={{ width: 34 }} />
+                <col style={{ width: 44 }} />
                 <col style={{ width: 78 }} />
                 <col />
                 <col style={{ width: 118 }} />

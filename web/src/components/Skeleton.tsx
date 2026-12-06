@@ -289,7 +289,7 @@ export function WorkspaceSkeleton() {
           className="sbx-panel-body"
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(172px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(min(172px, 100%), 1fr))',
             gap: 8,
           }}
         >

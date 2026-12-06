@@ -1492,7 +1492,7 @@ export function OverviewView({
 
             <TabsPanel value="streams">
               <div className="sbx-table-wrap sbx-table-scroll-sm" style={{ minHeight: 220 }}>
-                <table className="sbx-table sbx-table-compact" style={{ minWidth: 512 }}>
+                <table className="sbx-table sbx-table-compact" style={{ minWidth: 530 }}>
                   <colgroup>
                     <col style={{ width: 78 }} />
                     <col style={{ width: 60 }} />
@@ -1501,7 +1501,7 @@ export function OverviewView({
                     <col style={{ width: 58 }} />
                     <col style={{ width: 48 }} />
                     <col style={{ width: 64 }} />
-                    <col style={{ width: 108 }} />
+                    <col style={{ width: 126 }} />
                   </colgroup>
                   <thead>
                     <tr>
@@ -1992,7 +1992,7 @@ export function OverviewView({
             <div style={{ minHeight: 220, display: 'flex', flexDirection: 'column' }}>
               <div
                 style={{
-                  padding: '8px 11px',
+                  padding: '8px 12px',
                   borderBottom: '1px solid var(--border-hairline)',
                   display: 'flex',
                   flexDirection: 'column',
@@ -2218,12 +2218,12 @@ export function OverviewView({
 
               {scanRecentRuns.length > 0 ? (
                 <div className="sbx-table-wrap sbx-table-scroll-sm">
-                  <table className="sbx-table sbx-table-compact">
+                  <table className="sbx-table sbx-table-compact" style={{ minWidth: 460 }}>
                     <colgroup>
                       <col />
-                      <col style={{ width: 96 }} />
-                      <col style={{ width: 92 }} />
+                      <col style={{ width: 116 }} />
                       <col style={{ width: 84 }} />
+                      <col style={{ width: 80 }} />
                     </colgroup>
                     <thead>
                       <tr>

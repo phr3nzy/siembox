@@ -1,6 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
 import { useState } from 'react';
+import consoleCss from '../styles/console.css?raw';
+import viewsM2aCss from '../styles/views-m2a.css?raw';
+import viewsM2bCss from '../styles/views-m2b.css?raw';
+import viewsM2cCss from '../styles/views-m2c.css?raw';
+import viewsM3aCss from '../styles/views-m3a.css?raw';
+import viewsM3bCss from '../styles/views-m3b.css?raw';
 import { App } from '../App';
 import { CommandPalette } from '../components/CommandPalette';
 import { Modal } from '../components/Dialog';
@@ -1133,5 +1139,133 @@ describe('Accessibility, Semantic Controls & Fixed-Layout Contracts', () => {
     });
     expect(getVisibleText(chipBtn)).toBe('service=api-gateway');
     explorerView.unmount();
+  });
+
+  it('enforces single focus ring, contained checkboxes, 16px mobile inputs, touch-safe hovers, and mobile table sizing', async () => {
+    const cssEntries: Array<[string, string]> = [
+      ['console.css', consoleCss],
+      ['views-m2a.css', viewsM2aCss],
+      ['views-m2b.css', viewsM2bCss],
+      ['views-m2c.css', viewsM2cCss],
+      ['views-m3a.css', viewsM3aCss],
+      ['views-m3b.css', viewsM3bCss],
+    ];
+
+    // Global :focus-visible uses :where(...) so custom input focus rules never get overridden into double outlines
+    expect(consoleCss).toContain(':where(');
+    expect(consoleCss).not.toMatch(/:is\(\s*a\[href\],[\s\S]*?\):focus-visible/);
+    expect(consoleCss).toMatch(/\.sbx-siql-input:focus,\s*\.sbx-siql-input:focus-visible\s*\{[^}]*outline:\s*none/m);
+    expect(consoleCss).toMatch(/\.sbx-code-editor-input:focus,\s*\.sbx-code-editor-input:focus-visible\s*\{[^}]*outline:\s*none/m);
+    expect(consoleCss).toMatch(/\.sbx-input:focus,\s*\.sbx-input:focus-visible[\s\S]*?outline:\s*none/m);
+
+    // Mobile <=768px enforces 16px font-size on all text inputs and safe-area-aware topbar height
+    const mobileBlock = consoleCss.slice(consoleCss.indexOf('@media (max-width: 768px)'));
+    expect(mobileBlock).toMatch(
+      /\.sbx-input,\s*\.sbx-input-compact,\s*\.sbx-textarea,\s*\.sbx-siql-input,\s*\.sbx-siql-mirror,\s*\.sbx-code-editor-input,\s*\.sbx-code-editor-mirror\s*\{\s*font-size:\s*16px;/m,
+    );
+    expect(mobileBlock).toContain('height: calc(52px + env(safe-area-inset-top, 0px));');
+
+    // DataGrid checkboxes use transparent hit area + 16x16 visual box + empty checked checkmark
+    expect(consoleCss).toMatch(/\[data-slot='data-grid-checkbox'\]::before\s*\{[^}]*width:\s*16px;\s*height:\s*16px;/m);
+    expect(consoleCss).toContain("[data-slot='data-grid-checkbox']:empty[data-checked]::after");
+
+    // Zero unwrapped :hover rules across all stylesheets
+    for (const [file, cssText] of cssEntries) {
+      const lines = cssText.split('\n');
+      let depth = 0;
+      let inHoverMedia = false;
+      let hoverDepth = -1;
+      const unwrapped: string[] = [];
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const trimmed = line.trim();
+        if (trimmed.includes('@media') && trimmed.includes('hover: hover')) {
+          inHoverMedia = true;
+          hoverDepth = depth;
+        }
+        if (trimmed.includes(':hover') && !inHoverMedia && !trimmed.startsWith('/*')) {
+          unwrapped.push(`${file}:${i + 1} ${trimmed}`);
+        }
+        depth += (line.match(/\{/g) || []).length - (line.match(/\}/g) || []).length;
+        if (inHoverMedia && depth <= hoverDepth) {
+          inHoverMedia = false;
+          hoverDepth = -1;
+        }
+      }
+      expect(unwrapped).toEqual([]);
+    }
+
+    // DOM contracts: Explorer checkbox cells, Overview CI scan posture col widths, Posture zero label dots
+    const baseFetch = createMinimalFetchMock();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const raw = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const url = new URL(raw, 'http://localhost');
+        if (url.pathname === '/api/v1/scans/summary') {
+          return new Response(
+            JSON.stringify({
+              tenant_id: 'demo',
+              open_findings: 48,
+              critical_open: 1,
+              high_open: 4,
+              medium_open: 12,
+              low_open: 31,
+              secrets_open: 0,
+              fixable_open: 8,
+              resolved_total: 0,
+              repos_monitored: 1,
+              runtime_exposed_count: 1,
+              by_scanner: { govulncheck: 48 },
+              by_category: { sca: 48 },
+              recent_runs: [
+                {
+                  id: 'run-1',
+                  repo: 'phr3nzy/siembox',
+                  commit_sha: '9294ca4',
+                  scanner: 'govulncheck',
+                  total_findings: 48,
+                  new_findings: 0,
+                  resolved_findings: 0,
+                  critical_count: 1,
+                  high_count: 4,
+                  medium_count: 12,
+                  low_count: 31,
+                  policy_passed: true,
+                  timestamp: 1764350000000000000,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return baseFetch(input);
+      }),
+    );
+
+    window.history.replaceState(null, '', '/explorer');
+    const explorerView = render(<App />);
+    const explorerSelectHeader = await screen.findByLabelText('Select all rows');
+    const th = explorerSelectHeader.closest('th');
+    expect(th).toHaveClass('sbx-explorer-select-cell');
+    expect(parseFloat(th?.style.width || '0')).toBeGreaterThanOrEqual(44);
+    const explorerTable = explorerSelectHeader.closest('table');
+    expect(parseFloat(explorerTable?.style.minWidth || '0')).toBeGreaterThan(500);
+    explorerView.unmount();
+
+    window.history.replaceState(null, '', '/overview');
+    const overviewView = render(<App />);
+    const govulnBtn = await screen.findByRole('button', { name: /govulncheck scan run run-1/i });
+    const runsTable = govulnBtn.closest('table');
+    expect(parseFloat(runsTable?.style.minWidth || '0')).toBeGreaterThanOrEqual(460);
+    const scannerCol = runsTable?.querySelectorAll('colgroup col')[1] as HTMLElement | undefined;
+    expect(parseFloat(scannerCol?.style.width || '0')).toBeGreaterThanOrEqual(114);
+    overviewView.unmount();
+
+    window.history.replaceState(null, '', '/posture');
+    const postureView = render(<App />);
+    await screen.findByTestId('command-sitrep-strip');
+    expect(document.querySelectorAll('.sbx-m2a-label-dot')).toHaveLength(0);
+    postureView.unmount();
   });
 });

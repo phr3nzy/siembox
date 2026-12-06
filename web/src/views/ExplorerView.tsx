@@ -120,6 +120,25 @@ interface RowMenuPayload {
 
 const DEFAULT_SIQL_QUERY = 'logs | where severity == "ERROR" | sort by timestamp desc | limit 200';
 
+function getExplorerColumnWidth(col: string): number {
+  switch (col) {
+    case 'timestamp':
+      return 204;
+    case 'severity':
+      return 86;
+    case 'service':
+      return 122;
+    case 'host':
+      return 116;
+    case 'trace_id':
+      return 130;
+    case 'body':
+      return 390;
+    default:
+      return 140;
+  }
+}
+
 const SIQL_PRESETS: Array<{ label: string; signal: SignalType; query: string }> = [
   {
     label: 'Error Logs',
@@ -1107,11 +1126,24 @@ export function ExplorerView({
                   detail: { column: next.key, direction: next.direction },
                 });
               }}
-              render={<table className="sbx-table" />}
+              render={
+                <table
+                  className="sbx-table"
+                  style={{
+                    minWidth:
+                      44 +
+                      42 +
+                      columns.reduce((acc, col) => acc + getExplorerColumnWidth(col), 0),
+                  }}
+                />
+              }
             >
               <DataGridHeader render={<thead />}>
                 <DataGridHeaderRow render={<tr />}>
-                  <DataGridColumn value="__select__" render={<th style={{ width: 34 }} />}>
+                  <DataGridColumn
+                    value="__select__"
+                    render={<th className="sbx-explorer-select-cell" style={{ width: 44 }} />}
+                  >
                     <input
                       type="checkbox"
                       className="sbx-checkbox"
@@ -1122,20 +1154,7 @@ export function ExplorerView({
                   </DataGridColumn>
                   {columns.map((col) => {
                     const isSorted = sortState.key === col && sortState.direction !== 'none';
-                    const colWidth =
-                      col === 'timestamp'
-                        ? 204
-                        : col === 'severity'
-                        ? 86
-                        : col === 'service'
-                        ? 122
-                        : col === 'host'
-                        ? 116
-                        : col === 'trace_id'
-                        ? 130
-                        : col === 'body'
-                        ? 390
-                        : 140;
+                    const colWidth = getExplorerColumnWidth(col);
                     const dirIndicator =
                       sortState.key === col
                         ? sortState.direction === 'ascending'
@@ -1254,7 +1273,11 @@ export function ExplorerView({
                             });
                           }}
                         >
-                          <DataGridCell render={<td style={{ width: 34 }} />}>
+                          <DataGridCell
+                            render={
+                              <td className="sbx-explorer-select-cell" style={{ width: 44 }} />
+                            }
+                          >
                             <input
                               type="checkbox"
                               className="sbx-checkbox"
@@ -1755,7 +1778,7 @@ export function ExplorerView({
           </div>
         </div>
 
-        <div className="sbx-panel-body" style={{ display: 'grid', gap: 9 }}>
+        <div className="sbx-panel-body" style={{ display: 'grid', gap: 8 }}>
           {!tailActive ? (
             <>
               <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -1771,8 +1794,7 @@ export function ExplorerView({
                 />
                 <Button
                   type="button"
-                  className="sbx-btn sbx-btn-primary"
-                  style={{ minHeight: 34 }}
+                  className="sbx-btn sbx-btn-primary sbx-explorer-run-btn"
                   onClick={() => void runQuery(undefined, { syncUrl: true })}
                   disabled={loading}
                 >

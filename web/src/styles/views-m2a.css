@@ -140,10 +140,6 @@
   transition: color var(--dur-press) var(--ease-out-strong);
 }
 
-.sbx-m2a-inline-trigger:hover {
-  color: var(--accent-cyan);
-}
-
 .sbx-m2a-label-trigger {
   display: inline-flex;
   align-items: center;
@@ -159,13 +155,8 @@
   cursor: pointer;
 }
 
-.sbx-m2a-label-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 99px;
-  background: var(--accent-cyan);
-  opacity: 0.75;
-  flex-shrink: 0;
+.sbx-m2a-label-trigger > span {
+  border-bottom: 1px dotted var(--border-strong);
 }
 
 .sbx-m2a-badge-btn {
@@ -195,12 +186,6 @@
     border-color var(--dur-press) var(--ease-out-strong),
     color var(--dur-press) var(--ease-out-strong),
     background-color var(--dur-press) var(--ease-out-strong);
-}
-
-.sbx-m2a-info-chip:hover {
-  border-color: var(--border-strong);
-  color: var(--text-primary);
-  background: var(--bg-hover);
 }
 
 /* Rich HoverCard & Popover Content Layout */
@@ -380,11 +365,6 @@
   background: var(--accent-cyan-dim);
 }
 
-.sbx-m2a-asset-index-btn:hover {
-  border-color: var(--border-strong);
-  background: var(--bg-hover);
-}
-
 .sbx-m2a-edge-hit {
   fill: none;
   stroke: transparent;
@@ -412,12 +392,22 @@
 }
 
 .sbx-m2a-select-cell {
-  width: 34px;
+  width: 44px;
   text-align: center;
+  vertical-align: middle;
+  overflow: visible;
 }
 
-.sbx-btn[aria-disabled='true'],
-.sbx-btn[aria-disabled='true']:hover {
+.sbx-table-compact th.sbx-m2a-select-cell:first-child,
+.sbx-table-compact td.sbx-m2a-select-cell:first-child {
+  width: 44px;
+  padding: 4px;
+  text-align: center;
+  vertical-align: middle;
+  overflow: visible;
+}
+
+.sbx-btn[aria-disabled='true'] {
   opacity: 0.65;
   cursor: not-allowed;
   color: var(--text-primary);
@@ -426,9 +416,7 @@
 }
 
 .sbx-btn.sbx-btn-primary[aria-disabled='true'],
-.sbx-btn.sbx-btn-primary[aria-disabled='true']:hover,
-.sbx-btn.sbx-btn-primary:disabled,
-.sbx-btn.sbx-btn-primary:disabled:hover {
+.sbx-btn.sbx-btn-primary:disabled {
   opacity: 0.65;
   cursor: not-allowed;
   color: var(--text-primary);
@@ -438,6 +426,36 @@
 
 .sbx-btn[aria-disabled='true']:active {
   transform: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sbx-m2a-inline-trigger:hover {
+    color: var(--accent-cyan);
+  }
+  .sbx-m2a-info-chip:hover {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+  .sbx-m2a-asset-index-btn:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-hover);
+  }
+  .sbx-btn[aria-disabled='true']:hover {
+    opacity: 0.65;
+    cursor: not-allowed;
+    color: var(--text-primary);
+    background: var(--bg-elevated);
+    border-color: var(--border-hairline);
+  }
+  .sbx-btn.sbx-btn-primary[aria-disabled='true']:hover,
+  .sbx-btn.sbx-btn-primary:disabled:hover {
+    opacity: 0.65;
+    cursor: not-allowed;
+    color: var(--text-primary);
+    background: var(--bg-elevated);
+    border-color: var(--border-subtle, var(--border-hairline));
+  }
 }
 
 @media (max-width: 640px) {
