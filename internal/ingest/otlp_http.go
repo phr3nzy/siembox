@@ -905,10 +905,9 @@ func mergeAttrsWithResource(
 	svc := resSvc
 	host := resHost
 
-	capHint := min(len(resAttrs), 256) + min(len(scopeAttrs), 256) + min(len(recKVs), 256) + 2
 	var out map[string]string
 	if len(resAttrs) > 0 || len(scopeAttrs) > 0 || len(recKVs) > 0 || scopeName != "" || scopeVersion != "" {
-		out = make(map[string]string, capHint)
+		out = make(map[string]string, 16)
 		for k, v := range resAttrs {
 			out[k] = v
 		}

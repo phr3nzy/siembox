@@ -186,22 +186,6 @@ func (c *CachedBlobStore) evictLocked() {
 	}
 }
 
-func safeCachePath(cacheDir, fileName string) (string, bool) {
-	if fileName == "" || fileName == "." || fileName == ".." {
-		return "", false
-	}
-	if strings.ContainsAny(fileName, "/\\") || strings.Contains(fileName, "..") {
-		return "", false
-	}
-	cleanBase := filepath.Clean(cacheDir)
-	fullPath := filepath.Join(cleanBase, fileName)
-	rel, err := filepath.Rel(cleanBase, fullPath)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", false
-	}
-	return fullPath, true
-}
-
 func (c *CachedBlobStore) removeElementLocked(el *list.Element) {
 	ent := el.Value.(*diskCacheEntry)
 	c.ll.Remove(el)
@@ -216,8 +200,11 @@ func (c *CachedBlobStore) removeElementLocked(el *list.Element) {
 			delete(c.byObjHash, ent.objHash)
 		}
 	}
-	if target, ok := safeCachePath(c.cacheDir, ent.fileName); ok {
-		_ = os.Remove(target)
+	if targetName := filepath.Base(ent.fileName); targetName == ent.fileName {
+		if root, err := os.OpenRoot(c.cacheDir); err == nil {
+			_ = root.Remove(targetName)
+			_ = root.Close()
+		}
 	}
 }
 

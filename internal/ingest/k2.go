@@ -83,9 +83,28 @@ func (c K2Config) normalized() (K2Config, error) {
 		out.Endpoint = fmt.Sprintf("https://%s.k2.cloudflarestorage.com", out.StreamID)
 	}
 	parsedEndpoint, err := url.Parse(out.Endpoint)
-	if err != nil || (parsedEndpoint.Scheme != "https" && parsedEndpoint.Scheme != "http") || parsedEndpoint.Host == "" || parsedEndpoint.User != nil || parsedEndpoint.RawQuery != "" || parsedEndpoint.Fragment != "" {
+	if err != nil || parsedEndpoint.Host == "" || parsedEndpoint.User != nil || parsedEndpoint.RawQuery != "" || parsedEndpoint.Fragment != "" {
 		return out, errors.New("ingest: invalid k2 endpoint URL")
 	}
+	hostLower := strings.ToLower(parsedEndpoint.Hostname())
+	isLoopback := hostLower == "127.0.0.1" || hostLower == "localhost" || hostLower == "::1"
+	isCF := strings.HasSuffix(hostLower, ".cloudflarestorage.com") || strings.HasSuffix(hostLower, ".cloudflare.com")
+	if isCF {
+		if parsedEndpoint.Scheme != "https" {
+			return out, errors.New("ingest: k2 cloudflare endpoint must use https")
+		}
+	} else if isLoopback {
+		if parsedEndpoint.Scheme != "http" && parsedEndpoint.Scheme != "https" {
+			return out, errors.New("ingest: invalid k2 loopback scheme")
+		}
+	} else {
+		return out, errors.New("ingest: k2 endpoint host must be *.cloudflarestorage.com or *.cloudflare.com")
+	}
+	out.Endpoint = (&url.URL{
+		Scheme: parsedEndpoint.Scheme,
+		Host:   parsedEndpoint.Host,
+		Path:   strings.TrimRight(parsedEndpoint.Path, "/"),
+	}).String()
 	if out.StartAt != "earliest" && out.StartAt != "latest" {
 		out.StartAt = "latest"
 	}
