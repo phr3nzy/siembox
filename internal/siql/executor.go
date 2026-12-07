@@ -167,7 +167,7 @@ func (e *Engine) Execute(ctx context.Context, tenantID string, req model.QueryRe
 				return true
 			}
 			if pureRawTail {
-				rawHeap.pushCopy(row)
+				rawHeap.pushCopy(row, false)
 				return true
 			}
 			// General fallback (e.g., `limit` before `where` before `stats`): cap buffered rows safely.
@@ -483,7 +483,7 @@ func (e *Engine) scanColumnarRaw(
 
 	var scratch evalRow
 	var streamErr error
-	evalAndPush := func(row *evalRow, ts int64, targetHeap *rowTopKHeap) bool {
+	evalAndPush := func(row *evalRow, ts int64, targetHeap *rowTopKHeap, cloneAttrs bool) bool {
 		if err := ctx.Err(); err != nil {
 			streamErr = err
 			return false
@@ -506,7 +506,7 @@ func (e *Engine) scanColumnarRaw(
 				extraCol[k] = struct{}{}
 			}
 		}
-		targetHeap.pushCopy(row)
+		targetHeap.pushCopy(row, cloneAttrs)
 		return true
 	}
 
@@ -516,6 +516,24 @@ func (e *Engine) scanColumnarRaw(
 		}
 		switch source {
 		case model.SignalLogs:
+			if lv, ok := any(e.ring).(logRingVisitor); ok {
+				lv.VisitLogs(tenantID, plan.MinTS, plan.MaxTS, maxFlushedSeq, func(rec *model.LogRecord) bool {
+					stats.HotRowsScanned++
+					stats.RowsScanned++
+					if rec.TenantID != tenantID {
+						return true
+					}
+					if needSeqDedup && rec.Seq > 0 {
+						if seenSeq[rec.Seq] {
+							return true
+						}
+						seenSeq[rec.Seq] = true
+					}
+					resetLogEvalRow(&scratch, rec, hasMutatingStage)
+					return evalAndPush(&scratch, rec.Timestamp, rawHeap, true)
+				})
+				return streamErr
+			}
 			hot := e.ring.SnapshotLogs(tenantID, plan.MinTS, plan.MaxTS, maxFlushedSeq)
 			stats.HotRowsScanned += int64(len(hot))
 			stats.RowsScanned += int64(len(hot))
@@ -535,11 +553,29 @@ func (e *Engine) scanColumnarRaw(
 					seenSeq[rec.Seq] = true
 				}
 				resetLogEvalRow(&scratch, rec, hasMutatingStage)
-				if !evalAndPush(&scratch, rec.Timestamp, rawHeap) {
+				if !evalAndPush(&scratch, rec.Timestamp, rawHeap, false) {
 					return streamErr
 				}
 			}
 		case model.SignalSpans:
+			if sv, ok := any(e.ring).(spanRingVisitor); ok {
+				sv.VisitSpans(tenantID, plan.MinTS, plan.MaxTS, maxFlushedSeq, func(rec *model.SpanRecord) bool {
+					stats.HotRowsScanned++
+					stats.RowsScanned++
+					if rec.TenantID != tenantID {
+						return true
+					}
+					if needSeqDedup && rec.Seq > 0 {
+						if seenSeq[rec.Seq] {
+							return true
+						}
+						seenSeq[rec.Seq] = true
+					}
+					resetSpanEvalRow(&scratch, rec, hasMutatingStage)
+					return evalAndPush(&scratch, rec.Timestamp, rawHeap, true)
+				})
+				return streamErr
+			}
 			hot := e.ring.SnapshotSpans(tenantID, plan.MinTS, plan.MaxTS, maxFlushedSeq)
 			stats.HotRowsScanned += int64(len(hot))
 			stats.RowsScanned += int64(len(hot))
@@ -559,11 +595,29 @@ func (e *Engine) scanColumnarRaw(
 					seenSeq[rec.Seq] = true
 				}
 				resetSpanEvalRow(&scratch, rec, hasMutatingStage)
-				if !evalAndPush(&scratch, rec.Timestamp, rawHeap) {
+				if !evalAndPush(&scratch, rec.Timestamp, rawHeap, false) {
 					return streamErr
 				}
 			}
 		case model.SignalMetrics:
+			if mv, ok := any(e.ring).(metricRingVisitor); ok {
+				mv.VisitMetrics(tenantID, plan.MinTS, plan.MaxTS, maxFlushedSeq, func(rec *model.MetricPoint) bool {
+					stats.HotRowsScanned++
+					stats.RowsScanned++
+					if rec.TenantID != tenantID {
+						return true
+					}
+					if needSeqDedup && rec.Seq > 0 {
+						if seenSeq[rec.Seq] {
+							return true
+						}
+						seenSeq[rec.Seq] = true
+					}
+					resetMetricEvalRow(&scratch, rec, hasMutatingStage)
+					return evalAndPush(&scratch, rec.Timestamp, rawHeap, true)
+				})
+				return streamErr
+			}
 			hot := e.ring.SnapshotMetrics(tenantID, plan.MinTS, plan.MaxTS, maxFlushedSeq)
 			stats.HotRowsScanned += int64(len(hot))
 			stats.RowsScanned += int64(len(hot))
@@ -583,7 +637,7 @@ func (e *Engine) scanColumnarRaw(
 					seenSeq[rec.Seq] = true
 				}
 				resetMetricEvalRow(&scratch, rec, hasMutatingStage)
-				if !evalAndPush(&scratch, rec.Timestamp, rawHeap) {
+				if !evalAndPush(&scratch, rec.Timestamp, rawHeap, false) {
 					return streamErr
 				}
 			}
@@ -640,7 +694,7 @@ func (e *Engine) scanColumnarRaw(
 						extraCol[k] = struct{}{}
 					}
 				}
-				targetHeap.pushCopy(localScratch)
+				targetHeap.pushCopy(localScratch, false)
 				if cutoff != nil && targetHeap.Len() >= targetHeap.limit {
 					if lw, ok := targetHeap.worstTS(); ok {
 						updateAtomicMaxInt64(cutoff, lw)
@@ -683,7 +737,7 @@ func (e *Engine) scanColumnarRaw(
 						extraCol[k] = struct{}{}
 					}
 				}
-				targetHeap.pushCopy(localScratch)
+				targetHeap.pushCopy(localScratch, false)
 				if cutoff != nil && targetHeap.Len() >= targetHeap.limit {
 					if lw, ok := targetHeap.worstTS(); ok {
 						updateAtomicMaxInt64(cutoff, lw)
@@ -726,7 +780,7 @@ func (e *Engine) scanColumnarRaw(
 						extraCol[k] = struct{}{}
 					}
 				}
-				targetHeap.pushCopy(localScratch)
+				targetHeap.pushCopy(localScratch, false)
 				if cutoff != nil && targetHeap.Len() >= targetHeap.limit {
 					if lw, ok := targetHeap.worstTS(); ok {
 						updateAtomicMaxInt64(cutoff, lw)
@@ -1220,93 +1274,100 @@ func (e *Engine) scanHotIntoStats(
 	if e.ring == nil {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var row evalRow
+	var visitErr error
+	processRow := func(recTenant string, seq uint64) bool {
+		if (stats.HotRowsScanned & 63) == 0 {
+			if err := ctx.Err(); err != nil {
+				visitErr = err
+				return false
+			}
+		}
+		if recTenant != tenantID {
+			return true
+		}
+		if seenSeq != nil && seq > 0 {
+			if seenSeq[seq] {
+				return true
+			}
+			seenSeq[seq] = true
+		}
+		ok, err := applyStreamStages(&row, streamStages, nowNS)
+		if err != nil {
+			visitErr = err
+			return false
+		}
+		if ok {
+			if err := agg.add(&row); err != nil {
+				visitErr = err
+				return false
+			}
+		}
+		return true
+	}
+
 	switch source {
 	case model.SignalLogs:
+		if lv, ok := any(e.ring).(logRingVisitor); ok {
+			lv.VisitLogs(tenantID, plan.MinTS, plan.MaxTS, maxFlushedSeq, func(rec *model.LogRecord) bool {
+				stats.HotRowsScanned++
+				stats.RowsScanned++
+				resetLogEvalRow(&row, rec, hasMutatingStage)
+				return processRow(rec.TenantID, rec.Seq)
+			})
+			return visitErr
+		}
 		hot := e.ring.SnapshotLogs(tenantID, plan.MinTS, plan.MaxTS, maxFlushedSeq)
 		stats.HotRowsScanned += int64(len(hot))
 		stats.RowsScanned += int64(len(hot))
 		for i := range hot {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
 			rec := &hot[i]
-			if rec.TenantID != tenantID {
-				continue
-			}
-			if seenSeq != nil && rec.Seq > 0 {
-				if seenSeq[rec.Seq] {
-					continue
-				}
-				seenSeq[rec.Seq] = true
-			}
 			resetLogEvalRow(&row, rec, hasMutatingStage)
-			ok, err := applyStreamStages(&row, streamStages, nowNS)
-			if err != nil {
-				return err
-			}
-			if ok {
-				if err := agg.add(&row); err != nil {
-					return err
-				}
+			if !processRow(rec.TenantID, rec.Seq) {
+				return visitErr
 			}
 		}
 	case model.SignalSpans:
+		if sv, ok := any(e.ring).(spanRingVisitor); ok {
+			sv.VisitSpans(tenantID, plan.MinTS, plan.MaxTS, maxFlushedSeq, func(rec *model.SpanRecord) bool {
+				stats.HotRowsScanned++
+				stats.RowsScanned++
+				resetSpanEvalRow(&row, rec, hasMutatingStage)
+				return processRow(rec.TenantID, rec.Seq)
+			})
+			return visitErr
+		}
 		hot := e.ring.SnapshotSpans(tenantID, plan.MinTS, plan.MaxTS, maxFlushedSeq)
 		stats.HotRowsScanned += int64(len(hot))
 		stats.RowsScanned += int64(len(hot))
 		for i := range hot {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
 			rec := &hot[i]
-			if rec.TenantID != tenantID {
-				continue
-			}
-			if seenSeq != nil && rec.Seq > 0 {
-				if seenSeq[rec.Seq] {
-					continue
-				}
-				seenSeq[rec.Seq] = true
-			}
 			resetSpanEvalRow(&row, rec, hasMutatingStage)
-			ok, err := applyStreamStages(&row, streamStages, nowNS)
-			if err != nil {
-				return err
-			}
-			if ok {
-				if err := agg.add(&row); err != nil {
-					return err
-				}
+			if !processRow(rec.TenantID, rec.Seq) {
+				return visitErr
 			}
 		}
 	case model.SignalMetrics:
+		if mv, ok := any(e.ring).(metricRingVisitor); ok {
+			mv.VisitMetrics(tenantID, plan.MinTS, plan.MaxTS, maxFlushedSeq, func(rec *model.MetricPoint) bool {
+				stats.HotRowsScanned++
+				stats.RowsScanned++
+				resetMetricEvalRow(&row, rec, hasMutatingStage)
+				return processRow(rec.TenantID, rec.Seq)
+			})
+			return visitErr
+		}
 		hot := e.ring.SnapshotMetrics(tenantID, plan.MinTS, plan.MaxTS, maxFlushedSeq)
 		stats.HotRowsScanned += int64(len(hot))
 		stats.RowsScanned += int64(len(hot))
 		for i := range hot {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
 			rec := &hot[i]
-			if rec.TenantID != tenantID {
-				continue
-			}
-			if seenSeq != nil && rec.Seq > 0 {
-				if seenSeq[rec.Seq] {
-					continue
-				}
-				seenSeq[rec.Seq] = true
-			}
 			resetMetricEvalRow(&row, rec, hasMutatingStage)
-			ok, err := applyStreamStages(&row, streamStages, nowNS)
-			if err != nil {
-				return err
-			}
-			if ok {
-				if err := agg.add(&row); err != nil {
-					return err
-				}
+			if !processRow(rec.TenantID, rec.Seq) {
+				return visitErr
 			}
 		}
 	}
@@ -1617,6 +1678,34 @@ func (r *evalRow) cloneForKeep() *evalRow {
 	out := new(evalRow)
 	*out = *r
 	return out
+}
+
+func (r *evalRow) detachHotBorrowed() {
+	if r.attrs != nil {
+		r.attrs = cloneStringMap(r.attrs)
+	}
+	switch r.kind {
+	case rowKindLog:
+		r.log.Attrs = r.attrs
+	case rowKindSpan:
+		r.span.Attrs = r.attrs
+		if len(r.span.Events) > 0 {
+			ev := make([]model.SpanEvent, len(r.span.Events))
+			for i, e := range r.span.Events {
+				e.Attrs = cloneStringMap(e.Attrs)
+				ev[i] = e
+			}
+			r.span.Events = ev
+		}
+	case rowKindMetric:
+		r.metric.Attrs = r.attrs
+		if len(r.metric.Buckets) > 0 {
+			r.metric.Buckets = append([]float64(nil), r.metric.Buckets...)
+		}
+		if len(r.metric.BucketCounts) > 0 {
+			r.metric.BucketCounts = append([]uint64(nil), r.metric.BucketCounts...)
+		}
+	}
 }
 
 func (r *evalRow) lookupString(path string) (string, bool) {
@@ -3868,16 +3957,23 @@ func (h *rowTopKHeap) push(r *evalRow) {
 	}
 }
 
-func (h *rowTopKHeap) pushCopy(r *evalRow) {
+func (h *rowTopKHeap) pushCopy(r *evalRow, detachBorrowed bool) {
 	if h.limit <= 0 {
 		return
 	}
 	if len(h.items) < h.limit {
-		heap.Push(h, r.cloneForKeep())
+		kept := r.cloneForKeep()
+		if detachBorrowed {
+			kept.detachHotBorrowed()
+		}
+		heap.Push(h, kept)
 		return
 	}
 	if rowLess(r, h.items[0], h.keys) {
 		r.copyInto(h.items[0])
+		if detachBorrowed {
+			h.items[0].detachHotBorrowed()
+		}
 		heap.Fix(h, 0)
 	}
 }

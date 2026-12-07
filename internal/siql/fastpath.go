@@ -38,6 +38,19 @@ type logSegmentAggregator interface {
 	) (scanned int64, pruned bool, handled bool, err error)
 }
 
+// Optional zero-copy HotRing visitor interfaces matching *hotring.Ring.Visit*.
+type logRingVisitor interface {
+	VisitLogs(tenantID string, minTS, maxTS int64, afterSeq uint64, fn func(*model.LogRecord) bool)
+}
+
+type spanRingVisitor interface {
+	VisitSpans(tenantID string, minTS, maxTS int64, afterSeq uint64, fn func(*model.SpanRecord) bool)
+}
+
+type metricRingVisitor interface {
+	VisitMetrics(tenantID string, minTS, maxTS int64, afterSeq uint64, fn func(*model.MetricPoint) bool)
+}
+
 var statsKeyBufPool = sync.Pool{
 	New: func() any {
 		b := make([]byte, 0, 128)
