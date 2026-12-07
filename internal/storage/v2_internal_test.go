@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/parquet-go/parquet-go"
 	"github.com/phr3nzy/siembox/internal/config"
 	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/store/meta"
@@ -422,5 +423,154 @@ func TestTryAggregateLogSegmentEquivalence(t *testing.T) {
 	_, _, handledP95, err := eng.TryAggregateLogSegment(ctx, *seg, ScanOptions{}, nil, nil, 0, [][2]string{{"p95", "severity_num"}}, nil)
 	if err != nil || handledP95 {
 		t.Fatalf("expected handled=false for p95, got handled=%v err=%v", handledP95, err)
+	}
+}
+
+func TestTryAggregateLogSegmentDeltaByteArrayAndMultiRG(t *testing.T) {
+	ctx := context.Background()
+	eng, _, _ := newInternalTestEngine(t)
+	eng.SetRowsPerRowGroup(250)
+	baseTS := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).UnixNano()
+
+	// Build 600 rows across 3 RGs with high-cardinality LCP>=4 attrs so Parquet V2 uses DeltaByteArray (dict == nil).
+	rows := make([]model.LogRecord, 600)
+	for i := range rows {
+		act := "ALLOW"
+		if i%5 == 0 {
+			act = "BLOCK"
+		}
+		attrs := map[string]string{
+			"waf.action":     act,
+			"http.client_ip": fmt.Sprintf("10.200.%03d.%03d", (i/200)+10, (i%200)+1),
+		}
+		if i%4 == 0 {
+			attrs["srcaddr"] = ""
+		} else if i%4 != 3 {
+			attrs["srcaddr"] = fmt.Sprintf("198.51.100.%03d", (i%250)+1)
+		}
+		rows[i] = model.LogRecord{
+			TenantID:    "t-dba",
+			Seq:         uint64(i + 1),
+			Timestamp:   baseTS + int64(i)*int64(time.Millisecond),
+			Severity:    "INFO",
+			SeverityNum: 9,
+			Service:     "aws-waf",
+			Host:        "h1",
+			Body:        "waf event",
+			Attrs:       attrs,
+		}
+	}
+	seg, err := eng.WriteLogSegment(ctx, "t-dba", 0, rows)
+	if err != nil {
+		t.Fatalf("WriteLogSegment: %v", err)
+	}
+
+	// Verify at least one attr.http.client_ip page truly has Dictionary() == nil (DeltaByteArray).
+	pf, closeFn, err := eng.openSegmentParquet(ctx, *seg)
+	if err != nil {
+		t.Fatalf("openSegmentParquet: %v", err)
+	}
+	rgs := pf.RowGroups()
+	if len(rgs) < 2 {
+		closeFn()
+		t.Fatalf("expected >=2 RGs, got %d", len(rgs))
+	}
+	cm, ok := resolveLogV2ColMap(rgs[0])
+	if !ok {
+		closeFn()
+		t.Fatalf("resolveLogV2ColMap failed")
+	}
+	ci, ok := cm.promoMap["http.client_ip"]
+	if !ok {
+		closeFn()
+		t.Fatalf("expected http.client_ip promoted")
+	}
+	pages := rgs[0].ColumnChunks()[cm.promoCols[ci]].Pages()
+	pg, pErr := pages.ReadPage()
+	if pErr != nil {
+		_ = pages.Close()
+		closeFn()
+		t.Fatalf("ReadPage: %v", pErr)
+	}
+	hasDict := pg.Dictionary() != nil
+	parquet.Release(pg)
+	_ = pages.Close()
+	closeFn()
+	if hasDict {
+		t.Fatalf("expected http.client_ip to use non-dict DeltaByteArray encoding, got Dictionary() != nil")
+	}
+
+	// 1. Aggregation with dc on DeltaByteArray required + optional-with-nulls/empty columns.
+	got := make(map[string]int64)
+	gotDCClient := make(map[string]int)
+	gotDCSrc := make(map[string]int)
+	scanned, pruned, handled, err := eng.TryAggregateLogSegment(
+		ctx, *seg, ScanOptions{},
+		nil,
+		[]string{"waf.action"},
+		0,
+		[][2]string{{"count", ""}, {"dc", "http.client_ip"}, {"dc", "srcaddr"}},
+		func(groupKeys []string, groupPresent []bool, binTS int64, count int64, fieldCounts []int64, sums []float64, mins []any, maxs []any, distincts [][]string) error {
+			got[groupKeys[0]] += count
+			gotDCClient[groupKeys[0]] += len(distincts[1])
+			gotDCSrc[groupKeys[0]] += len(distincts[2])
+			return nil
+		},
+	)
+	if err != nil || pruned || !handled || scanned != 600 {
+		t.Fatalf("TryAggregateLogSegment DeltaByteArray failed: scanned=%d pruned=%v handled=%v err=%v", scanned, pruned, handled, err)
+	}
+	wantCnt := map[string]int64{}
+	wantClient := map[string]map[string]struct{}{}
+	wantSrc := map[string]map[string]struct{}{}
+	for _, r := range rows {
+		a := r.Attrs["waf.action"]
+		wantCnt[a]++
+		if wantClient[a] == nil {
+			wantClient[a] = map[string]struct{}{}
+			wantSrc[a] = map[string]struct{}{}
+		}
+		wantClient[a][r.Attrs["http.client_ip"]] = struct{}{}
+		if v, ok := r.Attrs["srcaddr"]; ok {
+			wantSrc[a][v] = struct{}{}
+		}
+	}
+	if !reflect.DeepEqual(got, wantCnt) {
+		t.Fatalf("counts mismatch: got=%v want=%v", got, wantCnt)
+	}
+	for a, set := range wantClient {
+		if gotDCClient[a] != len(set) {
+			t.Fatalf("dc(http.client_ip) mismatch for %s: got=%d want=%d", a, gotDCClient[a], len(set))
+		}
+		if gotDCSrc[a] != len(wantSrc[a]) {
+			t.Fatalf("dc(srcaddr) mismatch for %s: got=%d want=%d", a, gotDCSrc[a], len(wantSrc[a]))
+		}
+	}
+
+	// 2. groupBy + filter directly on a DeltaByteArray column.
+	gotByIP := make(map[string]int64)
+	_, _, handled2, err := eng.TryAggregateLogSegment(
+		ctx, *seg, ScanOptions{},
+		[][3]string{{"http.client_ip", "startswith", "10.200.011."}},
+		[]string{"http.client_ip"},
+		0,
+		[][2]string{{"count", ""}},
+		func(groupKeys []string, groupPresent []bool, binTS int64, count int64, fieldCounts []int64, sums []float64, mins []any, maxs []any, distincts [][]string) error {
+			gotByIP[groupKeys[0]] += count
+			return nil
+		},
+	)
+	if err != nil || !handled2 {
+		t.Fatalf("TryAggregateLogSegment filter+groupBy DeltaByteArray failed: handled=%v err=%v", handled2, err)
+	}
+	wantByIP := map[string]int64{}
+	for _, r := range rows {
+		ip := r.Attrs["http.client_ip"]
+		if strings.HasPrefix(ip, "10.200.011.") {
+			wantByIP[ip]++
+		}
+	}
+	if !reflect.DeepEqual(gotByIP, wantByIP) {
+		t.Fatalf("groupBy DeltaByteArray mismatch: got=%v want=%v", gotByIP, wantByIP)
 	}
 }
