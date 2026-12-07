@@ -45,15 +45,15 @@ jobs:
             test: false
             build: false
           - pkg: "@siembox/web"
-            typecheck: false
+            typecheck: true
             test: true
             build: true
           - pkg: "@siembox/site"
-            typecheck: false
+            typecheck: true
             test: false
             build: true
           - pkg: "@siembox/docs"
-            typecheck: false
+            typecheck: true
             test: false
             build: true
           - pkg: "@siembox/edge-worker"
@@ -71,12 +71,21 @@ jobs:
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
-      - if: matrix.typecheck
+      - if: matrix.typecheck && matrix.pkg == '@siembox/web'
+        run: pnpm --filter @siembox/web exec tsc --noEmit
+      - if: matrix.typecheck && matrix.pkg != '@siembox/web'
         run: pnpm --filter ${{ matrix.pkg }} typecheck
       - if: matrix.test
         run: pnpm --filter ${{ matrix.pkg }} test --run
       - if: matrix.build
         run: pnpm --filter ${{ matrix.pkg }} build
+      - if: matrix.pkg == '@siembox/web'
+        name: Verify embedded UI dist freshness
+        run: |
+          if ! diff -qr web/dist internal/api/ui/dist; then
+            echo "::error::internal/api/ui/dist is stale compared to web/dist. Run 'make build-ui' and commit the updated assets."
+            exit 1
+          fi
 
   docker:
     runs-on: ubuntu-latest

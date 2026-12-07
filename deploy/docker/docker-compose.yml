@@ -11,19 +11,19 @@ services:
     volumes:
       - siembox_data:/data
     command:
-      - "--data-dir"
-      - "/data"
-      - "--listen-addr"
-      - ":8080"
-      - "--grpc-addr"
-      - ":4317"
+      - "--data-dir=/data"
+      - "--listen-addr=:8080"
+      - "--grpc-addr=:4317"
+      - "--metrics-addr=127.0.0.1:9090"
       - "--single-org"
-      - "--demo-workspace"
+      # Optional: uncomment to seed a read-only demo workspace on first boot
+      # - "--demo-workspace"
     environment:
+      SIEMBOX_ENCRYPTION_KEY: "${SIEMBOX_ENCRYPTION_KEY:-}"
       SIEMBOX_ADMIN_BOOTSTRAP_TOKEN: "${SIEMBOX_ADMIN_BOOTSTRAP_TOKEN:-}"
 
   cloudflared:
-    image: cloudflare/cloudflared:latest
+    image: cloudflare/cloudflared:2025.4.0
     container_name: siembox-cloudflared
     restart: unless-stopped
     network_mode: "service:siemboxd"

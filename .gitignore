@@ -5,9 +5,13 @@ dist/
 !internal/api/ui/dist/**
 web/dist/
 node_modules/
+**/node_modules/
 web/node_modules/
-site/dist/
 site/node_modules/
+docs-site/dist/
+site/dist/
+.wrangler/
+edge-worker/.wrangler/
 *.exe
 *.out
 coverage.txt
@@ -24,5 +28,4 @@ data/
 # Agent scratch and audit state
 .superpowers/
 .worktrees/
-decisions.tsv
 .env
