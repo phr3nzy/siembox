@@ -291,25 +291,17 @@ func (s *Store) GetTenantSettings(ctx context.Context, tenantID string) (*model.
 		return nil, errors.New("meta: tenant_id is required")
 	}
 	var (
-		ts                model.TenantSettings
-		onboardInt        int
-		k2ConsumeInt      int
-		k2ProduceInt      int
-		k2TokenEnc        string
-		k2MirrorJSON      string
+		ts         model.TenantSettings
+		onboardInt int
 	)
 	err := s.queryRowRead(ctx, `
 		SELECT tenant_id, retention_logs_days, retention_spans_days, retention_metrics_days,
-		       onboarding_completed, k2_consume_enabled, k2_stream_id, k2_endpoint,
-		       k2_subscription, k2_start_at, k2_token_enc, k2_produce_enabled,
-		       k2_mirror_signals_json, updated_at
+		       onboarding_completed, updated_at
 		FROM tenant_settings
 		WHERE tenant_id = ?
 	`, tenantID).Scan(
 		&ts.TenantID, &ts.RetentionLogsDays, &ts.RetentionSpansDays, &ts.RetentionMetricsDays,
-		&onboardInt, &k2ConsumeInt, &ts.K2StreamID, &ts.K2Endpoint,
-		&ts.K2Subscription, &ts.K2StartAt, &k2TokenEnc, &k2ProduceInt,
-		&k2MirrorJSON, &ts.UpdatedAt,
+		&onboardInt, &ts.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -317,25 +309,11 @@ func (s *Store) GetTenantSettings(ctx context.Context, tenantID string) (*model.
 		}
 		return nil, err
 	}
-	k2Tok, err := s.decryptField(k2TokenEnc)
-	if err != nil {
-		return nil, err
-	}
 	ts.OnboardingCompleted = onboardInt != 0
-	ts.K2ConsumeEnabled = k2ConsumeInt != 0
-	ts.K2ProduceEnabled = k2ProduceInt != 0
-	ts.K2Token = k2Tok
-	ts.HasK2Token = k2Tok != ""
-	if k2MirrorJSON != "" {
-		_ = json.Unmarshal([]byte(k2MirrorJSON), &ts.K2MirrorSignals)
-	}
-	if len(ts.K2MirrorSignals) == 0 {
-		ts.K2MirrorSignals = []string{"signals", "stories"}
-	}
 	return &ts, nil
 }
 
-// UpsertTenantSettings persists per-tenant retention, onboarding, and encrypted K2 stream settings.
+// UpsertTenantSettings persists per-tenant retention and onboarding settings.
 func (s *Store) UpsertTenantSettings(ctx context.Context, ts model.TenantSettings) (*model.TenantSettings, error) {
 	ts.TenantID = strings.TrimSpace(ts.TenantID)
 	if ts.TenantID == "" {
@@ -350,104 +328,25 @@ func (s *Store) UpsertTenantSettings(ctx context.Context, ts model.TenantSetting
 	if ts.RetentionMetricsDays <= 0 {
 		ts.RetentionMetricsDays = 90
 	}
-	if ts.K2StartAt == "" {
-		ts.K2StartAt = "latest"
-	}
-	if len(ts.K2MirrorSignals) == 0 {
-		ts.K2MirrorSignals = []string{"signals", "stories"}
-	}
 	ts.UpdatedAt = time.Now().UTC().UnixNano()
-	ts.HasK2Token = strings.TrimSpace(ts.K2Token) != ""
 
-	k2TokEnc, err := s.encryptField(ts.K2Token)
-	if err != nil {
-		return nil, err
-	}
-	mirrorJSON := marshalJSONOrDefault(ts.K2MirrorSignals, `["signals","stories"]`)
-
-	_, err = s.execWrite(ctx, `
+	_, err := s.execWrite(ctx, `
 		INSERT INTO tenant_settings (
 			tenant_id, retention_logs_days, retention_spans_days, retention_metrics_days,
-			onboarding_completed, k2_consume_enabled, k2_stream_id, k2_endpoint,
-			k2_subscription, k2_start_at, k2_token_enc, k2_produce_enabled,
-			k2_mirror_signals_json, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			onboarding_completed, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(tenant_id) DO UPDATE SET
 			retention_logs_days    = excluded.retention_logs_days,
 			retention_spans_days   = excluded.retention_spans_days,
 			retention_metrics_days = excluded.retention_metrics_days,
 			onboarding_completed   = excluded.onboarding_completed,
-			k2_consume_enabled     = excluded.k2_consume_enabled,
-			k2_stream_id           = excluded.k2_stream_id,
-			k2_endpoint            = excluded.k2_endpoint,
-			k2_subscription        = excluded.k2_subscription,
-			k2_start_at            = excluded.k2_start_at,
-			k2_token_enc           = excluded.k2_token_enc,
-			k2_produce_enabled     = excluded.k2_produce_enabled,
-			k2_mirror_signals_json = excluded.k2_mirror_signals_json,
 			updated_at             = excluded.updated_at
 	`, ts.TenantID, ts.RetentionLogsDays, ts.RetentionSpansDays, ts.RetentionMetricsDays,
-		boolToInt(ts.OnboardingCompleted), boolToInt(ts.K2ConsumeEnabled),
-		ts.K2StreamID, ts.K2Endpoint, ts.K2Subscription, ts.K2StartAt, k2TokEnc,
-		boolToInt(ts.K2ProduceEnabled), mirrorJSON, ts.UpdatedAt)
+		boolToInt(ts.OnboardingCompleted), ts.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
 	return &ts, nil
-}
-
-// ListEnabledK2TenantSettings returns all persisted tenant_settings rows that have K2 consume or produce enabled.
-func (s *Store) ListEnabledK2TenantSettings(ctx context.Context) ([]model.TenantSettings, error) {
-	rows, err := s.queryRead(ctx, `
-		SELECT tenant_id, retention_logs_days, retention_spans_days, retention_metrics_days,
-		       onboarding_completed, k2_consume_enabled, k2_stream_id, k2_endpoint,
-		       k2_subscription, k2_start_at, k2_token_enc, k2_produce_enabled,
-		       k2_mirror_signals_json, updated_at
-		FROM tenant_settings
-		WHERE k2_consume_enabled != 0 OR k2_produce_enabled != 0
-		ORDER BY tenant_id ASC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []model.TenantSettings
-	for rows.Next() {
-		var (
-			ts           model.TenantSettings
-			onboardInt   int
-			k2ConsumeInt int
-			k2ProduceInt int
-			k2TokenEnc   string
-			k2MirrorJSON string
-		)
-		if err := rows.Scan(
-			&ts.TenantID, &ts.RetentionLogsDays, &ts.RetentionSpansDays, &ts.RetentionMetricsDays,
-			&onboardInt, &k2ConsumeInt, &ts.K2StreamID, &ts.K2Endpoint,
-			&ts.K2Subscription, &ts.K2StartAt, &k2TokenEnc, &k2ProduceInt,
-			&k2MirrorJSON, &ts.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		k2Tok, err := s.decryptField(k2TokenEnc)
-		if err != nil {
-			return nil, err
-		}
-		ts.OnboardingCompleted = onboardInt != 0
-		ts.K2ConsumeEnabled = k2ConsumeInt != 0
-		ts.K2ProduceEnabled = k2ProduceInt != 0
-		ts.K2Token = k2Tok
-		ts.HasK2Token = k2Tok != ""
-		if k2MirrorJSON != "" {
-			_ = json.Unmarshal([]byte(k2MirrorJSON), &ts.K2MirrorSignals)
-		}
-		if len(ts.K2MirrorSignals) == 0 {
-			ts.K2MirrorSignals = []string{"signals", "stories"}
-		}
-		out = append(out, ts)
-	}
-	return out, rows.Err()
 }
 
 // --- Instance Settings ---

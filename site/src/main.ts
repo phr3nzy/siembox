@@ -260,63 +260,63 @@ interface BenchmarkRow {
   allocDelta: string;
 }
 
-// Exact verified Wave 1 v1.6.1 -> v2.0.0 go test -bench measurements.
-const V2_BENCHMARKS: BenchmarkRow[] = [
+// Exact verified v1.6.1 -> v3.0.0 go test -bench measurements (i7-14700K, CGO_ENABLED=0).
+const V3_BENCHMARKS: BenchmarkRow[] = [
   {
     subsystem: 'Posture Fleet (20 services)',
     before: '11.15 ms',
-    after: '6.74 µs',
-    speedup: '1,654x',
-    speedupFactor: 1654,
-    allocDelta: '-99.9% allocs',
+    after: '7.79 µs',
+    speedup: '1,431x',
+    speedupFactor: 1431,
+    allocDelta: '79 allocs/op',
   },
   {
-    subsystem: 'HotRing Trace Lookup',
+    subsystem: 'Memory Trace Lookup',
     before: '2.22 ms',
-    after: '14.1 µs',
-    speedup: '158x',
-    speedupFactor: 158,
-    allocDelta: '-99.1% allocs',
-  },
-  {
-    subsystem: 'SIEM Rule Engine (benign hot path)',
-    before: '6.83 ms',
-    after: '125 µs',
-    speedup: '55x',
-    speedupFactor: 55,
-    allocDelta: '1 alloc',
-  },
-  {
-    subsystem: 'SQLite Concurrent R/W Metadata',
-    before: '108.6 µs',
-    after: '4.22 µs',
-    speedup: '26x',
-    speedupFactor: 26,
-    allocDelta: '-99.4% allocs',
+    after: '10.9 µs',
+    speedup: '204x',
+    speedupFactor: 204,
+    allocDelta: '108 allocs/op',
   },
   {
     subsystem: 'SiQL Aggregation (50k rows)',
     before: '96.9 ms',
-    after: '3.86 ms',
-    speedup: '25x',
-    speedupFactor: 25,
-    allocDelta: '-99.2% allocs',
+    after: '640 µs',
+    speedup: '151x',
+    speedupFactor: 151,
+    allocDelta: '2,563 allocs/op',
   },
   {
-    subsystem: 'Token-Pruned Parquet Scan',
+    subsystem: 'SIEM Rule Engine (benign hot path)',
+    before: '6.83 ms',
+    after: '97.3 µs',
+    speedup: '70x',
+    speedupFactor: 70,
+    allocDelta: '1 alloc (24 B)',
+  },
+  {
+    subsystem: 'SQLite Concurrent R/W Metadata',
+    before: '108.6 µs',
+    after: '4.03 µs',
+    speedup: '27x',
+    speedupFactor: 27,
+    allocDelta: '5 allocs/op',
+  },
+  {
+    subsystem: 'Token-Pruned Parquet Scan (4k rows)',
     before: '8.53 ms',
-    after: '813 µs',
-    speedup: '10.5x',
-    speedupFactor: 10.5,
-    allocDelta: '-99.6% allocs',
+    after: '351 µs',
+    speedup: '24x',
+    speedupFactor: 24,
+    allocDelta: '524 allocs/op',
   },
   {
     subsystem: 'End-to-End Coordinator Ingest',
     before: '2.33 ms',
-    after: '389 µs',
-    speedup: '6.0x',
-    speedupFactor: 6.0,
-    allocDelta: '-65% allocs',
+    after: '309 µs',
+    speedup: '7.5x',
+    speedupFactor: 7.5,
+    allocDelta: '212 allocs/op',
   },
 ];
 
@@ -445,7 +445,7 @@ make build
   --demo-workspace`,
   },
   s3r2: {
-    label: 'S3 / R2 + K2',
+    label: 'S3 / R2',
     lang: 'bash',
     code: `# Cold Zstd Parquet on Cloudflare R2 ($0 egress) + 256 KiB aligned LRU Range Cache (1 GiB default cap)
 export SIEMBOX_STORAGE_BACKEND="r2"
@@ -453,12 +453,7 @@ export SIEMBOX_S3_ENDPOINT="https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
 export SIEMBOX_S3_REGION="auto"
 export SIEMBOX_S3_BUCKET="siembox-cold-prod"
 export SIEMBOX_S3_ACCESS_KEY="<R2_ACCESS_KEY_ID>"
-export SIEMBOX_S3_SECRET_KEY="<R2_SECRET_ACCESS_KEY>"
-
-# Optional Cloudflare K2 Streams durable log consumer & signal mirror
-export SIEMBOX_K2_STREAM_ID="<K2_STREAM_ID>"
-export SIEMBOX_K2_TOKEN="<CLOUDFLARE_K2_TOKEN>"
-export SIEMBOX_K2_CONSUME_ENABLED="true"`,
+export SIEMBOX_S3_SECRET_KEY="<R2_SECRET_ACCESS_KEY>"`,
   },
   docker: {
     label: 'Docker Compose',
@@ -517,7 +512,6 @@ function renderSite(): void {
   let retentionDays = 30;
   let compressionRatio = 10;
   let coldBackend: 'r2' | 's3' = 'r2';
-  let k2Enabled = false;
 
   const copyTimers = new Map<string, number>();
 
@@ -581,9 +575,9 @@ function renderSite(): void {
     <main>
       <section class="hero">
         <div class="container">
-          <h1>Trace live attacks from edge to source line in one 26 MiB binary.</h1>
+          <h1>Trace live attacks from edge to source line in one 30 MiB binary.</h1>
           <p class="hero-lead">
-            Siembox unifies OTLP telemetry, 7-pillar Posture, streaming Sigma SIEM, and a governed MCP server in a single static Go binary with zero cluster tax.
+            Siembox unifies OTLP telemetry, security posture across 7 scan categories, streaming Sigma rules, and an auditable MCP server in one static Go binary.
           </p>
 
           <div class="hero-actions">
@@ -603,16 +597,16 @@ function renderSite(): void {
 
           <div class="proof-ledger" aria-label="Verified ${SIEMBOX_VERSION} engineering specifications">
             <div class="proof-primary">
-              <div class="proof-primary-val">26 MiB</div>
-              <div class="proof-primary-lbl">Static <code>CGO_ENABLED=0</code> Go binary, zero external DB</div>
+              <div class="proof-primary-val">30 MiB</div>
+              <div class="proof-primary-lbl">Static Go binary with embedded SQLite and no external DB</div>
             </div>
             <div class="proof-cell">
-              <div class="proof-val">6.74 µs</div>
-              <div class="proof-lbl">Posture fleet build (20 services in ${SIEMBOX_VERSION})</div>
+              <div class="proof-val">46.8x</div>
+              <div class="proof-lbl">WAF log compression (41.2x mixed L2 in ${SIEMBOX_VERSION})</div>
             </div>
             <div class="proof-cell">
-              <div class="proof-val">125 µs</div>
-              <div class="proof-lbl">Benign SIEM evaluation (55x faster, 1 alloc)</div>
+              <div class="proof-val">97.3 µs</div>
+              <div class="proof-lbl">Benign rule check vs 6.83 ms in v1.6.1 (1 alloc)</div>
             </div>
             <div class="proof-cell">
               <div class="proof-val">13 MCP tools</div>
@@ -700,11 +694,11 @@ function renderSite(): void {
 
           <div class="bench-layout">
             <div class="bench-hero-card">
-              <div class="bench-hero-value">1,654x</div>
+              <div class="bench-hero-value">1,431x</div>
               <div class="bench-hero-label">Posture fleet snapshot (20 services)</div>
-              <div class="bench-hero-delta mono">11.15 ms -> 6.74 µs · -99.9% allocs</div>
+              <div class="bench-hero-delta mono">11.15 ms -> 7.79 µs · 79 allocs/op</div>
               <p class="bench-hero-note">
-                Incremental RED rollups, batched drift SQL, epoch-invalidated singleflight cache, and O(k) HotRing trace indexing.
+                Lossless CLP columnar shredding (up to 46.8x compression), 0-alloc write buffering (9.52 µs), vectorized SiQL (640 µs on 50k rows), and O(k) trace indexing.
               </p>
             </div>
 
@@ -717,12 +711,12 @@ function renderSite(): void {
                       <th>v1.6.1</th>
                       <th>${SIEMBOX_VERSION}</th>
                       <th>Speedup</th>
-                      <th>Alloc delta</th>
+                      <th>Allocations</th>
                     </tr>
                   </thead>
                   <tbody>
-                    ${V2_BENCHMARKS.map((row) => {
-                      const pct = Math.max(8, Math.round((Math.log10(row.speedupFactor) / Math.log10(1654)) * 100));
+                    ${V3_BENCHMARKS.map((row) => {
+                      const pct = Math.max(8, Math.round((Math.log10(row.speedupFactor) / Math.log10(1431)) * 100));
                       return `
                         <tr>
                           <td class="bench-name">${escapeHtml(row.subsystem)}</td>
@@ -751,9 +745,9 @@ function renderSite(): void {
       <section id="cost-estimator" class="section">
         <div class="container">
           <div class="section-head">
-            <h2>Monthly S3, R2 &amp; K2 cost estimator</h2>
+            <h2>Monthly S3 &amp; R2 cost estimator</h2>
             <p class="section-sub">
-              Estimate self-hosted cold Zstd Parquet storage with a 256 KiB aligned LRU Range Cache against legacy SaaS SIEM and APM list pricing.
+              Estimate self-hosted compressed object storage with local read caching against legacy SaaS SIEM and APM list pricing (measured corpus ratios span 11.15x to 46.78x; 41.16x on mixed L2 logs).
             </p>
           </div>
 
@@ -785,16 +779,11 @@ function renderSite(): void {
 
                 <div class="slider-field">
                   <div class="slider-label-row">
-                    <label for="cost-compression">Zstd Parquet compression ratio</label>
+                    <label for="cost-compression">Storage compression ratio</label>
                     <span class="mono slider-val" id="cost-compression-val">10x</span>
                   </div>
-                  <input id="cost-compression" class="range-input" type="range" min="6" max="14" step="1" value="10" />
+                  <input id="cost-compression" class="range-input" type="range" min="6" max="45" step="1" value="10" />
                 </div>
-
-                <label class="checkbox-row" for="cost-k2-toggle">
-                  <input id="cost-k2-toggle" type="checkbox" />
-                  <span>Include Cloudflare K2 Streams durable ingest buffer</span>
-                </label>
               </div>
             </div>
 
@@ -818,7 +807,7 @@ function renderSite(): void {
               <div class="cost-breakdown" id="cost-breakdown"></div>
 
               <p class="cost-footnote">
-                Rates modeled: R2 $0.015/GB-mo ($0 egress), S3 Standard $0.023/GB-mo + 15% monthly range-scan egress at $0.09/GB, K2 $0.03/GB ingested, SaaS baseline $2.50/GB ingest + $1.70/GB per 30d retention.
+                Rates modeled: R2 $0.015/GB-mo ($0 egress), S3 Standard $0.023/GB-mo + 15% monthly range-scan egress at $0.09/GB, SaaS baseline $2.50/GB ingest + $1.70/GB per 30d retention.
               </p>
             </div>
           </div>
@@ -830,7 +819,7 @@ function renderSite(): void {
           <div class="section-head">
             <h2>MCP AI agents &amp; hash-chained audit trail</h2>
             <p class="section-sub">
-              Expose 13 permission-gated tools over Streamable HTTP (<code>/mcp</code>) or <code>siembox mcp</code> stdio with scoped <code>sbx_agt_</code> keys and forever append-only SHA-256 audit verification.
+              Expose 13 permission-gated tools over Streamable HTTP (<code>/mcp</code>) or <code>siembox mcp</code> stdio with scoped <code>sbx_agt_</code> keys and an append-only SHA-256 audit log.
             </p>
           </div>
 
@@ -881,26 +870,26 @@ function renderSite(): void {
       <section id="capabilities" class="section">
         <div class="container capabilities-stack">
           <div class="section-head" style="margin-bottom:0;">
-            <h2>Built for production SRE and SecOps teams</h2>
+            <h2>Built for self-hosted operations and security triage</h2>
           </div>
 
           <div class="cap-grid">
             <div class="cap-cell">
-              <h3>Posture &amp; 7-pillar scans</h3>
+              <h3>Posture &amp; security scans</h3>
               <p>
                 Reconcile SARIF, Trivy, Semgrep, Gitleaks, Checkov, Nuclei, ZAP, Prowler, ASFF, and Docker Scout against running container digests and Service &amp; Threat Map topology.
               </p>
             </div>
             <div class="cap-cell">
-              <h3>Tiered S3, R2 &amp; K2 storage</h3>
+              <h3>Tiered Local, S3 &amp; R2 storage</h3>
               <p>
-                Switch live from local disk to AWS S3 or Cloudflare R2 with zero downtime, 256 KiB aligned LRU Range caching, and optional Cloudflare K2 Streams durable consumption.
+                Switch live from local disk (default) to AWS S3 or Cloudflare R2 with no downtime and local read caching.
               </p>
             </div>
             <div class="cap-cell">
               <h3>Native GitHub, GitLab, AWS &amp; Cloudflare</h3>
               <p>
-                Auto-discover repos, ECS services, RDS instances, WAFv2 WebACLs, R2 buckets, and K2 Streams, then bind codebases directly to runtime services.
+                Auto-discover repos, ECS services, RDS instances, WAFv2 WebACLs, Zones, and R2 buckets, then bind codebases directly to runtime services.
               </p>
             </div>
             <div class="cap-cell">
@@ -929,21 +918,21 @@ function renderSite(): void {
                 <tbody>
                   <tr>
                     <td>Runtime footprint</td>
-                    <td class="cmp-highlight">Single 26 MiB Go binary</td>
+                    <td class="cmp-highlight">Single 30 MiB Go binary</td>
                     <td>Single Rust binary</td>
                     <td>Managed SaaS</td>
                     <td>Multi-node JVM cluster</td>
                   </tr>
                   <tr>
                     <td>Posture: Service &amp; Threat Map + Asset Inspector</td>
-                    <td class="cmp-highlight">Built-in (7 pillars + drift)</td>
+                    <td class="cmp-highlight">Built-in (7 categories + drift)</td>
                     <td>Not included</td>
                     <td>Separate AppSec + CSM SKUs</td>
                     <td>External integrations</td>
                   </tr>
                   <tr>
-                    <td>Cold storage &amp; durable streams</td>
-                    <td class="cmp-highlight">Local / S3 / R2 LRU + K2 Streams</td>
+                    <td>Tiered cold storage</td>
+                    <td class="cmp-highlight">Local (default) / S3 / R2 + local cache</td>
                     <td>S3 object storage</td>
                     <td>Metered SaaS retention</td>
                     <td>Stateful disk + snapshots</td>
@@ -1134,11 +1123,10 @@ function renderSite(): void {
     syncHopDetail();
   });
 
-  // 2. S3 / R2 / K2 Cost Estimator bindings
+  // 2. S3 / R2 Cost Estimator bindings
   const dailyInput = root.querySelector<HTMLInputElement>('#cost-daily-gb')!;
   const retentionInput = root.querySelector<HTMLInputElement>('#cost-retention')!;
   const compressionInput = root.querySelector<HTMLInputElement>('#cost-compression')!;
-  const k2Checkbox = root.querySelector<HTMLInputElement>('#cost-k2-toggle')!;
   const backendTablistEl = root.querySelector<HTMLElement>('#backend-tablist');
   const costOutputPanelEl = root.querySelector<HTMLElement>('#cost-output-panel');
   const backendBtns = root.querySelectorAll<HTMLButtonElement>('[data-backend]');
@@ -1155,7 +1143,6 @@ function renderSite(): void {
     dailyGB = Number(dailyInput.value);
     retentionDays = Number(retentionInput.value);
     compressionRatio = Number(compressionInput.value);
-    k2Enabled = k2Checkbox.checked;
 
     dailyValEl.textContent = `${formatNumber(dailyGB)} GB/day`;
     retentionValEl.textContent = `${retentionDays} days`;
@@ -1176,9 +1163,8 @@ function renderSite(): void {
     const storageRate = coldBackend === 'r2' ? 0.015 : 0.023;
     const coldStorageMonthly = compressedColdGB * storageRate;
     const egressMonthly = coldBackend === 'r2' ? 0 : compressedColdGB * 0.15 * 0.09;
-    const k2Monthly = k2Enabled ? monthlyRawGB * 0.03 : 0;
 
-    const siemboxMonthly = computeMonthly + coldStorageMonthly + egressMonthly + k2Monthly;
+    const siemboxMonthly = computeMonthly + coldStorageMonthly + egressMonthly;
 
     // Legacy SaaS reference: $2.50/GB ingest + $1.70/GB per 30-day retention block
     const saasMonthly = monthlyRawGB * 2.5 + monthlyRawGB * 1.7 * (retentionDays / 30);
@@ -1201,17 +1187,12 @@ function renderSite(): void {
         <span>Cold query egress (${coldBackend === 'r2' ? 'R2 $0 egress' : '15% Range scan est.'})</span>
         <span class="mono">${formatUSD(egressMonthly)}</span>
       </div>
-      <div class="cost-row">
-        <span>Cloudflare K2 Streams (${k2Enabled ? `${formatNumber(monthlyRawGB)} GB/mo` : 'disabled'})</span>
-        <span class="mono">${formatUSD(k2Monthly)}</span>
-      </div>
     `;
   };
 
   dailyInput.addEventListener('input', syncCostEstimator);
   retentionInput.addEventListener('input', syncCostEstimator);
   compressionInput.addEventListener('input', syncCostEstimator);
-  k2Checkbox.addEventListener('change', syncCostEstimator);
   backendBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
       coldBackend = btn.dataset.backend === 's3' ? 's3' : 'r2';

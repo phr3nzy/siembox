@@ -395,13 +395,12 @@ export function SetupWizardModal({
     integ: Integration,
     resId: string,
     kind: string,
-    name: string,
-    opts?: { attachK2?: boolean }
+    name: string
   ) => {
     if (isDemo || !canAdmin) return;
     const key = `${integ.id}:${resId}`;
     const target = (linkTargets[key] ?? '').trim();
-    if (!opts?.attachK2 && !target) return;
+    if (!target) return;
     setBusy(true);
     try {
       const nextSelected = [
@@ -410,20 +409,14 @@ export function SetupWizardModal({
           id: resId,
           kind,
           name,
-          ...(opts?.attachK2
-            ? { attach_k2: true, k2_start_at: 'latest' }
-            : {
-                target_asset_type:
-                  kind === 'rds_instance' || kind === 'elasticache' ? 'datastore' : 'service',
-                target_asset_id: target,
-              }),
+          target_asset_type:
+            kind === 'rds_instance' || kind === 'elasticache' ? 'datastore' : 'service',
+          target_asset_id: target,
         },
       ];
       const res = await api.updateIntegration(integ.id, { selected: nextSelected });
       setIntegrations((prev) => prev.map((it) => (it.id === integ.id ? res.integration : it)));
-      toast.success(
-        res.k2_attached ? `Attached Cloudflare K2 stream ${name}` : `Linked ${name} -> ${target}`
-      );
+      toast.success(`Linked ${name} -> ${target}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to link resource.');
     } finally {
@@ -633,7 +626,7 @@ export function SetupWizardModal({
                     <button
                       type="button"
                       className="sbx-m3b-info-btn"
-                      aria-label="Storage trade-offs — Compare Local, AWS S3, and Cloudflare R2 storage engines"
+                      aria-label="Storage trade-offs: Compare Local, AWS S3, and Cloudflare R2 storage engines"
                     >
                       Storage trade-offs
                     </button>
@@ -649,7 +642,7 @@ export function SetupWizardModal({
                       </PopoverClose>
                     </div>
                     <PopoverDescription>
-                      All engines store Apache Parquet segments compressed with Zstd (~7.5x ratio).
+                      All engines store compressed columnar segments (estimated ~7.5:1 ratio).
                     </PopoverDescription>
                     <div className="sbx-m3b-kv-list mono">
                       <div className="sbx-m3b-kv-row">
@@ -658,7 +651,7 @@ export function SetupWizardModal({
                       </div>
                       <div className="sbx-m3b-kv-row">
                         <span>AWS S3</span>
-                        <span>$0.023/GB · cross-AZ + LRU cache</span>
+                        <span>$0.023/GB · cross-AZ + local cache</span>
                       </div>
                       <div className="sbx-m3b-kv-row">
                         <span>Cloudflare R2</span>
@@ -692,7 +685,7 @@ export function SetupWizardModal({
                         <button
                           type="button"
                           className="sbx-m3b-info-btn"
-                          aria-label={`${storageBackend.toUpperCase()} info — Selected storage backend details`}
+                          aria-label={`${storageBackend.toUpperCase()} info: Selected storage backend details`}
                         >
                           {storageBackend.toUpperCase()} info
                         </button>
@@ -706,14 +699,14 @@ export function SetupWizardModal({
                             ? 'Cloudflare R2 Object Storage'
                             : storageBackend === 's3'
                             ? 'AWS S3 Object Storage'
-                            : 'Local Parquet + Zstd Volume'}
+                            : 'Local Disk Volume'}
                         </div>
                         <p style={{ margin: 0, fontSize: 11.5, color: 'var(--text-secondary)' }}>
                           {storageBackend === 'r2'
                             ? 'Zero egress fees with path-style addressing and region "auto".'
                             : storageBackend === 's3'
-                            ? 'Virtual-hosted S3 bucket with local LRU byte-range cache for fast SiQL cold scans.'
-                            : 'Stores immutable Parquet partitions directly on the SIEMbox node disk.'}
+                            ? 'Virtual-hosted S3 bucket with a local byte-range cache for cold queries.'
+                            : 'Stores immutable segments directly on the Siembox node disk.'}
                         </p>
                       </div>
                     </HoverCardContent>
@@ -724,7 +717,7 @@ export function SetupWizardModal({
                   value={storageBackend}
                   disabled={isDemo || !settingsResp?.can_manage_storage}
                   options={[
-                    { value: 'local', label: 'Local Disk (Parquet + Zstd)' },
+                    { value: 'local', label: 'Local Disk (default)' },
                     { value: 's3', label: 'AWS S3' },
                     { value: 'r2', label: 'Cloudflare R2' },
                   ]}
@@ -924,7 +917,7 @@ export function SetupWizardModal({
                       </PopoverClose>
                     </div>
                     <PopoverDescription>
-                      SIEMbox only requires read/discovery permissions to map cloud services, K2 streams, and CI repos.
+                      SIEMbox only requires read/discovery permissions to map cloud services, R2 buckets, and CI repos.
                     </PopoverDescription>
                     <div className="sbx-m3b-kv-list mono">
                       <div className="sbx-m3b-kv-row">
@@ -933,7 +926,7 @@ export function SetupWizardModal({
                       </div>
                       <div className="sbx-m3b-kv-row">
                         <span>Cloudflare</span>
-                        <span>Zone:Read, R2:Read, K2 Streams:Read</span>
+                        <span>Zone:Read, R2:Read</span>
                       </div>
                       <div className="sbx-m3b-kv-row">
                         <span>GitHub / GitLab</span>
@@ -1118,44 +1111,7 @@ export function SetupWizardModal({
                     <div key={r.id} className="sbx-dossier-baseline-row">
                       <span className="mono sbx-wrap-anywhere" style={{ fontSize: 11.5 }}>{r.name}</span>
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', maxWidth: '100%', alignItems: 'center' }}>
-                        {kind === 'cf_k2_stream' ? (
-                          <>
-                            <HoverCard delay={250} closeDelay={120}>
-                              <HoverCardTrigger
-                                render={
-                                  <button
-                                    type="button"
-                                    className="sbx-m3b-info-btn"
-                                    aria-label={`K2 stream info for ${r.name} in ${it.name}`}
-                                  >
-                                    K2
-                                  </button>
-                                }
-                              />
-                              <HoverCardContent side="top" align="end">
-                                <HoverCardArrow />
-                                <div className="sbx-ui-card-meta">
-                                  <div className="sbx-ui-card-title">Cloudflare K2 Stream</div>
-                                  <p style={{ margin: 0, fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                                    Attaching subscribes SIEMbox to durable edge logs starting at{' '}
-                                    <code className="mono">latest</code> offset.
-                                  </p>
-                                </div>
-                              </HoverCardContent>
-                            </HoverCard>
-                            <button
-                              type="button"
-                              className="sbx-btn sbx-btn-xs"
-                              aria-label={`Attach K2 ${r.name} in ${it.name}`}
-                              disabled={isDemo || !canAdmin || busy}
-                              onClick={() =>
-                                void handleLinkRepo(it, r.id, kind, r.name, { attachK2: true })
-                              }
-                            >
-                              Attach K2
-                            </button>
-                          </>
-                        ) : isLinkable ? (
+                        {isLinkable ? (
                           <>
                             <input
                               aria-label={`Wizard link ${r.name}`}
@@ -1468,7 +1424,7 @@ export function SetupWizardModal({
                       <div className="sbx-ui-card-meta">
                         <div className="sbx-ui-card-title">Tamper-Evident Audit Chain</div>
                         <p style={{ margin: 0, fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                          Every governance action links <code className="mono">prev_hash → entry_hash</code>{' '}
+                          Every audit action links <code className="mono">prev_hash</code> to <code className="mono">entry_hash</code>{' '}
                           from genesis <code className="mono">seq=1</code>.
                         </p>
                       </div>

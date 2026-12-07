@@ -478,9 +478,10 @@ func (e *Engine) ProcessLogs(ctx context.Context, tenantID string, rows []model.
 		if rule.Correlation.Type == CorrelationSequence {
 			hasActiveSeq = true
 		}
-		v := logEventView{rec: *curRec}
-		v.rec.TenantID = tenantID
-		stateful = append(stateful, statefulCandidate{ev: &v, rule: rule})
+		recCopy := *curRec
+		recCopy.TenantID = tenantID
+		v := logEventView{rec: &recCopy, tenantID: tenantID}
+		stateful = append(stateful, statefulCandidate{ev: v, rule: rule})
 	}
 
 	for i := range rows {
@@ -522,27 +523,28 @@ func (e *Engine) ProcessSpans(ctx context.Context, tenantID string, rows []model
 	var stateful []statefulCandidate
 
 	for i := range rows {
-		view := spanEventView{rec: rows[i]}
-		view.rec.TenantID = tenantID
+		view := spanEventView{rec: &rows[i], tenantID: tenantID}
 		for _, rule := range rules {
 			switch rule.Correlation.Type {
 			case CorrelationStateless, "":
-				if hit := evaluateRuleOnEvent(rule, nil, &view, nowNS); hit != nil {
+				if hit := evaluateRuleOnEvent(rule, nil, view, nowNS); hit != nil {
 					pending = append(pending, pendingSignal{
 						rule: rule,
 						sig:  buildSecuritySignal(tenantID, rule, hit),
 					})
 				}
 			case CorrelationSequence:
-				if hasActiveSeq || (len(rule.Correlation.Steps) > 0 && rule.Correlation.Steps[0].Match(&view)) {
+				if hasActiveSeq || (len(rule.Correlation.Steps) > 0 && rule.Correlation.Steps[0].Match(view)) {
 					hasActiveSeq = true
-					vCopy := view
-					stateful = append(stateful, statefulCandidate{ev: &vCopy, rule: rule})
+					recCopy := rows[i]
+					recCopy.TenantID = tenantID
+					stateful = append(stateful, statefulCandidate{ev: spanEventView{rec: &recCopy, tenantID: tenantID}, rule: rule})
 				}
 			default:
-				if rule.matchesEvent(&view) {
-					vCopy := view
-					stateful = append(stateful, statefulCandidate{ev: &vCopy, rule: rule})
+				if rule.matchesEvent(view) {
+					recCopy := rows[i]
+					recCopy.TenantID = tenantID
+					stateful = append(stateful, statefulCandidate{ev: spanEventView{rec: &recCopy, tenantID: tenantID}, rule: rule})
 				}
 			}
 		}
@@ -658,12 +660,12 @@ func (e *Engine) Replay(ctx context.Context, yamlRule []byte, logs []model.LogRe
 	}
 	merged := make([]replayItem, 0, len(logs)+len(spans))
 	order := 0
-	for _, s := range spans {
-		merged = append(merged, replayItem{ts: s.Timestamp, order: order, ev: spanEventView{rec: s}})
+	for i := range spans {
+		merged = append(merged, replayItem{ts: spans[i].Timestamp, order: order, ev: spanEventView{rec: &spans[i], tenantID: spans[i].TenantID}})
 		order++
 	}
-	for _, l := range logs {
-		merged = append(merged, replayItem{ts: l.Timestamp, order: order, ev: logEventView{rec: l}})
+	for i := range logs {
+		merged = append(merged, replayItem{ts: logs[i].Timestamp, order: order, ev: logEventView{rec: &logs[i], tenantID: logs[i].TenantID}})
 		order++
 	}
 	sort.SliceStable(merged, func(i, j int) bool {

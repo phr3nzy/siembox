@@ -54,17 +54,10 @@ export async function ensureDemoWorkspaceSeeded(
   sql.exec(
     `INSERT INTO tenant_settings (
       tenant_id, retention_logs_days, retention_spans_days, retention_metrics_days,
-      onboarding_completed, k2_consume_enabled, k2_stream_id, k2_endpoint,
-      k2_subscription, k2_start_at, k2_token_enc, has_k2_token,
-      k2_produce_enabled, k2_mirror_signals, updated_at
-    ) VALUES (?, 30, 30, 90, 1, 0, 'k2-commerce-edge-logs',
-      'https://k2-commerce-edge-logs.k2.cloudflarestorage.com',
-      '', 'latest', '', 0, 0, '["signals","stories"]', ?)
+      onboarding_completed, updated_at
+    ) VALUES (?, 30, 30, 90, 1, ?)
     ON CONFLICT(tenant_id) DO UPDATE SET
-      onboarding_completed = 1,
-      k2_stream_id = CASE WHEN tenant_settings.k2_stream_id = '' THEN excluded.k2_stream_id ELSE tenant_settings.k2_stream_id END,
-      k2_endpoint = CASE WHEN tenant_settings.k2_endpoint = '' THEN excluded.k2_endpoint ELSE tenant_settings.k2_endpoint END,
-      k2_mirror_signals = CASE WHEN tenant_settings.k2_mirror_signals = '[]' THEN excluded.k2_mirror_signals ELSE tenant_settings.k2_mirror_signals END`,
+      onboarding_completed = 1`,
     DEMO_TENANT_ID,
     now
   );
@@ -2119,7 +2112,7 @@ correlation:
     {
       id: 'demo-int-cloudflare',
       provider: 'cloudflare',
-      name: 'Cloudflare Edge, R2 & K2',
+      name: 'Cloudflare Edge & R2',
       config: { account_id: 'cf-demo-account-01' },
       status: 'connected',
       lastSync: syncTS,
@@ -2137,12 +2130,6 @@ correlation:
           name: 'siembox-cold-demo',
           region: 'auto',
           endpoint: 'https://cf-demo-account-01.r2.cloudflarestorage.com',
-        },
-        {
-          id: 'k2-commerce-edge-logs',
-          kind: 'cf_k2_stream',
-          name: 'k2-commerce-edge-logs',
-          endpoint: 'https://k2-commerce-edge-logs.k2.cloudflarestorage.com',
         },
       ],
       selected: [{ id: 'cf-zone:demo-01', kind: 'cf_zone', name: 'acme-shop.com' }],

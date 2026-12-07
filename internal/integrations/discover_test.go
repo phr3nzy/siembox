@@ -113,9 +113,6 @@ func TestProviderDiscoveryClientsAndSSRFGuard(t *testing.T) {
 			case strings.Contains(u, "api.cloudflare.com/client/v4/accounts/cf-acct-99/r2/buckets"):
 				return jsonResp(http.StatusOK, `{"success":true,"result":{"buckets":[{"name":"siembox-cold-prod","location":"weur"}]}}`), nil
 
-			case strings.Contains(u, "api.cloudflare.com/client/v4/accounts/cf-acct-99/k2/streams"):
-				return jsonResp(http.StatusOK, `{"success":true,"result":[{"id":"k2-edge-logs","name":"k2-edge-logs"}]}`), nil
-
 			default:
 				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(bytes.NewReader(nil))}, nil
 			}
@@ -162,14 +159,14 @@ func TestProviderDiscoveryClientsAndSSRFGuard(t *testing.T) {
 		t.Fatalf("unexpected aws discovery: res=%+v err=%v sig=%v sts=%v", awsRes, err, seenAWSSig, seenAWSSessionTok)
 	}
 
-	// Cloudflare Zones + R2 + K2
+	// Cloudflare Zones + R2
 	cfRes, err := disc.Discover(ctx, model.Integration{
 		Provider:  model.IntegrationProviderCloudflare,
 		Config:    map[string]any{"account_id": "cf-acct-99"},
 		Secrets:   map[string]string{"api_token": "cf-bearer-tok", "r2_access_key": "r2ak", "r2_secret_key": "r2sk"},
 		HasR2Keys: true,
 	})
-	if err != nil || len(cfRes.Resources) != 3 || cfRes.SuggestedR2 == nil || cfRes.SuggestedR2.Bucket != "siembox-cold-prod" || !cfRes.SuggestedR2.HasR2Keys {
+	if err != nil || len(cfRes.Resources) != 2 || cfRes.SuggestedR2 == nil || cfRes.SuggestedR2.Bucket != "siembox-cold-prod" || !cfRes.SuggestedR2.HasR2Keys {
 		t.Fatalf("unexpected cloudflare discovery: %+v err=%v", cfRes, err)
 	}
 }

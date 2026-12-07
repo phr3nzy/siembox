@@ -1362,9 +1362,9 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     expect(screen.getByRole('button', { name: '40 rules' })).toBeInTheDocument();
     expect(screen.getByText('18 corr keys')).toBeInTheDocument();
     expect(screen.getByText('2 tail')).toBeInTheDocument();
-    expect(screen.getByText('WAL 1.0 MB')).toBeInTheDocument();
-    expect(screen.getByText('L0 430 rows')).toBeInTheDocument();
-    expect(screen.getByText(/950 segments \(933 L1\)/i)).toBeInTheDocument();
+    expect(screen.getByText('Buffer 1.0 MB')).toBeInTheDocument();
+    expect(screen.getByText('Pending 430 rows')).toBeInTheDocument();
+    expect(screen.getByText(/950 segments \(933 compacted\)/i)).toBeInTheDocument();
     expect(screen.getByText('1 open, 2 active')).toBeInTheDocument();
 
     // 3. Telemetry streams table renders per-signal live EPS, compression & pivots to Metrics
@@ -1378,10 +1378,12 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
 
     fireEvent.click(within(streamsPanel).getByRole('button', { name: 'Metrics' }));
     expect(window.location.pathname).toBe('/metrics');
+    await screen.findByTestId('view-stage-metrics');
 
     // Return to Overview
     window.history.back();
     fireEvent(window, new PopStateEvent('popstate'));
+    await screen.findByTestId('view-stage-overview');
 
     // 4. Services table renders p50, p95, and p99 latencies
     expect(await screen.findByText('11.4 ms')).toBeInTheDocument();
@@ -1398,17 +1400,21 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     fireEvent.click(within(scansPanel).getByRole('button', { name: '2 runtime' }));
     expect(window.location.pathname).toBe('/scans');
     expect(window.location.search).toContain('runtime=1');
+    await screen.findByTestId('view-stage-scans');
 
     // Return to Overview, test Risky Entity rule deep-link (/siem/rules?rule=...) and "Signals" SiQL pivot
     window.history.back();
     fireEvent(window, new PopStateEvent('popstate'));
+    await screen.findByTestId('view-stage-overview');
     await screen.findByText('198.51.100.88');
-    fireEvent.click(screen.getByRole('button', { name: /^rule-sqli-shell/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /^rule-sqli-shell/i }));
     expect(window.location.pathname).toBe('/siem/rules');
     expect(window.location.search).toContain('rule=rule-sqli-shell');
+    await screen.findByTestId('view-stage-siem');
 
     window.history.back();
     fireEvent(window, new PopStateEvent('popstate'));
+    await screen.findByTestId('view-stage-overview');
     await screen.findByText('198.51.100.88');
     fireEvent.click(screen.getByRole('button', { name: /^Signals/i }));
 

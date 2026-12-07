@@ -6,29 +6,43 @@
 
 **[Documentation](https://docs.siembox.com)** · **[Website](https://siembox.com)** · **[Live Demo](https://app.siembox.com)**
 
-Single-binary Go (`CGO_ENABLED=0`) observability, security posture, streaming SIEM, and auditable AI-agent platform. Unifies OTLP logs, distributed traces, metrics with exemplars, 7-pillar security scans, tiered AWS S3 / Cloudflare R2 / K2 Streams storage, 40 built-in Sigma rules, native cloud/repo integrations, 5-role RBAC, an immutable SHA-256 audit log, and a native MCP server inside one ~26 MiB binary with an embedded React console.
+Single-binary Go observability, security posture, streaming SIEM, and auditable AI-agent platform. Unifies OTLP logs, distributed traces, metrics with exemplars, 7 security scan categories, tiered Local / AWS S3 / Cloudflare R2 storage, 40 built-in Sigma rules, native cloud/repo integrations, 5-role RBAC, an immutable SHA-256 audit log, and a native MCP server inside one ~30 MiB binary with an embedded React console.
 
-## What's New in v2.0.0
+## What's New in v3.0.0
 
-- **Posture, Service & Threat Map & Asset Inspector**: Pan/pinch/`Ctrl+scroll`-zoom/fullscreen topology canvas, equal-height expandable dossiers with redacted offending source lines, runtime container image digest drift, 2-hop Toxic Combinations, and 7-pillar scan correlation (SARIF, Trivy, Semgrep, Gitleaks, Checkov, Nuclei, OWASP ZAP, Prowler, AWS Security Hub ASFF, Docker Scout).
-- **Tiered Storage (Local, AWS S3, Cloudflare R2 & Cloudflare K2 Streams)**: CRC32C WAL + HotRing on local disk backed by Zstd Parquet + `.sbidx` Bloom sidecars on AWS S3 or Cloudflare R2 (`$0` egress) with a `256 KiB` aligned LRU Range Cache, zero-downtime `Local -> S3/R2` switchover, and native Cloudflare K2 Streams durable consumption and signal mirroring.
-- **Native Integrations**: Connect GitHub, GitLab, AWS (zero-SDK SigV4), and Cloudflare (Zones/WAF/R2/K2) with live resource discovery and repo-to-service linking (`MappingKindRepo`).
-- **Auditable AI-Agent Platform (MCP)**: Streamable HTTP (`POST /mcp`) + stdio bridge (`siembox mcp`) for Claude Code, Cursor, Codex, and Gemini, backed by strictly `/mcp`-confined `sbx_agt_` keys (`read`/`triage`/`ops_admin`), 13 tools, two-phase dry-run `confirm_token` cleanup, and a forever append-only SHA-256 hash-chained `audit_logs` table (`GET /api/v1/admin/audit/verify` + SiQL `audit`).
-- **Enterprise Hardening**: 5-role RBAC (`owner`, `admin`, `operator`, `analyst`, `viewer`), AES-256-GCM secret vault (`SIEMBOX_ENCRYPTION_KEY` or auto-generated `0600` `<DataDir>/master.key`), First-Run Guided Setup Wizard, centered global Settings modal (`Ctrl+,`), and isolated Prometheus self-metrics (`--metrics-addr 127.0.0.1:9090`).
+- **Breaking Change — Cloudflare K2 Streams Removed**: Cold and durable pipelines now standardize on Local Disk (default), AWS S3, or Cloudflare R2. Removed `internal/ingest/k2.go`, `internal/engine/k2_supervisor.go`, 9 YAML keys (`k2_*`), 9 `SIEMBOX_K2_*` environment variables, and K2 API/MCP fields on `TenantSettings` and `SelectedResource` (existing SQLite `tenant_settings` databases with legacy `k2_*` columns still migrate and open cleanly).
+- **Parquet V2 + CLP Shredding Storage**: Lossless CLP template/variable shredding with binary-packed IPv4, UUID, and hex encodings, promoted `attr.*`/`attr_ip.*` columns, L0/L1/L2 background compaction, `.sbidx` v3 sidecars, local Parquet handle caching, and remote footer-only range caching (`11.15x` to `46.78x` measured compression).
+- **Ingest, WAL, HotRing & SiQL Speedups**: Zero-allocation `protowire` OTLP decoding (`83.6 µs` protobuf+zstd batch), 0-alloc coalesced WAL appends (`9.52 µs`, `0 B/op`), sharded typed `hotring` with zero-copy `Visit*` scanners (`10.9 µs` trace lookup), vectorized dictionary stats aggregation (`622 µs` WAF segment stats), and newest-first limit pruning (`640 µs` on 50k rows, `6.0x` faster than `v2.0.0`).
+- **Code-Split Console SPA**: Vite 8 / Rolldown chunk splitting shrinks the entry bundle from `1,468.46 kB` (`408.65 kB` gzip) to `145.61 kB` (`38.47 kB` gzip) with lazy views and modals (`235.04 kB` max chunk, zero chunk-size warnings) and plain operator copy.
+- **Posture, Service Map, Integrations, MCP & Hardening**: 7 security scan categories (SARIF, Trivy, Semgrep, Gitleaks, Checkov, Nuclei, OWASP ZAP, Prowler, AWS Security Hub ASFF, Docker Scout), GitHub/GitLab/AWS/Cloudflare discovery, 13 `/mcp` tools over Streamable HTTP or stdio with an append-only SHA-256 hash chain, 5-role RBAC, AES-256-GCM secret vault, and isolated Prometheus metrics.
 
-## Verified v2.0.0 Benchmarks (`v1.6.1 -> v2.0.0`)
+## Verified v3.0.0 Benchmarks (`v1.6.1 -> v3.0.0`)
 
-Measured with `go test -bench` across seven hot paths:
+Measured with `go test -bench` (`Intel i7-14700K`, `linux/amd64`, `CGO_ENABLED=0`) on `3f1789e`:
 
-| Subsystem | v1.6.1 | v2.0.0 | Speedup | Allocation Delta |
+| Subsystem | v1.6.1 | v3.0.0 | Speedup | Allocation Footprint |
 |---|---:|---:|---:|---:|
-| Posture Fleet (`20 services`) | `11.15 ms` | `6.74 µs` | **1,654x** | `-99.9%` allocs |
-| HotRing Trace Lookup | `2.22 ms` | `14.1 µs` | **158x** | `-99.1%` allocs |
-| SIEM Rule Engine (benign hot path) | `6.83 ms` | `125 µs` | **55x** | `1 alloc` |
-| SQLite Concurrent R/W Metadata | `108.6 µs` | `4.22 µs` | **26x** | `-99.4%` allocs |
-| SiQL Aggregation (`50k` rows) | `96.9 ms` | `3.86 ms` | **25x** | `-99.2%` allocs |
-| Token-Pruned Parquet Scan | `8.53 ms` | `813 µs` | **10.5x** | `-99.6%` allocs |
-| End-to-End Coordinator Ingest | `2.33 ms` | `389 µs` | **6.0x** | `-65%` allocs |
+| Posture Fleet (`20 services`) | `11.15 ms` | `7.79 µs` | **1,431x** | `79 allocs/op` |
+| Memory Trace Lookup | `2.22 ms` | `10.9 µs` | **204x** | `108 allocs/op` |
+| SiQL Aggregation (`50k` rows) | `96.9 ms` | `640 µs` | **151x** | `2,563 allocs/op` |
+| SIEM Rule Engine (benign hot path) | `6.83 ms` | `97.3 µs` | **70x** | `1 alloc` (`24 B/op`) |
+| SQLite Concurrent R/W Metadata | `108.6 µs` | `4.03 µs` | **27x** | `5 allocs/op` |
+| Token-Pruned Parquet Scan (`4096` rows) | `8.53 ms` | `351 µs` | **24x** | `524 allocs/op` |
+| End-to-End Coordinator Ingest | `2.33 ms` | `309 µs` | **7.5x** | `212 allocs/op` |
+
+Additional measured hot paths: WAL append `9.52 µs` (`0 B/op`, `0 allocs/op`), HotRing push `16.7 µs` (`1 alloc/op`), OTLP HTTP Protobuf+Zstd `83.6 µs` (`541 allocs/op`), vectorized WAF segment stats `622 µs`, and 10k-row memory SiQL stats `607 µs`.
+
+| Corpus (`BenchmarkCorpus`) | Compression Ratio | Raw -> Stored | Write Speed | Full Scan Speed |
+|---|---:|---:|---:|---:|
+| `waf_L0_4096` | **46.78x** | `8.06 MB` -> `172.3 KB` | `274.2 MB/s` | `1,744.7 MB/s` |
+| `mixed_acme_L2_65536` | **41.16x** | `74.87 MB` -> `1.82 MB` | `101.5 MB/s` | `791.5 MB/s` |
+| `cloudtrail_L0_4096` | **41.06x** | `4.39 MB` -> `106.8 KB` | `184.2 MB/s` | `1,156.8 MB/s` |
+| `mixed_acme_L1_65536` | **40.18x** | `74.87 MB` -> `1.86 MB` | `134.6 MB/s` | `967.3 MB/s` |
+| `hostmetrics_L0_4096` | **36.78x** | `1.16 MB` -> `31.4 KB` | `147.7 MB/s` | `784.1 MB/s` |
+| `ecs_L0_4096` | **30.39x** | `2.12 MB` -> `69.8 KB` | `125.4 MB/s` | `712.4 MB/s` |
+| `vpcflow_L0_4096` | **23.08x** | `1.73 MB` -> `75.0 KB` | `133.8 MB/s` | `599.9 MB/s` |
+| `otlp_random_ids_L0_4096` | **12.78x** | `1.54 MB` -> `120.3 KB` | `109.2 MB/s` | `764.1 MB/s` |
+| `spans_L0_4096` | **11.15x** | `1.85 MB` -> `165.7 KB` | `128.6 MB/s` | `981.1 MB/s` |
 
 ## Quickstart
 
@@ -106,9 +120,9 @@ res, err := cli.Query(ctx, `logs | where service == "checkout-api" | limit 50`)
 ## Architecture
 
 - **Durability & Hot Path:** CRC32C-framed segmented WAL (`internal/wal`) + byte-bounded multi-tenant `hotring` (`internal/hotring`) with secondary `traceID -> slots` index for `<50ms` tail and trace lookups.
-- **Tiered Columnar Storage:** Zstd-compressed Apache Parquet segments with `.sbidx` XXH3 Bloom + row-group posting sidecars on local disk, AWS S3, or Cloudflare R2 wrapped in a `256 KiB` aligned LRU Range Cache (`internal/storage`), plus optional Cloudflare K2 Streams ingestion/mirroring (`internal/ingest/k2.go`) and split RO/RW SQLite WAL metadata (`internal/store/meta`).
+- **Tiered Columnar Storage:** Parquet V2 segments with lossless CLP template/variable shredding, promoted `attr.*`/`attr_ip.*` columns, L0/L1/L2 compaction, and `.sbidx` v3 XXH3 Bloom + posting sidecars on local disk (default), AWS S3, or Cloudflare R2 wrapped in a `256 KiB` aligned LRU Range Cache (`internal/storage`) and split RO/RW SQLite WAL metadata (`internal/store/meta`).
 - **Query Engine:** `SiQL` (`internal/siql`) merges parallel cold Parquet scans, HotRing records deduplicated by monotonic `seq`, CI security findings (`findings`), Attack Stories (`stories`), and authorization-gated audit records (`audit`).
-- **SIEM, Posture & MCP:** 40 built-in rules (`rules/builtin/*.yml`) with compile-time literal prefilters, stateful cross-signal sequences, behavioral baselines, 7-pillar scan reconciliation, and native JSON-RPC 2.0 MCP tooling (`internal/mcp`).
+- **SIEM, Posture & MCP:** 40 built-in rules (`rules/builtin/*.yml`) with compile-time literal prefilters, stateful cross-signal sequences, behavioral baselines, 7-category scan reconciliation, and native JSON-RPC 2.0 MCP tooling (`internal/mcp`).
 
 ## Documentation & Deployment
 

@@ -19,6 +19,7 @@ import (
 	"github.com/phr3nzy/siembox/internal/config"
 	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/store/meta"
+	"github.com/zeebo/xxh3"
 )
 
 // ErrSegmentNotFound indicates a segment's underlying blob disappeared concurrently (e.g. via compaction or retention).
@@ -42,15 +43,17 @@ type ScanOptions struct {
 // Engine manages Zstandard Parquet segments, .sbidx Bloom/posting sidecars, compaction, and retention
 // across pluggable storage backends (local, s3, r2) with seamless local read fallback.
 type Engine struct {
-	backendMu       sync.RWMutex
-	activeBackend   string
-	blob            BlobStore
-	backends        map[string]BlobStore
-	meta            *meta.Store
-	cfg             *config.Config
-	sbidxCache      *sbidxLRU
-	rowsPerRowGroup atomic.Int64
-	compactMu       sync.Mutex
+	backendMu         sync.RWMutex
+	activeBackend     string
+	blob              BlobStore
+	backends          map[string]BlobStore
+	meta              *meta.Store
+	cfg               *config.Config
+	sbidxCache        *sbidxLRU
+	parquetCache      *parquetMetaLRU
+	rowsPerRowGroup   atomic.Int64
+	rowsPerRGExplicit atomic.Bool
+	compactMu         sync.Mutex
 }
 
 // NewEngine constructs a columnar storage Engine backed by blob and meta.
@@ -65,6 +68,7 @@ func NewEngine(blob BlobStore, metaStore *meta.Store, cfg *config.Config) *Engin
 		meta:          metaStore,
 		cfg:           cfg,
 		sbidxCache:    newSBIDXLRU(defaultSBIDXCacheBytes),
+		parquetCache:  newParquetMetaLRU(defaultParquetCacheBytes),
 	}
 	e.rowsPerRowGroup.Store(DefaultRowsPerRowGroup)
 	return e
@@ -174,6 +178,9 @@ func (e *Engine) DeleteSegmentBlobs(ctx context.Context, seg model.SegmentMeta) 
 	if seg.IndexKey != "" {
 		e.InvalidateIndexCache(seg.IndexKey)
 	}
+	if seg.ObjectKey != "" && e.parquetCache != nil {
+		e.parquetCache.Delete(seg.ObjectKey)
+	}
 }
 
 func openFromStore(ctx context.Context, store BlobStore, key string) (io.ReaderAt, int64, func(), error) {
@@ -200,7 +207,15 @@ func (e *Engine) openSegmentReaderAt(ctx context.Context, seg model.SegmentMeta)
 func (e *Engine) SetRowsPerRowGroup(n int) {
 	if n > 0 {
 		e.rowsPerRowGroup.Store(int64(n))
+		e.rowsPerRGExplicit.Store(true)
 	}
+}
+
+func (e *Engine) explicitRowsPerRG() int {
+	if e != nil && e.rowsPerRGExplicit.Load() {
+		return int(e.rowsPerRowGroup.Load())
+	}
+	return 0
 }
 
 // WriteLogSegment writes a Zstd Parquet log segment + .sbidx sidecar and registers it in SQLite.
@@ -247,21 +262,61 @@ func (e *Engine) writeLogSegmentBlobs(ctx context.Context, tenantID string, leve
 		return nil, err
 	}
 
-	sorted := make([]model.LogRecord, len(rows))
+	n := len(rows)
+	sorted := make([]model.LogRecord, n)
 	copy(sorted, rows)
 	for i := range sorted {
 		sorted[i].TenantID = tenantID
 	}
+
+	var (
+		arenaPtr *clpArena
+		arena    clpArena
+		order    []int
+	)
 	if level >= 1 {
-		sort.Slice(sorted, func(i, j int) bool {
-			if sorted[i].Service != sorted[j].Service {
-				return sorted[i].Service < sorted[j].Service
+		useCLP := n >= v2TinyRowThreshold
+		if useCLP {
+			arena.reset(n)
+			sc := clpScratch{tmplIntern: make(map[string]string, 64)}
+			for i := 0; i < n; i++ {
+				arena.encodeRow(sorted[i].Body, true, &sc)
 			}
-			if sorted[i].Timestamp != sorted[j].Timestamp {
-				return sorted[i].Timestamp < sorted[j].Timestamp
+			arenaPtr = &arena
+		}
+		order = make([]int, n)
+		buckets := make([]int64, n)
+		for i := 0; i < n; i++ {
+			order[i] = i
+			buckets[i] = timeBucket1h(sorted[i].Timestamp)
+		}
+		sort.Slice(order, func(a, b int) bool {
+			ia, ib := order[a], order[b]
+			if buckets[ia] != buckets[ib] {
+				return buckets[ia] < buckets[ib]
 			}
-			return sorted[i].Seq < sorted[j].Seq
+			if sorted[ia].Service != sorted[ib].Service {
+				return sorted[ia].Service < sorted[ib].Service
+			}
+			if useCLP && arena.rows[ia].Template != arena.rows[ib].Template {
+				return arena.rows[ia].Template < arena.rows[ib].Template
+			}
+			if sorted[ia].Severity != sorted[ib].Severity {
+				return sorted[ia].Severity < sorted[ib].Severity
+			}
+			if sorted[ia].Host != sorted[ib].Host {
+				return sorted[ia].Host < sorted[ib].Host
+			}
+			if sorted[ia].Timestamp != sorted[ib].Timestamp {
+				return sorted[ia].Timestamp < sorted[ib].Timestamp
+			}
+			return sorted[ia].Seq < sorted[ib].Seq
 		})
+		reordered := make([]model.LogRecord, n)
+		for i, idx := range order {
+			reordered[i] = sorted[idx]
+		}
+		sorted = reordered
 	} else {
 		sort.Slice(sorted, func(i, j int) bool {
 			if sorted[i].Timestamp != sorted[j].Timestamp {
@@ -290,7 +345,7 @@ func (e *Engine) writeLogSegmentBlobs(ctx context.Context, tenantID string, leve
 		rawBytes += EstimateRawLogBytes(&sorted[i])
 	}
 
-	pBytes, iBytes, err := encodeLogSegmentData(sorted, int(e.rowsPerRowGroup.Load()), level)
+	pBytes, iBytes, err := encodeLogSegmentV2(sorted, arenaPtr, order, e.explicitRowsPerRG(), level)
 	if err != nil {
 		return nil, err
 	}
@@ -309,8 +364,21 @@ func (e *Engine) writeSpanSegmentBlobs(ctx context.Context, tenantID string, lev
 	}
 	if level >= 1 {
 		sort.Slice(sorted, func(i, j int) bool {
+			bi, bj := timeBucket1h(sorted[i].Timestamp), timeBucket1h(sorted[j].Timestamp)
+			if bi != bj {
+				return bi < bj
+			}
 			if sorted[i].Service != sorted[j].Service {
 				return sorted[i].Service < sorted[j].Service
+			}
+			if sorted[i].Operation != sorted[j].Operation {
+				return sorted[i].Operation < sorted[j].Operation
+			}
+			if sorted[i].StatusCode != sorted[j].StatusCode {
+				return sorted[i].StatusCode < sorted[j].StatusCode
+			}
+			if sorted[i].Host != sorted[j].Host {
+				return sorted[i].Host < sorted[j].Host
 			}
 			if sorted[i].Timestamp != sorted[j].Timestamp {
 				return sorted[i].Timestamp < sorted[j].Timestamp
@@ -345,11 +413,34 @@ func (e *Engine) writeSpanSegmentBlobs(ctx context.Context, tenantID string, lev
 		rawBytes += EstimateRawSpanBytes(&sorted[i])
 	}
 
-	pBytes, iBytes, err := encodeSpanSegmentData(sorted, int(e.rowsPerRowGroup.Load()), level)
+	pBytes, iBytes, err := encodeSpanSegmentV2(sorted, e.explicitRowsPerRG(), level)
 	if err != nil {
 		return nil, err
 	}
 	return e.putSegmentBlobs(ctx, tenantID, model.SignalSpans, level, minTS, maxTS, minSeq, maxSeq, int64(len(sorted)), rawBytes, pBytes, iBytes)
+}
+
+func metricAttrsHash(attrs map[string]string, keys *[]string, scratch *[]byte) uint64 {
+	if len(attrs) == 0 {
+		return 0
+	}
+	ks := (*keys)[:0]
+	for k := range attrs {
+		ks = append(ks, k)
+	}
+	if len(ks) > 1 {
+		sort.Strings(ks)
+	}
+	*keys = ks
+	buf := (*scratch)[:0]
+	for _, k := range ks {
+		buf = append(buf, k...)
+		buf = append(buf, 0)
+		buf = append(buf, attrs[k]...)
+		buf = append(buf, 0)
+	}
+	*scratch = buf
+	return xxh3.Hash(buf)
 }
 
 func (e *Engine) writeMetricSegmentBlobs(ctx context.Context, tenantID string, level int, rows []model.MetricPoint) (*model.SegmentMeta, error) {
@@ -357,24 +448,47 @@ func (e *Engine) writeMetricSegmentBlobs(ctx context.Context, tenantID string, l
 		return nil, err
 	}
 
-	sorted := make([]model.MetricPoint, len(rows))
+	n := len(rows)
+	sorted := make([]model.MetricPoint, n)
 	copy(sorted, rows)
 	for i := range sorted {
 		sorted[i].TenantID = tenantID
 	}
 	if level >= 1 {
-		sort.Slice(sorted, func(i, j int) bool {
-			if sorted[i].Service != sorted[j].Service {
-				return sorted[i].Service < sorted[j].Service
+		hashes := make([]uint64, n)
+		var ks []string
+		var scratch []byte
+		for i := 0; i < n; i++ {
+			hashes[i] = metricAttrsHash(sorted[i].Attrs, &ks, &scratch)
+		}
+		order := make([]int, n)
+		for i := 0; i < n; i++ {
+			order[i] = i
+		}
+		sort.Slice(order, func(a, b int) bool {
+			ia, ib := order[a], order[b]
+			if sorted[ia].Service != sorted[ib].Service {
+				return sorted[ia].Service < sorted[ib].Service
 			}
-			if sorted[i].Name != sorted[j].Name {
-				return sorted[i].Name < sorted[j].Name
+			if sorted[ia].Name != sorted[ib].Name {
+				return sorted[ia].Name < sorted[ib].Name
 			}
-			if sorted[i].Timestamp != sorted[j].Timestamp {
-				return sorted[i].Timestamp < sorted[j].Timestamp
+			if hashes[ia] != hashes[ib] {
+				return hashes[ia] < hashes[ib]
 			}
-			return sorted[i].Seq < sorted[j].Seq
+			if sorted[ia].Host != sorted[ib].Host {
+				return sorted[ia].Host < sorted[ib].Host
+			}
+			if sorted[ia].Timestamp != sorted[ib].Timestamp {
+				return sorted[ia].Timestamp < sorted[ib].Timestamp
+			}
+			return sorted[ia].Seq < sorted[ib].Seq
 		})
+		reordered := make([]model.MetricPoint, n)
+		for i, idx := range order {
+			reordered[i] = sorted[idx]
+		}
+		sorted = reordered
 	} else {
 		sort.Slice(sorted, func(i, j int) bool {
 			if sorted[i].Timestamp != sorted[j].Timestamp {
@@ -403,7 +517,7 @@ func (e *Engine) writeMetricSegmentBlobs(ctx context.Context, tenantID string, l
 		rawBytes += EstimateRawMetricBytes(&sorted[i])
 	}
 
-	pBytes, iBytes, err := encodeMetricSegmentData(sorted, int(e.rowsPerRowGroup.Load()), level)
+	pBytes, iBytes, err := encodeMetricSegmentV2(sorted, e.explicitRowsPerRG(), level)
 	if err != nil {
 		return nil, err
 	}
@@ -550,24 +664,20 @@ func (e *Engine) ScanLogs(ctx context.Context, seg model.SegmentMeta, opts ScanO
 		return 0, true, nil
 	}
 
-	ra, raSize, closeFn, err := e.openSegmentReaderAt(ctx, seg)
+	pf, closeFn, err := e.openSegmentParquet(ctx, seg)
 	if err != nil {
 		if isMissingBlobErr(err) {
 			return 0, true, nil
 		}
-		return 0, false, err
-	}
-	defer closeFn()
-
-	pf, err := parquet.OpenFile(ra, raSize, parquet.SkipPageIndex(true))
-	if err != nil {
 		return 0, false, fmt.Errorf("storage: open log parquet %s: %w", seg.ObjectKey, err)
 	}
+	defer closeFn()
 
 	rgs := pf.RowGroups()
 	rgIndices := selectRowGroupIndices(len(rgs), targetRGs)
 	reqTokens := normalizeSearchTokens(opts.SearchTokens)
 	reqASCII := tokensASCIIFlags(reqTokens)
+	v2 := isParquetV2(pf)
 
 	// Fast zero-reflection columnar path when only core log columns are required.
 	if canUseLogCoreProjection(opts, reqTokens) {
@@ -580,7 +690,18 @@ func (e *Engine) ScanLogs(ctx context.Context, seg model.SegmentMeta, opts ScanO
 			if opts.Limit > 0 {
 				remLimit = opts.Limit - emitted
 			}
-			rgScanned, rgEmitted, stop, supported, rgErr := scanLogRowGroupCoreDirect(rgs[rgIdx], seg.TenantID, opts, remLimit, emit)
+			var (
+				rgScanned  int64
+				rgEmitted  int
+				stop       bool
+				supported  bool
+				rgErr      error
+			)
+			if v2 {
+				rgScanned, rgEmitted, stop, supported, rgErr = scanLogRowGroupV2Core(rgs[rgIdx], seg.TenantID, opts, remLimit, emit)
+			} else {
+				rgScanned, rgEmitted, stop, supported, rgErr = scanLogRowGroupCoreDirect(rgs[rgIdx], seg.TenantID, opts, remLimit, emit)
+			}
 			if rgErr != nil {
 				return scanned + rgScanned, false, rgErr
 			}
@@ -655,7 +776,18 @@ func (e *Engine) ScanLogs(ctx context.Context, seg model.SegmentMeta, opts ScanO
 			if opts.Limit > 0 {
 				remLimit = opts.Limit - emitted
 			}
-			rgScanned, rgEmitted, stop, supported, rgErr := scanLogRowGroupSelective(ctx, rgs[rgIdx], seg.TenantID, opts, reqTokens, reqASCII, remLimit, emit)
+			var (
+				rgScanned int64
+				rgEmitted int
+				stop      bool
+				supported bool
+				rgErr     error
+			)
+			if v2 {
+				rgScanned, rgEmitted, stop, supported, rgErr = scanLogRowGroupV2Selective(ctx, rgs[rgIdx], seg.TenantID, opts, reqTokens, reqASCII, remLimit, emit)
+			} else {
+				rgScanned, rgEmitted, stop, supported, rgErr = scanLogRowGroupSelective(ctx, rgs[rgIdx], seg.TenantID, opts, reqTokens, reqASCII, remLimit, emit)
+			}
 			if rgErr != nil {
 				return scanned + rgScanned, false, rgErr
 			}
@@ -728,7 +860,18 @@ func (e *Engine) ScanLogs(ctx context.Context, seg model.SegmentMeta, opts ScanO
 			if opts.Limit > 0 {
 				remLimit = opts.Limit - emitted
 			}
-			rgScanned, rgEmitted, stop, supported, rgErr := scanLogRowGroupFullDirect(rgs[rgIdx], seg.TenantID, opts, remLimit, emit)
+			var (
+				rgScanned int64
+				rgEmitted int
+				stop      bool
+				supported bool
+				rgErr     error
+			)
+			if v2 {
+				rgScanned, rgEmitted, stop, supported, rgErr = scanLogRowGroupV2Full(rgs[rgIdx], seg.TenantID, opts, remLimit, emit)
+			} else {
+				rgScanned, rgEmitted, stop, supported, rgErr = scanLogRowGroupFullDirect(rgs[rgIdx], seg.TenantID, opts, remLimit, emit)
+			}
 			if rgErr != nil {
 				return scanned + rgScanned, false, rgErr
 			}
@@ -796,24 +939,45 @@ func (e *Engine) ScanSpans(ctx context.Context, seg model.SegmentMeta, opts Scan
 		return 0, true, nil
 	}
 
-	ra, raSize, closeFn, err := e.openSegmentReaderAt(ctx, seg)
+	pf, closeFn, err := e.openSegmentParquet(ctx, seg)
 	if err != nil {
 		if isMissingBlobErr(err) {
 			return 0, true, nil
 		}
-		return 0, false, err
-	}
-	defer closeFn()
-
-	pf, err := parquet.OpenFile(ra, raSize, parquet.SkipPageIndex(true))
-	if err != nil {
 		return 0, false, fmt.Errorf("storage: open span parquet %s: %w", seg.ObjectKey, err)
 	}
+	defer closeFn()
 
 	rgs := pf.RowGroups()
 	rgIndices := selectRowGroupIndices(len(rgs), targetRGs)
 	reqTokens := normalizeSearchTokens(opts.SearchTokens)
 	reqASCII := tokensASCIIFlags(reqTokens)
+
+	if isParquetV2(pf) {
+		coreOnly := canUseSpanCoreProjection(opts, reqTokens)
+		var emitted int
+		for _, rgIdx := range rgIndices {
+			if err := ctx.Err(); err != nil {
+				return scanned, false, err
+			}
+			remLimit := 0
+			if opts.Limit > 0 {
+				remLimit = opts.Limit - emitted
+			}
+			rgScanned, rgEmitted, stop, supported, rgErr := scanSpanRowGroupV2(rgs[rgIdx], seg.TenantID, opts, reqTokens, reqASCII, coreOnly, remLimit, emit)
+			if rgErr != nil {
+				return scanned + rgScanned, false, rgErr
+			}
+			if supported {
+				scanned += rgScanned
+				emitted += rgEmitted
+				if stop || (opts.Limit > 0 && emitted >= opts.Limit) {
+					return scanned, false, nil
+				}
+			}
+		}
+		return scanned, false, nil
+	}
 
 	if canUseSpanCoreProjection(opts, reqTokens) {
 		batchPtr := spanCoreBatchPool.Get().(*[]parquetSpanCoreRow)
@@ -932,24 +1096,44 @@ func (e *Engine) ScanMetrics(ctx context.Context, seg model.SegmentMeta, opts Sc
 		return 0, true, nil
 	}
 
-	ra, raSize, closeFn, err := e.openSegmentReaderAt(ctx, seg)
+	pf, closeFn, err := e.openSegmentParquet(ctx, seg)
 	if err != nil {
 		if isMissingBlobErr(err) {
 			return 0, true, nil
 		}
-		return 0, false, err
-	}
-	defer closeFn()
-
-	pf, err := parquet.OpenFile(ra, raSize, parquet.SkipPageIndex(true))
-	if err != nil {
 		return 0, false, fmt.Errorf("storage: open metric parquet %s: %w", seg.ObjectKey, err)
 	}
+	defer closeFn()
 
 	rgs := pf.RowGroups()
 	rgIndices := selectRowGroupIndices(len(rgs), targetRGs)
 	reqTokens := normalizeSearchTokens(opts.SearchTokens)
 	reqASCII := tokensASCIIFlags(reqTokens)
+
+	if isParquetV2(pf) {
+		var emitted int
+		for _, rgIdx := range rgIndices {
+			if err := ctx.Err(); err != nil {
+				return scanned, false, err
+			}
+			remLimit := 0
+			if opts.Limit > 0 {
+				remLimit = opts.Limit - emitted
+			}
+			rgScanned, rgEmitted, stop, supported, rgErr := scanMetricRowGroupV2(rgs[rgIdx], seg.TenantID, opts, reqTokens, remLimit, emit)
+			if rgErr != nil {
+				return scanned + rgScanned, false, rgErr
+			}
+			if supported {
+				scanned += rgScanned
+				emitted += rgEmitted
+				if stop || (opts.Limit > 0 && emitted >= opts.Limit) {
+					return scanned, false, nil
+				}
+			}
+		}
+		return scanned, false, nil
+	}
 
 	batchPtr := metricReadBatchPool.Get().(*[]parquetMetricRow)
 	batch := *batchPtr
@@ -1086,7 +1270,23 @@ func (e *Engine) evaluateIndexPruning(ctx context.Context, seg model.SegmentMeta
 		}
 	}
 	if len(opts.BloomEquals) == 0 && len(opts.SearchTokens) == 0 {
-		return nil, false
+		// Fast path: if requested time range covers the entire segment, no need to read .sbidx.
+		if opts.MinTS <= seg.MinTS && (opts.MaxTS <= 0 || opts.MaxTS >= seg.MaxTS) {
+			return nil, false
+		}
+		// Partial time window inside segment: check per-RG zone maps in .sbidx v3 if present.
+		idx, ok := e.loadSegmentIndex(ctx, seg)
+		if !ok || !idx.isV3 {
+			return nil, false
+		}
+		matching, skip := idx.MatchingRowGroupsWithTS(opts.MinTS, opts.MaxTS, nil)
+		if skip {
+			return nil, true
+		}
+		if len(matching) == idx.NumRowGroups() {
+			return nil, false
+		}
+		return matching, false
 	}
 
 	idx, ok := e.loadSegmentIndex(ctx, seg)
@@ -1116,10 +1316,13 @@ func (e *Engine) evaluateIndexPruning(ctx context.Context, seg model.SegmentMeta
 		}
 	}
 
-	if len(opts.SearchTokens) > 0 {
-		matching := idx.MatchingRowGroups(opts.SearchTokens)
-		if len(matching) == 0 {
+	if len(opts.SearchTokens) > 0 || idx.isV3 {
+		matching, skip := idx.MatchingRowGroupsWithTS(opts.MinTS, opts.MaxTS, opts.SearchTokens)
+		if skip {
 			return nil, true
+		}
+		if idx.isV3 && len(matching) == idx.NumRowGroups() {
+			return nil, false
 		}
 		return matching, false
 	}

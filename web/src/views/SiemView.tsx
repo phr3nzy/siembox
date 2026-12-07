@@ -874,7 +874,7 @@ export function SiemView({
       setCaseTitle(`Correlated Incident (${items.length} signals): ${items[0].rule_title}`);
       setCaseDesc(
         items
-          .map((s) => `[${s.severity.toUpperCase()}] ${s.rule_title} — ${s.summary}`)
+          .map((s) => `[${s.severity.toUpperCase()}] ${s.rule_title}: ${s.summary}`)
           .join('\n')
       );
     }
@@ -2066,7 +2066,7 @@ export function SiemView({
                                         </PopoverClose>
                                       </div>
                                       <PopoverDescription>
-                                        Tactic {tactic.id} ({tactic.name}) — {formatNumber(tech.rule_count, 0)}{' '}
+                                        Tactic {tactic.id} ({tactic.name}): {formatNumber(tech.rule_count, 0)}{' '}
                                         rules, {formatNumber(tech.active_signals, 0)} active hits.
                                       </PopoverDescription>
                                       {matchingRules.length > 0 && (
@@ -2369,7 +2369,7 @@ export function SiemView({
                                     <HoverCardArrow />
                                     <div className="sbx-ui-card-meta">
                                       <div className="sbx-ui-card-title">
-                                        Risk Score Drivers — {ent.entity_id}
+                                        Risk Score Drivers: {ent.entity_id}
                                       </div>
                                       <div className="sbx-m3a-kv-grid">
                                         <span className="sbx-m3a-kv-key">Composite Score</span>

@@ -22,7 +22,7 @@ func ValidIntegrationProvider(provider string) bool {
 	}
 }
 
-// DiscoveredResource represents an external repository, cloud service, datastore, WAF, R2 bucket, or K2 stream.
+// DiscoveredResource represents an external repository, cloud service, datastore, WAF, or R2 bucket.
 type DiscoveredResource struct {
 	ID            string            `json:"id"`
 	Kind          string            `json:"kind"`
@@ -36,15 +36,13 @@ type DiscoveredResource struct {
 	Meta          map[string]string `json:"meta,omitempty"`
 }
 
-// SelectedResource binds a discovered external resource for monitoring, repo-service mapping, or K2 attachment.
+// SelectedResource binds a discovered external resource for monitoring or repo-service mapping.
 type SelectedResource struct {
 	ID              string `json:"id"`
 	Kind            string `json:"kind"`
 	Name            string `json:"name"`
 	TargetAssetType string `json:"target_asset_type,omitempty"`
 	TargetAssetID   string `json:"target_asset_id,omitempty"`
-	AttachK2        bool   `json:"attach_k2,omitempty"`
-	K2StartAt       string `json:"k2_start_at,omitempty"`
 }
 
 // Integration configures a persisted external provider connection (GitHub, GitLab, AWS, or Cloudflare).
@@ -84,26 +82,17 @@ type DiscoveryResult struct {
 	SyncedAt         int64                `json:"synced_at"`
 }
 
-// TenantSettings stores persisted per-tenant retention, onboarding, and K2 Streams settings.
+// TenantSettings stores persisted per-tenant retention and onboarding settings.
 type TenantSettings struct {
-	TenantID             string   `json:"tenant_id"`
-	WorkspaceName        string   `json:"workspace_name,omitempty"`
-	RetentionLogsDays    int      `json:"retention_logs_days"`
-	RetentionSpansDays   int      `json:"retention_spans_days"`
-	RetentionMetricsDays int      `json:"retention_metrics_days"`
-	QuotaBytes           int64    `json:"quota_bytes"`
-	PlatformQuotaBytes   int64    `json:"platform_quota_bytes"`
-	OnboardingCompleted  bool     `json:"onboarding_completed"`
-	K2ConsumeEnabled     bool     `json:"k2_consume_enabled"`
-	K2StreamID           string   `json:"k2_stream_id,omitempty"`
-	K2Endpoint           string   `json:"k2_endpoint,omitempty"`
-	K2Subscription       string   `json:"k2_subscription,omitempty"`
-	K2StartAt            string   `json:"k2_start_at,omitempty"`
-	K2Token              string   `json:"-"`
-	HasK2Token           bool     `json:"has_k2_token"`
-	K2ProduceEnabled     bool     `json:"k2_produce_enabled"`
-	K2MirrorSignals      []string `json:"k2_mirror_signals,omitempty"`
-	UpdatedAt            int64    `json:"updated_at"`
+	TenantID             string `json:"tenant_id"`
+	WorkspaceName        string `json:"workspace_name,omitempty"`
+	RetentionLogsDays    int    `json:"retention_logs_days"`
+	RetentionSpansDays   int    `json:"retention_spans_days"`
+	RetentionMetricsDays int    `json:"retention_metrics_days"`
+	QuotaBytes           int64  `json:"quota_bytes"`
+	PlatformQuotaBytes   int64  `json:"platform_quota_bytes"`
+	OnboardingCompleted  bool   `json:"onboarding_completed"`
+	UpdatedAt            int64  `json:"updated_at"`
 }
 
 // InstanceSettings stores instance-wide cold object storage settings (Local / AWS S3 / Cloudflare R2).

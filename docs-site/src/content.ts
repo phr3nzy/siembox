@@ -99,7 +99,7 @@ make build
             type: 'list',
             ordered: true,
             items: [
-              'Workspace and storage: name the workspace, pick Local Disk, AWS S3, or Cloudflare R2, optionally attach Cloudflare K2 Streams, and set retention days.',
+              'Workspace and storage: name the workspace, pick Local Disk (default), AWS S3, or Cloudflare R2, and set retention days.',
               'Connect stack: add GitHub, GitLab, AWS, or Cloudflare credentials, run resource discovery, and bind repositories to running services.',
               'Team and AI agents: invite users with scoped RBAC roles (`admin`, `operator`, `analyst`, `viewer`) and optionally mint an `sbx_agt_` MCP key.',
               'Verify and launch: confirm `/healthz`, ingest readiness, and land on the `Posture` view. Press `Ctrl+,` anytime to reopen global Settings.',
@@ -428,10 +428,10 @@ curl -fsS -X POST https://ingest.siembox.com/api/v1/ingest/ndjson \\
   {
     slug: 'tiered-storage',
     group: 'Data & Security',
-    title: 'Tiered storage: Local, AWS S3, Cloudflare R2 & K2 Streams',
-    shortTitle: 'Storage: S3, R2 & K2',
+    title: 'Tiered storage: Local, AWS S3 & Cloudflare R2',
+    shortTitle: 'Storage: Local, S3 & R2',
     summary:
-      'Combine sub-millisecond local WAL and HotRing ingest with Zstd Parquet + .sbidx cold storage on AWS S3 or Cloudflare R2, a 256 KiB aligned LRU Range Cache, zero-downtime backend switchover, and Cloudflare K2 Streams.',
+      'Combine sub-millisecond local WAL and HotRing ingest with Zstd Parquet + .sbidx cold storage on Local Disk (default), AWS S3, or Cloudflare R2, a 256 KiB aligned LRU Range Cache, and zero-downtime backend switchover.',
     sections: [
       {
         id: 'storage-architecture',
@@ -444,10 +444,10 @@ curl -fsS -X POST https://ingest.siembox.com/api/v1/ingest/ndjson \\
           {
             type: 'list',
             items: [
-              'Binary WAL (`SBWL` magic + Castagnoli CRC32C): every ingest batch receives a monotonic per-tenant `uint64` sequence number and fsync-safe framing. Torn trailing frames after power loss truncate cleanly on replay.',
-              'HotRing (`256 MiB` global, `64 MiB` per-tenant default): lock-lean in-memory ring serving live WebSocket `/api/v1/tail`, zero-lag SiQL queries, and O(k) trace lookups via a secondary `traceID -> slots` index (`14.1 µs` vs `2.22 ms` in v1.6.1).',
-              'Cold Parquet + `.sbidx`: flushed every `10s` or `32 MiB` into Zstd-compressed Apache Parquet files paired with `.sbidx` sidecars containing XXH3 Bloom filters (`trace_id`, `span_id`, `service`, `host`, `user`, `src_ip`) and token-to-row-group bitsets.',
-              '`CachedBlobStore` LRU Range Cache (`<DataDir>/cache/blobs`, default `1 GiB`): wraps S3/R2 with a 256 KiB aligned coalescing `RangeReaderAt` and Parquet footer tail prefetch so `parquet.OpenFile` issues 1 to 2 HTTP `Range` requests per cold segment instead of dozens of small round-trips.',
+              'Binary WAL (`SBWL` magic + Castagnoli CRC32C): every ingest batch receives a monotonic per-tenant `uint64` sequence number, coalesced 0-alloc appends (`9.52 µs`, `0 B/op`), and torn trailing frames truncate cleanly on replay.',
+              'HotRing (`256 MiB` global, `64 MiB` per-tenant default): sharded typed ring buffer serving live WebSocket `/api/v1/tail`, zero-copy `VisitLogs`/`VisitSpans`/`VisitMetrics` SiQL scans, and O(k) trace lookups via a secondary `traceID -> slots` index (`10.9 µs` vs `2.22 ms` in v1.6.1, `204x`).',
+              'Cold Parquet V2 + `.sbidx` v3: flushed into Zstd-compressed Apache Parquet files with lossless CLP template/variable shredding (binary-packed IPv4, UUID, and hex tokens), promoted `attr.*`/`attr_ip.*` columns, L0/L1/L2 compaction, and `.sbidx` v3 sidecars containing XXH3 Bloom filters and row-group bitsets.',
+              '`CachedBlobStore` LRU Range Cache (`<DataDir>/cache/blobs`, default `1 GiB`): wraps S3/R2 with a 256 KiB aligned coalescing `RangeReaderAt` and remote footer-only tail prefetch, paired with a LocalFS Parquet handle cache on local disks.',
             ],
           },
         ],
@@ -510,42 +510,26 @@ export SIEMBOX_S3_PATH_STYLE="false"`,
         ],
       },
       {
-        id: 'cloudflare-k2',
-        heading: 'Cloudflare K2 Streams consumer and mirror',
-        blocks: [
-          {
-            type: 'p',
-            text: 'Siembox integrates natively with Cloudflare K2 Streams (`https://<STREAM_ID>.k2.cloudflarestorage.com`) for both durable upstream log consumption and asynchronous outbound mirroring.',
-          },
-          {
-            type: 'list',
-            items: [
-              'Consumer lifecycle: `K2Consumer` ensures an idempotent subscription (`POST /subscriptions`), polls up to `1000` records per batch (`POST /subscriptions/{id}/consume`), decodes base64 payloads through NDJSON/Syslog/OTLP parsers, extends leases (`POST /subscriptions/{id}/batches/{batch_id}/extend`) when processing exceeds `2m`, acknowledges (`POST /subscriptions/{id}/batches/{batch_id}/ack`) only after durable WAL/HotRing commit, and `nack`s (`POST /subscriptions/{id}/batches/{batch_id}/nack`) on transient failures.',
-              'Quota-aware backoff: before committing a consumed batch, Siembox checks `AllowIngest`. On `ErrQuotaExceeded`, the consumer pauses `30s` instead of tight-looping `nack` requests.',
-              'Async mirror producer and echo guard: `K2Producer` mirrors selected streams (`logs`, `signals`, `stories`) via an async bounded queue (`POST /produce`) so ingest latency never degrades during K2 outages. Every mirrored record carries `X-Siembox-Origin: k2-mirror`, which `K2Consumer` skips to prevent echo loops.',
-            ],
-          },
-          {
-            type: 'code',
-            lang: 'bash',
-            title: 'Enable Cloudflare K2 consumer and signal/story mirror',
-            code: `export SIEMBOX_K2_STREAM_ID="<K2_STREAM_ID>"
-export SIEMBOX_K2_TOKEN="<CLOUDFLARE_K2_BEARER_TOKEN>"
-export SIEMBOX_K2_TENANT_SLUG="default"
-export SIEMBOX_K2_START_AT="latest"             # earliest | latest
-export SIEMBOX_K2_CONSUME_ENABLED="true"
-export SIEMBOX_K2_PRODUCE_ENABLED="true"
-export SIEMBOX_K2_MIRROR_SIGNALS="signals,stories"`,
-          },
-        ],
-      },
-      {
         id: 'retention-cost',
         heading: 'Retention, compaction, and cost controls',
         blocks: [
           {
             type: 'p',
-            text: 'Control cold storage spend with per-signal retention windows, per-tenant quota ceilings, and Zstd Parquet compaction (typically 8x to 12x compression on JSON/OTLP telemetry).',
+            text: 'Control cold storage spend with per-signal retention windows, per-tenant quota ceilings, and Parquet V2 CLP shredding + L2 compaction (`11.15x` to `46.78x` measured corpus ratios):',
+          },
+          {
+            type: 'table',
+            headers: ['Workload (`BenchmarkCorpus`)', 'Ratio', 'Raw -> Stored', 'Write', 'Scan'],
+            rows: [
+              ['`waf_L0_4096`', '**46.78x**', '`8.06 MB` -> `172.3 KB`', '`274.2 MB/s`', '`1,744.7 MB/s`'],
+              ['`mixed_acme_L2_65536`', '**41.16x**', '`74.87 MB` -> `1.82 MB`', '`101.5 MB/s`', '`791.5 MB/s`'],
+              ['`cloudtrail_L0_4096`', '**41.06x**', '`4.39 MB` -> `106.8 KB`', '`184.2 MB/s`', '`1,156.8 MB/s`'],
+              ['`hostmetrics_L0_4096`', '**36.78x**', '`1.16 MB` -> `31.4 KB`', '`147.7 MB/s`', '`784.1 MB/s`'],
+              ['`ecs_L0_4096`', '**30.39x**', '`2.12 MB` -> `69.8 KB`', '`125.4 MB/s`', '`712.4 MB/s`'],
+              ['`vpcflow_L0_4096`', '**23.08x**', '`1.73 MB` -> `75.0 KB`', '`133.8 MB/s`', '`599.9 MB/s`'],
+              ['`otlp_random_ids_L0_4096`', '**12.78x**', '`1.54 MB` -> `120.3 KB`', '`109.2 MB/s`', '`764.1 MB/s`'],
+              ['`spans_L0_4096`', '**11.15x**', '`1.85 MB` -> `165.7 KB`', '`128.6 MB/s`', '`981.1 MB/s`'],
+            ],
           },
           {
             type: 'table',
@@ -564,14 +548,14 @@ export SIEMBOX_K2_MIRROR_SIGNALS="signals,stories"`,
   {
     slug: 'posture-scans',
     group: 'Data & Security',
-    title: 'Posture, Service & Threat Map & 7-pillar security scans',
-    shortTitle: 'Posture & 7-pillar scans',
+    title: 'Posture, Service & Threat Map & security scans',
+    shortTitle: 'Posture & security scans',
     summary:
       'Correlate SARIF, Trivy, Semgrep, Gitleaks, Checkov, Nuclei, OWASP ZAP, Prowler, AWS Security Hub, and Docker Scout findings against running containers, image digests, and live Attack Stories.',
     sections: [
       {
         id: 'seven-pillars',
-        heading: 'Supported 7-pillar scanners',
+        heading: 'Supported security scanners',
         blocks: [
           {
             type: 'p',
@@ -725,7 +709,7 @@ siembox scan list --status open --severity critical --format table`,
               ['GitHub', 'PAT or Fine-Grained Token (+ optional GitHub Enterprise URL)', 'Repositories, default branches, primary languages'],
               ['GitLab', 'Project or Group Access Token (+ self-hosted URL)', 'Projects (`membership=true`), branches, namespaces'],
               ['AWS', 'Access Key + Secret Key (+ optional STS Session Token, Region)', 'ECS Clusters/Services, RDS DB Instances, ElastiCache clusters, WAFv2 WebACLs'],
-              ['Cloudflare', 'Cloudflare API Token + Account ID (+ optional R2 S3 keys)', 'Zones, WAF rulesets, R2 buckets, Cloudflare K2 Streams'],
+              ['Cloudflare', 'Cloudflare API Token + Account ID (+ optional R2 S3 keys)', 'Zones, WAF rulesets, R2 buckets'],
             ],
           },
         ],
@@ -795,7 +779,7 @@ jobs:
           },
           {
             type: 'p',
-            text: 'The Cloudflare integration discovers Zones, WAF rulesets, R2 buckets, and K2 Streams via Bearer API Token. Picking a discovered R2 bucket pre-fills `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` and `region: auto` (prompting for R2 S3 Access Key/Secret Key since R2’s S3 API uses AWS4-HMAC-SHA256). Attaching a discovered K2 Stream starts a per-tenant `K2Consumer` immediately.',
+            text: 'The Cloudflare integration discovers Zones, WAF rulesets, and R2 buckets via Bearer API Token. Picking a discovered R2 bucket pre-fills `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` and `region: auto` (prompting for R2 S3 Access Key/Secret Key since R2’s S3 API uses AWS4-HMAC-SHA256).',
           },
           {
             type: 'code',
@@ -846,7 +830,7 @@ jobs:
         blocks: [
           {
             type: 'p',
-            text: 'SiQL compiles equality and token predicates directly into `.sbidx` Bloom and row-group bitset pruning plans, reads cold Parquet row groups in parallel workers (`min(NumCPU, 8)`), and merges un-flushed HotRing records deduplicated by monotonic `seq`.',
+            text: 'SiQL compiles equality and token predicates directly into `.sbidx` v3 Bloom and row-group bitset pruning plans, reads cold Parquet row groups via `TryAggregateLogSegment` vectorized dictionary stats (`640 µs` on 50k rows, `622 µs` WAF segment stats) and newest-first limit pruning, and scans un-flushed HotRing records via zero-copy `Visit*` visitors (`607 µs` on 10k rows) deduplicated by monotonic `seq`.',
           },
           {
             type: 'table',
@@ -895,7 +879,7 @@ audit | where actor_type == "agent" | sort by timestamp desc | limit 50`,
           },
           {
             type: 'p',
-            text: 'At compile time, the SIEM engine partitions rules by signal (`logs`, `spans`, `any`) and extracts required literal field/substring prefilters before any RE2 regular expression executes. Benign log batches short-circuit in `125 µs` with `1 alloc` (55x faster than v1.6.1’s `6.83 ms`).',
+            text: 'At compile time, the SIEM engine partitions rules by signal (`logs`, `spans`, `any`) and extracts required literal field/substring prefilters before any RE2 regular expression executes. Benign log batches short-circuit in `97.3 µs` with `1 alloc` (`70x` faster than v1.6.1’s `6.83 ms`).',
           },
         ],
       },
@@ -973,7 +957,7 @@ siembox rules replay \\
     title: 'AI agents, MCP server & immutable audit trail',
     shortTitle: 'AI agents, MCP & audit',
     summary:
-      'Connect Claude Code, Cursor, Codex, and Gemini to Siembox over Streamable HTTP (/mcp) or stdio (siembox mcp) with scoped sbx_agt_ keys, 13 tools, dry-run confirmation tokens, and a forever append-only SHA-256 audit chain.',
+      'Connect Claude Code, Cursor, Codex, and Gemini to Siembox over Streamable HTTP (/mcp) or stdio (siembox mcp) with scoped sbx_agt_ keys, 13 tools, dry-run confirmation tokens, and an append-only SHA-256 audit chain.',
     sections: [
       {
         id: 'mcp-transports',
@@ -1049,7 +1033,7 @@ curl -fsS -X POST https://app.siembox.com/mcp \\
             headers: ['Tool', 'Min tier', 'Parameters & action'],
             rows: [
               ['`siembox_query_siql`', '`read`', '`(query, range)` Execute SiQL across logs, spans, metrics, signals, findings, stories, and audit (own `actor_id` for `read`, full tenant for `triage`/`ops_admin`).'],
-              ['`siembox_get_posture_sitrep`', '`read`', '`(range)` Return live Attack Stories, Toxic Combinations, 7-pillar posture summary, and drift/anomaly counts.'],
+              ['`siembox_get_posture_sitrep`', '`read`', '`(range)` Return live Attack Stories, Toxic Combinations, 7-category posture summary, and drift/anomaly counts.'],
               ['`siembox_inspect_asset`', '`read`', '`(asset_type, asset_id, range)` Fetch full Asset Inspector dossier: containers, digest drift, LoC findings, egress/TLS, traces, and stories.'],
               ['`siembox_get_trace`', '`read`', '`(trace_id)` Return full span waterfall and correlated logs for a distributed trace.'],
               ['`siembox_query_audit_log`', '`read`', '`(actor_type, action, limit)` Inspect agent and human audit records (scoped to own `actor_id` for `read`).'],
@@ -1179,7 +1163,7 @@ curl -fsS -X POST https://app.siembox.com/mcp \\
         blocks: [
           {
             type: 'p',
-            text: 'All sensitive credentials stored in SQLite (`integrations.secret_enc`, S3/R2/K2 keys in `instance_settings`/`tenant_settings`, and `alert_webhooks` secrets/URLs) are encrypted with AES-256-GCM using the versioned envelope `enc:v1:<base64(nonce||ciphertext)>`.',
+            text: 'All sensitive credentials stored in SQLite (`integrations.secret_enc`, S3/R2 keys in `instance_settings`, and `alert_webhooks` secrets/URLs) are encrypted with AES-256-GCM using the versioned envelope `enc:v1:<base64(nonce||ciphertext)>`.',
           },
           {
             type: 'code',
@@ -1203,7 +1187,7 @@ export SIEMBOX_ENCRYPTION_KEY="<64-hex-char-key>"`,
         blocks: [
           {
             type: 'p',
-            text: 'Monitor `siemboxd` ingest throughput, WAL flush latency, HotRing occupancy, `CachedBlobStore` hit ratio, K2 dropped counters (`siembox_k2_dropped_total`), and SIEM evaluation latency via Prometheus.',
+            text: 'Monitor `siemboxd` ingest throughput, WAL flush latency, HotRing occupancy, `CachedBlobStore` hit ratio, and SIEM evaluation latency via Prometheus.',
           },
           {
             type: 'code',
@@ -1228,7 +1212,7 @@ export SIEMBOX_ENCRYPTION_KEY="<64-hex-char-key>"`,
           {
             type: 'list',
             items: [
-              'Every WAL frame, HotRing bucket, Parquet segment key, SQLite query, K2 consumer, MCP tool, and `audit_logs` hash chain is strictly scoped by `tenant_id`.',
+              'Every WAL frame, HotRing bucket, Parquet segment key, SQLite query, MCP tool, and `audit_logs` hash chain is strictly scoped by `tenant_id`.',
               'Enforce hard blast-radius caps with `SIEMBOX_GLOBAL_HOT_RING_BYTES` (`256 MiB`), `SIEMBOX_TENANT_HOT_RING_BYTES` (`64 MiB`), `SIEMBOX_TENANT_INGEST_BYTES_PER_SEC` (`32 MiB/s`), `SIEMBOX_TENANT_INGEST_BURST_BYTES` (`64 MiB`), and `SIEMBOX_TENANT_DISK_QUOTA_BYTES` (`10 GiB`).',
               'Bound stateful correlation memory with `SIEMBOX_RULE_MAX_GROUP_KEYS` (`50000` LRU entries per rule).',
             ],
@@ -1263,7 +1247,13 @@ rsync -a /var/lib/siembox/segments/ "\${BACKUP_DIR}/segments/" 2>/dev/null || tr
           },
           {
             type: 'p',
-            text: 'To upgrade `siemboxd`: back up `meta.db` and `master.key`, replace `/usr/local/bin/siemboxd`, and restart the service. All v2.x SQLite schema migrations are additive and idempotent, legacy plaintext webhook rows remain backward-readable and upgrade transparently to `enc:v1:...` on next write, and uncommitted WAL frames replay automatically on boot.',
+            text: 'To upgrade `siemboxd`: back up `meta.db` and `master.key`, replace `/usr/local/bin/siemboxd`, and restart the service. SQLite schema migrations remain additive and idempotent, legacy plaintext webhook rows remain backward-readable and upgrade transparently to `enc:v1:...` on next write, and uncommitted WAL frames replay automatically on boot.',
+          },
+          {
+            type: 'callout',
+            tone: 'warn',
+            title: 'Upgrading to v3.0.0 (Breaking Changes)',
+            text: 'v3.0.0 removes Cloudflare K2 Streams support (`k2_*` YAML keys, `SIEMBOX_K2_*` env vars, and `TenantSettings.k2_*` / `SelectedResource.attach_k2` / `k2_start_at` API/MCP fields). Remove deprecated `k2_*` keys from configuration files before restarting; existing SQLite `tenant_settings` rows retaining legacy `k2_*` columns open without manual migration. Storage backends are Local Disk (default), AWS S3, and Cloudflare R2.',
           },
         ],
       },

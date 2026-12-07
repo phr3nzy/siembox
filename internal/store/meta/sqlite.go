@@ -634,14 +634,6 @@ CREATE TABLE IF NOT EXISTS tenant_settings (
 	retention_spans_days   INTEGER NOT NULL DEFAULT 30,
 	retention_metrics_days INTEGER NOT NULL DEFAULT 90,
 	onboarding_completed   INTEGER NOT NULL DEFAULT 0,
-	k2_consume_enabled     INTEGER NOT NULL DEFAULT 0,
-	k2_stream_id           TEXT NOT NULL DEFAULT '',
-	k2_endpoint            TEXT NOT NULL DEFAULT '',
-	k2_subscription        TEXT NOT NULL DEFAULT '',
-	k2_start_at            TEXT NOT NULL DEFAULT 'latest',
-	k2_token_enc           TEXT NOT NULL DEFAULT '',
-	k2_produce_enabled     INTEGER NOT NULL DEFAULT 0,
-	k2_mirror_signals_json TEXT NOT NULL DEFAULT '["signals","stories"]',
 	updated_at             INTEGER NOT NULL DEFAULT 0
 );
 

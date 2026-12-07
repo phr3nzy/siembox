@@ -2908,8 +2908,8 @@ export function PostureView({
                         stories[0]
                           ? stories[0].title
                           : hasRuntimeTelemetry
-                            ? 'No active multi-stage kill chains detected in this window.'
-                            : 'Telemetry uninstrumented — connect runtime sensors to detect kill chains.'
+                            ? 'No active multi-stage attacks detected in this window.'
+                            : 'No runtime telemetry yet. Send logs or traces from this service to detect attacks.'
                       }
                       expandedContent={
                         stories[0] ? (
@@ -2940,8 +2940,8 @@ export function PostureView({
                         ) : (
                           <span>
                             {hasRuntimeTelemetry
-                              ? 'No active multi-stage kill chains detected in this window.'
-                              : 'Telemetry uninstrumented — connect runtime sensors to detect kill chains.'}
+                              ? 'No active multi-stage attacks detected in this window.'
+                              : 'No runtime telemetry yet. Send logs or traces from this service to detect attacks.'}
                           </span>
                         )
                       }

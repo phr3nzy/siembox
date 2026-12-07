@@ -1022,7 +1022,7 @@ function createInitialState() {
       status: 'connected',
       last_sync_ts: t0 - 12 * minNs,
       discovered: [
-        { id: 'k2-stream-1', kind: 'k2_stream', name: 'prod-http-edge-logs' },
+        { id: 'cf-zone-1', kind: 'cf_zone', name: 'acme-shop.com' },
         { id: 'r2-bkt-1', kind: 'r2_bucket', name: 'siembox-cold-lake' },
       ],
       selected: [],
@@ -1090,9 +1090,6 @@ function createInitialState() {
       quota_bytes: 5368709120,
       platform_quota_bytes: 5368709120,
       onboarding_completed: true,
-      k2_consume_enabled: false,
-      has_k2_token: false,
-      k2_produce_enabled: false,
       updated_at: t0,
     },
     instance_settings: {
@@ -1511,7 +1508,7 @@ export class MockServer {
         image_name: `ghcr.io/acme/${assetId}`,
         image_digest: 'sha256:abcdef1234567890',
         commit_sha: 'a1b2c3d4',
-        version: 'v2.4.0',
+        version: 'v3.0.0',
         internet_facing: assetType !== 'datastore',
         observed_hosts: ['checkout.acme.test'],
         first_seen_ts: t0 - 48 * 3_600_000_000_000,
@@ -2356,8 +2353,6 @@ export class MockServer {
       if (body.retention_metrics_days !== undefined) ts.retention_metrics_days = Number(body.retention_metrics_days);
       if (body.quota_bytes !== undefined) ts.quota_bytes = Number(body.quota_bytes);
       if (body.onboarding_completed !== undefined) ts.onboarding_completed = Boolean(body.onboarding_completed);
-      if (body.k2_consume_enabled !== undefined) ts.k2_consume_enabled = Boolean(body.k2_consume_enabled);
-      if (body.k2_produce_enabled !== undefined) ts.k2_produce_enabled = Boolean(body.k2_produce_enabled);
       if (body.storage_backend !== undefined) {
         is.storage_backend = body.storage_backend;
         this.state.settings.active_backend = body.storage_backend;
@@ -2428,7 +2423,7 @@ export class MockServer {
         updated_at: t0,
       };
       this.state.integrations.push(created);
-      return sendJson(res, 201, { integration: created, synced_mappings: 0, k2_attached: false });
+      return sendJson(res, 201, { integration: created, synced_mappings: 0 });
     }
 
     if (p.startsWith('/api/v1/integrations/') && p.endsWith('/discover') && method === 'POST') {
@@ -2451,7 +2446,7 @@ export class MockServer {
       if (body.name) item.name = body.name;
       if (body.selected) item.selected = body.selected;
       item.updated_at = nowNs();
-      return sendJson(res, 200, { integration: item, synced_mappings: 1, k2_attached: false });
+      return sendJson(res, 200, { integration: item, synced_mappings: 1 });
     }
 
     if (p.startsWith('/api/v1/integrations/') && method === 'DELETE') {

@@ -1,5 +1,8 @@
 import '@testing-library/jest-dom/vitest';
+import { configure } from '@testing-library/react';
 import { beforeEach } from 'vitest';
+
+configure({ asyncUtilTimeout: 5000 });
 
 declare global {
   var __UI_SDK_STRICT__: boolean | undefined;

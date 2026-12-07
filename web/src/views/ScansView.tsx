@@ -1513,7 +1513,7 @@ siembox --url https://ingest.siembox.com scan upload \\
             </>
           ) : (
             <>
-              <Tooltip content={`${formatNumber(openTotal, 0)} open findings — click to filter open queue`}>
+              <Tooltip content={`Filter to ${formatNumber(openTotal, 0)} open findings`}>
                 <button
                   type="button"
                   className="sbx-kpi-hero-value sbx-fade-in"

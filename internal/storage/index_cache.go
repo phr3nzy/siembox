@@ -133,6 +133,18 @@ func estimateSegmentIndexBytes(idx *SegmentIndex) int64 {
 		return 0
 	}
 	var total int64 = 256
+	if idx.isV3 {
+		total += int64(len(idx.rgMinTS)+len(idx.rgMaxTS)) * 8
+		for k := range idx.fieldFilters {
+			cf := idx.fieldFilters[k]
+			total += int64(len(k)+32) + cf.approxBytes()
+		}
+		for i := range idx.rgTokens {
+			rt := &idx.rgTokens[i]
+			total += 32 + rt.word.approxBytes() + rt.numHex.approxBytes()
+		}
+		return total
+	}
 	for k, bf := range idx.blooms {
 		total += int64(len(k)+48) + int64(len(bf.words))*8
 	}

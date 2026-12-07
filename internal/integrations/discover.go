@@ -139,8 +139,8 @@ func isObfuscatedNumericIP(host string) bool {
 	return true
 }
 
-// Discoverer enumerates external repositories, cloud services, datastores, WAFs, R2 buckets,
-// and Cloudflare K2 Streams over a DNS-pinning SSRF-safe (or test-injected) http.Client.
+// Discoverer enumerates external repositories, cloud services, datastores, WAFs,
+// and R2 buckets over a DNS-pinning SSRF-safe (or test-injected) http.Client.
 type Discoverer struct {
 	client       *http.Client
 	allowPrivate bool
@@ -814,7 +814,7 @@ func awsURIEncode(s string, encodeSlash bool) string {
 	return sb.String()
 }
 
-// --- Cloudflare Discovery (Zones, R2 Buckets, K2 Streams) ---
+// --- Cloudflare Discovery (Zones, R2 Buckets) ---
 
 func (d *Discoverer) discoverCloudflare(ctx context.Context, integ model.Integration) (*model.DiscoveryResult, error) {
 	token := firstSecret(integ.Secrets, "api_token", "token")
@@ -892,35 +892,6 @@ func (d *Discoverer) discoverCloudflare(ctx context.Context, integ model.Integra
 			}
 		} else if err != nil {
 			errs = append(errs, "r2: "+err.Error())
-		}
-
-		// 3. Cloudflare K2 Streams
-		if raw, status, err := d.doCFGet(ctx, fmt.Sprintf("%s/accounts/%s/k2/streams", baseURL, url.PathEscape(accountID)), token); err == nil && status >= 200 && status < 300 {
-			succeeded++
-			var parsed struct {
-				Result []struct {
-					ID       string `json:"id"`
-					Name     string `json:"name"`
-					Endpoint string `json:"endpoint"`
-				} `json:"result"`
-			}
-			if json.Unmarshal(raw, &parsed) == nil {
-				for _, st := range parsed.Result {
-					streamID := firstNonEmpty(st.ID, st.Name)
-					ep := st.Endpoint
-					if ep == "" && streamID != "" {
-						ep = fmt.Sprintf("https://%s.k2.cloudflarestorage.com", streamID)
-					}
-					resources = append(resources, model.DiscoveredResource{
-						ID:       streamID,
-						Kind:     "cf_k2_stream",
-						Name:     firstNonEmpty(st.Name, streamID),
-						Endpoint: ep,
-					})
-				}
-			}
-		} else if err != nil {
-			errs = append(errs, "k2: "+err.Error())
 		}
 	}
 
@@ -1030,7 +1001,6 @@ func SyntheticDemoDiscovery(provider string, integ *model.Integration) *model.Di
 			Resources: []model.DiscoveredResource{
 				{ID: "cf-zone:demo-01", Kind: "cf_zone", Name: "acme-shop.com", Meta: map[string]string{"status": "active"}},
 				{ID: "cf-r2:siembox-cold-demo", Kind: "cf_r2_bucket", Name: "siembox-cold-demo", Region: "auto", Endpoint: fmt.Sprintf("https://%s.r2.cloudflarestorage.com", accountID)},
-				{ID: "k2-commerce-edge-logs", Kind: "cf_k2_stream", Name: "k2-commerce-edge-logs", Endpoint: "https://k2-commerce-edge-logs.k2.cloudflarestorage.com"},
 			},
 		}
 	}

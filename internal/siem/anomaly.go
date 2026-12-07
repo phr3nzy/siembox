@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -50,11 +51,12 @@ type AnomalyDetector struct {
 	warmupEvents  int
 	warmupDur     time.Duration
 
-	evalMu      sync.Mutex
-	mu          sync.Mutex
-	nowFn       func() time.Time
-	wafBlocks   map[wafBlockKey]wafBlockEntry
-	wafPenAlert map[wafPenAlertKey]int64
+	evalMu       sync.Mutex
+	mu           sync.Mutex
+	nowFn        func() time.Time
+	wafBlocks    map[wafBlockKey]wafBlockEntry
+	wafPenAlert  map[wafPenAlertKey]int64
+	hasWAFBlocks atomic.Bool
 }
 
 // NewAnomalyDetector constructs an AnomalyDetector backed by SQLite tenant_baselines.
@@ -93,6 +95,493 @@ func (d *AnomalyDetector) nowNS(fallback int64) int64 {
 	fn := d.nowFn
 	d.mu.Unlock()
 	return fn().UnixNano()
+}
+
+// ObserveLogs evaluates a batch of normalized LogRecords in a single pass per row's Attrs
+// and acquires AnomalyDetector locks at most once per batch for clock/WAF-block updates.
+func (d *AnomalyDetector) ObserveLogs(ctx context.Context, tenantID string, rows []model.LogRecord) []model.SecuritySignal {
+	if d == nil || d.meta == nil || tenantID == "" || len(rows) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var fallbackNow int64
+	var wafBatch []pendingWAFBlock
+	var out []model.SecuritySignal
+
+	for i := range rows {
+		rec := &rows[i]
+		if len(rec.Attrs) == 0 {
+			continue
+		}
+		var (
+			isCIScan       bool
+			wafAction      string
+			wafActionPrio  uint8
+			srcIP          string
+			wafRuleID      string
+			wafRulePrio    uint8
+			httpHost       string
+			dstHost        string
+			dstHostPrio    uint8
+			dstIP          string
+			tlsIssuer      string
+			tlsIssuerPrio  uint8
+			upstream       string
+			upstreamPrio   uint8
+			digest         string
+			digestPrio     uint8
+			env            string
+			envPrio        uint8
+		)
+		for k, v := range rec.Attrs {
+			switch k {
+			case "activity_name":
+				if v == "ci_security_scan" {
+					isCIScan = true
+				}
+			case "waf.action":
+				if tv := strings.TrimSpace(v); tv != "" {
+					wafAction, wafActionPrio = tv, 1
+				}
+			case "aws.waf.action":
+				if wafActionPrio == 0 || wafActionPrio > 2 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						wafAction, wafActionPrio = tv, 2
+					}
+				}
+			case "cf.waf_action":
+				if wafActionPrio == 0 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						wafAction, wafActionPrio = tv, 3
+					}
+				}
+			case "src_ip":
+				srcIP = strings.TrimSpace(v)
+			case "aws.waf.rule_id":
+				if tv := strings.TrimSpace(v); tv != "" {
+					wafRuleID, wafRulePrio = tv, 1
+				}
+			case "cf.ray_id":
+				if wafRulePrio == 0 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						wafRuleID, wafRulePrio = tv, 2
+					}
+				}
+			case "http.host":
+				if tv := strings.TrimSpace(v); tv != "" {
+					httpHost = tv
+					if upstreamPrio == 0 || upstreamPrio > 5 {
+						upstream, upstreamPrio = tv, 5
+					}
+				}
+			case "dst_host":
+				if tv := strings.TrimSpace(v); tv != "" {
+					dstHost, dstHostPrio = tv, 1
+					if upstreamPrio == 0 || upstreamPrio > 3 {
+						upstream, upstreamPrio = tv, 3
+					}
+				}
+			case "egress.host":
+				if dstHostPrio == 0 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						dstHost, dstHostPrio = tv, 2
+					}
+				}
+			case "dst_ip":
+				dstIP = strings.TrimSpace(v)
+			case "tls.issuer":
+				if tv := strings.TrimSpace(v); tv != "" {
+					tlsIssuer, tlsIssuerPrio = tv, 1
+				}
+			case "tls.ca.issuer":
+				if tlsIssuerPrio == 0 || tlsIssuerPrio > 2 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						tlsIssuer, tlsIssuerPrio = tv, 2
+					}
+				}
+			case "tls.cert.issuer":
+				if tlsIssuerPrio == 0 || tlsIssuerPrio > 3 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						tlsIssuer, tlsIssuerPrio = tv, 3
+					}
+				}
+			case "tls.server.issuer":
+				if tlsIssuerPrio == 0 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						tlsIssuer, tlsIssuerPrio = tv, 4
+					}
+				}
+			case "net.peer.name":
+				if tv := strings.TrimSpace(v); tv != "" {
+					upstream, upstreamPrio = tv, 1
+				}
+			case "server.address":
+				if upstreamPrio == 0 || upstreamPrio > 2 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						upstream, upstreamPrio = tv, 2
+					}
+				}
+			case "tls.server.name":
+				if upstreamPrio == 0 || upstreamPrio > 4 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						upstream, upstreamPrio = tv, 4
+					}
+				}
+			case "container.image.digest":
+				if tv := strings.TrimSpace(v); tv != "" {
+					digest, digestPrio = tv, 1
+				}
+			case "image.digest":
+				if digestPrio == 0 || digestPrio > 2 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						digest, digestPrio = tv, 2
+					}
+				}
+			case "image_digest":
+				if digestPrio == 0 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						digest, digestPrio = tv, 3
+					}
+				}
+			case "deployment.environment":
+				if tv := strings.TrimSpace(v); tv != "" {
+					env, envPrio = tv, 1
+				}
+			case "env":
+				if envPrio == 0 || envPrio > 2 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						env, envPrio = tv, 2
+					}
+				}
+			case "environment":
+				if envPrio == 0 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						env, envPrio = tv, 3
+					}
+				}
+			}
+		}
+
+		if isCIScan {
+			continue
+		}
+
+		if wafAction != "" {
+			upper := strings.ToUpper(wafAction)
+			if upper == "BLOCK" || upper == "CHALLENGE" || upper == "MANAGED_CHALLENGE" || upper == "CAPTCHA" {
+				if srcIP != "" {
+					ts := rec.Timestamp
+					if ts <= 0 {
+						if fallbackNow == 0 {
+							fallbackNow = d.nowNS(0)
+						}
+						ts = fallbackNow
+					}
+					wafBatch = append(wafBatch, pendingWAFBlock{
+						srcIP:      srcIP,
+						ts:         ts,
+						ruleID:     wafRuleID,
+						targetHost: httpHost,
+					})
+				}
+				continue
+			}
+		}
+
+		var egress string
+		if dstHost != "" {
+			egress = normalizeAnomalyHost(dstHost)
+		}
+		if egress == "" && dstIP != "" && isPublicAnomalyIP(dstIP) {
+			egress = dstIP
+		}
+		if egress == "" && tlsIssuer == "" && digest == "" {
+			continue
+		}
+
+		scope := resolveAnomalyScope(rec.Service, rec.Host)
+		if scope == "" {
+			continue
+		}
+		ts := rec.Timestamp
+		if ts <= 0 {
+			if fallbackNow == 0 {
+				fallbackNow = d.nowNS(0)
+			}
+			ts = fallbackNow
+		}
+
+		if egress != "" {
+			if sig := d.evalBaselineAnomaly(ctx, tenantID, scope, model.BaselineKindEgressDest, egress, ts, rec.TraceID, rec.SpanID, rec.Host, rec.Attrs); sig != nil {
+				out = append(out, *sig)
+			}
+		}
+		if tlsIssuer != "" {
+			up := normalizeAnomalyHost(upstream)
+			if up == "" {
+				up = scope
+			}
+			val := up + "|" + tlsIssuer
+			if sig := d.evalBaselineAnomaly(ctx, tenantID, scope, model.BaselineKindTLSIssuer, val, ts, rec.TraceID, rec.SpanID, rec.Host, rec.Attrs); sig != nil {
+				out = append(out, *sig)
+			}
+		}
+		if digest != "" {
+			if sig := d.evalImageDigestDrift(ctx, tenantID, scope, env, digest, ts, rec.TraceID, rec.SpanID, rec.Host, rec.Attrs); sig != nil {
+				out = append(out, *sig)
+			}
+		}
+	}
+
+	if len(wafBatch) > 0 {
+		d.recordWAFBlocksBatch(tenantID, wafBatch)
+	}
+	return out
+}
+
+// ObserveSpans evaluates a batch of normalized SpanRecords in a single pass per span's Attrs
+// and skips WAF-to-origin lock acquisition when no WAF blocks exist.
+func (d *AnomalyDetector) ObserveSpans(ctx context.Context, tenantID string, rows []model.SpanRecord) []model.SecuritySignal {
+	if d == nil || d.meta == nil || tenantID == "" || len(rows) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var fallbackNow int64
+	var out []model.SecuritySignal
+	checkWAF := d.hasWAFBlocks.Load()
+
+	for i := range rows {
+		sp := &rows[i]
+		scope := resolveAnomalyScope(sp.Service, sp.Host)
+		if scope == "" {
+			continue
+		}
+		if len(sp.Attrs) == 0 {
+			continue
+		}
+
+		var (
+			dstHost        string
+			dstHostPrio    uint8
+			dstIP          string
+			tlsIssuer      string
+			tlsIssuerPrio  uint8
+			upstream       string
+			upstreamPrio   uint8
+			digest         string
+			digestPrio     uint8
+			env            string
+			envPrio        uint8
+			srcIP          string
+			srcIPPrio      uint8
+			httpStatusRaw  string
+			httpTarget     string
+			httpTargetPrio uint8
+		)
+		for k, v := range sp.Attrs {
+			switch k {
+			case "dst_host":
+				if tv := strings.TrimSpace(v); tv != "" {
+					dstHost, dstHostPrio = tv, 1
+					if upstreamPrio == 0 || upstreamPrio > 3 {
+						upstream, upstreamPrio = tv, 3
+					}
+				}
+			case "egress.host":
+				if dstHostPrio == 0 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						dstHost, dstHostPrio = tv, 2
+					}
+				}
+			case "dst_ip":
+				dstIP = strings.TrimSpace(v)
+			case "tls.issuer":
+				if tv := strings.TrimSpace(v); tv != "" {
+					tlsIssuer, tlsIssuerPrio = tv, 1
+				}
+			case "tls.ca.issuer":
+				if tlsIssuerPrio == 0 || tlsIssuerPrio > 2 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						tlsIssuer, tlsIssuerPrio = tv, 2
+					}
+				}
+			case "tls.cert.issuer":
+				if tlsIssuerPrio == 0 || tlsIssuerPrio > 3 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						tlsIssuer, tlsIssuerPrio = tv, 3
+					}
+				}
+			case "tls.server.issuer":
+				if tlsIssuerPrio == 0 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						tlsIssuer, tlsIssuerPrio = tv, 4
+					}
+				}
+			case "net.peer.name":
+				if tv := strings.TrimSpace(v); tv != "" {
+					upstream, upstreamPrio = tv, 1
+				}
+			case "server.address":
+				if upstreamPrio == 0 || upstreamPrio > 2 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						upstream, upstreamPrio = tv, 2
+					}
+				}
+			case "tls.server.name":
+				if upstreamPrio == 0 || upstreamPrio > 4 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						upstream, upstreamPrio = tv, 4
+					}
+				}
+			case "http.host":
+				if upstreamPrio == 0 || upstreamPrio > 5 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						upstream, upstreamPrio = tv, 5
+					}
+				}
+			case "container.image.digest":
+				if tv := strings.TrimSpace(v); tv != "" {
+					digest, digestPrio = tv, 1
+				}
+			case "image.digest":
+				if digestPrio == 0 || digestPrio > 2 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						digest, digestPrio = tv, 2
+					}
+				}
+			case "image_digest":
+				if digestPrio == 0 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						digest, digestPrio = tv, 3
+					}
+				}
+			case "deployment.environment":
+				if tv := strings.TrimSpace(v); tv != "" {
+					env, envPrio = tv, 1
+				}
+			case "env":
+				if envPrio == 0 || envPrio > 2 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						env, envPrio = tv, 2
+					}
+				}
+			case "environment":
+				if envPrio == 0 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						env, envPrio = tv, 3
+					}
+				}
+			case "src_ip":
+				if tv := strings.TrimSpace(v); tv != "" {
+					srcIP, srcIPPrio = tv, 1
+				}
+			case "client.address":
+				if srcIPPrio == 0 || srcIPPrio > 2 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						srcIP, srcIPPrio = tv, 2
+					}
+				}
+			case "net.peer.ip":
+				if srcIPPrio == 0 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						srcIP, srcIPPrio = tv, 3
+					}
+				}
+			case "http.status_code":
+				httpStatusRaw = strings.TrimSpace(v)
+			case "http.target":
+				if tv := strings.TrimSpace(v); tv != "" {
+					httpTarget, httpTargetPrio = tv, 1
+				}
+			case "http.route":
+				if httpTargetPrio == 0 || httpTargetPrio > 2 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						httpTarget, httpTargetPrio = tv, 2
+					}
+				}
+			case "url.path":
+				if httpTargetPrio == 0 {
+					if tv := strings.TrimSpace(v); tv != "" {
+						httpTarget, httpTargetPrio = tv, 3
+					}
+				}
+			}
+		}
+
+		isClient := strings.EqualFold(sp.Kind, "CLIENT")
+		var egress string
+		if dstHost != "" {
+			egress = normalizeAnomalyHost(dstHost)
+		}
+		if egress == "" && dstIP != "" && isPublicAnomalyIP(dstIP) {
+			egress = dstIP
+		}
+		if egress == "" && isClient && upstreamPrio >= 1 && upstreamPrio <= 2 {
+			peer := normalizeAnomalyHost(upstream)
+			if peer != "" && peer != "localhost" && !strings.HasSuffix(peer, ".local") && !strings.HasSuffix(peer, ".internal") {
+				if addr, err := netip.ParseAddr(peer); err == nil {
+					if isPublicAnomalyIP(addr.String()) {
+						egress = addr.String()
+					}
+				} else if strings.Contains(peer, ".") {
+					egress = peer
+				}
+			}
+		}
+
+		needWAF := checkWAF && srcIP != ""
+		if egress == "" && tlsIssuer == "" && digest == "" && !needWAF {
+			continue
+		}
+
+		ts := sp.Timestamp
+		if ts <= 0 {
+			if fallbackNow == 0 {
+				fallbackNow = d.nowNS(0)
+			}
+			ts = fallbackNow
+		}
+
+		if egress != "" {
+			if sig := d.evalBaselineAnomaly(ctx, tenantID, scope, model.BaselineKindEgressDest, egress, ts, sp.TraceID, sp.SpanID, sp.Host, sp.Attrs); sig != nil {
+				out = append(out, *sig)
+			}
+		}
+		if tlsIssuer != "" {
+			up := normalizeAnomalyHost(upstream)
+			if up == "" {
+				up = scope
+			}
+			val := up + "|" + tlsIssuer
+			if sig := d.evalBaselineAnomaly(ctx, tenantID, scope, model.BaselineKindTLSIssuer, val, ts, sp.TraceID, sp.SpanID, sp.Host, sp.Attrs); sig != nil {
+				out = append(out, *sig)
+			}
+		}
+		if digest != "" {
+			if sig := d.evalImageDigestDrift(ctx, tenantID, scope, env, digest, ts, sp.TraceID, sp.SpanID, sp.Host, sp.Attrs); sig != nil {
+				out = append(out, *sig)
+			}
+		}
+		if needWAF {
+			if sig := d.evalWAFToOriginPenetrationFast(tenantID, scope, sp, srcIP, httpStatusRaw, httpTarget, ts); sig != nil {
+				out = append(out, *sig)
+			}
+		}
+	}
+	return out
+}
+
+type pendingWAFBlock struct {
+	srcIP      string
+	ts         int64
+	ruleID     string
+	targetHost string
 }
 
 // ObserveLog evaluates a normalized LogRecord for WAF block tracking, novel egress, TLS CA anomalies, and image drift.
@@ -569,6 +1058,33 @@ func (d *AnomalyDetector) recordWAFBlock(tenantID, srcIP string, ts int64, ruleI
 		ruleID:      ruleID,
 		targetHost:  targetHost,
 	}
+	d.hasWAFBlocks.Store(true)
+}
+
+func (d *AnomalyDetector) recordWAFBlocksBatch(tenantID string, items []pendingWAFBlock) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, it := range items {
+		if len(d.wafBlocks) >= maxTrackedWAFBlockEntries {
+			cutoff := it.ts - WAFPenetrationWindow.Nanoseconds()
+			for k, v := range d.wafBlocks {
+				if v.lastBlockTS < cutoff {
+					delete(d.wafBlocks, k)
+				}
+			}
+			if len(d.wafBlocks) >= maxTrackedWAFBlockEntries {
+				clear(d.wafBlocks)
+			}
+		}
+		d.wafBlocks[wafBlockKey{tenantID: tenantID, srcIP: it.srcIP}] = wafBlockEntry{
+			lastBlockTS: it.ts,
+			ruleID:      it.ruleID,
+			targetHost:  it.targetHost,
+		}
+	}
+	if len(d.wafBlocks) > 0 {
+		d.hasWAFBlocks.Store(true)
+	}
 }
 
 // RecentWAFBlockEvent returns a StoryEvent if srcIP was blocked by WAF within the penetration window.
@@ -603,15 +1119,23 @@ func (d *AnomalyDetector) RecentWAFBlockEvent(tenantID, srcIP string, nowNS int6
 }
 
 func (d *AnomalyDetector) evalWAFToOriginPenetration(tenantID, scope string, sp model.SpanRecord, ts int64) *model.SecuritySignal {
+	if !d.hasWAFBlocks.Load() {
+		return nil
+	}
 	srcIP := firstNonEmptyMap(sp.Attrs, "src_ip", "client.address", "net.peer.ip")
 	if srcIP == "" {
 		return nil
 	}
+	httpStatusRaw := strings.TrimSpace(sp.Attrs["http.status_code"])
+	httpTarget := firstNonEmptyMap(sp.Attrs, "http.target", "http.route", "url.path")
+	return d.evalWAFToOriginPenetrationFast(tenantID, scope, &sp, srcIP, httpStatusRaw, httpTarget, ts)
+}
 
+func (d *AnomalyDetector) evalWAFToOriginPenetrationFast(tenantID, scope string, sp *model.SpanRecord, srcIP, httpStatusRaw, httpTarget string, ts int64) *model.SecuritySignal {
 	isError := strings.EqualFold(sp.StatusCode, "ERROR")
-	httpStatus, _ := strconv.Atoi(strings.TrimSpace(sp.Attrs["http.status_code"]))
+	httpStatus, _ := strconv.Atoi(httpStatusRaw)
 	is5xx := httpStatus >= 500
-	target := strings.ToLower(firstNonEmptyMap(sp.Attrs, "http.target", "http.route", "url.path") + " " + sp.Operation)
+	target := strings.ToLower(httpTarget + " " + sp.Operation)
 	isSensitivePath := strings.Contains(target, "/admin") || strings.Contains(target, "/auth") || strings.Contains(target, "/login") || strings.Contains(target, "/members") || strings.Contains(target, "/orders")
 	if !isError && !is5xx && !(httpStatus >= 200 && httpStatus < 300 && isSensitivePath) {
 		return nil
@@ -638,6 +1162,10 @@ func (d *AnomalyDetector) evalWAFToOriginPenetration(tenantID, scope string, sp 
 	if sp.TraceID != "" {
 		traceIDs = []string{sp.TraceID}
 	}
+	statusStr := httpStatusRaw
+	if statusStr == "" {
+		statusStr = sp.StatusCode
+	}
 	attrs := map[string]string{
 		"signal_origin": "behavioral_anomaly",
 		"service":       scope,
@@ -663,7 +1191,7 @@ func (d *AnomalyDetector) evalWAFToOriginPenetration(tenantID, scope string, sp 
 		MITRETechniques: []string{"T1190"},
 		EntityType:      "ip",
 		EntityID:        srcIP,
-		Summary:         fmt.Sprintf("Source IP %s previously blocked by WAF reached origin service %s (%s, status=%s)", srcIP, scope, sp.Operation, firstNonEmptyMap(sp.Attrs, "http.status_code", sp.StatusCode)),
+		Summary:         fmt.Sprintf("Source IP %s previously blocked by WAF reached origin service %s (%s, status=%s)", srcIP, scope, sp.Operation, statusStr),
 		MatchedTraceIDs: traceIDs,
 		Attrs:           attrs,
 	}

@@ -333,7 +333,7 @@ func (s *Server) dispatchRPC(r *http.Request, p *tenant.Principal, req jsonRPCRe
 				},
 				"serverInfo": map[string]any{
 					"name":    "siembox-mcp",
-					"version": "2.4.0",
+					"version": "3.0.0",
 				},
 			},
 		}
@@ -1013,7 +1013,6 @@ func (s *Server) executeTool(ctx context.Context, p *tenant.Principal, name stri
 		if sErr != nil {
 			return "tenant_settings", p.TenantID, prev, nil, sErr
 		}
-		saved.K2Token = ""
 		saved.QuotaBytes = effectiveQuota
 		saved.PlatformQuotaBytes = platformQuota
 		return "tenant_settings", p.TenantID, prev, map[string]any{

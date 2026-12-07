@@ -375,10 +375,6 @@ export function SettingsModal({
   const [spansDays, setSpansDays] = useState('30');
   const [metricsDays, setMetricsDays] = useState('90');
   const [quotaGiB, setQuotaGiB] = useState('10');
-  const [k2ConsumeEnabled, setK2ConsumeEnabled] = useState(false);
-  const [k2StreamId, setK2StreamId] = useState('');
-  const [k2StartAt, setK2StartAt] = useState('latest');
-  const [k2Token, setK2Token] = useState('');
   const [estDailyGb, setEstDailyGb] = useState('10');
   const [cleanupBusy, setCleanupBusy] = useState(false);
   const [cleanupDryRun, setCleanupDryRun] = useState<CleanupResult | null>(null);
@@ -512,9 +508,6 @@ export function SettingsModal({
       setSpansDays(String(ts.retention_spans_days ?? 30));
       setMetricsDays(String(ts.retention_metrics_days ?? 90));
       setQuotaGiB(String(Math.max(1, Math.round((ts.quota_bytes || 10 * GIB) / GIB))));
-      setK2ConsumeEnabled(Boolean(ts.k2_consume_enabled));
-      setK2StreamId(ts.k2_stream_id ?? '');
-      setK2StartAt(ts.k2_start_at || 'latest');
     }
     if (is && !preserveStorageDraftRef.current) {
       const b = (is.storage_backend || res.active_backend || 'local').toLowerCase();
@@ -883,13 +876,12 @@ export function SettingsModal({
     integ: Integration,
     resId: string,
     kind: string,
-    name: string,
-    opts?: { attachK2?: boolean }
+    name: string
   ) => {
     if (isDemo || !canAdmin) return;
     const key = `${integ.id}:${resId}`;
     const targetId = (targetByResKey[key] ?? '').trim();
-    if (!opts?.attachK2 && !targetId) {
+    if (!targetId) {
       toast.error('Enter a target service or datastore name first.');
       return;
     }
@@ -901,22 +893,14 @@ export function SettingsModal({
           id: resId,
           kind,
           name,
-          ...(opts?.attachK2
-            ? { attach_k2: true, k2_start_at: 'latest' }
-            : {
-                target_asset_type:
-                  kind === 'rds_instance' || kind === 'elasticache' ? 'datastore' : 'service',
-                target_asset_id: targetId,
-              }),
+          target_asset_type:
+            kind === 'rds_instance' || kind === 'elasticache' ? 'datastore' : 'service',
+          target_asset_id: targetId,
         },
       ];
       const res = await api.updateIntegration(integ.id, { selected: nextSelected });
       setIntegrations((prev) => (prev ?? []).map((it) => (it.id === integ.id ? res.integration : it)));
-      if (res.k2_attached) {
-        toast.success(`Attached Cloudflare K2 stream ${name}`);
-      } else {
-        toast.success(`Linked ${name} -> ${targetId}`);
-      }
+      toast.success(`Linked ${name} -> ${targetId}`);
     } catch (err) {
       setIntError(err instanceof Error ? err.message : 'Failed to save link.');
     } finally {
@@ -997,10 +981,6 @@ export function SettingsModal({
         retention_spans_days: parsedSpans,
         retention_metrics_days: parsedMetrics,
         quota_bytes: Math.round(parsedQuotaBytes),
-        k2_consume_enabled: k2ConsumeEnabled,
-        ...(k2StreamId.trim() ? { k2_stream_id: k2StreamId.trim() } : {}),
-        k2_start_at: k2StartAt,
-        ...(k2Token.trim() ? { k2_token: k2Token.trim() } : {}),
         ...(canManageStorage
           ? {
               storage_backend: storageBackend,
@@ -1025,7 +1005,6 @@ export function SettingsModal({
       });
       setS3AccessKey('');
       setS3SecretKey('');
-      setK2Token('');
       toast.success(
         res.quota_clamped
           ? 'Settings saved (quota clamped to platform ceiling)'
@@ -2281,21 +2260,6 @@ export function SettingsModal({
                                       Use for R2
                                     </button>
                                   )}
-                                  {r.kind === 'cf_k2_stream' && (
-                                    <button
-                                      type="button"
-                                      className="sbx-btn sbx-btn-xs"
-                                      disabled={isDemo || !canAdmin || intBusyId === key}
-                                      aria-label={`Attach K2 stream ${r.name}`}
-                                      onClick={() =>
-                                        void handleLinkResource(it, r.id, r.kind, r.name, {
-                                          attachK2: true,
-                                        })
-                                      }
-                                    >
-                                      Attach K2
-                                    </button>
-                                  )}
                                   {(r.kind === 'ecs_service' ||
                                     r.kind === 'rds_instance' ||
                                     r.kind === 'elasticache' ||
@@ -2348,7 +2312,7 @@ export function SettingsModal({
                       disabled={isDemo || !canAdmin}
                       options={[
                         { value: 'aws', label: 'AWS (ECS, RDS, ElastiCache, WAFv2)' },
-                        { value: 'cloudflare', label: 'Cloudflare (Zones, R2, K2 Streams)' },
+                        { value: 'cloudflare', label: 'Cloudflare (Zones, R2)' },
                       ]}
                       onChange={(v) => setCloudProvider(v as 'aws' | 'cloudflare')}
                     />
@@ -2437,7 +2401,7 @@ export function SettingsModal({
                     </label>
                     <div className="sbx-m3b-field">
                       <label htmlFor="settings-cf-token" className="sbx-kpi-label">
-                        API Token (Zones/R2/K2)
+                        API Token (Zones/R2)
                       </label>
                       <PasswordInput
                         value={cfApiToken}
@@ -2523,7 +2487,7 @@ export function SettingsModal({
                         <button
                           type="button"
                           className="sbx-badge sbx-badge-ok mono"
-                          aria-label={`${(settingsData?.active_backend || storageBackend).toUpperCase()} — Active storage backend summary`}
+                          aria-label={`${(settingsData?.active_backend || storageBackend).toUpperCase()}: Active storage backend summary`}
                         >
                           {(settingsData?.active_backend || storageBackend).toUpperCase()}
                         </button>
@@ -2532,13 +2496,13 @@ export function SettingsModal({
                     <HoverCardContent side="bottom" align="start">
                       <HoverCardArrow />
                       <div className="sbx-ui-card-meta">
-                        <div className="sbx-ui-card-title">Active Storage Architecture</div>
+                        <div className="sbx-ui-card-title">Active Storage</div>
                         <div className="sbx-ui-card-row">
                           <span>Format</span>
-                          <span className="mono">Apache Parquet + Zstd</span>
+                          <span className="mono">Columnar compressed</span>
                         </div>
                         <div className="sbx-ui-card-row">
-                          <span>LRU cache</span>
+                          <span>Read cache</span>
                           <span className="mono">{cacheMiB} MiB local NVMe</span>
                         </div>
                         <div className="sbx-ui-card-row">
@@ -2554,9 +2518,9 @@ export function SettingsModal({
                         <button
                           type="button"
                           className="sbx-m3b-info-btn"
-                          aria-label="K2 & S3/R2 guide — Storage, K2 Streams, and quota guide"
+                          aria-label="S3/R2 guide: Storage and quota guide"
                         >
-                          K2 &amp; S3/R2 guide
+                          S3/R2 guide
                         </button>
                       }
                     />
@@ -2564,13 +2528,13 @@ export function SettingsModal({
                       <PopoverArrow />
                       <div className="sbx-m3b-popover-meta">
                         <div className="sbx-topbar-popover-head">
-                          <PopoverTitle>Storage, Quota &amp; K2 Streams</PopoverTitle>
-                          <PopoverClose aria-label="Close storage and K2 guide">
+                          <PopoverTitle>Storage &amp; Quota</PopoverTitle>
+                          <PopoverClose aria-label="Close storage guide">
                             <IconClose size={11} />
                           </PopoverClose>
                         </div>
                         <PopoverDescription>
-                          Cloudflare R2 requires path-style URLs and region <code className="mono">auto</code>. K2 Streams consume durable edge logs from <code className="mono">latest</code> or <code className="mono">earliest</code> offset.
+                          Local disk is the default backend. AWS S3 and Cloudflare R2 add tiered cold storage with a local read cache; Cloudflare R2 requires path-style URLs and region <code className="mono">auto</code>.
                         </PopoverDescription>
                         <div className="sbx-m3b-kv-list mono">
                           <div className="sbx-m3b-kv-row">
@@ -2616,9 +2580,9 @@ export function SettingsModal({
                       value={storageBackend}
                       disabled={isDemo || !settingsData?.can_manage_storage}
                       options={[
-                        { value: 'local', label: 'Local Disk (Parquet + Zstd)' },
-                        { value: 's3', label: 'AWS S3 (+ LRU Range Cache)' },
-                        { value: 'r2', label: 'Cloudflare R2 ($0 egress + LRU Cache)' },
+                        { value: 'local', label: 'Local Disk (default)' },
+                        { value: 's3', label: 'AWS S3 (object storage)' },
+                        { value: 'r2', label: 'Cloudflare R2 ($0 egress)' },
                       ]}
                       onChange={(v) => {
                         const next = v as 'local' | 's3' | 'r2';
@@ -2685,9 +2649,9 @@ export function SettingsModal({
                       />
                     </label>
                     <label style={{ display: 'grid', gap: 4 }}>
-                      <span className="sbx-kpi-label">Local LRU Cache (MiB)</span>
+                      <span className="sbx-kpi-label">Local Read Cache (MiB)</span>
                       <input
-                        aria-label="LRU Cache MiB"
+                        aria-label="Read Cache MiB"
                         type="number"
                         min={64}
                         className="sbx-input mono"
@@ -2801,69 +2765,7 @@ export function SettingsModal({
                       onChange={(e) => setQuotaGiB(e.target.value)}
                     />
                   </label>
-                  <div style={{ display: 'grid', gap: 4 }}>
-                    <span className="sbx-kpi-label">Cloudflare K2 Streams</span>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <Switch
-                        checked={k2ConsumeEnabled}
-                        disabled={isDemo || !canAdmin}
-                        onChange={setK2ConsumeEnabled}
-                        label="Consume K2 stream"
-                      />
-                    </div>
-                  </div>
                 </div>
-
-                {k2ConsumeEnabled && (
-                  <div className="sbx-settings-grid-3">
-                    <label style={{ display: 'grid', gap: 4 }}>
-                      <span className="sbx-kpi-label">K2 Stream ID</span>
-                      <input
-                        aria-label="K2 Stream ID"
-                        className="sbx-input mono"
-                        disabled={isDemo || !canAdmin}
-                        value={k2StreamId}
-                        onChange={(e) => setK2StreamId(e.target.value)}
-                      />
-                    </label>
-                    <div className="sbx-m3b-field">
-                      <span className="sbx-kpi-label">Start offset</span>
-                      <Select
-                        ariaLabel="K2 Start At"
-                        value={k2StartAt}
-                        disabled={isDemo || !canAdmin}
-                        options={[
-                          { value: 'latest', label: 'latest' },
-                          { value: 'earliest', label: 'earliest' },
-                        ]}
-                        onChange={setK2StartAt}
-                      />
-                    </div>
-                    <div className="sbx-m3b-field">
-                      <label htmlFor="settings-k2-token" className="sbx-kpi-label">
-                        K2 Bearer Token
-                      </label>
-                      <PasswordInput
-                        value={k2Token}
-                        onValueChange={setK2Token}
-                        disabled={isDemo || !canAdmin}
-                        autoComplete="off"
-                      >
-                        <PasswordInputControl
-                          id="settings-k2-token"
-                          aria-label="K2 Token"
-                          className="sbx-input mono"
-                          placeholder={settingsData?.tenant_settings?.has_k2_token ? 'Stored' : 'cf_k2_...'}
-                          data-agent-secret=""
-                          onChange={(e) => setK2Token(e.target.value)}
-                        />
-                        <PasswordInputToggle aria-label="Show / Hide masked field (settings-k2-cred)">
-                          {(st) => (st.visible ? 'Hide' : 'Show')}
-                        </PasswordInputToggle>
-                      </PasswordInput>
-                    </div>
-                  </div>
-                )}
 
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                   <Button
@@ -2883,7 +2785,7 @@ export function SettingsModal({
               {/* Live Cost Estimator */}
               <div className="sbx-settings-card" data-testid="storage-cost-estimator">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <span className="sbx-panel-title">Monthly Object Storage Estimator (7.5x Zstd)</span>
+                  <span className="sbx-panel-title">Monthly Object Storage Estimator</span>
                   <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5 }}>
                     <span style={{ color: 'var(--text-secondary)' }}>Daily ingest (GB/day)</span>
                     <input
@@ -2906,7 +2808,7 @@ export function SettingsModal({
                           type="button"
                           className="sbx-dossier-meta-card"
                           style={{ textAlign: 'left', cursor: 'pointer' }}
-                          aria-label={`Compressed Footprint ${costEstimate.compressedGb.toFixed(1)} GB from ${costEstimate.rawGb.toFixed(0)} GB raw — calculation details`}
+                          aria-label={`Compressed Footprint ${costEstimate.compressedGb.toFixed(1)} GB from ${costEstimate.rawGb.toFixed(0)} GB raw: calculation details`}
                         >
                           <span className="sbx-kpi-label">Compressed Footprint</span>
                           <strong>{costEstimate.compressedGb.toFixed(1)} GB</strong>
@@ -2919,7 +2821,7 @@ export function SettingsModal({
                     <HoverCardContent side="top" align="start">
                       <HoverCardArrow />
                       <div className="sbx-ui-card-meta">
-                        <div className="sbx-ui-card-title">Parquet + Zstd Compression</div>
+                        <div className="sbx-ui-card-title">Compression Estimate</div>
                         <div className="sbx-ui-card-row">
                           <span>Retention window</span>
                           <span className="mono">{logsDays} days</span>
@@ -2929,8 +2831,8 @@ export function SettingsModal({
                           <span className="mono">{costEstimate.rawGb.toFixed(0)} GB</span>
                         </div>
                         <div className="sbx-ui-card-row">
-                          <span>Compression ratio</span>
-                          <span className="mono">7.5x Zstd</span>
+                          <span>Estimated ratio</span>
+                          <span className="mono">~7.5:1 compressed</span>
                         </div>
                       </div>
                     </HoverCardContent>

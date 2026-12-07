@@ -10,7 +10,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/phr3nzy/siembox/internal/engine"
-	"github.com/phr3nzy/siembox/internal/ingest"
 	"github.com/phr3nzy/siembox/internal/integrations"
 	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/storage"
@@ -93,7 +92,7 @@ func (s *Server) handleCreateIntegration(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	syncedMappings, k2Attached, syncErr := s.applyIntegrationSelections(r.Context(), created)
+	syncedMappings, syncErr := s.applyIntegrationSelections(r.Context(), created)
 	if syncErr != nil {
 		writeJSONError(w, http.StatusBadRequest, syncErr.Error())
 		return
@@ -106,12 +105,10 @@ func (s *Server) handleCreateIntegration(w http.ResponseWriter, r *http.Request)
 		"has_secret":      sanitized.HasSecret,
 		"has_r2_keys":     sanitized.HasR2Keys,
 		"synced_mappings": syncedMappings,
-		"k2_attached":     k2Attached,
 	})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"integration":     sanitized,
 		"synced_mappings": syncedMappings,
-		"k2_attached":     k2Attached,
 	})
 }
 
@@ -183,7 +180,7 @@ func (s *Server) handleUpdateIntegration(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	syncedMappings, k2Attached, syncErr := s.applyIntegrationSelections(r.Context(), updated)
+	syncedMappings, syncErr := s.applyIntegrationSelections(r.Context(), updated)
 	if syncErr != nil {
 		writeJSONError(w, http.StatusBadRequest, syncErr.Error())
 		return
@@ -194,12 +191,10 @@ func (s *Server) handleUpdateIntegration(w http.ResponseWriter, r *http.Request)
 		"name":            sanitized.Name,
 		"selected":        len(sanitized.Selected),
 		"synced_mappings": syncedMappings,
-		"k2_attached":     k2Attached,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"integration":     sanitized,
 		"synced_mappings": syncedMappings,
-		"k2_attached":     k2Attached,
 	})
 }
 
@@ -291,11 +286,10 @@ func (s *Server) handleDiscoverIntegration(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-// applyIntegrationSelections auto-creates asset_mappings (repo, cloud_arn_prefix, waf_webacl, db_host)
-// and attaches Cloudflare K2 Streams when requested in SelectedResource items.
-func (s *Server) applyIntegrationSelections(ctx context.Context, integ *model.Integration) (syncedMappings int, k2Attached bool, err error) {
+// applyIntegrationSelections auto-creates asset_mappings (repo, cloud_arn_prefix, waf_webacl, db_host).
+func (s *Server) applyIntegrationSelections(ctx context.Context, integ *model.Integration) (syncedMappings int, err error) {
 	if integ == nil || len(integ.Selected) == 0 {
-		return 0, false, nil
+		return 0, nil
 	}
 
 	discoveredByID := make(map[string]model.DiscoveredResource, len(integ.Discovered))
@@ -311,48 +305,6 @@ func (s *Server) applyIntegrationSelections(ctx context.Context, integ *model.In
 		disc, hasDisc := discoveredByID[sel.ID]
 		if !hasDisc && sel.Name != "" {
 			disc, hasDisc = discoveredByID[sel.Name]
-		}
-
-		// One-click Cloudflare K2 Stream attachment.
-		if integ.Provider == model.IntegrationProviderCloudflare && kind == "cf_k2_stream" && sel.AttachK2 {
-			streamID := strings.TrimSpace(firstNonEmptyAPI(sel.ID, sel.Name))
-			cfToken := strings.TrimSpace(integ.Secrets["api_token"])
-			if cfToken == "" {
-				cfToken = strings.TrimSpace(integ.Secrets["token"])
-			}
-			if streamID != "" && cfToken != "" {
-				endpoint := strings.TrimSpace(disc.Endpoint)
-				if endpoint != "" {
-					if vErr := integrations.ValidateBaseURL(endpoint, s.cfg.AllowPrivateWebhooks); vErr != nil {
-						return syncedMappings, k2Attached, vErr
-					}
-				}
-				startAt := firstNonEmptyAPI(sel.K2StartAt, "latest")
-				ts := s.loadEffectiveTenantSettings(ctx, integ.TenantID)
-				prevStreamID := ts.K2StreamID
-				ts.K2ConsumeEnabled = true
-				ts.K2StreamID = streamID
-				ts.K2Endpoint = endpoint
-				ts.K2StartAt = startAt
-				ts.K2Token = cfToken
-				if _, uErr := s.coord.Meta().UpsertTenantSettings(ctx, *ts); uErr != nil {
-					return syncedMappings, k2Attached, uErr
-				}
-				if prevStreamID != "" && prevStreamID != streamID {
-					s.coord.StopK2Consumer("tenant:" + integ.TenantID + ":" + prevStreamID)
-				}
-				_ = s.coord.StartK2Consumer("tenant:"+integ.TenantID+":"+streamID, ingest.K2Config{
-					StreamID:         streamID,
-					Endpoint:         endpoint,
-					AllowPrivate:     s.cfg.AllowPrivateWebhooks,
-					Token:            cfToken,
-					TenantID:         integ.TenantID,
-					SubscriptionName: ts.K2Subscription,
-					StartAt:          startAt,
-				})
-				k2Attached = true
-			}
-			continue
 		}
 
 		targetID := strings.TrimSpace(sel.TargetAssetID)
@@ -415,7 +367,7 @@ func (s *Server) applyIntegrationSelections(ctx context.Context, integ *model.In
 
 		for _, m := range mappingsToCreate {
 			if _, mErr := s.coord.Meta().UpsertAssetMapping(ctx, m); mErr != nil {
-				return syncedMappings, k2Attached, mErr
+				return syncedMappings, mErr
 			}
 			syncedMappings++
 		}
@@ -423,7 +375,7 @@ func (s *Server) applyIntegrationSelections(ctx context.Context, integ *model.In
 	if syncedMappings > 0 {
 		s.coord.BumpCommandEpoch(integ.TenantID)
 	}
-	return syncedMappings, k2Attached, nil
+	return syncedMappings, nil
 }
 
 // --- Settings Persistence & Storage Switchover ---
@@ -448,8 +400,6 @@ func (s *Server) loadEffectiveTenantSettings(ctx context.Context, tenantID strin
 		RetentionMetricsDays: metricsDays,
 		QuotaBytes:           platformQuota,
 		PlatformQuotaBytes:   platformQuota,
-		K2StartAt:            firstNonEmptyAPI(s.cfg.K2StartAt, "latest"),
-		K2MirrorSignals:      append([]string(nil), s.cfg.K2MirrorSignals...),
 	}
 	if ten, err := s.coord.Meta().GetTenant(ctx, tenantID); err == nil && ten != nil {
 		ts.WorkspaceName = ten.Name
@@ -466,15 +416,6 @@ func (s *Server) loadEffectiveTenantSettings(ctx context.Context, tenantID strin
 		ts.RetentionSpansDays = stored.RetentionSpansDays
 		ts.RetentionMetricsDays = stored.RetentionMetricsDays
 		ts.OnboardingCompleted = stored.OnboardingCompleted
-		ts.K2ConsumeEnabled = stored.K2ConsumeEnabled
-		ts.K2StreamID = stored.K2StreamID
-		ts.K2Endpoint = stored.K2Endpoint
-		ts.K2Subscription = stored.K2Subscription
-		ts.K2StartAt = stored.K2StartAt
-		ts.K2Token = stored.K2Token
-		ts.HasK2Token = stored.HasK2Token
-		ts.K2ProduceEnabled = stored.K2ProduceEnabled
-		ts.K2MirrorSignals = stored.K2MirrorSignals
 		ts.UpdatedAt = stored.UpdatedAt
 	}
 	return ts
@@ -505,7 +446,6 @@ func (s *Server) loadEffectiveInstanceSettings(ctx context.Context) *model.Insta
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	ts := s.loadEffectiveTenantSettings(r.Context(), p.TenantID)
-	ts.K2Token = ""
 
 	is := s.loadEffectiveInstanceSettings(r.Context())
 	is.S3AccessKey = ""
@@ -524,20 +464,12 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	var body struct {
-		WorkspaceName        *string  `json:"workspace_name"`
-		RetentionLogsDays    *int     `json:"retention_logs_days"`
-		RetentionSpansDays   *int     `json:"retention_spans_days"`
-		RetentionMetricsDays *int     `json:"retention_metrics_days"`
-		QuotaBytes           *int64   `json:"quota_bytes"`
-		OnboardingCompleted  *bool    `json:"onboarding_completed"`
-		K2ConsumeEnabled     *bool    `json:"k2_consume_enabled"`
-		K2StreamID           *string  `json:"k2_stream_id"`
-		K2Endpoint           *string  `json:"k2_endpoint"`
-		K2Subscription       *string  `json:"k2_subscription"`
-		K2StartAt            *string  `json:"k2_start_at"`
-		K2Token              *string  `json:"k2_token"`
-		K2ProduceEnabled     *bool    `json:"k2_produce_enabled"`
-		K2MirrorSignals      []string `json:"k2_mirror_signals"`
+		WorkspaceName        *string `json:"workspace_name"`
+		RetentionLogsDays    *int    `json:"retention_logs_days"`
+		RetentionSpansDays   *int    `json:"retention_spans_days"`
+		RetentionMetricsDays *int    `json:"retention_metrics_days"`
+		QuotaBytes           *int64  `json:"quota_bytes"`
+		OnboardingCompleted  *bool   `json:"onboarding_completed"`
 
 		// Instance-wide storage switchover (single-org owner only)
 		StorageBackend   *string `json:"storage_backend"`
@@ -615,48 +547,6 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.OnboardingCompleted != nil {
 		ts.OnboardingCompleted = *body.OnboardingCompleted
-	}
-
-	k2Changed := false
-	prevStreamID := ts.K2StreamID
-	if body.K2ConsumeEnabled != nil {
-		ts.K2ConsumeEnabled = *body.K2ConsumeEnabled
-		k2Changed = true
-	}
-	if body.K2StreamID != nil {
-		ts.K2StreamID = strings.TrimSpace(*body.K2StreamID)
-		k2Changed = true
-	}
-	if body.K2Endpoint != nil {
-		ep := strings.TrimSpace(*body.K2Endpoint)
-		if ep != "" {
-			if err := integrations.ValidateBaseURL(ep, s.cfg.AllowPrivateWebhooks); err != nil {
-				writeJSONError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-		}
-		ts.K2Endpoint = ep
-		k2Changed = true
-	}
-	if body.K2Subscription != nil {
-		ts.K2Subscription = strings.TrimSpace(*body.K2Subscription)
-		k2Changed = true
-	}
-	if body.K2StartAt != nil && strings.TrimSpace(*body.K2StartAt) != "" {
-		ts.K2StartAt = strings.ToLower(strings.TrimSpace(*body.K2StartAt))
-		k2Changed = true
-	}
-	if body.K2Token != nil && strings.TrimSpace(*body.K2Token) != "" {
-		ts.K2Token = strings.TrimSpace(*body.K2Token)
-		k2Changed = true
-	}
-	if body.K2ProduceEnabled != nil {
-		ts.K2ProduceEnabled = *body.K2ProduceEnabled
-		k2Changed = true
-	}
-	if len(body.K2MirrorSignals) > 0 {
-		ts.K2MirrorSignals = body.K2MirrorSignals
-		k2Changed = true
 	}
 
 	// Instance-wide storage switchover (strictly gated to single-org owner).
@@ -763,37 +653,6 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	savedTS.QuotaBytes = ts.QuotaBytes
 	savedTS.PlatformQuotaBytes = ts.PlatformQuotaBytes
 
-	if k2Changed {
-		if prevStreamID != "" && (!savedTS.K2ConsumeEnabled || prevStreamID != savedTS.K2StreamID) {
-			s.coord.StopK2Consumer("tenant:" + p.TenantID + ":" + prevStreamID)
-		}
-		if savedTS.K2ConsumeEnabled && (savedTS.K2StreamID != "" || savedTS.K2Endpoint != "") {
-			_ = s.coord.StartK2Consumer("tenant:"+p.TenantID+":"+savedTS.K2StreamID, ingest.K2Config{
-				StreamID:         savedTS.K2StreamID,
-				Endpoint:         savedTS.K2Endpoint,
-				AllowPrivate:     s.cfg.AllowPrivateWebhooks,
-				Token:            savedTS.K2Token,
-				TenantID:         p.TenantID,
-				SubscriptionName: savedTS.K2Subscription,
-				StartAt:          savedTS.K2StartAt,
-			})
-		}
-		if s.cfg.SingleOrg {
-			if savedTS.K2ProduceEnabled && (savedTS.K2StreamID != "" || savedTS.K2Endpoint != "") {
-				_ = s.coord.ConfigureK2Producer(ingest.K2Config{
-					StreamID:      savedTS.K2StreamID,
-					Endpoint:      savedTS.K2Endpoint,
-					AllowPrivate:  s.cfg.AllowPrivateWebhooks,
-					Token:         savedTS.K2Token,
-					MirrorSignals: savedTS.K2MirrorSignals,
-				})
-			} else if body.K2ProduceEnabled != nil && !*body.K2ProduceEnabled {
-				_ = s.coord.ConfigureK2Producer(ingest.K2Config{})
-			}
-		}
-	}
-
-	savedTS.K2Token = ""
 	is.S3AccessKey = ""
 	is.S3SecretKey = ""
 	is.S3SessionToken = ""

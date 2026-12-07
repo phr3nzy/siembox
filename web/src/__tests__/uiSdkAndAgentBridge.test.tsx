@@ -457,9 +457,9 @@ describe('Shared @ui-sdk Primitives (components/ui/* & Upgraded Primitives)', ()
     function HooksHarness() {
       const typeahead = useTypeahead(500);
       const [taMatch, setTaMatch] = useState(-1);
-      const roving = useRovingFocus({ orientation: 'horizontal', defaultStop: 'k1' });
-      const selection = useSelection({ order: ['k1', 'k2', 'k3'], multiple: true, defaultValue: [] });
-      const reorder = useReorder({ defaultValue: ['k1', 'k2', 'k3'] });
+      const roving = useRovingFocus({ orientation: 'horizontal', defaultStop: 'item1' });
+      const selection = useSelection({ order: ['item1', 'item2', 'item3'], multiple: true, defaultValue: [] });
+      const reorder = useReorder({ defaultValue: ['item1', 'item2', 'item3'] });
       const vRows = Array.from({ length: 40 }, (_, i) => ({ id: `row-${i}`, label: `Event ${i}` }));
 
       return (
@@ -473,20 +473,20 @@ describe('Shared @ui-sdk Primitives (components/ui/* & Upgraded Primitives)', ()
           >
             Run Typeahead
           </button>
-          <button type="button" {...roving.getItemProps('k1')}>
+          <button type="button" {...roving.getItemProps('item1')}>
             Stop 1
           </button>
-          <button type="button" {...roving.getItemProps('k2')}>
+          <button type="button" {...roving.getItemProps('item2')}>
             Stop 2
           </button>
-          <button type="button" onClick={() => selection.choose('k1')}>
-            Choose K1
+          <button type="button" onClick={() => selection.choose('item1')}>
+            Choose Item 1
           </button>
-          <button type="button" onClick={() => selection.extend('k3')}>
-            Extend K3
+          <button type="button" onClick={() => selection.extend('item3')}>
+            Extend Item 3
           </button>
-          <button type="button" onClick={() => reorder.move('k3', 0)}>
-            Move K3 First
+          <button type="button" onClick={() => reorder.move('item3', 0)}>
+            Move Item 3 First
           </button>
           <VirtualList
             rows={vRows}
@@ -501,10 +501,10 @@ describe('Shared @ui-sdk Primitives (components/ui/* & Upgraded Primitives)', ()
 
     render(<HooksHarness />);
     fireEvent.click(screen.getByRole('button', { name: 'Run Typeahead' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Choose K1' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Extend K3' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Move K3 First' }));
-    expect(screen.getByTestId('hook-state')).toHaveTextContent('1|k1,k2,k3|k3,k1,k2');
+    fireEvent.click(screen.getByRole('button', { name: 'Choose Item 1' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Extend Item 3' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Move Item 3 First' }));
+    expect(screen.getByTestId('hook-state')).toHaveTextContent('1|item1,item2,item3|item3,item1,item2');
 
     const stop1 = screen.getByRole('button', { name: 'Stop 1' });
     const stop2 = screen.getByRole('button', { name: 'Stop 2' });
@@ -773,7 +773,7 @@ describe('Console Shell Version Tag (App.tsx)', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders .sbx-version-tag as v2.4.0 inside the console rail', async () => {
+  it('renders .sbx-version-tag as v3.0.0 inside the console rail', async () => {
     vi.stubGlobal('fetch', createShellFetchMock());
     window.history.replaceState(null, '', '/posture');
     const { container } = render(<App />);
@@ -781,7 +781,7 @@ describe('Console Shell Version Tag (App.tsx)', () => {
 
     const tag = container.querySelector('.sbx-version-tag');
     expect(tag).not.toBeNull();
-    expect(tag).toHaveTextContent('v2.4.0');
+    expect(tag).toHaveTextContent('v3.0.0');
     expect(window.__SIEMBOX_AGENT__).toBeDefined();
   });
 
@@ -984,9 +984,6 @@ describe('Console Shell Version Tag (App.tsx)', () => {
             retention_metrics_days: 90,
             quota_bytes: 10 * 1024 * 1024 * 1024,
             platform_quota_bytes: 50 * 1024 * 1024 * 1024,
-            k2_consume_enabled: false,
-            k2_stream_id: '',
-            k2_start_at: 'latest',
             updated_at: nowNs,
           },
           instance_settings: {

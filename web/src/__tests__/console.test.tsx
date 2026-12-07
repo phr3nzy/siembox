@@ -865,7 +865,7 @@ describe('Siembox Operator Web Console (Task 6)', () => {
       return baseFetch(input, init);
     });
     render(<App />);
-    await screen.findByText('Connected');
+    await screen.findByRole('button', { name: 'Workspace acme-sec' });
 
     // Navigate to Scans via G -> C chord
     fireEvent.keyDown(window, { key: 'g' });

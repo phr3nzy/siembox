@@ -96,10 +96,6 @@ func (s *Server) writePrometheusMetrics(w http.ResponseWriter, r *http.Request) 
 		fmt.Fprintln(&sb, "# TYPE siembox_webhook_dropped_total counter")
 		fmt.Fprintf(&sb, "siembox_webhook_dropped_total %d\n", s.coord.WebhookDrops())
 
-		fmt.Fprintln(&sb, "# HELP siembox_k2_dropped_total Total Cloudflare K2 mirror events dropped due to full queue.")
-		fmt.Fprintln(&sb, "# TYPE siembox_k2_dropped_total counter")
-		fmt.Fprintf(&sb, "siembox_k2_dropped_total %d\n", s.coord.K2ProducerDropped())
-
 		if s.coord.Meta() != nil {
 			fmt.Fprintln(&sb, "# HELP siembox_sqlite_write_epoch Monotonic SQLite metadata write commit counter.")
 			fmt.Fprintln(&sb, "# TYPE siembox_sqlite_write_epoch counter")

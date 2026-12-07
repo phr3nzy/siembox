@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@ui-sdk/react/button';
 import { OverlayHost } from '@ui-sdk/react/overlays';
 import { SiemboxApiClient } from './api/client';
@@ -42,8 +42,12 @@ import {
 } from '@siembox/ui/react';
 import { CommandPalette } from './components/CommandPalette';
 import { AuthModal } from './components/AuthModal';
-import { SettingsModal } from './components/SettingsModal';
-import { SetupWizardModal } from './components/SetupWizardModal';
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const SetupWizardModal = lazy(() =>
+  import('./components/SetupWizardModal').then((m) => ({ default: m.SetupWizardModal }))
+);
 import { Drawer } from '@siembox/ui/react';
 import { Tooltip } from '@siembox/ui/react';
 import { ToastHost, toast } from '@siembox/ui/react';
@@ -69,14 +73,36 @@ import {
   useRovingFocus,
 } from '@siembox/ui/react';
 import { WorkspaceSkeleton } from '@siembox/ui/react';
-import { PostureView, type PostureRouteSync } from './views/PostureView';
-import { OverviewView } from './views/OverviewView';
-import { ExplorerView, type ExplorerRouteSync } from './views/ExplorerView';
-import { TracesView, type TracesRouteSync } from './views/TracesView';
-import { MetricsView } from './views/MetricsView';
-import { SiemView, type SiemRouteSync } from './views/SiemView';
-import { ScansView, type ScansRouteSync } from './views/ScansView';
-import { OnboardingView } from './views/OnboardingView';
+import type { PostureRouteSync } from './views/PostureView';
+import type { ExplorerRouteSync } from './views/ExplorerView';
+import type { TracesRouteSync } from './views/TracesView';
+import type { SiemRouteSync } from './views/SiemView';
+import type { ScansRouteSync } from './views/ScansView';
+
+const PostureView = lazy(() =>
+  import('./views/PostureView').then((m) => ({ default: m.PostureView }))
+);
+const OverviewView = lazy(() =>
+  import('./views/OverviewView').then((m) => ({ default: m.OverviewView }))
+);
+const ExplorerView = lazy(() =>
+  import('./views/ExplorerView').then((m) => ({ default: m.ExplorerView }))
+);
+const TracesView = lazy(() =>
+  import('./views/TracesView').then((m) => ({ default: m.TracesView }))
+);
+const MetricsView = lazy(() =>
+  import('./views/MetricsView').then((m) => ({ default: m.MetricsView }))
+);
+const SiemView = lazy(() =>
+  import('./views/SiemView').then((m) => ({ default: m.SiemView }))
+);
+const ScansView = lazy(() =>
+  import('./views/ScansView').then((m) => ({ default: m.ScansView }))
+);
+const OnboardingView = lazy(() =>
+  import('./views/OnboardingView').then((m) => ({ default: m.OnboardingView }))
+);
 import './styles/console.css';
 
 interface ConsoleNavItem {
@@ -228,6 +254,15 @@ export function App() {
       (!principal && authStatus?.demo_enabled)
   );
   const authRequiredGate = Boolean(!booting && !principal && !authStatus?.demo_enabled);
+  const settingsActive = settingsOpen && !authRequiredGate;
+  const [settingsMounted, setSettingsMounted] = useState(false);
+  if (settingsActive && !settingsMounted) {
+    setSettingsMounted(true);
+  }
+  const [wizardMounted, setWizardMounted] = useState(false);
+  if (wizardOpen && !wizardMounted) {
+    setWizardMounted(true);
+  }
 
   const isDemoRef = useRef(isDemoMode);
   isDemoRef.current = isDemoMode;
@@ -904,7 +939,7 @@ export function App() {
           <SiemboxLogo size={22} alt="" />
           <span>Siembox</span>
         </div>
-        <span className="sbx-version-tag">v2.4.0</span>
+        <span className="sbx-version-tag">v3.0.0</span>
       </div>
 
       <ConsoleNavList
@@ -1006,60 +1041,48 @@ export function App() {
               </HoverCardContent>
             </HoverCard>
 
-            <Popover>
-              <PopoverTrigger
-                render={
-                  <button
-                    type="button"
-                    className={
-                      isDemoMode
-                        ? 'sbx-demo-banner sbx-status-trigger'
-                        : 'sbx-status-pill sbx-status-trigger'
-                    }
-                    aria-label={isDemoMode ? 'READ-ONLY DEMO — Demo mode status' : 'Connected — Workspace status'}
-                  >
-                    {isDemoMode ? 'READ-ONLY DEMO' : 'Connected'}
-                  </button>
-                }
-              />
-              <PopoverContent side="bottom" align="start" className="sbx-topbar-popover">
-                <PopoverArrow />
-                <div className="sbx-topbar-popover-head">
-                  <PopoverTitle>
-                    {isDemoMode ? 'Read-Only Demo Workspace' : 'Live Console Connected'}
-                  </PopoverTitle>
-                  <PopoverClose
-                    aria-label={
-                      isDemoMode ? 'Close demo status' : 'Close connection status'
-                    }
-                  >
-                    <IconClose size={11} />
-                  </PopoverClose>
-                </div>
-                <PopoverDescription>
-                  {isDemoMode
-                    ? 'Exploratory telemetry is active. Configuration updates and destructive operations require signing in.'
-                    : `Connected as ${principal?.email ?? principal?.scope ?? 'operator'} on workspace ${principal?.tenant_id ?? 'default'}.`}
-                </PopoverDescription>
-                <div className="sbx-topbar-popover-actions">
-                  {isDemoMode && (
+            {isDemoMode && (
+              <Popover>
+                <PopoverTrigger
+                  render={
+                    <button
+                      type="button"
+                      className="sbx-demo-banner sbx-status-trigger"
+                      aria-label="READ-ONLY DEMO: Demo mode status"
+                    >
+                      READ-ONLY DEMO
+                    </button>
+                  }
+                />
+                <PopoverContent side="bottom" align="start" className="sbx-topbar-popover">
+                  <PopoverArrow />
+                  <div className="sbx-topbar-popover-head">
+                    <PopoverTitle>Read-Only Demo Workspace</PopoverTitle>
+                    <PopoverClose aria-label="Close demo status">
+                      <IconClose size={11} />
+                    </PopoverClose>
+                  </div>
+                  <PopoverDescription>
+                    Sample data only. Sign in to change settings or update alerts.
+                  </PopoverDescription>
+                  <div className="sbx-topbar-popover-actions">
                     <Button
                       className="sbx-btn sbx-btn-xs sbx-btn-primary"
                       onClick={() => setAuthModalOpen(true)}
                     >
                       <IconLock size={11} /> Sign in
                     </Button>
-                  )}
-                  <Button
-                    className="sbx-btn sbx-btn-xs"
-                    onClick={() => openSettings()}
-                    disabled={authRequiredGate}
-                  >
-                    Settings
-                  </Button>
-                </div>
-              </PopoverContent>
-            </Popover>
+                    <Button
+                      className="sbx-btn sbx-btn-xs"
+                      onClick={() => openSettings()}
+                      disabled={authRequiredGate}
+                    >
+                      Settings
+                    </Button>
+                  </div>
+                </PopoverContent>
+              </Popover>
+            )}
 
             {chordArmed && (
               <span className="sbx-chord-pill" role="status">
@@ -1148,133 +1171,135 @@ export function App() {
           {booting || authRequiredGate ? (
             <WorkspaceSkeleton />
           ) : (
-            <div
-              key={activeView}
-              data-testid={`view-stage-${activeView}`}
-              className="sbx-view-stage"
-              data-instant={stageInstant ? 'true' : 'false'}
-            >
-              {activeView === 'posture' && (
-                <PostureView
-                  api={api}
-                  isDemo={isDemoMode}
-                  initialAsset={route.commandAsset}
-                  initialStoryId={route.commandStoryId}
-                  initialFocus={route.commandFocus}
-                  initialRange={route.commandRange}
-                  onSyncRoute={syncCommandRoute}
-                  onJumpToTrace={jumpToTrace}
-                  onJumpToTracesByService={jumpToTracesByService}
-                  onPivotExplorer={(q) => pivotToExplorer(q, false)}
-                  onJumpToSiem={(opts) => jumpToSiem(opts, false)}
-                  onJumpToScans={(opts) => jumpToScans(opts, false)}
-                />
-              )}
-              {activeView === 'overview' && (
-                <OverviewView
-                  api={api}
-                  onJumpToSiem={(opts) => jumpToSiem(opts, false)}
-                  onJumpToTraces={jumpToTracesByService}
-                  onPivotExplorer={(q) => pivotToExplorer(q, false)}
-                  onJumpToMetrics={(name) => jumpToMetrics(name, false)}
-                  onJumpToScans={(opts) => jumpToScans(opts, false)}
-                />
-              )}
-              {activeView === 'explorer' && (
-                <ExplorerView
-                  api={api}
-                  initialQuery={route.explorerQuery}
-                  initialRange={route.explorerRange}
-                  initialLimit={route.explorerLimit}
-                  initialTail={route.explorerTail}
-                  initialTailSignal={route.explorerTailSignal}
-                  initialTailFilter={route.explorerTailFilter}
-                  onSyncRoute={syncExplorerRoute}
-                  onJumpToTrace={jumpToTrace}
-                />
-              )}
-              {activeView === 'traces' && (
-                <TracesView
-                  api={api}
-                  initialMode={route.tracesMode}
-                  initialTab={route.tracesTab}
-                  initialService={route.traceService}
-                  initialStatus={route.traceStatus}
-                  initialMinMs={route.traceMinMs}
-                  focusedTraceId={route.traceId ?? null}
-                  focusedSpanId={route.spanId ?? null}
-                  onSyncRoute={syncTracesRoute}
-                  onPivotExplorer={(q) => pivotToExplorer(q, false)}
-                />
-              )}
-              {activeView === 'metrics' && (
-                <MetricsView
-                  api={api}
-                  initialName={route.metricName}
-                  initialStep={route.metricStep}
-                  initialShowQuantiles={route.metricQuantiles}
-                  onSyncRoute={syncMetricsRoute}
-                  onJumpToTrace={jumpToTrace}
-                />
-              )}
-              {activeView === 'siem' && (
-                <SiemView
-                  api={api}
-                  isDemo={isDemoMode}
-                  initialTab={route.siemTab ?? 'signals'}
-                  initialSeverity={route.siemSeverity}
-                  initialStatus={route.siemStatus}
-                  initialTechnique={route.siemTechnique}
-                  initialFilter={route.siemFilter}
-                  initialCaseId={route.siemCaseId}
-                  initialRuleId={route.siemRuleId}
-                  onSyncRoute={syncSiemRoute}
-                  onJumpToTrace={jumpToTrace}
-                  onPivotExplorer={(q) => pivotToExplorer(q, false)}
-                  onOpenSettings={openSettings}
-                />
-              )}
-              {activeView === 'scans' && (
-                <ScansView
-                  api={api}
-                  isDemo={isDemoMode}
-                  initialTab={route.scansTab}
-                  initialStatus={route.scansStatus}
-                  initialSeverity={route.scansSeverity}
-                  initialScanner={route.scansScanner}
-                  initialCategory={route.scansCategory}
-                  initialRuntime={route.scansRuntime}
-                  initialFilter={route.scansFilter}
-                  initialFindingId={route.scansFindingId}
-                  initialSnippet={route.scansSnippet}
-                  onSyncRoute={syncScansRoute}
-                  onPivotExplorer={(q) => pivotToExplorer(q, false)}
-                  onJumpToTraces={jumpToTracesByService}
-                  onJumpToSiem={(opts) => jumpToSiem(opts, false)}
-                />
-              )}
-              {activeView === 'onboarding' && (
-                <OnboardingView
-                  api={api}
-                  principal={principal}
-                  isDemo={isDemoMode}
-                  initialSnippet={route.onboardingSnippet}
-                  onSyncRoute={(snippet) =>
-                    commitRoute(
-                      (prev) => ({
-                        ...prev,
-                        view: 'onboarding',
-                        onboardingSnippet: snippet,
-                      }),
-                      { replace: true }
-                    )
-                  }
-                  onOpenAuthModal={() => setAuthModalOpen(true)}
-                  onOpenWizard={() => setWizardOpen(true)}
-                  onOpenSettings={openSettings}
-                />
-              )}
-            </div>
+            <Suspense fallback={<WorkspaceSkeleton />}>
+              <div
+                key={activeView}
+                data-testid={`view-stage-${activeView}`}
+                className="sbx-view-stage"
+                data-instant={stageInstant ? 'true' : 'false'}
+              >
+                {activeView === 'posture' && (
+                  <PostureView
+                    api={api}
+                    isDemo={isDemoMode}
+                    initialAsset={route.commandAsset}
+                    initialStoryId={route.commandStoryId}
+                    initialFocus={route.commandFocus}
+                    initialRange={route.commandRange}
+                    onSyncRoute={syncCommandRoute}
+                    onJumpToTrace={jumpToTrace}
+                    onJumpToTracesByService={jumpToTracesByService}
+                    onPivotExplorer={(q) => pivotToExplorer(q, false)}
+                    onJumpToSiem={(opts) => jumpToSiem(opts, false)}
+                    onJumpToScans={(opts) => jumpToScans(opts, false)}
+                  />
+                )}
+                {activeView === 'overview' && (
+                  <OverviewView
+                    api={api}
+                    onJumpToSiem={(opts) => jumpToSiem(opts, false)}
+                    onJumpToTraces={jumpToTracesByService}
+                    onPivotExplorer={(q) => pivotToExplorer(q, false)}
+                    onJumpToMetrics={(name) => jumpToMetrics(name, false)}
+                    onJumpToScans={(opts) => jumpToScans(opts, false)}
+                  />
+                )}
+                {activeView === 'explorer' && (
+                  <ExplorerView
+                    api={api}
+                    initialQuery={route.explorerQuery}
+                    initialRange={route.explorerRange}
+                    initialLimit={route.explorerLimit}
+                    initialTail={route.explorerTail}
+                    initialTailSignal={route.explorerTailSignal}
+                    initialTailFilter={route.explorerTailFilter}
+                    onSyncRoute={syncExplorerRoute}
+                    onJumpToTrace={jumpToTrace}
+                  />
+                )}
+                {activeView === 'traces' && (
+                  <TracesView
+                    api={api}
+                    initialMode={route.tracesMode}
+                    initialTab={route.tracesTab}
+                    initialService={route.traceService}
+                    initialStatus={route.traceStatus}
+                    initialMinMs={route.traceMinMs}
+                    focusedTraceId={route.traceId ?? null}
+                    focusedSpanId={route.spanId ?? null}
+                    onSyncRoute={syncTracesRoute}
+                    onPivotExplorer={(q) => pivotToExplorer(q, false)}
+                  />
+                )}
+                {activeView === 'metrics' && (
+                  <MetricsView
+                    api={api}
+                    initialName={route.metricName}
+                    initialStep={route.metricStep}
+                    initialShowQuantiles={route.metricQuantiles}
+                    onSyncRoute={syncMetricsRoute}
+                    onJumpToTrace={jumpToTrace}
+                  />
+                )}
+                {activeView === 'siem' && (
+                  <SiemView
+                    api={api}
+                    isDemo={isDemoMode}
+                    initialTab={route.siemTab ?? 'signals'}
+                    initialSeverity={route.siemSeverity}
+                    initialStatus={route.siemStatus}
+                    initialTechnique={route.siemTechnique}
+                    initialFilter={route.siemFilter}
+                    initialCaseId={route.siemCaseId}
+                    initialRuleId={route.siemRuleId}
+                    onSyncRoute={syncSiemRoute}
+                    onJumpToTrace={jumpToTrace}
+                    onPivotExplorer={(q) => pivotToExplorer(q, false)}
+                    onOpenSettings={openSettings}
+                  />
+                )}
+                {activeView === 'scans' && (
+                  <ScansView
+                    api={api}
+                    isDemo={isDemoMode}
+                    initialTab={route.scansTab}
+                    initialStatus={route.scansStatus}
+                    initialSeverity={route.scansSeverity}
+                    initialScanner={route.scansScanner}
+                    initialCategory={route.scansCategory}
+                    initialRuntime={route.scansRuntime}
+                    initialFilter={route.scansFilter}
+                    initialFindingId={route.scansFindingId}
+                    initialSnippet={route.scansSnippet}
+                    onSyncRoute={syncScansRoute}
+                    onPivotExplorer={(q) => pivotToExplorer(q, false)}
+                    onJumpToTraces={jumpToTracesByService}
+                    onJumpToSiem={(opts) => jumpToSiem(opts, false)}
+                  />
+                )}
+                {activeView === 'onboarding' && (
+                  <OnboardingView
+                    api={api}
+                    principal={principal}
+                    isDemo={isDemoMode}
+                    initialSnippet={route.onboardingSnippet}
+                    onSyncRoute={(snippet) =>
+                      commitRoute(
+                        (prev) => ({
+                          ...prev,
+                          view: 'onboarding',
+                          onboardingSnippet: snippet,
+                        }),
+                        { replace: true }
+                      )
+                    }
+                    onOpenAuthModal={() => setAuthModalOpen(true)}
+                    onOpenWizard={() => setWizardOpen(true)}
+                    onOpenSettings={openSettings}
+                  />
+                )}
+              </div>
+            </Suspense>
           )}
         </main>
       </div>
@@ -1291,35 +1316,43 @@ export function App() {
         onOpenSetupWizard={() => setWizardOpen(true)}
       />
 
-      <SettingsModal
-        open={settingsOpen && !authRequiredGate}
-        initialSection={settingsSection}
-        api={api}
-        principal={principal}
-        isDemo={isDemoMode}
-        onClose={closeSettings}
-        onSectionChange={handleSettingsSectionChange}
-        onOpenWizard={() => {
-          closeSettings();
-          setWizardOpen(true);
-        }}
-        onPivotExplorer={(q) => {
-          closeSettings();
-          pivotToExplorer(q, false);
-        }}
-      />
+      {settingsMounted && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            open={settingsActive}
+            initialSection={settingsSection}
+            api={api}
+            principal={principal}
+            isDemo={isDemoMode}
+            onClose={closeSettings}
+            onSectionChange={handleSettingsSectionChange}
+            onOpenWizard={() => {
+              closeSettings();
+              setWizardOpen(true);
+            }}
+            onPivotExplorer={(q) => {
+              closeSettings();
+              pivotToExplorer(q, false);
+            }}
+          />
+        </Suspense>
+      )}
 
-      <SetupWizardModal
-        open={wizardOpen}
-        api={api}
-        principal={principal}
-        isDemo={isDemoMode}
-        onClose={() => setWizardOpen(false)}
-        onComplete={() => {
-          setWizardOpen(false);
-          navigateView('posture', false);
-        }}
-      />
+      {wizardMounted && (
+        <Suspense fallback={null}>
+          <SetupWizardModal
+            open={wizardOpen}
+            api={api}
+            principal={principal}
+            isDemo={isDemoMode}
+            onClose={() => setWizardOpen(false)}
+            onComplete={() => {
+              setWizardOpen(false);
+              navigateView('posture', false);
+            }}
+          />
+        </Suspense>
+      )}
 
       <AuthModal
         open={authModalOpen || authRequiredGate}

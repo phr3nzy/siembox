@@ -66,106 +66,158 @@ func NewOTLPHTTPHandler(sink Sink, tenants *tenant.Service, metaStore *meta.Stor
 
 // HandleLogs ingests OTLP ExportLogsServiceRequest payloads over HTTP Protobuf or JSON.
 func (h *OTLPHTTPHandler) HandleLogs(w http.ResponseWriter, r *http.Request) {
-	tenantID, payload, isJSON, ok := h.prepareOTLPRequest(w, r)
+	tenantID, payload, pooledBuf, isJSON, ok := h.prepareOTLPRequest(w, r)
 	if !ok {
 		return
 	}
 
-	var req collogspb.ExportLogsServiceRequest
-	if err := unmarshalOTLP(payload, isJSON, &req); err != nil {
+	var (
+		rows []model.LogRecord
+		err  error
+	)
+	if !isJSON {
+		rows, err = DecodeOTLPLogsProto(tenantID, payload, time.Now())
+	} else {
+		var req collogspb.ExportLogsServiceRequest
+		err = unmarshalOTLP(payload, true, &req)
+		if err == nil {
+			rows = ConvertOTLPLogs(tenantID, &req, time.Now())
+		}
+	}
+	releaseIngestBuf(pooledBuf)
+	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid OTLP logs payload: %v", err))
 		return
 	}
 
-	rows := ConvertOTLPLogs(tenantID, &req, time.Now())
 	if len(rows) > 0 && h.sink != nil {
 		if err := h.sink.IngestLogs(r.Context(), tenantID, rows); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 	}
-	writeOTLPResponse(w, isJSON, &collogspb.ExportLogsServiceResponse{})
+	writeOTLPEmptyOK(w, isJSON)
 }
 
 // HandleTraces ingests OTLP ExportTraceServiceRequest payloads over HTTP Protobuf or JSON.
 func (h *OTLPHTTPHandler) HandleTraces(w http.ResponseWriter, r *http.Request) {
-	tenantID, payload, isJSON, ok := h.prepareOTLPRequest(w, r)
+	tenantID, payload, pooledBuf, isJSON, ok := h.prepareOTLPRequest(w, r)
 	if !ok {
 		return
 	}
 
-	var req coltracepb.ExportTraceServiceRequest
-	if err := unmarshalOTLP(payload, isJSON, &req); err != nil {
+	var (
+		rows []model.SpanRecord
+		err  error
+	)
+	if !isJSON {
+		rows, err = DecodeOTLPTracesProto(tenantID, payload, time.Now())
+	} else {
+		var req coltracepb.ExportTraceServiceRequest
+		err = unmarshalOTLP(payload, true, &req)
+		if err == nil {
+			rows = ConvertOTLPTraces(tenantID, &req, time.Now())
+		}
+	}
+	releaseIngestBuf(pooledBuf)
+	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid OTLP traces payload: %v", err))
 		return
 	}
 
-	rows := ConvertOTLPTraces(tenantID, &req, time.Now())
 	if len(rows) > 0 && h.sink != nil {
 		if err := h.sink.IngestSpans(r.Context(), tenantID, rows); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 	}
-	writeOTLPResponse(w, isJSON, &coltracepb.ExportTraceServiceResponse{})
+	writeOTLPEmptyOK(w, isJSON)
 }
 
 // HandleMetrics ingests OTLP ExportMetricsServiceRequest payloads over HTTP Protobuf or JSON.
 func (h *OTLPHTTPHandler) HandleMetrics(w http.ResponseWriter, r *http.Request) {
-	tenantID, payload, isJSON, ok := h.prepareOTLPRequest(w, r)
+	tenantID, payload, pooledBuf, isJSON, ok := h.prepareOTLPRequest(w, r)
 	if !ok {
 		return
 	}
 
-	var req colmetricspb.ExportMetricsServiceRequest
-	if err := unmarshalOTLP(payload, isJSON, &req); err != nil {
+	var (
+		rows []model.MetricPoint
+		err  error
+	)
+	if !isJSON {
+		rows, err = DecodeOTLPMetricsProto(tenantID, payload, time.Now())
+	} else {
+		var req colmetricspb.ExportMetricsServiceRequest
+		err = unmarshalOTLP(payload, true, &req)
+		if err == nil {
+			rows = ConvertOTLPMetrics(tenantID, &req, time.Now())
+		}
+	}
+	releaseIngestBuf(pooledBuf)
+	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid OTLP metrics payload: %v", err))
 		return
 	}
 
-	rows := ConvertOTLPMetrics(tenantID, &req, time.Now())
 	if len(rows) > 0 && h.sink != nil {
 		if err := h.sink.IngestMetrics(r.Context(), tenantID, rows); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 	}
-	writeOTLPResponse(w, isJSON, &colmetricspb.ExportMetricsServiceResponse{})
+	writeOTLPEmptyOK(w, isJSON)
 }
 
-func (h *OTLPHTTPHandler) prepareOTLPRequest(w http.ResponseWriter, r *http.Request) (tenantID string, payload []byte, isJSON bool, ok bool) {
-	tenantID, payload, ok = h.authenticateAndReadBody(w, r)
+func (h *OTLPHTTPHandler) prepareOTLPRequest(w http.ResponseWriter, r *http.Request) (tenantID string, payload []byte, pooledBuf *[]byte, isJSON bool, ok bool) {
+	tenantID, payload, pooledBuf, ok = h.authenticateAndReadBodyPooled(w, r)
 	if !ok {
-		return "", nil, false, false
+		return "", nil, nil, false, false
 	}
 
 	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
 	if ct == "" {
 		trimmed := bytes.TrimSpace(payload)
 		isJSON = len(trimmed) > 0 && trimmed[0] == '{'
-		return tenantID, payload, isJSON, true
+		return tenantID, payload, pooledBuf, isJSON, true
 	}
 
 	mediaType, _, err := mime.ParseMediaType(ct)
 	if err != nil {
+		releaseIngestBuf(pooledBuf)
 		writeJSONError(w, http.StatusUnsupportedMediaType, "invalid Content-Type header")
-		return "", nil, false, false
+		return "", nil, nil, false, false
 	}
 	switch strings.ToLower(mediaType) {
 	case "application/x-protobuf", "application/protobuf":
-		return tenantID, payload, false, true
+		return tenantID, payload, pooledBuf, false, true
 	case "application/json":
-		return tenantID, payload, true, true
+		return tenantID, payload, pooledBuf, true, true
 	default:
+		releaseIngestBuf(pooledBuf)
 		writeJSONError(w, http.StatusUnsupportedMediaType, fmt.Sprintf("unsupported Content-Type %q", mediaType))
-		return "", nil, false, false
+		return "", nil, nil, false, false
 	}
 }
 
 func (h *OTLPHTTPHandler) authenticateAndReadBody(w http.ResponseWriter, r *http.Request) (string, []byte, bool) {
+	tenantID, payload, pooledBuf, ok := h.authenticateAndReadBodyPooled(w, r)
+	if !ok {
+		return "", nil, false
+	}
+	if pooledBuf == nil {
+		return tenantID, payload, true
+	}
+	out := make([]byte, len(payload))
+	copy(out, payload)
+	releaseIngestBuf(pooledBuf)
+	return tenantID, out, true
+}
+
+func (h *OTLPHTTPHandler) authenticateAndReadBodyPooled(w http.ResponseWriter, r *http.Request) (string, []byte, *[]byte, bool) {
 	if r.Method != http.MethodPost {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return "", nil, false
+		return "", nil, nil, false
 	}
 
 	tenantID := "default"
@@ -175,19 +227,19 @@ func (h *OTLPHTTPHandler) authenticateAndReadBody(w http.ResponseWriter, r *http
 		if err != nil {
 			if errors.Is(err, tenant.ErrUnauthorized) {
 				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
-				return "", nil, false
+				return "", nil, nil, false
 			}
 			writeJSONError(w, http.StatusInternalServerError, "authentication error")
-			return "", nil, false
+			return "", nil, nil, false
 		}
 		if !p.CanIngest() {
 			writeJSONError(w, http.StatusForbidden, "api key scope cannot ingest")
-			return "", nil, false
+			return "", nil, nil, false
 		}
 		tenantID = p.TenantID
 	}
 
-	payload, err := readBoundedBody(r)
+	payload, pooledBuf, err := readBoundedBodyPooled(r)
 	if err != nil {
 		switch {
 		case errors.Is(err, errPayloadTooLarge):
@@ -197,7 +249,7 @@ func (h *OTLPHTTPHandler) authenticateAndReadBody(w http.ResponseWriter, r *http
 		default:
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 		}
-		return "", nil, false
+		return "", nil, nil, false
 	}
 
 	if h.tenants != nil {
@@ -206,11 +258,13 @@ func (h *OTLPHTTPHandler) authenticateAndReadBody(w http.ResponseWriter, r *http
 			var err error
 			diskBytes, err = h.meta.TenantStorageBytes(r.Context(), tenantID)
 			if err != nil {
+				releaseIngestBuf(pooledBuf)
 				writeJSONError(w, http.StatusInternalServerError, "failed to check storage quota")
-				return "", nil, false
+				return "", nil, nil, false
 			}
 		}
 		if err := h.tenants.AllowIngest(tenantID, int64(len(payload)), diskBytes); err != nil {
+			releaseIngestBuf(pooledBuf)
 			switch {
 			case errors.Is(err, tenant.ErrQuotaExceeded):
 				writeJSONError(w, http.StatusInsufficientStorage, err.Error())
@@ -221,32 +275,66 @@ func (h *OTLPHTTPHandler) authenticateAndReadBody(w http.ResponseWriter, r *http
 			default:
 				writeJSONError(w, http.StatusInternalServerError, err.Error())
 			}
-			return "", nil, false
+			return "", nil, nil, false
 		}
 	}
 
-	return tenantID, payload, true
+	return tenantID, payload, pooledBuf, true
 }
+
+const maxPooledIngestBufCap = 1 << 20
 
 var (
 	gzipReaderPool sync.Pool
 	zstdReaderPool sync.Pool
+	ingestBufPool  = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 16384)
+			return &b
+		},
+	}
+	bytesReaderPool = sync.Pool{
+		New: func() any {
+			return &bytes.Reader{}
+		},
+	}
 )
 
-func readBoundedStream(r io.Reader, hint int64, limit int) ([]byte, error) {
-	initCap := 512
-	if hint > 0 {
-		if hint >= int64(limit) {
-			initCap = limit + 1
-		} else if int(hint)+1 > initCap {
-			initCap = int(hint) + 1
-		}
+func releaseIngestBuf(bp *[]byte) {
+	if bp == nil {
+		return
 	}
-	buf := make([]byte, 0, initCap)
+	if cap(*bp) <= maxPooledIngestBufCap {
+		*bp = (*bp)[:0]
+		ingestBufPool.Put(bp)
+	}
+}
+
+func readBoundedStreamPooled(r io.Reader, hint int64, limit int) ([]byte, *[]byte, error) {
+	var (
+		buf []byte
+		bp  *[]byte
+	)
+	if hint <= maxPooledIngestBufCap {
+		bp = ingestBufPool.Get().(*[]byte)
+		buf = (*bp)[:0]
+	} else {
+		initCap := int(hint) + 1
+		if initCap > limit+1 {
+			initCap = limit + 1
+		}
+		buf = make([]byte, 0, initCap)
+	}
+	if hint > 0 && int(hint)+1 > cap(buf) && int(hint)+1 <= limit+1 {
+		nb := make([]byte, 0, int(hint)+1)
+		buf = nb
+	}
+
 	for {
 		if len(buf) == cap(buf) {
 			if len(buf) > limit {
-				return nil, errPayloadTooLarge
+				releaseIngestBuf(bp)
+				return nil, nil, errPayloadTooLarge
 			}
 			newCap := cap(buf) * 2
 			if newCap > limit+1 {
@@ -262,38 +350,54 @@ func readBoundedStream(r io.Reader, hint int64, limit int) ([]byte, error) {
 		n, err := r.Read(buf[len(buf):cap(buf)])
 		buf = buf[:len(buf)+n]
 		if len(buf) > limit {
-			return nil, errPayloadTooLarge
+			releaseIngestBuf(bp)
+			return nil, nil, errPayloadTooLarge
 		}
 		if err == io.EOF {
-			return buf, nil
+			if bp != nil {
+				*bp = buf
+			}
+			return buf, bp, nil
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", errMalformedEncoding, err)
+			releaseIngestBuf(bp)
+			return nil, nil, fmt.Errorf("%w: %v", errMalformedEncoding, err)
 		}
 	}
 }
 
-func readBoundedBody(r *http.Request) ([]byte, error) {
+func readBoundedStream(r io.Reader, hint int64, limit int) ([]byte, error) {
+	buf, _, err := readBoundedStreamPooled(r, hint, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, len(buf))
+	copy(out, buf)
+	return out, nil
+}
+
+func readBoundedBodyPooled(r *http.Request) ([]byte, *[]byte, error) {
 	if r.Body == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	defer func() { _ = r.Body.Close() }()
 
 	if r.ContentLength > MaxIngestBodyBytes {
-		return nil, errPayloadTooLarge
+		return nil, nil, errPayloadTooLarge
 	}
 
-	raw, err := readBoundedStream(r.Body, r.ContentLength, MaxIngestBodyBytes)
+	raw, rawPoolPtr, err := readBoundedStreamPooled(r.Body, r.ContentLength, MaxIngestBodyBytes)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	enc := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
 	switch enc {
 	case "", "identity":
-		return raw, nil
+		return raw, rawPoolPtr, nil
 	case "gzip", "x-gzip":
-		br := bytes.NewReader(raw)
+		br := bytesReaderPool.Get().(*bytes.Reader)
+		br.Reset(raw)
 		var gz *gzip.Reader
 		if pooled := gzipReaderPool.Get(); pooled != nil {
 			gz = pooled.(*gzip.Reader)
@@ -302,18 +406,25 @@ func readBoundedBody(r *http.Request) ([]byte, error) {
 			gz, err = gzip.NewReader(br)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", errMalformedEncoding, err)
+			br.Reset(nil)
+			bytesReaderPool.Put(br)
+			releaseIngestBuf(rawPoolPtr)
+			return nil, nil, fmt.Errorf("%w: %v", errMalformedEncoding, err)
 		}
 
-		decoded, decErr := readBoundedStream(gz, int64(len(raw))*3, MaxIngestBodyBytes)
+		decoded, decPoolPtr, decErr := readBoundedStreamPooled(gz, int64(len(raw))*3, MaxIngestBodyBytes)
 		_ = gz.Close()
-		gzipReaderPool.Put(gz)
+		br.Reset(nil)
+		bytesReaderPool.Put(br)
+		releaseIngestBuf(rawPoolPtr)
 		if decErr != nil {
-			return nil, decErr
+			return nil, nil, decErr
 		}
-		return decoded, nil
+		gzipReaderPool.Put(gz)
+		return decoded, decPoolPtr, nil
 	case "zstd":
-		br := bytes.NewReader(raw)
+		br := bytesReaderPool.Get().(*bytes.Reader)
+		br.Reset(raw)
 		var zr *zstd.Decoder
 		if pooled := zstdReaderPool.Get(); pooled != nil {
 			zr = pooled.(*zstd.Decoder)
@@ -326,19 +437,40 @@ func readBoundedBody(r *http.Request) ([]byte, error) {
 			)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", errMalformedEncoding, err)
+			br.Reset(nil)
+			bytesReaderPool.Put(br)
+			releaseIngestBuf(rawPoolPtr)
+			return nil, nil, fmt.Errorf("%w: %v", errMalformedEncoding, err)
 		}
 
-		decoded, decErr := readBoundedStream(zr, int64(len(raw))*3, MaxIngestBodyBytes)
+		decoded, decPoolPtr, decErr := readBoundedStreamPooled(zr, int64(len(raw))*3, MaxIngestBodyBytes)
 		_ = zr.Reset(nil)
-		zstdReaderPool.Put(zr)
+		br.Reset(nil)
+		bytesReaderPool.Put(br)
+		releaseIngestBuf(rawPoolPtr)
 		if decErr != nil {
-			return nil, decErr
+			return nil, nil, decErr
 		}
-		return decoded, nil
+		zstdReaderPool.Put(zr)
+		return decoded, decPoolPtr, nil
 	default:
-		return nil, errUnsupportedMedia
+		releaseIngestBuf(rawPoolPtr)
+		return nil, nil, errUnsupportedMedia
 	}
+}
+
+func readBoundedBody(r *http.Request) ([]byte, error) {
+	buf, bp, err := readBoundedBodyPooled(r)
+	if err != nil {
+		return nil, err
+	}
+	if bp == nil {
+		return buf, nil
+	}
+	out := make([]byte, len(buf))
+	copy(out, buf)
+	releaseIngestBuf(bp)
+	return out, nil
 }
 
 func unmarshalOTLP(payload []byte, isJSON bool, msg proto.Message) error {
@@ -460,6 +592,19 @@ func normalizeOTLPJSONHexIDs(payload []byte) ([]byte, error) {
 	}
 	out = append(out, payload[lastCopy:]...)
 	return out, nil
+}
+
+var emptyOTLPJSONResponse = []byte("{}")
+
+func writeOTLPEmptyOK(w http.ResponseWriter, isJSON bool) {
+	if isJSON {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(emptyOTLPJSONResponse)
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-protobuf")
+	w.WriteHeader(http.StatusOK)
 }
 
 func writeOTLPResponse(w http.ResponseWriter, isJSON bool, msg proto.Message) {
