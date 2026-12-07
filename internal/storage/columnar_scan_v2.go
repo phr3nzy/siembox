@@ -4013,7 +4013,7 @@ func (e *Engine) TryAggregateLogSegment(
 
 	pf, closeFn, err := e.openSegmentParquet(ctx, seg)
 	if err != nil {
-		if isMissingBlobErr(err) {
+		if isMissingBlobErr(err) && !opts.Strict {
 			return 0, true, true, nil
 		}
 		return 0, false, false, err

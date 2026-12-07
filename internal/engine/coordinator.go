@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,6 +34,17 @@ import (
 	"github.com/phr3nzy/siembox/internal/tenant"
 	"github.com/phr3nzy/siembox/internal/traces"
 	"github.com/phr3nzy/siembox/internal/wal"
+)
+
+var (
+	// ErrClosed is returned when an ingest operation is attempted after Coordinator.Close begins.
+	ErrClosed = errors.New("engine: coordinator is closed")
+	// ErrBackpressure is returned when buffered L0 bytes exceed the configured pending cap.
+	ErrBackpressure = errors.New("engine: l0 buffer backpressure limit exceeded")
+)
+
+const (
+	maxPooledWALBatchCap = 4 << 20
 )
 
 type walBatch struct {
@@ -116,14 +129,18 @@ type Coordinator struct {
 	demo      *demo.Generator
 	bootstrap *tenant.BootstrapResult
 
-	nextSeq       atomic.Uint64
-	webhookDrops  atomic.Uint64
-	tenantLocks   sync.Map // map[string]*sync.Mutex
-	commandEpochs sync.Map // map[string]*atomic.Uint64
+	nextSeq         atomic.Uint64
+	webhookDrops    atomic.Uint64
+	walReplayErrors atomic.Uint64
+	tenantLocks     sync.Map // map[string]*sync.Mutex
+	commandEpochs   sync.Map // map[string]*atomic.Uint64
 
-	l0Mu    sync.Mutex
-	l0      map[tenantSignalKey]*l0Buffer
-	flushMu sync.Mutex
+	ingestFlushMu sync.RWMutex
+	l0Mu          sync.Mutex
+	l0            map[tenantSignalKey]*l0Buffer
+	l0Bytes       int64
+	maxL0Bytes    int64
+	flushMu       sync.Mutex
 
 	rateMu sync.Mutex
 	rates  map[string]*tenantRateRing
@@ -263,6 +280,7 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 	anomalyDet := siem.NewAnomalyDetector(metaStore, cfg.AnomalyWarmupEvents, cfg.AnomalyWarmupDuration)
 	storyCorr := siem.NewStoryCorrelator(metaStore)
 	webhookDisp := siem.NewSafeWebhookClient(cfg.AllowPrivateWebhooks, 5*time.Second)
+	maxL0 := max(cfg.FlushMaxBytes*8, int64(64<<20))
 
 	return &Coordinator{
 		cfg:           cfg,
@@ -282,6 +300,7 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 		metrics:       metricsAgg,
 		topo:          newTopologyRollup(),
 		l0:            make(map[tenantSignalKey]*l0Buffer),
+		maxL0Bytes:    maxL0,
 		rates:         make(map[string]*tenantRateRing),
 		pendingAssets: make(map[runtimeAssetKey]*model.RuntimeAsset),
 		pendingWAF:    make(map[pendingWAFKey]*pendingWAFCounts),
@@ -373,13 +392,16 @@ func (c *Coordinator) Start(ctx context.Context) error {
 	go c.maintenanceLoop(bgCtx)
 
 	c.bgWG.Add(1)
+	go c.compactionLoop(bgCtx)
+
+	c.bgWG.Add(1)
 	go c.webhookWorkerLoop(bgCtx)
 
 	return nil
 }
 
 // Close stops background loops, flushes buffered L0 batches to Parquet, checkpoints SIEM state,
-// and closes WAL and SQLite metadata stores.
+// drains pending compaction tombstones, and closes WAL and SQLite metadata stores.
 func (c *Coordinator) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -389,6 +411,10 @@ func (c *Coordinator) Close() error {
 	c.closed = true
 	cancel := c.bgCancel
 	c.mu.Unlock()
+
+	// Wait for any in-flight Ingest* calls holding ingestFlushMu.RLock to finish WAL+L0 insertion.
+	c.ingestFlushMu.Lock()
+	c.ingestFlushMu.Unlock()
 
 	if cancel != nil {
 		cancel()
@@ -412,6 +438,9 @@ func (c *Coordinator) Close() error {
 	}
 	if c.tenants != nil {
 		_ = c.tenants.FlushLastUsed(ctx)
+	}
+	if c.storage != nil {
+		c.storage.DrainTombstones(ctx, true)
 	}
 	if c.wal != nil {
 		if err := c.wal.Close(); err != nil && firstErr == nil {
@@ -490,7 +519,33 @@ func (c *Coordinator) WebhookDispatcher() *siem.WebhookDispatcher { return c.web
 func (c *Coordinator) Metrics() *metrics.Aggregator               { return c.metrics }
 func (c *Coordinator) BootstrapResult() *tenant.BootstrapResult   { return c.bootstrap }
 func (c *Coordinator) WebhookDrops() uint64                       { return c.webhookDrops.Load() }
+func (c *Coordinator) WALReplayErrors() uint64                    { return c.walReplayErrors.Load() }
 func (c *Coordinator) StartedAt() time.Time                       { return c.startedAt }
+
+// SetMaxPendingL0BytesForTest overrides the L0 backpressure byte cap for deterministic testing.
+func (c *Coordinator) SetMaxPendingL0BytesForTest(n int64) {
+	c.l0Mu.Lock()
+	c.maxL0Bytes = n
+	c.l0Mu.Unlock()
+}
+
+func (c *Coordinator) isClosed() bool {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	return closed
+}
+
+func (c *Coordinator) checkL0Backpressure(incomingApproxBytes int64) bool {
+	c.l0Mu.Lock()
+	limit := c.maxL0Bytes
+	if limit <= 0 {
+		limit = max(c.cfg.FlushMaxBytes*8, int64(64<<20))
+	}
+	over := c.l0Bytes >= limit || c.l0Bytes+incomingApproxBytes > limit
+	c.l0Mu.Unlock()
+	return over
+}
 func (c *Coordinator) ActiveStorageBackend() string {
 	if c == nil || c.storage == nil {
 		return "local"
@@ -534,6 +589,9 @@ func (c *Coordinator) IngestScan(
 ) (*model.ScanIngestResult, error) {
 	if strings.TrimSpace(tenantID) == "" {
 		return nil, errors.New("engine: tenant_id is required")
+	}
+	if c.isClosed() {
+		return nil, ErrClosed
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -666,6 +724,9 @@ func (c *Coordinator) IngestLogs(ctx context.Context, tenantID string, rows []mo
 	if len(rows) == 0 {
 		return nil
 	}
+	if c.isClosed() {
+		return ErrClosed
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -696,9 +757,22 @@ func (c *Coordinator) IngestLogs(ctx context.Context, tenantID string, rows []mo
 		rawNoSeq += rawLogBytesNoSeq(&r, attrRaw)
 	}
 
-	bufPtr := walBatchBufPool.Get().(*[]byte)
 	tmu := c.lockTenant(tenantID)
 	tmu.Lock()
+	c.ingestFlushMu.RLock()
+	if c.isClosed() {
+		c.ingestFlushMu.RUnlock()
+		tmu.Unlock()
+		return ErrClosed
+	}
+	if c.checkL0Backpressure(approxBytes) {
+		c.ingestFlushMu.RUnlock()
+		tmu.Unlock()
+		c.triggerFlush()
+		return ErrBackpressure
+	}
+
+	bufPtr := walBatchBufPool.Get().(*[]byte)
 	baseSeq := c.nextSeq.Add(uint64(len(batch))) - uint64(len(batch))
 	rawBytes := rawNoSeq
 	for i := range batch {
@@ -710,13 +784,16 @@ func (c *Coordinator) IngestLogs(ctx context.Context, tenantID string, rows []mo
 	*bufPtr = payload
 	walSeq, err := c.wal.Append(tenantID, model.SignalLogs, payload, false)
 	payloadLen := int64(len(payload))
-	walBatchBufPool.Put(bufPtr)
+	putWALBatchBuf(bufPtr)
 	if err != nil {
+		c.ingestFlushMu.RUnlock()
 		tmu.Unlock()
 		return err
 	}
-	c.ring.PushLogsOwned(tenantID, batch)
 	shouldFlush := c.appendLogsL0(tenantID, batch, approxBytes, rawBytes, payloadLen, walSeq)
+	c.ingestFlushMu.RUnlock()
+
+	c.ring.PushLogsOwned(tenantID, batch)
 	tmu.Unlock()
 
 	c.observeIngestSignal(tenantID, model.SignalLogs, int64(len(batch)), payloadLen)
@@ -754,6 +831,9 @@ func (c *Coordinator) IngestSpans(ctx context.Context, tenantID string, rows []m
 	}
 	if len(rows) == 0 {
 		return nil
+	}
+	if c.isClosed() {
+		return ErrClosed
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -810,9 +890,22 @@ func (c *Coordinator) IngestSpans(ctx context.Context, tenantID string, rows []m
 		rawNoSeq += rawSpanBytesNoSeq(&r, attrRaw, evRaw)
 	}
 
-	bufPtr := walBatchBufPool.Get().(*[]byte)
 	tmu := c.lockTenant(tenantID)
 	tmu.Lock()
+	c.ingestFlushMu.RLock()
+	if c.isClosed() {
+		c.ingestFlushMu.RUnlock()
+		tmu.Unlock()
+		return ErrClosed
+	}
+	if c.checkL0Backpressure(approxBytes) {
+		c.ingestFlushMu.RUnlock()
+		tmu.Unlock()
+		c.triggerFlush()
+		return ErrBackpressure
+	}
+
+	bufPtr := walBatchBufPool.Get().(*[]byte)
 	baseSeq := c.nextSeq.Add(uint64(len(batch))) - uint64(len(batch))
 	rawBytes := rawNoSeq
 	for i := range batch {
@@ -824,13 +917,16 @@ func (c *Coordinator) IngestSpans(ctx context.Context, tenantID string, rows []m
 	*bufPtr = payload
 	walSeq, err := c.wal.Append(tenantID, model.SignalSpans, payload, false)
 	payloadLen := int64(len(payload))
-	walBatchBufPool.Put(bufPtr)
+	putWALBatchBuf(bufPtr)
 	if err != nil {
+		c.ingestFlushMu.RUnlock()
 		tmu.Unlock()
 		return err
 	}
-	c.ring.PushSpansOwned(tenantID, batch)
 	shouldFlush := c.appendSpansL0(tenantID, batch, approxBytes, rawBytes, payloadLen, walSeq)
+	c.ingestFlushMu.RUnlock()
+
+	c.ring.PushSpansOwned(tenantID, batch)
 	tmu.Unlock()
 
 	c.observeIngestSignal(tenantID, model.SignalSpans, int64(len(batch)), payloadLen)
@@ -873,6 +969,9 @@ func (c *Coordinator) IngestMetrics(ctx context.Context, tenantID string, rows [
 	if len(rows) == 0 {
 		return nil
 	}
+	if c.isClosed() {
+		return ErrClosed
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -910,9 +1009,22 @@ func (c *Coordinator) IngestMetrics(ctx context.Context, tenantID string, rows [
 		rawNoSeq += rawMetricBytesNoSeq(&r, attrRaw)
 	}
 
-	bufPtr := walBatchBufPool.Get().(*[]byte)
 	tmu := c.lockTenant(tenantID)
 	tmu.Lock()
+	c.ingestFlushMu.RLock()
+	if c.isClosed() {
+		c.ingestFlushMu.RUnlock()
+		tmu.Unlock()
+		return ErrClosed
+	}
+	if c.checkL0Backpressure(approxBytes) {
+		c.ingestFlushMu.RUnlock()
+		tmu.Unlock()
+		c.triggerFlush()
+		return ErrBackpressure
+	}
+
+	bufPtr := walBatchBufPool.Get().(*[]byte)
 	baseSeq := c.nextSeq.Add(uint64(len(batch))) - uint64(len(batch))
 	rawBytes := rawNoSeq
 	for i := range batch {
@@ -924,13 +1036,16 @@ func (c *Coordinator) IngestMetrics(ctx context.Context, tenantID string, rows [
 	*bufPtr = payload
 	walSeq, err := c.wal.Append(tenantID, model.SignalMetrics, payload, false)
 	payloadLen := int64(len(payload))
-	walBatchBufPool.Put(bufPtr)
+	putWALBatchBuf(bufPtr)
 	if err != nil {
+		c.ingestFlushMu.RUnlock()
 		tmu.Unlock()
 		return err
 	}
-	c.ring.PushMetricsOwned(tenantID, batch)
 	shouldFlush := c.appendMetricsL0(tenantID, batch, approxBytes, rawBytes, payloadLen, walSeq)
+	c.ingestFlushMu.RUnlock()
+
+	c.ring.PushMetricsOwned(tenantID, batch)
 	tmu.Unlock()
 
 	c.observeIngestSignal(tenantID, model.SignalMetrics, int64(len(batch)), payloadLen)
@@ -950,9 +1065,11 @@ func (c *Coordinator) FlushAll(ctx context.Context) error {
 	c.flushMu.Lock()
 	defer c.flushMu.Unlock()
 
+	c.ingestFlushMu.Lock()
 	c.l0Mu.Lock()
 	if len(c.l0) == 0 {
 		c.l0Mu.Unlock()
+		c.ingestFlushMu.Unlock()
 		return nil
 	}
 	snapshot := make(map[tenantSignalKey]*l0Buffer, len(c.l0))
@@ -963,7 +1080,9 @@ func (c *Coordinator) FlushAll(ctx context.Context) error {
 		snapshot[k] = b
 	}
 	c.l0 = make(map[tenantSignalKey]*l0Buffer)
+	c.l0Bytes = 0
 	c.l0Mu.Unlock()
+	c.ingestFlushMu.Unlock()
 
 	if len(snapshot) == 0 {
 		return nil
@@ -1210,7 +1329,7 @@ func (c *Coordinator) ensureTopologyHydrated(ctx context.Context, tenantID strin
 		if firstLiveSeq > 0 && seg.MinSeq >= firstLiveSeq {
 			continue
 		}
-		_, _, _ = c.storage.ScanSpans(ctx, seg, storage.ScanOptions{Limit: maxHydrate - len(coldSpans)}, func(sp model.SpanRecord) bool {
+		if _, _, scanErr := c.storage.ScanSpans(ctx, seg, storage.ScanOptions{Limit: maxHydrate - len(coldSpans)}, func(sp model.SpanRecord) bool {
 			if sp.TenantID != tenantID {
 				return true
 			}
@@ -1219,7 +1338,10 @@ func (c *Coordinator) ensureTopologyHydrated(ctx context.Context, tenantID strin
 			}
 			coldSpans = append(coldSpans, sp)
 			return len(coldSpans) < maxHydrate
-		})
+		}); scanErr != nil {
+			log.Printf("engine: topology hydration scan failed for tenant=%s segment=%s: %v", tenantID, seg.ID, scanErr)
+			return
+		}
 	}
 
 	if len(coldSpans) > 0 {
@@ -1440,6 +1562,8 @@ func (c *Coordinator) replayWAL(ctx context.Context) error {
 	err = c.wal.Replay(func(walSeq uint64, tenantID string, signal model.SignalType, payload []byte) error {
 		b, err := decodeWALBatch(payload)
 		if err != nil {
+			c.walReplayErrors.Add(1)
+			log.Printf("engine: wal replay decode error at seq=%d tenant=%s signal=%s: %v", walSeq, tenantID, signal, err)
 			return nil
 		}
 		flushedSeq := maxFlushed[tenantSignalKey{tenantID: tenantID, signal: signal}]
@@ -1528,6 +1652,7 @@ func (c *Coordinator) appendLogsL0(tenantID string, rows []model.LogRecord, appr
 	b.totalRows += len(rows)
 	b.bytes += approxBytes
 	b.rawBytes += rawBytes
+	c.l0Bytes += approxBytes
 	if walPayloadBytes > 0 {
 		b.walBytes += walFrameEnvelopeBytes + int64(len(tenantID)) + walPayloadBytes
 	}
@@ -1542,6 +1667,7 @@ func (c *Coordinator) appendSpansL0(tenantID string, rows []model.SpanRecord, ap
 	b.totalRows += len(rows)
 	b.bytes += approxBytes
 	b.rawBytes += rawBytes
+	c.l0Bytes += approxBytes
 	if walPayloadBytes > 0 {
 		b.walBytes += walFrameEnvelopeBytes + int64(len(tenantID)) + walPayloadBytes
 	}
@@ -1556,6 +1682,7 @@ func (c *Coordinator) appendMetricsL0(tenantID string, rows []model.MetricPoint,
 	b.totalRows += len(rows)
 	b.bytes += approxBytes
 	b.rawBytes += rawBytes
+	c.l0Bytes += approxBytes
 	if walPayloadBytes > 0 {
 		b.walBytes += walFrameEnvelopeBytes + int64(len(tenantID)) + walPayloadBytes
 	}
@@ -1589,6 +1716,7 @@ func (c *Coordinator) requeueL0(keys []tenantSignalKey, snapshot map[tenantSigna
 		if old == nil {
 			continue
 		}
+		c.l0Bytes += old.bytes
 		cur := c.l0[k]
 		if cur == nil {
 			c.l0[k] = old
@@ -1618,6 +1746,12 @@ func (c *Coordinator) triggerFlush() {
 
 func (c *Coordinator) flushLoop(ctx context.Context) {
 	defer c.bgWG.Done()
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("engine: flushLoop panic recovered: %v\n%s", r, debug.Stack())
+		}
+	}()
+
 	interval := c.cfg.FlushInterval
 	if interval <= 0 {
 		interval = 10 * time.Second
@@ -1625,24 +1759,53 @@ func (c *Coordinator) flushLoop(ctx context.Context) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	const (
+		minFlushBackoff = 100 * time.Millisecond
+		maxFlushBackoff = 5 * time.Second
+	)
+	var backoff time.Duration
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_ = c.FlushAll(ctx)
 		case <-c.flushNotify:
-			_ = c.FlushAll(ctx)
 		}
+
+		if err := c.FlushAll(ctx); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("engine: flush error: %v", err)
+			if backoff == 0 {
+				backoff = minFlushBackoff
+			} else {
+				backoff = min(backoff*2, maxFlushBackoff)
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			continue
+		}
+		backoff = 0
 	}
 }
 
 func (c *Coordinator) maintenanceLoop(ctx context.Context) {
 	defer c.bgWG.Done()
-	compactTicker := time.NewTicker(1 * time.Minute)
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("engine: maintenanceLoop panic recovered: %v\n%s", r, debug.Stack())
+		}
+	}()
+
 	checkpointTicker := time.NewTicker(30 * time.Second)
 	commandTicker := time.NewTicker(5 * time.Second)
-	defer compactTicker.Stop()
 	defer checkpointTicker.Stop()
 	defer commandTicker.Stop()
 
@@ -1651,17 +1814,59 @@ func (c *Coordinator) maintenanceLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-commandTicker.C:
-			_ = c.FlushCommandBuffers(ctx)
-		case <-compactTicker.C:
-			_, _ = c.storage.EnforceRetention(ctx, "", time.Now().UTC())
-			_, _ = c.storage.CompactOnce(ctx, "")
-			_ = c.meta.PruneCommandState(ctx, time.Now().UTC().UnixNano())
+			if err := c.FlushCommandBuffers(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("engine: flush command buffers error: %v", err)
+			}
 		case <-checkpointTicker.C:
-			_ = c.siem.CheckpointAll(ctx)
+			if err := c.siem.CheckpointAll(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("engine: siem checkpoint error: %v", err)
+			}
 			if c.tenants != nil {
-				_ = c.tenants.FlushLastUsed(ctx)
+				if err := c.tenants.FlushLastUsed(ctx); err != nil && ctx.Err() == nil {
+					log.Printf("engine: tenant flush last_used error: %v", err)
+				}
 			}
 		}
+	}
+}
+
+func (c *Coordinator) compactionLoop(ctx context.Context) {
+	defer c.bgWG.Done()
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("engine: compactionLoop panic recovered: %v\n%s", r, debug.Stack())
+		}
+	}()
+
+	compactTicker := time.NewTicker(1 * time.Minute)
+	defer compactTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-compactTicker.C:
+			c.runCompactionPass(ctx)
+		}
+	}
+}
+
+func (c *Coordinator) runCompactionPass(ctx context.Context) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("engine: compaction pass panic recovered: %v\n%s", r, debug.Stack())
+		}
+	}()
+	c.storage.DrainTombstones(ctx, false)
+	if _, err := c.storage.EnforceRetention(ctx, "", time.Now().UTC()); err != nil && ctx.Err() == nil {
+		log.Printf("engine: enforce retention error: %v", err)
+	}
+	if _, err := c.storage.CompactOnce(ctx, ""); err != nil && ctx.Err() == nil {
+		log.Printf("engine: compaction error: %v", err)
+	}
+	c.storage.DrainTombstones(ctx, false)
+	if err := c.meta.PruneCommandState(ctx, time.Now().UTC().UnixNano()); err != nil && ctx.Err() == nil {
+		log.Printf("engine: prune command state error: %v", err)
 	}
 }
 
@@ -1823,6 +2028,14 @@ var walBatchBufPool = sync.Pool{
 		b := make([]byte, 0, 8192)
 		return &b
 	},
+}
+
+func putWALBatchBuf(bufPtr *[]byte) {
+	if bufPtr == nil || cap(*bufPtr) > maxPooledWALBatchCap {
+		return
+	}
+	*bufPtr = (*bufPtr)[:0]
+	walBatchBufPool.Put(bufPtr)
 }
 
 func appendWALStr(dst []byte, s string) []byte {

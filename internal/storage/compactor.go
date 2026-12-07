@@ -41,6 +41,7 @@ func (e *Engine) CompactOnce(ctx context.Context, tenantID string) (int, error) 
 			totalCompacted += n
 		}
 	}
+	e.DrainTombstones(ctx, false)
 	return totalCompacted, nil
 }
 
@@ -116,15 +117,17 @@ func (e *Engine) compactL1ToL2(ctx context.Context, tenantID string, sig model.S
 		var batchBytes int64
 		var batchRows int64
 		for i := 0; i < len(l1); i++ {
-			if len(batch) >= minBatch && (batchBytes+l1[i].SizeBytes > maxCompactedL2Bytes || batchRows+l1[i].RowCount > maxCompactedL2Rows) {
+			if len(batch) > 0 && (batchBytes+l1[i].SizeBytes > maxCompactedL2Bytes || batchRows+l1[i].RowCount > maxCompactedL2Rows) {
 				break
 			}
 			batch = append(batch, l1[i])
 			batchBytes += l1[i].SizeBytes
 			batchRows += l1[i].RowCount
 		}
-		if len(batch) < minBatch {
-			break
+		if len(batch) < 2 {
+			// Head L1 segment already exceeds/saturates L2 cap with its neighbor; skip it so smaller L1s still compact.
+			l1 = l1[1:]
+			continue
 		}
 		l1 = l1[len(batch):]
 
@@ -172,6 +175,7 @@ func (e *Engine) CompactLevel2(ctx context.Context, tenantID string) (int, error
 			totalCompacted += n
 		}
 	}
+	e.DrainTombstones(ctx, false)
 	return totalCompacted, nil
 }
 
@@ -190,7 +194,7 @@ func (e *Engine) mergeSegmentBatch(ctx context.Context, tenantID string, sig mod
 	case model.SignalLogs:
 		var merged []model.LogRecord
 		for _, seg := range batch {
-			if _, _, err := e.ScanLogs(ctx, seg, ScanOptions{}, func(r model.LogRecord) bool {
+			if _, _, err := e.ScanLogs(ctx, seg, ScanOptions{Strict: true}, func(r model.LogRecord) bool {
 				merged = append(merged, r)
 				return true
 			}); err != nil {
@@ -201,7 +205,7 @@ func (e *Engine) mergeSegmentBatch(ctx context.Context, tenantID string, sig mod
 	case model.SignalSpans:
 		var merged []model.SpanRecord
 		for _, seg := range batch {
-			if _, _, err := e.ScanSpans(ctx, seg, ScanOptions{}, func(r model.SpanRecord) bool {
+			if _, _, err := e.ScanSpans(ctx, seg, ScanOptions{Strict: true}, func(r model.SpanRecord) bool {
 				merged = append(merged, r)
 				return true
 			}); err != nil {
@@ -212,7 +216,7 @@ func (e *Engine) mergeSegmentBatch(ctx context.Context, tenantID string, sig mod
 	case model.SignalMetrics:
 		var merged []model.MetricPoint
 		for _, seg := range batch {
-			if _, _, err := e.ScanMetrics(ctx, seg, ScanOptions{}, func(r model.MetricPoint) bool {
+			if _, _, err := e.ScanMetrics(ctx, seg, ScanOptions{Strict: true}, func(r model.MetricPoint) bool {
 				merged = append(merged, r)
 				return true
 			}); err != nil {
@@ -233,9 +237,7 @@ func (e *Engine) mergeSegmentBatch(ctx context.Context, tenantID string, sig mod
 		return err
 	}
 
-	for _, old := range batch {
-		e.DeleteSegmentBlobs(ctx, old)
-	}
+	e.enqueueCompactionTombstones(batch)
 	return nil
 }
 

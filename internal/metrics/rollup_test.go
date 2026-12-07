@@ -145,3 +145,33 @@ func TestAggregatorCardinalityCapAndConcurrency(t *testing.T) {
 		t.Fatalf("noisy tenant evicted protected tenant's series")
 	}
 }
+
+func TestAggregatorWideWindowNonMultipleStepFallback(t *testing.T) {
+	agg := metrics.NewAggregator(100)
+	base := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+
+	// Record hourly points over 48 hours (> 24h tier1m and > 2h tier10s).
+	var pts []model.MetricPoint
+	for h := 0; h < 48; h++ {
+		pts = append(pts, model.MetricPoint{
+			Timestamp: base.Add(time.Duration(h) * time.Hour).UnixNano(),
+			Name:      "req.rate",
+			Kind:      model.MetricKindGauge,
+			Value:     float64(h + 1),
+			Service:   "edge",
+		})
+	}
+	agg.Record("ten-wide", pts)
+
+	// Non-multiple step (90s) over a 48h window must fall back to tier1h, not truncate to 2h tier10s.
+	res90s := agg.QuerySeries("ten-wide", "req.rate", base.UnixNano(), base.Add(48*time.Hour).UnixNano(), 90*time.Second)
+	if len(res90s) != 1 || len(res90s[0].Points) != 48 {
+		t.Fatalf("expected 48 points across 48h window with 90s step, got %+v", res90s)
+	}
+
+	// Non-multiple step (90s) over a 6h window must fall back to tier1m instead of 2h tier10s.
+	res6h := agg.QuerySeries("ten-wide", "req.rate", base.UnixNano(), base.Add(6*time.Hour).UnixNano(), 90*time.Second)
+	if len(res6h) != 1 || len(res6h[0].Points) < 6 {
+		t.Fatalf("expected >=6 points across 6h window with 90s step, got %+v", res6h)
+	}
+}

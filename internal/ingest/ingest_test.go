@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -810,5 +811,66 @@ func TestStructuredNormalizationMultiCloudAndGenericJSON(t *testing.T) {
 		pl.Attrs["error.type"] != "UnauthorizedException" ||
 		!strings.Contains(pl.Body, "JsonWebTokenError: invalid signature") {
 		t.Fatalf("structured HTTP req/res/err normalization mismatch: %+v", pl)
+	}
+}
+
+type panicOnceSink struct {
+	memSink
+	panicNext atomic.Bool
+}
+
+func (p *panicOnceSink) IngestLogs(ctx context.Context, tenantID string, rows []model.LogRecord) error {
+	if p.panicNext.CompareAndSwap(true, false) {
+		panic("injected sink panic")
+	}
+	return p.memSink.IngestLogs(ctx, tenantID, rows)
+}
+
+func TestOTLPGRPCPanicRecoveryInterceptor(t *testing.T) {
+	fix := setupIngestAuth(t, nil)
+	sink := &panicOnceSink{}
+	sink.panicNext.Store(true)
+
+	srv := ingest.NewOTLPGRPCServer(sink, fix.tenants, fix.meta)
+	t.Cleanup(srv.Stop)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	go func() { _ = srv.Serve(lis) }()
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	logsClient := collogspb.NewLogsServiceClient(conn)
+	ingCtx := metadata.AppendToOutgoingContext(context.Background(), "authorization", "Bearer "+fix.ingestKey)
+	req := &collogspb.ExportLogsServiceRequest{
+		ResourceLogs: []*logspb.ResourceLogs{{
+			Resource: &resourcepb.Resource{Attributes: []*commonpb.KeyValue{kvStr("service.name", "grpc-panic-svc")}},
+			ScopeLogs: []*logspb.ScopeLogs{{
+				LogRecords: []*logspb.LogRecord{{
+					TimeUnixNano: uint64(time.Now().UnixNano()),
+					Body:         &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "test log"}},
+				}},
+			}},
+		}},
+	}
+
+	_, err = logsClient.Export(ingCtx, req)
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("expected codes.Internal after recovered panic, got %v", err)
+	}
+
+	// Subsequent RPC on the same server/connection must succeed cleanly.
+	if _, err := logsClient.Export(ingCtx, req); err != nil {
+		t.Fatalf("expected Export to succeed after panic recovery, got %v", err)
+	}
+	logs, _, _ := sink.snapshot()
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 log ingested after recovery, got %d", len(logs))
 	}
 }

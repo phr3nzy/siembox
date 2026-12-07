@@ -38,6 +38,14 @@ type ScanOptions struct {
 	Limit           int
 	SkipAttrs       bool     // skip decoding/reading Attrs when query never accesses attrs
 	ProjectedFields []string // optional minimal field list enabling Parquet column projection
+	Strict          bool     // return ErrSegmentNotFound instead of skipping when a segment blob is missing
+}
+
+const defaultCompactionTombstoneGrace = 2 * time.Minute
+
+type segmentTombstone struct {
+	seg      model.SegmentMeta
+	deleteAt time.Time
 }
 
 // Engine manages Zstandard Parquet segments, .sbidx Bloom/posting sidecars, compaction, and retention
@@ -54,6 +62,10 @@ type Engine struct {
 	rowsPerRowGroup   atomic.Int64
 	rowsPerRGExplicit atomic.Bool
 	compactMu         sync.Mutex
+
+	tombstoneMu    sync.Mutex
+	tombstoneGrace time.Duration
+	tombstones     []segmentTombstone
 }
 
 // NewEngine constructs a columnar storage Engine backed by blob and meta.
@@ -62,13 +74,14 @@ func NewEngine(blob BlobStore, metaStore *meta.Store, cfg *config.Config) *Engin
 		cfg = config.Default()
 	}
 	e := &Engine{
-		activeBackend: "local",
-		blob:          blob,
-		backends:      map[string]BlobStore{"local": blob},
-		meta:          metaStore,
-		cfg:           cfg,
-		sbidxCache:    newSBIDXLRU(defaultSBIDXCacheBytes),
-		parquetCache:  newParquetMetaLRU(defaultParquetCacheBytes),
+		activeBackend:  "local",
+		blob:           blob,
+		backends:       map[string]BlobStore{"local": blob},
+		meta:           metaStore,
+		cfg:            cfg,
+		sbidxCache:     newSBIDXLRU(defaultSBIDXCacheBytes),
+		parquetCache:   newParquetMetaLRU(defaultParquetCacheBytes),
+		tombstoneGrace: defaultCompactionTombstoneGrace,
 	}
 	e.rowsPerRowGroup.Store(DefaultRowsPerRowGroup)
 	return e
@@ -181,6 +194,92 @@ func (e *Engine) DeleteSegmentBlobs(ctx context.Context, seg model.SegmentMeta) 
 	if seg.ObjectKey != "" && e.parquetCache != nil {
 		e.parquetCache.Delete(seg.ObjectKey)
 	}
+}
+
+// SetCompactionTombstoneGraceForTest overrides the grace period before compacted blobs are deleted.
+func (e *Engine) SetCompactionTombstoneGraceForTest(d time.Duration) {
+	if e == nil {
+		return
+	}
+	e.tombstoneMu.Lock()
+	e.tombstoneGrace = d
+	e.tombstoneMu.Unlock()
+}
+
+func (e *Engine) enqueueCompactionTombstones(segs []model.SegmentMeta) {
+	if e == nil || len(segs) == 0 {
+		return
+	}
+	now := time.Now()
+	e.tombstoneMu.Lock()
+	grace := e.tombstoneGrace
+	if grace <= 0 {
+		grace = defaultCompactionTombstoneGrace
+	}
+	deleteAt := now.Add(grace)
+	for _, seg := range segs {
+		e.tombstones = append(e.tombstones, segmentTombstone{
+			seg:      seg,
+			deleteAt: deleteAt,
+		})
+	}
+	e.tombstoneMu.Unlock()
+}
+
+// DrainTombstones deletes compacted segment blobs whose grace period has elapsed (or all when force is true).
+func (e *Engine) DrainTombstones(ctx context.Context, force bool) int {
+	if e == nil {
+		return 0
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	now := time.Now()
+
+	e.tombstoneMu.Lock()
+	if len(e.tombstones) == 0 {
+		e.tombstoneMu.Unlock()
+		return 0
+	}
+	var due []model.SegmentMeta
+	if force {
+		due = make([]model.SegmentMeta, len(e.tombstones))
+		for i, t := range e.tombstones {
+			due[i] = t.seg
+		}
+		e.tombstones = nil
+	} else {
+		kept := e.tombstones[:0]
+		for _, t := range e.tombstones {
+			if !now.Before(t.deleteAt) {
+				due = append(due, t.seg)
+			} else {
+				kept = append(kept, t)
+			}
+		}
+		if len(kept) == 0 {
+			e.tombstones = nil
+		} else {
+			e.tombstones = kept
+		}
+	}
+	e.tombstoneMu.Unlock()
+
+	for _, seg := range due {
+		e.DeleteSegmentBlobs(ctx, seg)
+	}
+	return len(due)
+}
+
+// Close flushes all pending compaction tombstones immediately on clean shutdown.
+func (e *Engine) Close() error {
+	if e == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	e.DrainTombstones(ctx, true)
+	return nil
 }
 
 func openFromStore(ctx context.Context, store BlobStore, key string) (io.ReaderAt, int64, func(), error) {
@@ -666,7 +765,7 @@ func (e *Engine) ScanLogs(ctx context.Context, seg model.SegmentMeta, opts ScanO
 
 	pf, closeFn, err := e.openSegmentParquet(ctx, seg)
 	if err != nil {
-		if isMissingBlobErr(err) {
+		if isMissingBlobErr(err) && !opts.Strict {
 			return 0, true, nil
 		}
 		return 0, false, fmt.Errorf("storage: open log parquet %s: %w", seg.ObjectKey, err)
@@ -941,7 +1040,7 @@ func (e *Engine) ScanSpans(ctx context.Context, seg model.SegmentMeta, opts Scan
 
 	pf, closeFn, err := e.openSegmentParquet(ctx, seg)
 	if err != nil {
-		if isMissingBlobErr(err) {
+		if isMissingBlobErr(err) && !opts.Strict {
 			return 0, true, nil
 		}
 		return 0, false, fmt.Errorf("storage: open span parquet %s: %w", seg.ObjectKey, err)
@@ -1098,7 +1197,7 @@ func (e *Engine) ScanMetrics(ctx context.Context, seg model.SegmentMeta, opts Sc
 
 	pf, closeFn, err := e.openSegmentParquet(ctx, seg)
 	if err != nil {
-		if isMissingBlobErr(err) {
+		if isMissingBlobErr(err) && !opts.Strict {
 			return 0, true, nil
 		}
 		return 0, false, fmt.Errorf("storage: open metric parquet %s: %w", seg.ObjectKey, err)

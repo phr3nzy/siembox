@@ -1025,43 +1025,6 @@ func (b *indexBuilder) addLog(rgIdx int, r *model.LogRecord) {
 	b.addTokensFromText(rgIdx, r.Body)
 }
 
-func (b *indexBuilder) addSpan(rgIdx int, r *model.SpanRecord) {
-	b.observeTS(r.Timestamp)
-	b.addBloom("trace_id", r.TraceID)
-	b.addBloom("span_id", r.SpanID)
-	b.addBloom("service", r.Service)
-	b.addBloom("host", r.Host)
-	b.addAttrs(rgIdx, r.Attrs)
-
-	b.addTokensFromText(rgIdx, r.Service)
-	b.addTokensFromText(rgIdx, r.Operation)
-	b.addTokensFromText(rgIdx, r.Kind)
-	b.addTokensFromText(rgIdx, r.StatusCode)
-	b.addTokensFromText(rgIdx, r.StatusMsg)
-	b.addTokensFromText(rgIdx, r.Host)
-	for i := range r.Events {
-		b.addTokensFromText(rgIdx, r.Events[i].Name)
-		for k, v := range r.Events[i].Attrs {
-			b.addTokensFromText(rgIdx, k)
-			b.addTokensFromText(rgIdx, v)
-		}
-	}
-}
-
-func (b *indexBuilder) addMetric(rgIdx int, r *model.MetricPoint) {
-	b.observeTS(r.Timestamp)
-	b.addBloom("trace_id", r.ExemplarTraceID)
-	b.addBloom("span_id", r.ExemplarSpanID)
-	b.addBloom("service", r.Service)
-	b.addBloom("host", r.Host)
-	b.addAttrs(rgIdx, r.Attrs)
-
-	b.addTokensFromText(rgIdx, r.Name)
-	b.addTokensFromText(rgIdx, r.Kind)
-	b.addTokensFromText(rgIdx, r.Service)
-	b.addTokensFromText(rgIdx, r.Host)
-}
-
 func (b *indexBuilder) build() *SegmentIndex {
 	blooms := make(map[string]*bloomFilter, len(b.bloomValues))
 	for field, set := range b.bloomValues {
