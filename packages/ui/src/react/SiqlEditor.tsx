@@ -562,6 +562,8 @@ export function SiqlEditor({
         },
       };
 
+  const partInput = usePart(primitiveHandle, 'input', {}, inputElementProps, 'input');
+
   const editorContent = (
     <>
       <pre
@@ -571,11 +573,7 @@ export function SiqlEditor({
         className="sbx-siql-mirror"
         dangerouslySetInnerHTML={{ __html: highlightedHtml || '' }}
       />
-      {inputProps ? (
-        <input {...inputElementProps} />
-      ) : (
-        usePart(primitiveHandle, 'input', {}, inputElementProps, 'input')
-      )}
+      {inputProps ? <input {...inputElementProps} /> : partInput}
 
       <div
         ref={popupRef}

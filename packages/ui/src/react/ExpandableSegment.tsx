@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 export interface ExpandableSegmentProps {
@@ -24,6 +24,23 @@ export function ExpandableSegment({
 }: ExpandableSegmentProps): React.ReactElement {
   const probeRef = useRef<HTMLSpanElement | null>(null);
   const [anchor, setAnchor] = useState<SegmentAnchor | null>(null);
+  const [isTruncated, setIsTruncated] = useState(false);
+  const [isNestedInteractive, setIsNestedInteractive] = useState(false);
+
+  useLayoutEffect(() => {
+    const el = probeRef.current;
+    if (!el) return undefined;
+    const nested = Boolean(el.parentElement?.closest('button, a[href], [role="button"]'));
+    setIsNestedInteractive(nested);
+    const syncTruncated = () => {
+      setIsTruncated(el.scrollWidth > el.clientWidth + 1);
+    };
+    syncTruncated();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(syncTruncated);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [children]);
 
   useEffect(() => {
     if (!anchor) return undefined;
@@ -49,7 +66,9 @@ export function ExpandableSegment({
   const checkTruncated = () => {
     const el = probeRef.current;
     if (!el) return;
-    if (el.scrollWidth <= el.clientWidth + 1) {
+    const truncated = el.scrollWidth > el.clientWidth + 1;
+    setIsTruncated(truncated);
+    if (!truncated) {
       setAnchor(null);
       return;
     }
@@ -92,12 +111,38 @@ export function ExpandableSegment({
     });
   };
 
+  const interactive = !isNestedInteractive && (isTruncated || Boolean(anchor));
+
   return (
     <span
       className={`sbx-seg-wrap ${align === 'right' ? 'is-end' : ''} ${className}`.trim()}
       data-truncated={anchor ? 'true' : undefined}
+      role={interactive ? 'button' : undefined}
+      tabIndex={interactive ? 0 : undefined}
+      aria-expanded={interactive ? Boolean(anchor) : undefined}
       onMouseEnter={checkTruncated}
       onMouseLeave={() => setAnchor(null)}
+      onFocus={isNestedInteractive ? undefined : checkTruncated}
+      onBlur={isNestedInteractive ? undefined : () => setAnchor(null)}
+      onKeyDown={
+        isNestedInteractive
+          ? undefined
+          : (e) => {
+              if (e.key === 'Escape' && anchor) {
+                e.preventDefault();
+                e.stopPropagation();
+                setAnchor(null);
+              } else if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                if (anchor) {
+                  e.stopPropagation();
+                  setAnchor(null);
+                } else {
+                  checkTruncated();
+                }
+              }
+            }
+      }
       onClick={(e) => {
         if (anchor) {
           e.stopPropagation();

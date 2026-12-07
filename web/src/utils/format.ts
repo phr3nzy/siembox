@@ -1,3 +1,5 @@
+export { formatCompactCount } from '@siembox/ui/dom';
+
 export function formatNsTimestamp(ns: number | undefined | null): string {
   if (!ns || Number.isNaN(ns)) return '—';
   const ms = ns > 1e15 ? Math.floor(ns / 1_000_000) : ns > 1e12 ? ns : ns * 1000;
@@ -32,37 +34,28 @@ export function formatNumber(n: number | undefined | null, decimals = 1): string
 }
 
 /**
- * Formats integer counts into compact, layout-safe signifiers (e.g. `1449` -> `"1.4k"`,
- * `1298570` -> `"1.29m"`, `2450000000` -> `"2.45b"`) using floor truncation so counts
- * never round prematurely across tier boundaries (`999` stays `"999"`, `999_999` stays `"999k"`).
+ * Formats a keyboard shortcut combo for the current (or specified) platform,
+ * mapping `Ctrl+`/`Mod+` to `⌘` on Apple platforms.
  */
-export function formatCompactCount(n: number | undefined | null): string {
-  if (n === undefined || n === null || Number.isNaN(n)) return '0';
-  const sign = n < 0 ? '-' : '';
-  const abs = Math.abs(Math.trunc(n));
-  if (abs < 1_000) return `${sign}${abs}`;
-
-  const formatScaled = (scaled: number, maxDecimals: number, suffix: string): string => {
-    if (maxDecimals === 0) {
-      return `${sign}${Math.floor(scaled + 1e-9)}${suffix}`;
-    }
-    const factor = Math.pow(10, maxDecimals);
-    const truncated = Math.floor(scaled * factor + 1e-9) / factor;
-    const text = truncated
-      .toFixed(maxDecimals)
-      .replace(/\.0+$|(\.\d*[1-9])0+$/, '$1');
-    return `${sign}${text}${suffix}`;
-  };
-
-  if (abs < 1_000_000) {
-    return formatScaled(abs / 1_000, abs < 100_000 ? 1 : 0, 'k');
+export function formatPlatformShortcut(combo: string, isMac?: boolean): string {
+  const mac =
+    isMac ??
+    (typeof navigator !== 'undefined' &&
+      /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent));
+  if (mac) {
+    return combo
+      .replace(/\b(?:Ctrl|Control|Mod)\+/gi, '⌘')
+      .replace(/\b(?:Alt|Option)\+/gi, '⌥')
+      .replace(/\bShift\+/gi, '⇧');
   }
-  if (abs < 1_000_000_000) {
-    const decimals = abs < 10_000_000 ? 2 : abs < 100_000_000 ? 1 : 0;
-    return formatScaled(abs / 1_000_000, decimals, 'm');
-  }
-  const decimals = abs < 10_000_000_000 ? 2 : abs < 100_000_000_000 ? 1 : 0;
-  return formatScaled(abs / 1_000_000_000, decimals, 'b');
+  return combo.replace(/\bMod\+/gi, 'Ctrl+');
+}
+
+/**
+ * Returns the singular or plural noun for count `n` (without prepending `n`).
+ */
+export function pluralize(n: number, singular: string, plural?: string): string {
+  return Math.abs(n) === 1 ? singular : (plural ?? `${singular}s`);
 }
 
 export function formatDurationMs(ms: number | undefined | null): string {

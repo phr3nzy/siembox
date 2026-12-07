@@ -28,7 +28,7 @@ import {
   type PopoverTriggerProps,
   type PopoverTriggerState,
 } from '@ui-sdk/react/popover';
-import { mergeSlotClass, stopPopupEvent } from './slotUtils';
+import { mergeSlotClass, stopPopupEvent, wrapPopupChildren } from './slotUtils';
 
 export type {
   PopoverApi,
@@ -85,40 +85,6 @@ export type SiemboxPopoverContentProps<Payload = unknown> = PartProps<
     stopPropagation?: boolean;
   };
 
-function splitPopoverArrow(
-  node: React.ReactNode,
-  arrows: React.ReactNode[],
-  rest: React.ReactNode[],
-): void {
-  React.Children.forEach(node, (child) => {
-    if (child === null || child === undefined || typeof child === 'boolean') return;
-    if (React.isValidElement(child)) {
-      if (child.type === React.Fragment) {
-        const fragProps = child.props as { children?: React.ReactNode };
-        splitPopoverArrow(fragProps.children, arrows, rest);
-        return;
-      }
-      if (child.type === PopoverArrow) {
-        arrows.push(child);
-        return;
-      }
-    }
-    rest.push(child);
-  });
-}
-
-function wrapPopoverChildren(node: React.ReactNode): React.ReactNode {
-  const arrows: React.ReactNode[] = [];
-  const rest: React.ReactNode[] = [];
-  splitPopoverArrow(node, arrows, rest);
-  return (
-    <>
-      {arrows}
-      <div className="sbx-popover-inner">{rest}</div>
-    </>
-  );
-}
-
 export function PopoverContent<Payload = unknown>({
   className,
   sideOffset = 8,
@@ -131,8 +97,8 @@ export function PopoverContent<Payload = unknown>({
 }: SiemboxPopoverContentProps<Payload>): React.JSX.Element | null {
   const wrappedChildren: SiemboxPopoverContentProps<Payload>['children'] =
     typeof children === 'function'
-      ? (payload) => wrapPopoverChildren(children(payload))
-      : wrapPopoverChildren(children);
+      ? (payload) => wrapPopupChildren(children(payload), PopoverArrow)
+      : wrapPopupChildren(children, PopoverArrow);
 
   return (
     <UiPopoverContent<Payload>

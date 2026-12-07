@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React from 'react';
 import {
   Dialog as UiDialog,
   DialogBackdrop as UiDialogBackdrop,
@@ -101,110 +101,6 @@ import {
   type ConfirmOptions,
 } from '@ui-sdk/react/alert-dialog';
 
-const FOCUSABLE_SELECTOR =
-  'input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"]):not([disabled])';
-
-// Track active dialog stack and original non-dialog focus so nested or chained modals
-// always restore focus cleanly when useDialogFocusTrap is used directly.
-const openDialogStack: Array<React.RefObject<HTMLDivElement | null>> = [];
-let rootPreDialogFocus: HTMLElement | null = null;
-
-function isTopDialog(containerRef: React.RefObject<HTMLDivElement | null>): boolean {
-  return (
-    openDialogStack.length === 0 ||
-    openDialogStack[openDialogStack.length - 1] === containerRef
-  );
-}
-
-/**
- * Legacy focus-trap hook kept exported for backward compatibility.
- */
-export function useDialogFocusTrap(
-  open: boolean,
-  containerRef: React.RefObject<HTMLDivElement | null>,
-): void {
-  const prevFocusRef = useRef<HTMLElement | null>(null);
-  const fallbackFocusRef = useRef<HTMLElement | null>(null);
-  const wasOpenRef = useRef(false);
-
-  if (open && !wasOpenRef.current && typeof document !== 'undefined') {
-    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    prevFocusRef.current = active;
-    if (active && active !== document.body && !active.closest('[role="dialog"]')) {
-      rootPreDialogFocus = active;
-    }
-    fallbackFocusRef.current = rootPreDialogFocus;
-  }
-  wasOpenRef.current = open;
-
-  useEffect(() => {
-    if (!open) return;
-
-    openDialogStack.push(containerRef);
-
-    const raf = window.requestAnimationFrame(() => {
-      const root = containerRef.current;
-      if (!root) return;
-      if (root.contains(document.activeElement)) return;
-      const auto = root.querySelector<HTMLElement>('[autofocus]');
-      const first = auto ?? root.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ?? root;
-      first.focus({ preventScroll: true });
-    });
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Tab' || !containerRef.current || !isTopDialog(containerRef)) return;
-      const focusables = Array.from(
-        containerRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-      ).filter((el) => {
-        if (el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
-        const style = window.getComputedStyle(el);
-        return style.display !== 'none' && style.visibility !== 'hidden';
-      });
-      if (focusables.length === 0) {
-        e.preventDefault();
-        containerRef.current.focus();
-        return;
-      }
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const active = document.activeElement;
-      if (e.shiftKey) {
-        if (active === first || !containerRef.current.contains(active)) {
-          e.preventDefault();
-          last.focus();
-        }
-      } else if (active === last || !containerRef.current.contains(active)) {
-        e.preventDefault();
-        first.focus();
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.cancelAnimationFrame(raf);
-      window.removeEventListener('keydown', onKeyDown);
-      const stackIdx = openDialogStack.lastIndexOf(containerRef);
-      if (stackIdx >= 0) {
-        openDialogStack.splice(stackIdx, 1);
-      }
-      const prev = prevFocusRef.current;
-      const fallback = fallbackFocusRef.current;
-      const target =
-        prev && document.contains(prev)
-          ? prev
-          : fallback && document.contains(fallback)
-          ? fallback
-          : null;
-      if (openDialogStack.length === 0) {
-        rootPreDialogFocus = null;
-        target?.focus({ preventScroll: true });
-      } else if (target && target.closest('[role="dialog"]')) {
-        target.focus({ preventScroll: true });
-      }
-    };
-  }, [open, containerRef]);
-}
-
 export interface ModalProps {
   open: boolean;
   onClose: () => void;
@@ -286,7 +182,7 @@ export interface DrawerProps {
   open: boolean;
   onClose: () => void;
   ariaLabel: string;
-  side?: 'left' | 'bottom';
+  side?: 'left' | 'right' | 'bottom';
   container?: Element | DocumentFragment | null;
   children: React.ReactNode;
 }
