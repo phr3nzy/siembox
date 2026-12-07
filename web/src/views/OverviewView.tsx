@@ -401,7 +401,18 @@ export function OverviewView({
 
   const instrumentedServices = (services ?? []).filter((s) => s.requests > 0);
   const healthyServices = instrumentedServices.filter((s) => s.errors === 0).length;
-  const scanRecentRuns = (scans?.recent_runs ?? []).slice(0, 4);
+  const scanRecentRuns = useMemo(() => {
+    const seen = new Set<string>();
+    const deduped: ScanSummaryResponse['recent_runs'] = [];
+    for (const run of scans?.recent_runs ?? []) {
+      const key = `${run.repo || run.target || ''}:${run.scanner}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(run);
+      if (deduped.length >= 6) break;
+    }
+    return deduped;
+  }, [scans?.recent_runs]);
   const scannerEntries = Object.entries(scans?.by_scanner ?? {}).sort((a, b) => b[1] - a[1]);
 
   const sortedEntities = useMemo(() => {

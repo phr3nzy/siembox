@@ -1,0 +1,9 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignore compiled Vite bundle hashes in embedded UI dist and node_modules"
+paths = [
+  '''^internal/api/ui/dist/''',
+  '''(^|/)node_modules/''',
+]

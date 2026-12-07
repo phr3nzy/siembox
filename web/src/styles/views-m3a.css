@@ -51,8 +51,12 @@
 }
 
 .sbx-m3a-grid-inner {
-  min-width: 1140px;
+  min-width: 960px;
   width: 100%;
+}
+
+.sbx-m3a-scans-split[data-inspector-open='true'] .sbx-m3a-grid-inner {
+  min-width: 620px;
 }
 
 [data-slot='data-grid'].sbx-m3a-data-grid .sbx-m3a-signals-cols,
@@ -68,11 +72,11 @@
 }
 
 [data-slot='data-grid'].sbx-m3a-data-grid .sbx-m3a-findings-cols {
-  grid-template-columns: 36px 84px 92px minmax(170px, 1.35fr) minmax(124px, 0.9fr) 168px 108px 210px;
+  grid-template-columns: 36px 76px 88px minmax(150px, 1.3fr) minmax(112px, 0.9fr) 132px 92px 190px;
 }
 
 .sbx-m3a-scans-split[data-inspector-open='true'] [data-slot='data-grid'].sbx-m3a-data-grid .sbx-m3a-findings-cols {
-  grid-template-columns: 36px 80px minmax(190px, 1.5fr) minmax(132px, 1fr) 112px 128px;
+  grid-template-columns: 36px 72px minmax(160px, 1.4fr) minmax(110px, 0.9fr) 96px 128px;
 }
 
 .sbx-m3a-scans-split[data-inspector-open='true'] [data-slot='data-grid'].sbx-m3a-data-grid .sbx-m3a-findings-cols > :nth-child(3),

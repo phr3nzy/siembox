@@ -81,8 +81,12 @@ func enrichFindingRuntimeCorrelation(
 func (s *Server) handleGetScanSummary(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	ctx := r.Context()
+	branch := strings.TrimSpace(r.URL.Query().Get("branch"))
+	if branch == "" {
+		branch = "default"
+	}
 
-	sum, err := s.coord.Meta().GetScanSummary(ctx, p.TenantID)
+	sum, err := s.coord.Meta().GetScanSummaryForBranch(ctx, p.TenantID, branch)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -128,6 +132,7 @@ func (s *Server) handleListScanFindings(w http.ResponseWriter, r *http.Request) 
 	ctx := r.Context()
 	q := r.URL.Query()
 	limit := parseIntParam(q.Get("limit"), 200, 2000)
+	offset := parseIntParam(q.Get("offset"), 0, 100000)
 
 	filter := model.FindingFilter{
 		Status:   strings.TrimSpace(q.Get("status")),
@@ -138,9 +143,15 @@ func (s *Server) handleListScanFindings(w http.ResponseWriter, r *http.Request) 
 		Branch:   strings.TrimSpace(q.Get("branch")),
 		Service:  strings.TrimSpace(q.Get("service")),
 		Search:   strings.TrimSpace(q.Get("search")),
+		Offset:   offset,
 		Limit:    limit,
 	}
 
+	total, err := s.coord.Meta().CountScanFindings(ctx, p.TenantID, filter)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	findings, err := s.coord.Meta().ListScanFindings(ctx, p.TenantID, filter)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -153,7 +164,7 @@ func (s *Server) handleListScanFindings(w http.ResponseWriter, r *http.Request) 
 	activeServices, signalsBySvc := s.buildRuntimeExposureIndex(ctx, p.TenantID)
 	enrichFindingRuntimeCorrelation(findings, activeServices, signalsBySvc)
 
-	writeJSON(w, http.StatusOK, map[string]any{"findings": findings})
+	writeJSON(w, http.StatusOK, map[string]any{"findings": findings, "total": total})
 }
 
 func (s *Server) handleUpdateScanFindingStatus(w http.ResponseWriter, r *http.Request) {

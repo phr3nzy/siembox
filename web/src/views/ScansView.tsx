@@ -97,6 +97,7 @@ export interface ScansRouteSync {
   status?: string;
   severity?: string;
   scanner?: string;
+  branch?: string;
   category?: string;
   runtime?: boolean;
   filter?: string;
@@ -112,6 +113,7 @@ interface ScansViewProps {
   initialStatus?: string;
   initialSeverity?: string;
   initialScanner?: string;
+  initialBranch?: string;
   initialCategory?: string;
   initialRuntime?: boolean;
   initialFilter?: string;
@@ -183,6 +185,7 @@ export function ScansView({
   initialStatus = 'open',
   initialSeverity = 'all',
   initialScanner = 'all',
+  initialBranch = 'default',
   initialCategory = 'all',
   initialRuntime = false,
   initialFilter = '',
@@ -200,6 +203,8 @@ export function ScansView({
   const [summaryLoading, setSummaryLoading] = useState(true);
 
   const [findings, setFindings] = useState<ScanFinding[] | null>(null);
+  const [findingsTotal, setFindingsTotal] = useState<number | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [findingsLoading, setFindingsLoading] = useState(initialTab !== 'ci');
   const [findingsError, setFindingsError] = useState<string | null>(null);
   const findingsGenRef = useRef(0);
@@ -208,6 +213,8 @@ export function ScansView({
   const [runs, setRuns] = useState<ScanRun[] | null>(null);
   const [runsLoading, setRunsLoading] = useState(initialTab === 'runs');
   const [runsError, setRunsError] = useState<string | null>(null);
+  const [runsGrouped, setRunsGrouped] = useState(true);
+  const [expandedRunGroups, setExpandedRunGroups] = useState<Record<string, boolean>>({});
   const runsFetchedRef = useRef(false);
   const runsGenRef = useRef(0);
   const runsAbortRef = useRef<AbortController | null>(null);
@@ -218,6 +225,7 @@ export function ScansView({
   const [statusFilter, setStatusFilter] = useState(initialStatus);
   const [severityFilter, setSeverityFilter] = useState(initialSeverity);
   const [scannerFilter, setScannerFilter] = useState(initialScanner);
+  const [branchFilter, setBranchFilter] = useState(initialBranch || 'default');
   const [categoryFilter, setCategoryFilter] = useState(initialCategory);
   const [runtimeOnly, setRuntimeOnly] = useState(initialRuntime);
   const [findingSiqlFilter, setFindingSiqlFilter] = useState(initialFilter);
@@ -275,6 +283,10 @@ export function ScansView({
   }, [initialScanner]);
 
   useEffect(() => {
+    setBranchFilter(initialBranch || 'default');
+  }, [initialBranch]);
+
+  useEffect(() => {
     setCategoryFilter(initialCategory || 'all');
   }, [initialCategory]);
 
@@ -297,14 +309,14 @@ export function ScansView({
   const loadSummary = useCallback(async () => {
     setSummaryLoading(true);
     try {
-      const sumRes = await api.getScanSummary();
+      const sumRes = await api.getScanSummary({ branch: branchFilter });
       setSummary(sumRes);
     } catch (err) {
       setError((prev) => prev ?? (err instanceof Error ? err.message : 'Failed to load scan posture.'));
     } finally {
       setSummaryLoading(false);
     }
-  }, [api]);
+  }, [api, branchFilter]);
 
   const loadFindings = useCallback(async () => {
     findingsAbortRef.current?.abort();
@@ -312,6 +324,8 @@ export function ScansView({
     findingsAbortRef.current = ctrl;
     const gen = ++findingsGenRef.current;
 
+    setFindings(null);
+    setFindingsTotal(null);
     setFindingsLoading(true);
     setFindingsError(null);
     try {
@@ -319,12 +333,16 @@ export function ScansView({
         status: statusFilter,
         severity: severityFilter,
         scanner: scannerFilter,
+        branch: branchFilter,
         category: categoryFilter,
+        offset: 0,
         limit: 250,
         signal: ctrl.signal,
       });
       if (ctrl.signal.aborted || findingsGenRef.current !== gen) return;
-      setFindings(findRes.findings ?? []);
+      const list = findRes.findings ?? [];
+      setFindings(list);
+      setFindingsTotal(findRes.total ?? list.length);
     } catch (err) {
       if (ctrl.signal.aborted || findingsGenRef.current !== gen) return;
       const msg = err instanceof Error ? err.message : 'Failed to load findings.';
@@ -335,7 +353,39 @@ export function ScansView({
         setFindingsLoading(false);
       }
     }
-  }, [api, statusFilter, severityFilter, scannerFilter, categoryFilter]);
+  }, [api, statusFilter, severityFilter, scannerFilter, branchFilter, categoryFilter]);
+
+  const loadMoreFindings = async () => {
+    if (loadingMore || findings === null) return;
+    setLoadingMore(true);
+    try {
+      const res = await api.listScanFindings({
+        status: statusFilter,
+        severity: severityFilter,
+        scanner: scannerFilter,
+        branch: branchFilter,
+        category: categoryFilter,
+        offset: findings.length,
+        limit: 250,
+      });
+      const next = res.findings ?? [];
+      setFindings((prev) => {
+        const base = prev ?? [];
+        const seen = new Set(base.map((f) => f.id));
+        const merged = [...base];
+        for (const item of next) {
+          if (!seen.has(item.id)) merged.push(item);
+        }
+        return merged;
+      });
+      if (typeof res.total === 'number') setFindingsTotal(res.total);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load more findings.';
+      toast.error(msg);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   const loadRuns = useCallback(async () => {
     runsAbortRef.current?.abort();
@@ -522,7 +572,7 @@ export function ScansView({
         detail: { findingId, status: nextStatus },
       });
       api
-        .getScanSummary()
+        .getScanSummary({ branch: branchFilter })
         .then((s) => setSummary(s))
         .catch(() => undefined);
     } catch (err) {
@@ -557,7 +607,7 @@ export function ScansView({
         detail: { count: ids.length, status: nextStatus },
       });
       api
-        .getScanSummary()
+        .getScanSummary({ branch: branchFilter })
         .then((s) => setSummary(s))
         .catch(() => undefined);
     } catch (err) {
@@ -717,7 +767,14 @@ siembox --url https://ingest.siembox.com scan upload \\
   const switchTab = (nextTab: ScansTabId, instant = false) => {
     setTabInstant(instant);
     setTab(nextTab);
-    onSyncRoute?.({ tab: nextTab, replace: false });
+    if (nextTab === 'runs') {
+      setSelectedFindingId(null);
+    }
+    onSyncRoute?.({
+      tab: nextTab,
+      findingId: nextTab === 'runs' ? null : undefined,
+      replace: false,
+    });
     updateConsoleAgentContext({
       view: 'scans',
       routePath: `${window.location.pathname}${window.location.search}`,
@@ -733,6 +790,100 @@ siembox --url https://ingest.siembox.com scan upload \\
   const categoryEntries = Object.entries(summary?.by_category ?? {}).sort((a, b) => b[1] - a[1]);
   const recentRuns = summary?.recent_runs ?? [];
   const passedRuns = recentRuns.filter((r) => !r.gate_failed).length;
+
+  const dynamicScannerOptions = useMemo(() => {
+    const known = new Set<string>(['trivy', 'semgrep', 'gitleaks', 'govulncheck', 'codeql']);
+    for (const sc of Object.keys(summary?.by_scanner ?? {})) {
+      if (sc) known.add(sc);
+    }
+    for (const r of runList) {
+      if (r.scanner) known.add(r.scanner);
+    }
+    if (scannerFilter && scannerFilter !== 'all') known.add(scannerFilter);
+    return [
+      { value: 'all', label: 'All scanners' },
+      ...Array.from(known)
+        .sort((a, b) => a.localeCompare(b))
+        .map((sc) => ({ value: sc, label: sc })),
+    ];
+  }, [summary?.by_scanner, runList, scannerFilter]);
+
+  const branchOptions = useMemo(() => {
+    const opts = [
+      { value: 'default', label: 'Default branch' },
+      { value: 'all', label: 'All branches' },
+    ];
+    const seen = new Set(['default', 'all']);
+    for (const br of summary?.branches ?? []) {
+      if (br && !seen.has(br)) {
+        seen.add(br);
+        opts.push({ value: br, label: br });
+      }
+    }
+    if (branchFilter && !seen.has(branchFilter)) {
+      opts.push({ value: branchFilter, label: branchFilter });
+    }
+    return opts;
+  }, [summary?.branches, branchFilter]);
+
+  const groupedRunPipelines = useMemo(() => {
+    const groups: Array<{
+      key: string;
+      timestamp: number;
+      repo: string;
+      branch: string;
+      commit_sha: string;
+      pipeline_id: string;
+      runs: ScanRun[];
+      new_findings: number;
+      resolved_findings: number;
+      critical_count: number;
+      high_count: number;
+      medium_count: number;
+      low_count: number;
+      gate_failed: boolean;
+    }> = [];
+    const byKey = new Map<string, (typeof groups)[number]>();
+    for (const r of runList) {
+      const bucket = r.pipeline_id
+        ? `pid:${r.pipeline_id}`
+        : r.commit_sha
+        ? `sha:${r.commit_sha}`
+        : `ts:${Math.floor(r.timestamp / (5 * 60 * 1e9))}`;
+      const key = `${r.repo || r.target || ''}|${r.branch || ''}|${bucket}`;
+      let grp = byKey.get(key);
+      if (!grp) {
+        grp = {
+          key,
+          timestamp: r.timestamp,
+          repo: r.repo || r.target || '',
+          branch: r.branch || '',
+          commit_sha: r.commit_sha || '',
+          pipeline_id: r.pipeline_id || '',
+          runs: [],
+          new_findings: 0,
+          resolved_findings: 0,
+          critical_count: 0,
+          high_count: 0,
+          medium_count: 0,
+          low_count: 0,
+          gate_failed: false,
+        };
+        byKey.set(key, grp);
+        groups.push(grp);
+      }
+      grp.runs.push(r);
+      if (r.timestamp > grp.timestamp) grp.timestamp = r.timestamp;
+      grp.new_findings += r.new_findings;
+      grp.resolved_findings += r.resolved_findings;
+      grp.critical_count += r.critical_count;
+      grp.high_count += r.high_count;
+      grp.medium_count += r.medium_count;
+      grp.low_count += r.low_count;
+      if (r.gate_failed) grp.gate_failed = true;
+    }
+    return groups;
+  }, [runList]);
 
   const renderFindingsGrid = () => (
     <div
@@ -821,16 +972,20 @@ siembox --url https://ingest.siembox.com scan upload \\
               ariaLabel="Filter Scanner"
               mono
               value={scannerFilter}
-              options={[
-                { value: 'all', label: 'All scanners' },
-                { value: 'trivy', label: 'trivy' },
-                { value: 'semgrep', label: 'semgrep' },
-                { value: 'gitleaks', label: 'gitleaks' },
-                { value: 'codeql', label: 'codeql' },
-              ]}
+              options={dynamicScannerOptions}
               onChange={(val) => {
                 setScannerFilter(val);
                 onSyncRoute?.({ scanner: val, replace: true });
+              }}
+            />
+            <Select
+              ariaLabel="Filter Branch"
+              mono
+              value={branchFilter}
+              options={branchOptions}
+              onChange={(val) => {
+                setBranchFilter(val);
+                onSyncRoute?.({ branch: val, replace: true });
               }}
             />
             <Select
@@ -874,6 +1029,7 @@ siembox --url https://ingest.siembox.com scan upload \\
               findingSiqlFilter.trim() !== '' ||
               severityFilter !== 'all' ||
               scannerFilter !== 'all' ||
+              branchFilter !== 'default' ||
               categoryFilter !== 'all') && (
               <button
                 type="button"
@@ -883,12 +1039,14 @@ siembox --url https://ingest.siembox.com scan upload \\
                   setFindingSiqlFilter('');
                   setSeverityFilter('all');
                   setScannerFilter('all');
+                  setBranchFilter('default');
                   setCategoryFilter('all');
                   onSyncRoute?.({
                     runtime: false,
                     filter: '',
                     severity: 'all',
                     scanner: 'all',
+                    branch: 'default',
                     category: 'all',
                     replace: true,
                   });
@@ -1388,6 +1546,29 @@ siembox --url https://ingest.siembox.com scan upload \\
           </div>
         </div>
       </DataGrid>
+      {findings !== null && findingsTotal !== null && findingList.length < findingsTotal && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '8px 12px',
+            borderTop: '1px solid var(--border-hairline)',
+          }}
+        >
+          <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+            Showing {formatNumber(findingList.length, 0)} of {formatNumber(findingsTotal, 0)} findings
+          </span>
+          <button
+            type="button"
+            className="sbx-btn sbx-btn-xs"
+            disabled={loadingMore}
+            onClick={() => void loadMoreFindings()}
+          >
+            {loadingMore ? 'Loading…' : 'Load more'}
+          </button>
+        </div>
+      )}
     </div>
   );
 
@@ -1793,7 +1974,13 @@ siembox --url https://ingest.siembox.com scan upload \\
         <div className="sbx-m3a-tabs-bar">
           <TabsList aria-label="Scans workspace sections" className="sbx-tabs">
             <TabsTab value="findings" className={`sbx-tab ${tab === 'findings' ? 'active' : ''}`}>
-              Findings ({findings === null && findingsLoading ? '…' : visibleFindings.length})
+              Findings (
+              {findings === null && findingsLoading
+                ? '…'
+                : findingsTotal !== null && findingsTotal > findingList.length && visibleFindings.length === findingList.length
+                ? `${findingList.length} / ${findingsTotal}`
+                : visibleFindings.length}
+              )
             </TabsTab>
             <TabsTab value="runs" className={`sbx-tab ${tab === 'runs' ? 'active' : ''}`}>
               Scan runs{runs !== null ? ` (${runList.length})` : runsLoading ? ' (…)' : ''}
@@ -1995,7 +2182,7 @@ siembox --url https://ingest.siembox.com scan upload \\
           )}
         </TabsPanel>
 
-        {/* TAB 2: CI Scan Runs */}
+        {/* TAB 2: CI Scan Runs (Pipeline-Grouped by Default) */}
         <TabsPanel value="runs">
           {tab === 'runs' && (
             <div
@@ -2004,27 +2191,46 @@ siembox --url https://ingest.siembox.com scan upload \\
               data-instant={tabInstant ? 'true' : 'false'}
               data-refreshing={runsLoading && runs !== null ? 'true' : 'false'}
             >
+              <div className="sbx-panel-header">
+                <span className="sbx-panel-title">
+                  {runsGrouped
+                    ? `Pipelines (${groupedRunPipelines.length})`
+                    : `Scan runs (${runList.length})`}
+                </span>
+                <div style={{ display: 'inline-flex', gap: 6 }}>
+                  <button
+                    type="button"
+                    className={`sbx-chip ${runsGrouped ? 'active' : ''}`}
+                    onClick={() => setRunsGrouped(true)}
+                  >
+                    Grouped
+                  </button>
+                  <button
+                    type="button"
+                    className={`sbx-chip ${!runsGrouped ? 'active' : ''}`}
+                    onClick={() => setRunsGrouped(false)}
+                  >
+                    Individual runs
+                  </button>
+                </div>
+              </div>
               <div className="sbx-table-wrap sbx-table-scroll" style={{ minHeight: 180 }}>
-                <table className="sbx-table" style={{ minWidth: 1194 }}>
+                <table className="sbx-table" style={{ minWidth: 920 }}>
                   <colgroup>
-                    <col style={{ width: 184 }} />
-                    <col style={{ width: 96 }} />
+                    <col style={{ width: 164 }} />
+                    <col style={{ width: 180 }} />
+                    <col style={{ width: 190 }} />
+                    <col style={{ width: 80 }} />
                     <col style={{ width: 112 }} />
-                    <col style={{ width: 220 }} />
-                    <col style={{ width: 86 }} />
-                    <col style={{ width: 132 }} />
-                    <col style={{ width: 132 }} />
-                    <col style={{ width: 116 }} />
-                    <col style={{ width: 86 }} />
+                    <col style={{ width: 112 }} />
+                    <col style={{ width: 80 }} />
                   </colgroup>
                   <thead>
                     <tr>
                       <th>Timestamp</th>
-                      <th>Scanner</th>
-                      <th>Format</th>
+                      <th>{runsGrouped ? 'Scanners' : 'Scanner / Format'}</th>
                       <th>Repository / Branch</th>
                       <th>Commit</th>
-                      <th>Service</th>
                       <th>Delta</th>
                       <th>C / H / M / L</th>
                       <th>Gate</th>
@@ -2033,14 +2239,14 @@ siembox --url https://ingest.siembox.com scan upload \\
                   <tbody>
                     {runs === null && runsLoading ? (
                       <tr>
-                        <td colSpan={9}>
+                        <td colSpan={7}>
                           <ListSkeleton rows={4} />
                         </td>
                       </tr>
                     ) : runsError && runList.length === 0 ? (
                       <tr>
                         <td
-                          colSpan={9}
+                          colSpan={7}
                           style={{ textAlign: 'center', padding: 24, color: 'var(--sev-critical-text)' }}
                         >
                           <span>{runsError}</span>{' '}
@@ -2057,7 +2263,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                     ) : runList.length === 0 ? (
                       <tr>
                         <td
-                          colSpan={9}
+                          colSpan={7}
                           style={{ textAlign: 'center', padding: 24, color: 'var(--text-muted)' }}
                         >
                           <span>No CI scan runs ingested yet.</span>{' '}
@@ -2071,6 +2277,143 @@ siembox --url https://ingest.siembox.com scan upload \\
                           </button>
                         </td>
                       </tr>
+                    ) : runsGrouped ? (
+                      groupedRunPipelines.map((grp) => {
+                        const isExpanded = Boolean(expandedRunGroups[grp.key]);
+                        return (
+                          <React.Fragment key={grp.key}>
+                            <tr
+                              className="clickable"
+                              onClick={() =>
+                                setExpandedRunGroups((prev) => ({
+                                  ...prev,
+                                  [grp.key]: !prev[grp.key],
+                                }))
+                              }
+                            >
+                              <td
+                                className="mono"
+                                style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}
+                                title={formatNsTimestamp(grp.timestamp)}
+                              >
+                                <button
+                                  type="button"
+                                  className="sbx-m3a-title-btn mono"
+                                  aria-expanded={isExpanded}
+                                  style={{ fontSize: 11.5 }}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setExpandedRunGroups((prev) => ({
+                                      ...prev,
+                                      [grp.key]: !prev[grp.key],
+                                    }));
+                                  }}
+                                >
+                                  {isExpanded ? '▾ ' : '▸ '}
+                                  {formatNsTimestamp(grp.timestamp).slice(0, 19)} UTC
+                                </button>
+                              </td>
+                              <td>
+                                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                                  {grp.runs.map((r) => (
+                                    <span
+                                      key={r.id}
+                                      className={`sbx-badge ${
+                                        r.gate_failed ? 'sbx-badge-critical' : 'sbx-badge-ok'
+                                      }`}
+                                      title={`${r.scanner} (${r.service || r.target || r.format}): ${
+                                        r.total_findings
+                                      } findings`}
+                                    >
+                                      {r.scanner}
+                                    </span>
+                                  ))}
+                                </div>
+                              </td>
+                              <td className="mono" style={{ fontSize: 11.5 }}>
+                                <ExpandableSegment>
+                                  {grp.repo || '—'}
+                                  {grp.branch ? (
+                                    <span style={{ color: 'var(--text-muted)' }}> ({grp.branch})</span>
+                                  ) : null}
+                                </ExpandableSegment>
+                              </td>
+                              <td className="mono" style={{ fontSize: 11.5 }}>
+                                {grp.commit_sha ? grp.commit_sha.slice(0, 8) : '—'}
+                              </td>
+                              <td className="mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
+                                <span
+                                  style={{
+                                    color: grp.new_findings > 0 ? 'var(--sev-high)' : 'var(--text-muted)',
+                                  }}
+                                >
+                                  +{grp.new_findings} new
+                                </span>
+                                {grp.resolved_findings > 0 && (
+                                  <>
+                                    {' '}
+                                    /{' '}
+                                    <span style={{ color: 'var(--sev-ok)' }}>
+                                      -{grp.resolved_findings} fixed
+                                    </span>
+                                  </>
+                                )}
+                              </td>
+                              <td className="mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
+                                {grp.critical_count} / {grp.high_count} / {grp.medium_count} /{' '}
+                                {grp.low_count}
+                              </td>
+                              <td>
+                                <span
+                                  className={`sbx-badge ${
+                                    grp.gate_failed ? 'sbx-badge-critical' : 'sbx-badge-ok'
+                                  }`}
+                                >
+                                  {grp.gate_failed ? 'FAILED' : 'PASSED'}
+                                </span>
+                              </td>
+                            </tr>
+                            {isExpanded &&
+                              grp.runs.map((r) => (
+                                <tr key={r.id} style={{ background: 'var(--bg-canvas)' }}>
+                                  <td
+                                    className="mono"
+                                    style={{ fontSize: 11, paddingLeft: 24, color: 'var(--text-muted)' }}
+                                  >
+                                    {r.service || r.target || '—'}
+                                  </td>
+                                  <td className="mono" style={{ fontSize: 11.5 }}>
+                                    <span style={{ fontWeight: 600 }}>{r.scanner}</span>{' '}
+                                    <span className="sbx-badge sbx-badge-low">{r.format}</span>
+                                  </td>
+                                  <td className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                                    {r.total_findings} total ({r.secret_count} secrets)
+                                  </td>
+                                  <td className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                                    {r.environment || '—'}
+                                  </td>
+                                  <td className="mono" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>
+                                    +{r.new_findings} new
+                                    {r.resolved_findings > 0 ? ` / -${r.resolved_findings} fixed` : ''}
+                                  </td>
+                                  <td className="mono" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>
+                                    {r.critical_count} / {r.high_count} / {r.medium_count} /{' '}
+                                    {r.low_count}
+                                  </td>
+                                  <td>
+                                    <span
+                                      className={`sbx-badge ${
+                                        r.gate_failed ? 'sbx-badge-critical' : 'sbx-badge-ok'
+                                      }`}
+                                    >
+                                      {r.gate_failed ? 'FAILED' : 'PASSED'}
+                                    </span>
+                                  </td>
+                                </tr>
+                              ))}
+                          </React.Fragment>
+                        );
+                      })
                     ) : (
                       runList.map((r) => (
                         <tr key={r.id}>
@@ -2088,19 +2431,19 @@ siembox --url https://ingest.siembox.com scan upload \\
                                   />
                                 }
                               >
-                                {r.scanner}
+                                {r.scanner} ({r.service || r.target || r.format})
                               </HoverCardTrigger>
                               <HoverCardContent side="bottom" align="start">
                                 <HoverCardArrow />
                                 <div className="sbx-ui-card-meta">
                                   <div className="sbx-ui-card-title">Run {r.id}</div>
                                   <div className="sbx-m3a-kv-grid">
+                                    <span className="sbx-m3a-kv-key">Format</span>
+                                    <span className="sbx-m3a-kv-val">{r.format}</span>
                                     <span className="sbx-m3a-kv-key">Pipeline</span>
                                     <span className="sbx-m3a-kv-val">{r.pipeline_id || '—'}</span>
                                     <span className="sbx-m3a-kv-key">Environment</span>
                                     <span className="sbx-m3a-kv-val">{r.environment || '—'}</span>
-                                    <span className="sbx-m3a-kv-key">Artifact</span>
-                                    <span className="sbx-m3a-kv-val">{r.artifact_type || '—'}</span>
                                     <span className="sbx-m3a-kv-key">Secrets</span>
                                     <span className="sbx-m3a-kv-val">{r.secret_count}</span>
                                     <span className="sbx-m3a-kv-key">Total</span>
@@ -2109,9 +2452,6 @@ siembox --url https://ingest.siembox.com scan upload \\
                                 </div>
                               </HoverCardContent>
                             </HoverCard>
-                          </td>
-                          <td>
-                            <span className="sbx-badge sbx-badge-low">{r.format}</span>
                           </td>
                           <td className="mono" style={{ fontSize: 11.5 }}>
                             <ExpandableSegment>
@@ -2123,9 +2463,6 @@ siembox --url https://ingest.siembox.com scan upload \\
                           </td>
                           <td className="mono" style={{ fontSize: 11.5 }}>
                             {r.commit_sha ? r.commit_sha.slice(0, 8) : '—'}
-                          </td>
-                          <td className="mono" style={{ fontSize: 11.5 }}>
-                            <ExpandableSegment>{r.service || r.target || '—'}</ExpandableSegment>
                           </td>
                           <td className="mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
                             <span

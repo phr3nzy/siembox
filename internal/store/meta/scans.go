@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"sort"
 	"strings"
 	"time"
 
@@ -651,19 +652,103 @@ func (s *Store) HasContainerScanForDigest(ctx context.Context, tenantID, service
 	return nil, ErrNotFound
 }
 
-// ListScanFindings queries deduplicated ScanFindings matching filter.
-func (s *Store) ListScanFindings(ctx context.Context, tenantID string, f model.FindingFilter) ([]model.ScanFinding, error) {
-	limit := f.Limit
-	if limit <= 0 {
-		limit = 200
+// resolveDefaultBranches returns each repo's primary branch ("main" -> "master" -> latest active branch)
+// and a sorted list of distinct non-empty branches observed for tenantID.
+func (s *Store) resolveDefaultBranches(ctx context.Context, tenantID string) (map[string]string, []string, error) {
+	byRepo := make(map[string]map[string]int64)
+	branchSet := make(map[string]struct{})
+
+	collect := func(query string) error {
+		rows, err := s.queryRead(ctx, query, tenantID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var (
+				repo, branch string
+				ts           int64
+			)
+			if err := rows.Scan(&repo, &branch, &ts); err != nil {
+				return err
+			}
+			repo = strings.TrimSpace(repo)
+			branch = strings.TrimSpace(branch)
+			if branch != "" {
+				branchSet[branch] = struct{}{}
+			}
+			if repo == "" {
+				continue
+			}
+			bm := byRepo[repo]
+			if bm == nil {
+				bm = make(map[string]int64)
+				byRepo[repo] = bm
+			}
+			if prev, ok := bm[branch]; !ok || ts > prev {
+				bm[branch] = ts
+			}
+		}
+		return rows.Err()
 	}
-	if limit > 50000 {
-		limit = 50000
+
+	if err := collect(`SELECT repo, branch, COALESCE(MAX(last_seen_ts), 0) FROM scan_findings WHERE tenant_id = ? GROUP BY repo, branch`,); err != nil {
+		return nil, nil, err
 	}
-	var (
-		clauses = []string{"tenant_id = ?"}
-		args    = []any{tenantID}
-	)
+	if err := collect(`SELECT repo, branch, COALESCE(MAX(timestamp), 0) FROM scan_runs WHERE tenant_id = ? GROUP BY repo, branch`,); err != nil {
+		return nil, nil, err
+	}
+
+	defaults := make(map[string]string, len(byRepo))
+	for repo, bm := range byRepo {
+		if _, hasMain := bm["main"]; hasMain {
+			defaults[repo] = "main"
+			continue
+		}
+		if _, hasMaster := bm["master"]; hasMaster {
+			defaults[repo] = "master"
+			continue
+		}
+		bestBranch := ""
+		var bestTS int64 = -1
+		for br, ts := range bm {
+			if br == "" {
+				continue
+			}
+			if bestBranch == "" || ts > bestTS || (ts == bestTS && br < bestBranch) {
+				bestBranch = br
+				bestTS = ts
+			}
+		}
+		defaults[repo] = bestBranch
+	}
+
+	branches := make([]string, 0, len(branchSet))
+	for br := range branchSet {
+		branches = append(branches, br)
+	}
+	sort.Slice(branches, func(i, j int) bool {
+		if branches[i] == "main" {
+			return true
+		}
+		if branches[j] == "main" {
+			return false
+		}
+		if branches[i] == "master" {
+			return true
+		}
+		if branches[j] == "master" {
+			return false
+		}
+		return branches[i] < branches[j]
+	})
+	return defaults, branches, nil
+}
+
+func (s *Store) buildFindingWhere(ctx context.Context, tenantID string, f model.FindingFilter) ([]string, []any, error) {
+	clauses := []string{"tenant_id = ?"}
+	args := []any{tenantID}
+
 	if st := strings.ToLower(strings.TrimSpace(f.Status)); st != "" && st != "all" {
 		if st == "active" {
 			clauses = append(clauses, "status IN ('open', 'triaging')")
@@ -688,7 +773,28 @@ func (s *Store) ListScanFindings(ctx context.Context, tenantID string, f model.F
 		clauses = append(clauses, "repo = ?")
 		args = append(args, rp)
 	}
-	if br := strings.TrimSpace(f.Branch); br != "" && br != "all" {
+	br := strings.TrimSpace(f.Branch)
+	switch {
+	case strings.EqualFold(br, "default"):
+		defaults, _, err := s.resolveDefaultBranches(ctx, tenantID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(defaults) > 0 {
+			repos := make([]string, 0, len(defaults))
+			for r := range defaults {
+				repos = append(repos, r)
+			}
+			sort.Strings(repos)
+			parts := make([]string, 0, len(repos)+1)
+			parts = append(parts, "repo = ''")
+			for _, r := range repos {
+				parts = append(parts, "(repo = ? AND branch = ?)")
+				args = append(args, r, defaults[r])
+			}
+			clauses = append(clauses, "("+strings.Join(parts, " OR ")+")")
+		}
+	case br != "" && !strings.EqualFold(br, "all"):
 		clauses = append(clauses, "branch = ?")
 		args = append(args, br)
 	}
@@ -720,7 +826,41 @@ func (s *Store) ListScanFindings(ctx context.Context, tenantID string, f model.F
 		clauses = append(clauses, "(LOWER(title) LIKE ? OR LOWER(rule_id) LIKE ? OR LOWER(cve) LIKE ? OR LOWER(package) LIKE ? OR LOWER(file_path) LIKE ? OR LOWER(endpoint_url) LIKE ? OR LOWER(resource_id) LIKE ?)")
 		args = append(args, like, like, like, like, like, like, like)
 	}
-	args = append(args, limit)
+	return clauses, args, nil
+}
+
+// CountScanFindings counts ScanFindings matching f.
+func (s *Store) CountScanFindings(ctx context.Context, tenantID string, f model.FindingFilter) (int, error) {
+	clauses, args, err := s.buildFindingWhere(ctx, tenantID, f)
+	if err != nil {
+		return 0, err
+	}
+	q := `SELECT COUNT(*) FROM scan_findings WHERE ` + strings.Join(clauses, " AND ")
+	var total int
+	if err := s.queryRowRead(ctx, q, args...).Scan(&total); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+// ListScanFindings queries deduplicated ScanFindings matching filter.
+func (s *Store) ListScanFindings(ctx context.Context, tenantID string, f model.FindingFilter) ([]model.ScanFinding, error) {
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 50000 {
+		limit = 50000
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	clauses, args, err := s.buildFindingWhere(ctx, tenantID, f)
+	if err != nil {
+		return nil, err
+	}
+	args = append(args, limit, offset)
 
 	q := `
 		SELECT id, tenant_id, fingerprint, last_scan_id, scanner, category, rule_id,
@@ -734,7 +874,7 @@ func (s *Store) ListScanFindings(ctx context.Context, tenantID string, f model.F
 		ORDER BY
 			CASE severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END DESC,
 			last_seen_ts DESC
-		LIMIT ?
+		LIMIT ? OFFSET ?
 	`
 	rows, err := s.readDB.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -829,72 +969,111 @@ func (s *Store) UpdateFindingStatus(ctx context.Context, tenantID, id, status st
 	return nil
 }
 
-// GetScanSummary computes aggregated posture KPIs and recent scan runs for tenantID
-// using a generation-guarded read-through cache backed by cached SQL aggregate queries.
+// GetScanSummary computes default-branch aggregated posture KPIs and recent scan runs for tenantID.
 func (s *Store) GetScanSummary(ctx context.Context, tenantID string) (*model.ScanSummary, error) {
+	return s.GetScanSummaryForBranch(ctx, tenantID, "default")
+}
+
+// GetScanSummaryForBranch computes aggregated posture KPIs scoped by branch ("default", "all", or an exact branch).
+func (s *Store) GetScanSummaryForBranch(ctx context.Context, tenantID, branchScope string) (*model.ScanSummary, error) {
+	scope := strings.TrimSpace(branchScope)
+	switch strings.ToLower(scope) {
+	case "", "default":
+		scope = "default"
+	case "all":
+		scope = "all"
+	}
+
+	cacheKey := tenantID + "\x00" + scope
 	gen := s.cache.scanGen.Load()
 	s.cache.scanMu.RLock()
-	if ent, ok := s.cache.summaries[tenantID]; ok && ent.gen == gen {
+	if ent, ok := s.cache.summaries[cacheKey]; ok && ent.gen == gen {
 		s.cache.scanMu.RUnlock()
 		return cloneScanSummary(ent.val), nil
 	}
 	s.cache.scanMu.RUnlock()
 
-	sum := &model.ScanSummary{
-		TenantID:      tenantID,
-		ByScanner:     make(map[string]int),
-		ByCategory:    make(map[string]int),
-		OpenByService: make(map[string]int),
-	}
-
-	err := s.queryRowRead(ctx, `
-		SELECT
-			COUNT(DISTINCT CASE WHEN repo != '' THEN repo END),
-			COALESCE(SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN status NOT IN ('resolved', 'accepted_risk', 'false_positive') THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN status NOT IN ('resolved', 'accepted_risk', 'false_positive') AND category = 'secret' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN status NOT IN ('resolved', 'accepted_risk', 'false_positive') AND fixed_version != '' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN status NOT IN ('resolved', 'accepted_risk', 'false_positive') AND severity = 'critical' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN status NOT IN ('resolved', 'accepted_risk', 'false_positive') AND severity = 'high' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN status NOT IN ('resolved', 'accepted_risk', 'false_positive') AND severity = 'medium' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN status NOT IN ('resolved', 'accepted_risk', 'false_positive') AND severity NOT IN ('critical', 'high', 'medium') THEN 1 ELSE 0 END), 0)
-		FROM scan_findings
-		WHERE tenant_id = ?
-	`, tenantID).Scan(
-		&sum.ReposMonitored,
-		&sum.ResolvedTotal,
-		&sum.OpenFindings,
-		&sum.SecretsOpen,
-		&sum.FixableOpen,
-		&sum.CriticalOpen,
-		&sum.HighOpen,
-		&sum.MediumOpen,
-		&sum.LowOpen,
-	)
+	defaultByRepo, branches, err := s.resolveDefaultBranches(ctx, tenantID)
 	if err != nil {
 		return nil, err
 	}
 
+	sum := &model.ScanSummary{
+		TenantID:        tenantID,
+		BranchScope:     scope,
+		Branches:        branches,
+		DefaultBranches: defaultByRepo,
+		ByScanner:       make(map[string]int),
+		ByCategory:      make(map[string]int),
+		OpenByService:   make(map[string]int),
+	}
+
 	rows, err := s.queryRead(ctx, `
-		SELECT scanner, category, service, COUNT(*)
+		SELECT repo, branch, status, severity, category, scanner, service,
+		       CASE WHEN fixed_version != '' THEN 1 ELSE 0 END, COUNT(*)
 		FROM scan_findings
-		WHERE tenant_id = ? AND status NOT IN ('resolved', 'accepted_risk', 'false_positive')
-		GROUP BY scanner, category, service
+		WHERE tenant_id = ?
+		GROUP BY repo, branch, status, severity, category, scanner, service, CASE WHEN fixed_version != '' THEN 1 ELSE 0 END
 	`, tenantID)
 	if err != nil {
 		return nil, err
 	}
+	reposSeen := make(map[string]struct{})
 	for rows.Next() {
 		var (
-			scanner, cat, svc string
-			cnt               int
+			repo, branch, st, sev, cat, scanner, svc string
+			fixable, cnt                             int
 		)
-		if err := rows.Scan(&scanner, &cat, &svc, &cnt); err != nil {
+		if err := rows.Scan(&repo, &branch, &st, &sev, &cat, &scanner, &svc, &fixable, &cnt); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
-		sum.ByScanner[scanner] += cnt
-		sum.ByCategory[cat] += cnt
+		if rTrim := strings.TrimSpace(repo); rTrim != "" {
+			reposSeen[rTrim] = struct{}{}
+		}
+		switch scope {
+		case "default":
+			if repo != "" && defaultByRepo[repo] != branch {
+				continue
+			}
+		case "all":
+		default:
+			if branch != scope {
+				continue
+			}
+		}
+
+		if st == model.FindingStatusResolved {
+			sum.ResolvedTotal += cnt
+			continue
+		}
+		if st == model.FindingStatusAcceptedRisk || st == model.FindingStatusFalsePositive {
+			continue
+		}
+
+		sum.OpenFindings += cnt
+		if cat == model.FindingCategorySecret {
+			sum.SecretsOpen += cnt
+		}
+		if fixable == 1 {
+			sum.FixableOpen += cnt
+		}
+		switch sev {
+		case "critical":
+			sum.CriticalOpen += cnt
+		case "high":
+			sum.HighOpen += cnt
+		case "medium":
+			sum.MediumOpen += cnt
+		default:
+			sum.LowOpen += cnt
+		}
+		if scanner != "" {
+			sum.ByScanner[scanner] += cnt
+		}
+		if cat != "" {
+			sum.ByCategory[cat] += cnt
+		}
 		if cleanSvc := strings.ToLower(strings.TrimSpace(svc)); cleanSvc != "" {
 			sum.OpenByService[cleanSvc] += cnt
 		}
@@ -903,8 +1082,12 @@ func (s *Store) GetScanSummary(ctx context.Context, tenantID string) (*model.Sca
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	for r := range defaultByRepo {
+		reposSeen[r] = struct{}{}
+	}
+	sum.ReposMonitored = len(reposSeen)
 
-	runs, err := s.ListScanRuns(ctx, tenantID, "", "", 10)
+	runs, err := s.ListScanRuns(ctx, tenantID, "", "", 15)
 	if err != nil {
 		return nil, err
 	}
@@ -915,7 +1098,7 @@ func (s *Store) GetScanSummary(ctx context.Context, tenantID string) (*model.Sca
 
 	s.cache.scanMu.Lock()
 	if s.cache.scanGen.Load() == gen {
-		s.cache.summaries[tenantID] = cachedScanSummary{
+		s.cache.summaries[cacheKey] = cachedScanSummary{
 			gen: gen,
 			val: cloneScanSummary(sum),
 		}

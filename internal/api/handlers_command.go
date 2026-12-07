@@ -229,7 +229,7 @@ func (s *Server) buildCommandFleetUncached(ctx context.Context, tenantID, rangeL
 	}
 	wafStats, _ := s.coord.Meta().QueryWAFStatsWindow(ctx, tenantID, sinceNS)
 	mappings, _ := s.coord.Meta().ListAssetMappings(ctx, tenantID)
-	allActiveFinds, _ := s.coord.Meta().ListScanFindings(ctx, tenantID, model.FindingFilter{Status: "active", Limit: 3000})
+	allActiveFinds, _ := s.coord.Meta().ListScanFindings(ctx, tenantID, model.FindingFilter{Status: "active", Branch: "default", Limit: 3000})
 
 	stories, _ := s.coord.Meta().ListAttackStories(ctx, tenantID, model.StoryFilter{Status: "active", Limit: 100})
 	signals24h, _ := s.coord.Meta().ListSignals(ctx, tenantID, model.SignalFilter{MinTS: since24h, Limit: 1000})

@@ -2539,7 +2539,14 @@ export function SettingsModal({
                         <div className="sbx-m3b-kv-list mono">
                           <div className="sbx-m3b-kv-row">
                             <span>Quota ceiling</span>
-                            <span>{formatBytes(settingsData?.tenant_settings?.platform_quota_bytes || 10 * GIB)}</span>
+                            <span>
+                              {Math.round(
+                                ((settingsData?.tenant_settings?.platform_quota_bytes || 10 * GIB) /
+                                  GIB) *
+                                  10
+                              ) / 10}{' '}
+                              GiB
+                            </span>
                           </div>
                           <div className="sbx-m3b-kv-row">
                             <span>Audit retention</span>
@@ -2753,7 +2760,10 @@ export function SettingsModal({
                   <label style={{ display: 'grid', gap: 4 }}>
                     <span className="sbx-kpi-label">
                       Tenant quota (GiB · ceiling{' '}
-                      {formatBytes(settingsData?.tenant_settings?.platform_quota_bytes || 10 * GIB)})
+                      {Math.round(
+                        ((settingsData?.tenant_settings?.platform_quota_bytes || 10 * GIB) / GIB) * 10
+                      ) / 10}{' '}
+                      GiB)
                     </span>
                     <input
                       aria-label="Tenant Quota GiB"

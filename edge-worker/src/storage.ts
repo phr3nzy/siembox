@@ -1,4 +1,4 @@
-import { asNum, nowNs, type SqlAdapter } from './types';
+import { asNum, asStr, nowNs, type SqlAdapter } from './types';
 
 export const MAX_INGEST_BYTES = 16 * 1024 * 1024; // 16 MiB cap (prevents gzip bomb OOM)
 
@@ -287,5 +287,36 @@ export class BlobStorage {
       raw_bytes: asNum(row?.raw_sum),
       stored_bytes: asNum(row?.stored_sum),
     };
+  }
+
+  statsByKind(tenantId: string): { all: BlobStats; telemetry: BlobStats; scans: BlobStats } {
+    const rows = this.sql.exec<{ kind: string; cnt: number; raw_sum: number; stored_sum: number }>(
+      `SELECT kind, COUNT(*) AS cnt, COALESCE(SUM(raw_bytes), 0) AS raw_sum, COALESCE(SUM(stored_bytes), 0) AS stored_sum
+       FROM blob_store WHERE tenant_id = ? GROUP BY kind`,
+      tenantId
+    );
+    const mk = (): BlobStats => ({
+      backend: this.activeBackend,
+      r2_bound: this.isR2Bound,
+      blob_count: 0,
+      raw_bytes: 0,
+      stored_bytes: 0,
+    });
+    const all = mk();
+    const telemetry = mk();
+    const scans = mk();
+    for (const r of rows) {
+      const cnt = asNum(r.cnt);
+      const raw = asNum(r.raw_sum);
+      const stored = asNum(r.stored_sum);
+      all.blob_count += cnt;
+      all.raw_bytes += raw;
+      all.stored_bytes += stored;
+      const dst = asStr(r.kind).toLowerCase() === 'scans' ? scans : telemetry;
+      dst.blob_count += cnt;
+      dst.raw_bytes += raw;
+      dst.stored_bytes += stored;
+    }
+    return { all, telemetry, scans };
   }
 }

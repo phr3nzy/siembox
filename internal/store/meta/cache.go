@@ -61,6 +61,12 @@ func (c *metaReadCache) invalidateScans(tenantID string) {
 		clear(c.ctrScans)
 	} else {
 		delete(c.summaries, tenantID)
+		prefix := tenantID + "\x00"
+		for k := range c.summaries {
+			if strings.HasPrefix(k, prefix) {
+				delete(c.summaries, k)
+			}
+		}
 		delete(c.ctrScans, tenantID)
 	}
 	c.scanMu.Unlock()
@@ -229,6 +235,15 @@ func cloneRuntimeAsset(a model.RuntimeAsset) model.RuntimeAsset {
 
 func cloneScanSummary(src *model.ScanSummary) *model.ScanSummary {
 	cp := *src
+	if len(src.Branches) > 0 {
+		cp.Branches = append([]string(nil), src.Branches...)
+	}
+	if len(src.DefaultBranches) > 0 {
+		cp.DefaultBranches = make(map[string]string, len(src.DefaultBranches))
+		for k, v := range src.DefaultBranches {
+			cp.DefaultBranches[k] = v
+		}
+	}
 	cp.ByScanner = make(map[string]int, len(src.ByScanner))
 	for k, v := range src.ByScanner {
 		cp.ByScanner[k] = v
