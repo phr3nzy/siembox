@@ -255,6 +255,15 @@ function inferMonorepoService(filePath?: string): string {
   return '';
 }
 
+export function scopedTargetForFingerprint(
+  repo: string,
+  isContainer: boolean,
+  target: string
+): string {
+  if (repo && !isContainer) return '';
+  return target;
+}
+
 export async function buildFingerprint(...parts: string[]): Promise<string> {
   const joined = parts.map((p) => p.trim()).join('\0');
   const full = await sha256Hex(joined);
@@ -435,6 +444,7 @@ async function parseTrivy(
   const effRepo = normalizeRepoSlug(firstNonEmpty(meta.repo, run.repo));
   const effBranch = firstNonEmpty(meta.branch, run.branch);
   const effTarget = firstNonEmpty(meta.target, run.target);
+  const fpTarget = scopedTargetForFingerprint(effRepo, isImage || Boolean(imgDigest), effTarget);
   const findings: ScanFinding[] = [];
   const results = Array.isArray(doc.Results) ? (doc.Results as Record<string, unknown>[]) : [];
 
@@ -471,7 +481,7 @@ async function parseTrivy(
         vulnId,
         effRepo,
         effBranch,
-        effTarget,
+        fpTarget,
         fileTarget,
         pkgName,
         installed
@@ -529,7 +539,7 @@ async function parseTrivy(
         ruleId,
         effRepo,
         effBranch,
-        effTarget,
+        fpTarget,
         fileTarget,
         String(startLine),
         String(endLine)
@@ -573,7 +583,7 @@ async function parseTrivy(
         ruleId,
         effRepo,
         effBranch,
-        effTarget,
+        fpTarget,
         fileTarget,
         String(startLine),
         String(endLine),
@@ -615,7 +625,7 @@ async function parseTrivy(
         ruleId,
         effRepo,
         effBranch,
-        effTarget,
+        fpTarget,
         fpPath,
         pkg
       );
@@ -693,7 +703,7 @@ async function parseSemgrep(
 
   const effRepo = normalizeRepoSlug(firstNonEmpty(meta.repo, run.repo));
   const effBranch = firstNonEmpty(meta.branch, run.branch);
-  const effTarget = firstNonEmpty(meta.target, run.target);
+  const fpTarget = scopedTargetForFingerprint(effRepo, false, firstNonEmpty(meta.target, run.target));
   const results = Array.isArray(doc.results) ? (doc.results as Record<string, unknown>[]) : [];
   const findings: ScanFinding[] = [];
 
@@ -732,14 +742,14 @@ async function parseSemgrep(
     const rawFP = asStr(extra.fingerprint).trim();
     const fp =
       rawFP && rawFP.toLowerCase() !== 'requires login'
-        ? await buildFingerprint('semgrep', cat, checkId, effRepo, effBranch, effTarget, rawFP)
+        ? await buildFingerprint('semgrep', cat, checkId, effRepo, effBranch, fpTarget, rawFP)
         : await buildFingerprint(
             'semgrep',
             cat,
             checkId,
             effRepo,
             effBranch,
-            effTarget,
+            fpTarget,
             filePath,
             String(startLine),
             String(endLine),
@@ -813,7 +823,7 @@ async function parseGitleaks(
 
   const effRepo = normalizeRepoSlug(firstNonEmpty(meta.repo, run.repo));
   const effBranch = firstNonEmpty(meta.branch, run.branch);
-  const effTarget = firstNonEmpty(meta.target, run.target);
+  const fpTarget = scopedTargetForFingerprint(effRepo, false, firstNonEmpty(meta.target, run.target));
   const findings: ScanFinding[] = [];
 
   for (const rawIt of items) {
@@ -849,7 +859,7 @@ async function parseGitleaks(
       ruleId,
       effRepo,
       effBranch,
-      effTarget,
+      fpTarget,
       rawFP
     );
 
@@ -998,6 +1008,11 @@ async function parseSARIF(
     const effRepo = normalizeRepoSlug(firstNonEmpty(meta.repo, run.repo));
     const effBranch = firstNonEmpty(meta.branch, run.branch);
     const effTarget = firstNonEmpty(meta.target, run.target);
+    const fpTarget = scopedTargetForFingerprint(
+      effRepo,
+      Boolean(meta.image_digest) || effTarget.toLowerCase().includes('@sha256:'),
+      effTarget
+    );
 
     const rulesById = new Map<string, Record<string, unknown>>();
     const collectRules = (arr: unknown) => {
@@ -1076,14 +1091,14 @@ async function parseSARIF(
         deterministicSARIFFingerprintSeed(res.partialFingerprints) ||
         deterministicSARIFFingerprintSeed(res.fingerprints);
       const fp = fpSeed
-        ? await buildFingerprint(toolName, cat, ruleId, effRepo, effBranch, effTarget, fpSeed)
+        ? await buildFingerprint(toolName, cat, ruleId, effRepo, effBranch, fpTarget, fpSeed)
         : await buildFingerprint(
             toolName,
             cat,
             ruleId,
             effRepo,
             effBranch,
-            effTarget,
+            fpTarget,
             filePath,
             String(startLine),
             String(endLine),
@@ -1203,7 +1218,7 @@ async function parseCheckov(
   };
   const effRepo = normalizeRepoSlug(firstNonEmpty(meta.repo, run.repo));
   const effBranch = firstNonEmpty(meta.branch, run.branch);
-  const effTarget = firstNonEmpty(meta.target, run.target);
+  const fpTarget = scopedTargetForFingerprint(effRepo, false, firstNonEmpty(meta.target, run.target));
   const findings: ScanFinding[] = [];
 
   for (const doc of docs) {
@@ -1230,7 +1245,7 @@ async function parseCheckov(
         ruleId,
         effRepo,
         effBranch,
-        effTarget,
+        fpTarget,
         filePath,
         asStr(c.resource),
         String(startLine)
@@ -1653,13 +1668,14 @@ export async function parseScanReport(
     f.target = firstNonEmpty(f.target, run.target);
     f.image_digest = firstNonEmpty(f.image_digest, run.image_digest);
     if (!f.fingerprint) {
+      const isContainer = Boolean(f.image_digest) || run.artifact_type === 'container';
       f.fingerprint = await buildFingerprint(
         f.scanner,
         f.category,
         f.rule_id,
         f.repo ?? '',
         f.branch ?? '',
-        f.target ?? '',
+        scopedTargetForFingerprint(f.repo ?? '', isContainer || !f.file_path, f.target ?? ''),
         f.file_path ?? '',
         f.package ?? '',
         f.cve ?? '',
@@ -2382,7 +2398,151 @@ export function listScanRuns(
     .map(rowToScanRun);
 }
 
-export function listScanFindings(
+export function dedupeRepoFileScanFindings(sql: SqlAdapter): number {
+  const groups = sql.exec<{
+    tenant_id: string;
+    repo: string;
+    branch: string;
+    scanner: string;
+    category: string;
+    rule_id: string;
+    file_path: string;
+    package: string;
+    cve: string;
+    start_line: number;
+  }>(
+    `SELECT tenant_id, repo, branch, scanner, category, rule_id, file_path, package, cve, start_line
+     FROM scan_findings
+     WHERE repo != '' AND file_path != '' AND status IN ('open', 'triaging')
+     GROUP BY tenant_id, repo, branch, scanner, category, rule_id, file_path, package, cve, start_line
+     HAVING COUNT(*) > 1`
+  );
+  if (groups.length === 0) return 0;
+
+  let merged = 0;
+  for (const g of groups) {
+    const rows = sql.exec<{
+      id: string;
+      occurrences: number;
+      first_seen_ts: number;
+      last_seen_ts: number;
+    }>(
+      `SELECT id, occurrences, first_seen_ts, last_seen_ts
+       FROM scan_findings
+       WHERE tenant_id = ? AND repo = ? AND branch = ? AND scanner = ? AND category = ?
+         AND rule_id = ? AND file_path = ? AND package = ? AND cve = ? AND start_line = ?
+         AND status IN ('open', 'triaging')
+       ORDER BY
+         CASE severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END DESC,
+         last_seen_ts DESC,
+         id ASC`,
+      g.tenant_id,
+      g.repo,
+      g.branch,
+      g.scanner,
+      g.category,
+      g.rule_id,
+      g.file_path,
+      g.package,
+      g.cve,
+      asNum(g.start_line)
+    );
+    if (rows.length <= 1) continue;
+    const keep = rows[0];
+    let sumOcc = asNum(keep.occurrences, 1);
+    let minFirst = asNum(keep.first_seen_ts);
+    let maxLast = asNum(keep.last_seen_ts);
+    for (let i = 1; i < rows.length; i++) {
+      const r = rows[i];
+      sumOcc += asNum(r.occurrences, 1);
+      const first = asNum(r.first_seen_ts);
+      const last = asNum(r.last_seen_ts);
+      if (first > 0 && (minFirst === 0 || first < minFirst)) minFirst = first;
+      if (last > maxLast) maxLast = last;
+      sql.exec(`DELETE FROM scan_findings WHERE id = ?`, r.id);
+      merged++;
+    }
+    sql.exec(
+      `UPDATE scan_findings SET occurrences = ?, first_seen_ts = ?, last_seen_ts = ? WHERE id = ?`,
+      sumOcc,
+      minFirst,
+      maxLast,
+      keep.id
+    );
+  }
+  return merged;
+}
+
+export function resolveDefaultBranches(
+  sql: SqlAdapter,
+  tenantId: string
+): { defaultBranches: Record<string, string>; branches: string[] } {
+  const byRepo = new Map<string, Map<string, number>>();
+  const branchSet = new Set<string>();
+
+  const collect = (rows: Array<{ repo: string; branch: string; ts: number }>) => {
+    for (const r of rows) {
+      const repo = asStr(r.repo).trim();
+      const branch = asStr(r.branch).trim();
+      const ts = asNum(r.ts);
+      if (branch) branchSet.add(branch);
+      if (!repo) continue;
+      let bm = byRepo.get(repo);
+      if (!bm) {
+        bm = new Map<string, number>();
+        byRepo.set(repo, bm);
+      }
+      const prev = bm.get(branch);
+      if (prev === undefined || ts > prev) bm.set(branch, ts);
+    }
+  };
+
+  collect(
+    sql.exec<{ repo: string; branch: string; ts: number }>(
+      `SELECT repo, branch, COALESCE(MAX(last_seen_ts), 0) AS ts FROM scan_findings WHERE tenant_id = ? GROUP BY repo, branch`,
+      tenantId
+    )
+  );
+  collect(
+    sql.exec<{ repo: string; branch: string; ts: number }>(
+      `SELECT repo, branch, COALESCE(MAX(timestamp), 0) AS ts FROM scan_runs WHERE tenant_id = ? GROUP BY repo, branch`,
+      tenantId
+    )
+  );
+
+  const defaultBranches: Record<string, string> = {};
+  for (const [repo, bm] of byRepo.entries()) {
+    if (bm.has('main')) {
+      defaultBranches[repo] = 'main';
+      continue;
+    }
+    if (bm.has('master')) {
+      defaultBranches[repo] = 'master';
+      continue;
+    }
+    let best = '';
+    let bestTS = -1;
+    for (const [br, ts] of bm.entries()) {
+      if (!br) continue;
+      if (!best || ts > bestTS || (ts === bestTS && br < best)) {
+        best = br;
+        bestTS = ts;
+      }
+    }
+    defaultBranches[repo] = best;
+  }
+
+  const branches = Array.from(branchSet).sort((a, b) => {
+    if (a === 'main') return -1;
+    if (b === 'main') return 1;
+    if (a === 'master') return -1;
+    if (b === 'master') return 1;
+    return a.localeCompare(b);
+  });
+  return { defaultBranches, branches };
+}
+
+function buildFindingFilterClauses(
   sql: SqlAdapter,
   tenantId: string,
   opts: {
@@ -2394,11 +2554,16 @@ export function listScanFindings(
     branch?: string;
     service?: string;
     search?: string;
-    limit?: number;
   }
-): ScanFinding[] {
+): {
+  clauses: string[];
+  params: unknown[];
+  postFilterDefaultBranches: Record<string, string> | null;
+} {
   const clauses = ['tenant_id = ?'];
   const params: unknown[] = [tenantId];
+  let postFilterDefaultBranches: Record<string, string> | null = null;
+
   if (opts.status && opts.status !== 'all') {
     if (opts.status === 'active') {
       clauses.push(`status IN ('open', 'triaging')`);
@@ -2423,9 +2588,23 @@ export function listScanFindings(
     clauses.push('repo = ?');
     params.push(opts.repo);
   }
-  if (opts.branch && opts.branch !== 'all') {
+  const br = (opts.branch ?? '').trim();
+  if (br.toLowerCase() === 'default') {
+    const { defaultBranches } = resolveDefaultBranches(sql, tenantId);
+    const entries = Object.entries(defaultBranches);
+    if (entries.length > 0 && entries.length <= 25) {
+      const orParts = [`repo = ''`];
+      for (const [r, b] of entries) {
+        orParts.push('(repo = ? AND branch = ?)');
+        params.push(r, b);
+      }
+      clauses.push(`(${orParts.join(' OR ')})`);
+    } else if (entries.length > 25) {
+      postFilterDefaultBranches = defaultBranches;
+    }
+  } else if (br && br.toLowerCase() !== 'all') {
     clauses.push('branch = ?');
-    params.push(opts.branch);
+    params.push(br);
   }
   if (opts.service && opts.service !== 'all') {
     clauses.push('LOWER(service) = LOWER(?)');
@@ -2438,18 +2617,96 @@ export function listScanFindings(
     );
     params.push(q, q, q, q, q);
   }
-  const limit = Math.min(Math.max(opts.limit ?? 200, 1), 3000);
-  params.push(limit);
+  return { clauses, params, postFilterDefaultBranches };
+}
 
-  const findings = sql
-    .exec(
-      `SELECT * FROM scan_findings WHERE ${clauses.join(' AND ')}
-       ORDER BY CASE severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END DESC,
-                last_seen_ts DESC
-       LIMIT ?`,
+export function countScanFindings(
+  sql: SqlAdapter,
+  tenantId: string,
+  opts: {
+    status?: string;
+    severity?: string;
+    scanner?: string;
+    category?: string;
+    repo?: string;
+    branch?: string;
+    service?: string;
+    search?: string;
+  }
+): number {
+  const { clauses, params, postFilterDefaultBranches } = buildFindingFilterClauses(
+    sql,
+    tenantId,
+    opts
+  );
+  if (!postFilterDefaultBranches) {
+    const row = sql.exec<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM scan_findings WHERE ${clauses.join(' AND ')}`,
       ...params
-    )
-    .map(rowToScanFinding);
+    )[0];
+    return asNum(row?.c);
+  }
+  const rows = sql.exec<{ repo: string; branch: string }>(
+    `SELECT repo, branch FROM scan_findings WHERE ${clauses.join(' AND ')}`,
+    ...params
+  );
+  let cnt = 0;
+  for (const r of rows) {
+    if (!r.repo || postFilterDefaultBranches[r.repo] === r.branch) cnt++;
+  }
+  return cnt;
+}
+
+export function listScanFindings(
+  sql: SqlAdapter,
+  tenantId: string,
+  opts: {
+    status?: string;
+    severity?: string;
+    scanner?: string;
+    category?: string;
+    repo?: string;
+    branch?: string;
+    service?: string;
+    search?: string;
+    offset?: number;
+    limit?: number;
+  }
+): ScanFinding[] {
+  const { clauses, params, postFilterDefaultBranches } = buildFindingFilterClauses(
+    sql,
+    tenantId,
+    opts
+  );
+  const limit = Math.min(Math.max(opts.limit ?? 200, 1), 3000);
+  const offset = Math.max(opts.offset ?? 0, 0);
+
+  let findings: ScanFinding[];
+  if (!postFilterDefaultBranches) {
+    findings = sql
+      .exec(
+        `SELECT * FROM scan_findings WHERE ${clauses.join(' AND ')}
+         ORDER BY CASE severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END DESC,
+                  last_seen_ts DESC
+         LIMIT ? OFFSET ?`,
+        ...params,
+        limit,
+        offset
+      )
+      .map(rowToScanFinding);
+  } else {
+    const all = sql
+      .exec(
+        `SELECT * FROM scan_findings WHERE ${clauses.join(' AND ')}
+         ORDER BY CASE severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END DESC,
+                  last_seen_ts DESC
+         LIMIT 5000`,
+        ...params
+      )
+      .map(rowToScanFinding)
+      .filter((f) => !f.repo || postFilterDefaultBranches[f.repo] === f.branch);
+    findings = all.slice(offset, offset + limit);
+  }
 
   const exposureIndex = buildRuntimeExposureIndex(sql, tenantId);
   for (const f of findings) {
@@ -2462,13 +2719,25 @@ export function listScanFindings(
   return findings;
 }
 
-export function getScanSummary(sql: SqlAdapter, tenantId: string): ScanSummaryResponse {
-  const all = sql
-    .exec(
-      `SELECT status, severity, category, scanner, fixed_version, repo, service, endpoint_url, resource_id
-       FROM scan_findings WHERE tenant_id = ?`,
-      tenantId
-    );
+export function getScanSummary(
+  sql: SqlAdapter,
+  tenantId: string,
+  branchScope = 'default'
+): ScanSummaryResponse {
+  const cleanScope = (branchScope ?? '').trim();
+  const scope =
+    !cleanScope || cleanScope.toLowerCase() === 'default'
+      ? 'default'
+      : cleanScope.toLowerCase() === 'all'
+        ? 'all'
+        : cleanScope;
+
+  const { defaultBranches, branches } = resolveDefaultBranches(sql, tenantId);
+  const all = sql.exec(
+    `SELECT status, severity, category, scanner, fixed_version, repo, branch, service, endpoint_url, resource_id
+     FROM scan_findings WHERE tenant_id = ?`,
+    tenantId
+  );
   const exposureIndex = buildRuntimeExposureIndex(sql, tenantId);
 
   let openFindings = 0;
@@ -2486,7 +2755,15 @@ export function getScanSummary(sql: SqlAdapter, tenantId: string): ScanSummaryRe
 
   for (const r of all) {
     const repo = asStr(r.repo).trim();
+    const branch = asStr(r.branch).trim();
     if (repo) repos.add(repo);
+
+    if (scope === 'default') {
+      if (repo && defaultBranches[repo] !== branch) continue;
+    } else if (scope !== 'all') {
+      if (branch !== scope) continue;
+    }
+
     const status = asStr(r.status);
     if (status === 'resolved') {
       resolvedTotal++;
@@ -2520,15 +2797,15 @@ export function getScanSummary(sql: SqlAdapter, tenantId: string): ScanSummaryRe
     if (resolvedTarget) runtimeExposedCount++;
   }
 
-  for (const r of sql.exec<{ repo: string }>(
-    `SELECT DISTINCT repo FROM scan_runs WHERE tenant_id = ? AND repo != ''`,
-    tenantId
-  )) {
-    repos.add(r.repo);
+  for (const r of Object.keys(defaultBranches)) {
+    repos.add(r);
   }
 
   return {
     tenant_id: tenantId,
+    branch_scope: scope,
+    branches,
+    default_branches: defaultBranches,
     open_findings: openFindings,
     critical_open: critOpen,
     high_open: highOpen,

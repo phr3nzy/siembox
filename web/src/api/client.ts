@@ -431,9 +431,15 @@ export class SiemboxApiClient {
     });
   }
 
-  async getScanSummary(opts?: { signal?: AbortSignal }): Promise<ScanSummaryResponse> {
+  async getScanSummary(opts?: {
+    branch?: string;
+    signal?: AbortSignal;
+  }): Promise<ScanSummaryResponse> {
+    const qs = new URLSearchParams();
+    if (opts?.branch) qs.set('branch', opts.branch);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return this.request<ScanSummaryResponse>(
-      '/api/v1/scans/summary',
+      `/api/v1/scans/summary${suffix}`,
       opts?.signal ? { signal: opts.signal } : undefined
     );
   }
@@ -463,20 +469,22 @@ export class SiemboxApiClient {
     branch?: string;
     service?: string;
     search?: string;
+    offset?: number;
     limit?: number;
     signal?: AbortSignal;
-  }): Promise<{ findings: ScanFinding[] }> {
+  }): Promise<{ findings: ScanFinding[]; total?: number }> {
     const qs = new URLSearchParams();
     if (params?.status && params.status !== 'all') qs.set('status', params.status);
     if (params?.severity && params.severity !== 'all') qs.set('severity', params.severity);
     if (params?.scanner && params.scanner !== 'all') qs.set('scanner', params.scanner);
     if (params?.category && params.category !== 'all') qs.set('category', params.category);
     if (params?.repo && params.repo !== 'all') qs.set('repo', params.repo);
-    if (params?.branch && params.branch !== 'all') qs.set('branch', params.branch);
+    if (params?.branch) qs.set('branch', params.branch);
     if (params?.service && params.service !== 'all') qs.set('service', params.service);
     if (params?.search) qs.set('search', params.search);
+    if (params?.offset && params.offset > 0) qs.set('offset', String(params.offset));
     qs.set('limit', String(params?.limit ?? 200));
-    return this.request<{ findings: ScanFinding[] }>(
+    return this.request<{ findings: ScanFinding[]; total?: number }>(
       `/api/v1/scans/findings?${qs.toString()}`,
       params?.signal ? { signal: params.signal } : undefined
     );

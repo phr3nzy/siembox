@@ -699,7 +699,161 @@ CREATE TABLE IF NOT EXISTS instance_settings (
 			return fmt.Errorf("meta: create index: %w", err)
 		}
 	}
+	if err := migrateScanFindingsDedup(db); err != nil {
+		return err
+	}
 	return nil
+}
+
+func migrateScanFindingsDedup(db *sql.DB) error {
+	const migrationName = "v3_1_scan_findings_cross_target_dedup"
+	var applied int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE name = ?`, migrationName).Scan(&applied); err != nil {
+		return fmt.Errorf("meta: check migration %s: %w", migrationName, err)
+	}
+	if applied > 0 {
+		return nil
+	}
+	if _, err := dedupeRepoFindingsSQL(context.Background(), db); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations (name, applied_at) VALUES (?, ?)`, migrationName, time.Now().UTC().UnixNano()); err != nil {
+		return fmt.Errorf("meta: record migration %s: %w", migrationName, err)
+	}
+	return nil
+}
+
+// DeduplicateRepoFindings merges duplicate open/triaging findings sharing the same
+// (tenant_id, repo, branch, scanner, category, rule_id, file_path, package, cve, start_line).
+func (s *Store) DeduplicateRepoFindings(ctx context.Context) (int, error) {
+	var merged int
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var txErr error
+		merged, txErr = dedupeRepoFindingsExec(ctx, tx)
+		return txErr
+	})
+	if err == nil && merged > 0 {
+		s.cache.invalidateScans("")
+	}
+	return merged, err
+}
+
+func dedupeRepoFindingsSQL(ctx context.Context, db *sql.DB) (int, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("meta: begin scan dedup tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	merged, err := dedupeRepoFindingsExec(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("meta: commit scan dedup tx: %w", err)
+	}
+	return merged, nil
+}
+
+func dedupeRepoFindingsExec(ctx context.Context, tx *sql.Tx) (int, error) {
+	type dupKey struct {
+		tenantID, repo, branch, scanner, cat, ruleID, filePath, pkg, cve string
+		startLine                                                        int
+	}
+	grpRows, err := tx.QueryContext(ctx, `
+		SELECT tenant_id, repo, branch, scanner, category, rule_id, file_path, package, cve, start_line
+		FROM scan_findings
+		WHERE repo != '' AND file_path != '' AND status IN ('open', 'triaging')
+		GROUP BY tenant_id, repo, branch, scanner, category, rule_id, file_path, package, cve, start_line
+		HAVING COUNT(*) > 1
+	`)
+	if err != nil {
+		return 0, fmt.Errorf("meta: find duplicate scan findings: %w", err)
+	}
+	var groups []dupKey
+	for grpRows.Next() {
+		var g dupKey
+		if sErr := grpRows.Scan(&g.tenantID, &g.repo, &g.branch, &g.scanner, &g.cat, &g.ruleID, &g.filePath, &g.pkg, &g.cve, &g.startLine); sErr != nil {
+			_ = grpRows.Close()
+			return 0, sErr
+		}
+		groups = append(groups, g)
+	}
+	_ = grpRows.Close()
+	if err := grpRows.Err(); err != nil {
+		return 0, err
+	}
+	if len(groups) == 0 {
+		return 0, nil
+	}
+
+	deletedTotal := 0
+	for _, g := range groups {
+		rows, qErr := tx.QueryContext(ctx, `
+			SELECT id, occurrences, first_seen_ts, last_seen_ts
+			FROM scan_findings
+			WHERE tenant_id = ? AND repo = ? AND branch = ? AND scanner = ? AND category = ?
+			  AND rule_id = ? AND file_path = ? AND package = ? AND cve = ? AND start_line = ?
+			  AND status IN ('open', 'triaging')
+			ORDER BY
+				CASE severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END DESC,
+				last_seen_ts DESC,
+				id ASC
+		`, g.tenantID, g.repo, g.branch, g.scanner, g.cat, g.ruleID, g.filePath, g.pkg, g.cve, g.startLine)
+		if qErr != nil {
+			return 0, qErr
+		}
+		var (
+			keepID   string
+			sumOcc   int64
+			minFirst int64
+			maxLast  int64
+			delIDs   []string
+		)
+		for rows.Next() {
+			var (
+				id              string
+				occ, first, lst int64
+			)
+			if sErr := rows.Scan(&id, &occ, &first, &lst); sErr != nil {
+				_ = rows.Close()
+				return 0, sErr
+			}
+			if keepID == "" {
+				keepID = id
+				minFirst = first
+				maxLast = lst
+			} else {
+				delIDs = append(delIDs, id)
+				if first > 0 && (minFirst == 0 || first < minFirst) {
+					minFirst = first
+				}
+				if lst > maxLast {
+					maxLast = lst
+				}
+			}
+			sumOcc += occ
+		}
+		_ = rows.Close()
+		if rErr := rows.Err(); rErr != nil {
+			return 0, rErr
+		}
+		if keepID == "" || len(delIDs) == 0 {
+			continue
+		}
+		for _, did := range delIDs {
+			if _, dErr := tx.ExecContext(ctx, `DELETE FROM scan_findings WHERE id = ?`, did); dErr != nil {
+				return 0, dErr
+			}
+			deletedTotal++
+		}
+		if _, uErr := tx.ExecContext(ctx, `
+			UPDATE scan_findings SET occurrences = ?, first_seen_ts = ?, last_seen_ts = ?
+			WHERE id = ?
+		`, sumOcc, minFirst, maxLast, keepID); uErr != nil {
+			return 0, uErr
+		}
+	}
+	return deletedTotal, nil
 }
 
 func ensureColumnExists(db *sql.DB, table, column, colDef string) error {

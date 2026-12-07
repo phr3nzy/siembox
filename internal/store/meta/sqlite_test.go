@@ -736,3 +736,144 @@ INSERT INTO tenant_settings (
 		t.Fatalf("unexpected legacy-ten-2 settings: %+v", got2)
 	}
 }
+
+func TestScanDefaultBranchScopingPaginationAndMigrationDedup(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	for _, br := range []struct {
+		name  string
+		rules []string
+	}{
+		{name: "main", rules: []string{"GO-2025-0001", "GO-2025-0002"}},
+		{name: "feat/a", rules: []string{"GO-2025-0001", "GO-2025-0002"}},
+		{name: "feat/b", rules: []string{"GO-2025-0001", "GO-2025-0002"}},
+	} {
+		var inc []model.ScanFinding
+		for _, rule := range br.rules {
+			inc = append(inc, model.ScanFinding{
+				Fingerprint: fmt.Sprintf("govuln:%s:%s", br.name, rule),
+				Scanner:     "govulncheck",
+				Category:    model.FindingCategorySAST,
+				RuleID:      rule,
+				CVE:         rule,
+				Title:       "Stdlib vulnerability " + rule,
+				Severity:    "high",
+				FilePath:    "go.mod",
+				StartLine:   1,
+				Repo:        "acme/app",
+				Branch:      br.name,
+			})
+		}
+		if _, err := st.RecordScanRun(ctx, "default", model.ScanRun{
+			Timestamp: 1764350000000000000,
+			Scanner:   "govulncheck",
+			Format:    "sarif",
+			Repo:      "acme/app",
+			Branch:    br.name,
+		}, inc, true); err != nil {
+			t.Fatalf("RecordScanRun(%s): %v", br.name, err)
+		}
+	}
+
+	sumDefault, err := st.GetScanSummary(ctx, "default")
+	if err != nil {
+		t.Fatalf("GetScanSummary(default): %v", err)
+	}
+	if sumDefault.BranchScope != "default" {
+		t.Fatalf("expected BranchScope=default, got %q", sumDefault.BranchScope)
+	}
+	if sumDefault.OpenFindings != 2 {
+		t.Fatalf("expected 2 open findings on default branch, got %d", sumDefault.OpenFindings)
+	}
+	if sumDefault.DefaultBranches["acme/app"] != "main" {
+		t.Fatalf("expected DefaultBranches[acme/app]=main, got %q", sumDefault.DefaultBranches["acme/app"])
+	}
+	if len(sumDefault.Branches) != 3 {
+		t.Fatalf("expected 3 branches listed, got %v", sumDefault.Branches)
+	}
+
+	sumAll, err := st.GetScanSummaryForBranch(ctx, "default", "all")
+	if err != nil {
+		t.Fatalf("GetScanSummaryForBranch(all): %v", err)
+	}
+	if sumAll.OpenFindings != 6 {
+		t.Fatalf("expected 6 open findings across all branches, got %d", sumAll.OpenFindings)
+	}
+
+	sumFeatA, err := st.GetScanSummaryForBranch(ctx, "default", "feat/a")
+	if err != nil {
+		t.Fatalf("GetScanSummaryForBranch(feat/a): %v", err)
+	}
+	if sumFeatA.OpenFindings != 2 {
+		t.Fatalf("expected 2 open findings on feat/a, got %d", sumFeatA.OpenFindings)
+	}
+
+	totalDefault, err := st.CountScanFindings(ctx, "default", model.FindingFilter{Status: "open", Branch: "default"})
+	if err != nil {
+		t.Fatalf("CountScanFindings: %v", err)
+	}
+	if totalDefault != 2 {
+		t.Fatalf("expected totalDefault=2, got %d", totalDefault)
+	}
+
+	page0, err := st.ListScanFindings(ctx, "default", model.FindingFilter{Status: "open", Branch: "default", Limit: 1, Offset: 0})
+	if err != nil {
+		t.Fatalf("ListScanFindings page 0: %v", err)
+	}
+	page1, err := st.ListScanFindings(ctx, "default", model.FindingFilter{Status: "open", Branch: "default", Limit: 1, Offset: 1})
+	if err != nil {
+		t.Fatalf("ListScanFindings page 1: %v", err)
+	}
+	if len(page0) != 1 || len(page1) != 1 || page0[0].ID == page1[0].ID {
+		t.Fatalf("expected 2 non-overlapping paginated findings, got %+v and %+v", page0, page1)
+	}
+
+	// Simulate legacy duplicate open findings across target=fs (occurrences=2) and target=deploy-config (occurrences=3).
+	dupItem := func(fp, target string, occ int) {
+		for i := 0; i < occ; i++ {
+			if _, err := st.RecordScanRun(ctx, "default", model.ScanRun{
+				Timestamp: 1764350100000000000 + int64(i),
+				Scanner:   "trivy",
+				Format:    "trivy",
+				Repo:      "acme/app",
+				Branch:    "main",
+				Target:    target,
+			}, []model.ScanFinding{{
+				Fingerprint: fp,
+				Scanner:     "trivy",
+				Category:    model.FindingCategoryIaC,
+				RuleID:      "DS002",
+				Title:       "Image user should not be root",
+				Severity:    "high",
+				FilePath:    "deploy/docker/Dockerfile",
+				StartLine:   1,
+				Repo:        "acme/app",
+				Branch:      "main",
+				Target:      target,
+			}}, false); err != nil {
+				t.Fatalf("RecordScanRun dup(%s): %v", target, err)
+			}
+		}
+	}
+	dupItem("legacy-fp-fs", "fs", 2)
+	dupItem("legacy-fp-cfg", "deploy-config", 3)
+
+	merged, err := st.DeduplicateRepoFindings(ctx)
+	if err != nil {
+		t.Fatalf("DeduplicateRepoFindings: %v", err)
+	}
+	if merged != 1 {
+		t.Fatalf("expected merged=1, got %d", merged)
+	}
+	remaining, err := st.ListScanFindings(ctx, "default", model.FindingFilter{Repo: "acme/app", Branch: "main", Scanner: "trivy"})
+	if err != nil {
+		t.Fatalf("ListScanFindings post-dedup: %v", err)
+	}
+	if len(remaining) != 1 {
+		t.Fatalf("expected 1 deduplicated trivy finding, got %d", len(remaining))
+	}
+	if remaining[0].Occurrences != 5 {
+		t.Fatalf("expected merged occurrences=5 (2+3), got %d", remaining[0].Occurrences)
+	}
+}

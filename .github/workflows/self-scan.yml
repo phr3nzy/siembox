@@ -44,14 +44,14 @@ jobs:
           sudo install -m 0755 /tmp/trivy /usr/local/bin/trivy
           trivy --version
 
-      - name: 1. Trivy FS scan (Go + npm/pnpm + IaC + secrets)
+      - name: 1. Trivy FS scan (Go + npm/pnpm + secrets)
         continue-on-error: true
         run: |
           trivy fs \
-            --scanners vuln,misconfig,secret \
+            --scanners vuln,secret \
             --format sarif \
             --output scan-reports/trivy-fs.sarif \
-            --skip-dirs .git,node_modules,dist \
+            --skip-dirs .git,node_modules,dist,internal/api/ui/dist \
             .
 
       - name: 2. Trivy Config scan (Dockerfile & deploy/)
@@ -60,7 +60,7 @@ jobs:
           trivy config \
             --format sarif \
             --output scan-reports/trivy-config.sarif \
-            --skip-dirs .git,node_modules,dist \
+            --skip-dirs .git,node_modules,dist,internal/api/ui/dist \
             .
 
       - name: 3. Semgrep SAST scan (Go + TypeScript + security-audit)
@@ -78,6 +78,7 @@ jobs:
             --metrics=off \
             --exclude node_modules \
             --exclude dist \
+            --exclude internal/api/ui/dist \
             .
 
       - name: 4. Gitleaks secret scan (pinned v8.24.2 with SHA-256 verification)
@@ -91,6 +92,7 @@ jobs:
           echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
           /tmp/gitleaks detect \
+            --config .gitleaks.toml \
             --source . \
             --no-git \
             --report-format json \

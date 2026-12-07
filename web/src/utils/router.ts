@@ -57,6 +57,7 @@ export interface ConsoleRouteState {
   scansStatus?: string;
   scansSeverity?: string;
   scansScanner?: string;
+  scansBranch?: string;
   scansCategory?: string;
   scansRuntime?: boolean;
   scansFilter?: string;
@@ -201,6 +202,7 @@ export function parseConsoleUrl(pathname: string, search: string): ConsoleRouteS
       scansStatus: qs.get('status') ?? undefined,
       scansSeverity: qs.get('severity') ?? undefined,
       scansScanner: qs.get('scanner') ?? undefined,
+      scansBranch: qs.get('branch') ?? undefined,
       scansCategory: qs.get('category') ?? undefined,
       scansRuntime: qs.get('runtime') === '1',
       scansFilter: qs.get('q') ?? undefined,
@@ -322,6 +324,9 @@ export function buildConsoleUrl(route: ConsoleRouteState): string {
       }
       if (route.scansScanner && route.scansScanner !== 'all') {
         qs.set('scanner', route.scansScanner);
+      }
+      if (route.scansBranch && route.scansBranch !== 'default') {
+        qs.set('branch', route.scansBranch);
       }
       if (route.scansCategory && route.scansCategory !== 'all') {
         qs.set('category', route.scansCategory);

@@ -160,8 +160,10 @@ func Parse(meta model.ScanIngestMetadata, rawPayload []byte, now time.Time) (*Pa
 		f.Target = firstNonEmpty(f.Target, run.Target)
 		f.ImageDigest = firstNonEmpty(f.ImageDigest, run.ImageDigest)
 		if f.Fingerprint == "" {
+			isContainer := f.ImageDigest != "" || run.ArtifactType == "container"
 			f.Fingerprint = buildFingerprint(
-				f.Scanner, f.Category, f.RuleID, f.Repo, f.Branch, f.Target,
+				f.Scanner, f.Category, f.RuleID, f.Repo, f.Branch,
+				scopedTargetForFingerprint(f.Repo, isContainer || f.FilePath == "", f.Target),
 				f.FilePath, f.Package, f.CVE, strconv.Itoa(f.StartLine), strconv.Itoa(f.EndLine),
 			)
 		}
@@ -404,6 +406,7 @@ func parseTrivy(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 	effRepo := normalizeRepoSlug(firstNonEmpty(meta.Repo, run.Repo))
 	effBranch := firstNonEmpty(meta.Branch, run.Branch)
 	effTarget := firstNonEmpty(meta.Target, run.Target)
+	fpTarget := scopedTargetForFingerprint(effRepo, isImage || imgDigest != "", effTarget)
 	var out []model.ScanFinding
 
 	for _, res := range doc.Results {
@@ -436,7 +439,7 @@ func parseTrivy(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 			}
 			fp := buildFingerprint(
 				"trivy", cat, v.VulnerabilityID,
-				effRepo, effBranch, effTarget,
+				effRepo, effBranch, fpTarget,
 				fileTarget, v.PkgName, v.InstalledVersion,
 			)
 			out = append(out, model.ScanFinding{
@@ -476,7 +479,7 @@ func parseTrivy(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 			snippet := RedactCodeSnippet(strings.Join(snippetLines, "\n"), 1024)
 			fp := buildFingerprint(
 				"trivy", model.FindingCategoryIaC, ruleID,
-				effRepo, effBranch, effTarget,
+				effRepo, effBranch, fpTarget,
 				fileTarget, strconv.Itoa(m.CauseMetadata.StartLine), strconv.Itoa(m.CauseMetadata.EndLine),
 			)
 			out = append(out, model.ScanFinding{
@@ -502,7 +505,7 @@ func parseTrivy(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 			title := firstNonEmpty(s.Title, "Exposed secret ("+ruleID+")")
 			fp := buildFingerprint(
 				"trivy", model.FindingCategorySecret, ruleID,
-				effRepo, effBranch, effTarget,
+				effRepo, effBranch, fpTarget,
 				fileTarget, strconv.Itoa(s.StartLine), strconv.Itoa(s.EndLine), strconv.Itoa(s.Offset),
 			)
 			out = append(out, model.ScanFinding{
@@ -525,7 +528,7 @@ func parseTrivy(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 			ruleID := "license:" + firstNonEmpty(lic.Name, "restricted")
 			fp := buildFingerprint(
 				"trivy", model.FindingCategoryLicense, ruleID,
-				effRepo, effBranch, effTarget,
+				effRepo, effBranch, fpTarget,
 				firstNonEmpty(lic.FilePath, fileTarget), lic.PkgName,
 			)
 			out = append(out, model.ScanFinding{
@@ -597,7 +600,7 @@ func parseSemgrep(meta model.ScanIngestMetadata, raw []byte, now time.Time) (mod
 
 	effRepo := normalizeRepoSlug(firstNonEmpty(meta.Repo, run.Repo))
 	effBranch := firstNonEmpty(meta.Branch, run.Branch)
-	effTarget := firstNonEmpty(meta.Target, run.Target)
+	fpTarget := scopedTargetForFingerprint(effRepo, false, firstNonEmpty(meta.Target, run.Target))
 
 	out := make([]model.ScanFinding, 0, len(doc.Results))
 	for _, r := range doc.Results {
@@ -619,13 +622,13 @@ func parseSemgrep(meta model.ScanIngestMetadata, raw []byte, now time.Time) (mod
 		if rawFP != "" && !strings.EqualFold(rawFP, "requires login") {
 			fp = buildFingerprint(
 				"semgrep", cat, r.CheckID,
-				effRepo, effBranch, effTarget,
+				effRepo, effBranch, fpTarget,
 				rawFP,
 			)
 		} else {
 			fp = buildFingerprint(
 				"semgrep", cat, r.CheckID,
-				effRepo, effBranch, effTarget,
+				effRepo, effBranch, fpTarget,
 				r.Path,
 				strconv.Itoa(r.Start.Line),
 				strconv.Itoa(r.End.Line),
@@ -727,7 +730,7 @@ func parseGitleaks(meta model.ScanIngestMetadata, raw []byte, now time.Time) (mo
 
 	effRepo := normalizeRepoSlug(firstNonEmpty(meta.Repo, run.Repo))
 	effBranch := firstNonEmpty(meta.Branch, run.Branch)
-	effTarget := firstNonEmpty(meta.Target, run.Target)
+	fpTarget := scopedTargetForFingerprint(effRepo, false, firstNonEmpty(meta.Target, run.Target))
 
 	out := make([]model.ScanFinding, 0, len(items))
 	for _, it := range items {
@@ -755,7 +758,7 @@ func parseGitleaks(meta model.ScanIngestMetadata, raw []byte, now time.Time) (mo
 		}
 		fp := buildFingerprint(
 			"gitleaks", model.FindingCategorySecret, ruleID,
-			effRepo, effBranch, effTarget,
+			effRepo, effBranch, fpTarget,
 			rawFP,
 		)
 
@@ -922,6 +925,7 @@ func parseSARIF(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 		effRepo := normalizeRepoSlug(firstNonEmpty(meta.Repo, run.Repo))
 		effBranch := firstNonEmpty(meta.Branch, run.Branch)
 		effTarget := firstNonEmpty(meta.Target, run.Target)
+		fpTarget := scopedTargetForFingerprint(effRepo, meta.ImageDigest != "" || strings.Contains(strings.ToLower(effTarget), "@sha256:"), effTarget)
 
 		rulesByID := make(map[string]sarifRule, len(sr.Tool.Driver.Rules))
 		for _, rl := range sr.Tool.Driver.Rules {
@@ -989,13 +993,13 @@ func parseSARIF(meta model.ScanIngestMetadata, raw []byte, now time.Time) (model
 			if fpSeed != "" {
 				fp = buildFingerprint(
 					toolName, cat, ruleID,
-					effRepo, effBranch, effTarget,
+					effRepo, effBranch, fpTarget,
 					fpSeed,
 				)
 			} else {
 				fp = buildFingerprint(
 					toolName, cat, ruleID,
-					effRepo, effBranch, effTarget,
+					effRepo, effBranch, fpTarget,
 					filePath,
 					strconv.Itoa(startLine),
 					strconv.Itoa(endLine),
@@ -1185,6 +1189,16 @@ func normalizeSeverity(raw string, cvss float64) string {
 		return "medium"
 	}
 	return "low"
+}
+
+// scopedTargetForFingerprint drops target differentiation for source/repo files so
+// separate scan targets (e.g. "fs" and "deploy-config") on the same repository file deduplicate
+// cleanly while preserving target isolation for container images and DAST/cloud scans.
+func scopedTargetForFingerprint(repo string, isContainer bool, target string) string {
+	if repo != "" && !isContainer {
+		return ""
+	}
+	return target
 }
 
 func buildFingerprint(parts ...string) string {

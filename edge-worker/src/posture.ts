@@ -135,7 +135,11 @@ function rowToBaseline(r: Record<string, unknown>): TenantBaseline {
 
 export function syncAutoDerivedStories(sql: SqlAdapter, tenantId: string): void {
   const now = nowNs();
-  const activeFinds = listScanFindings(sql, tenantId, { status: 'active', limit: 1000 });
+  const activeFinds = listScanFindings(sql, tenantId, {
+    status: 'active',
+    branch: 'default',
+    limit: 1000,
+  });
   const recentSignals = sql
     .exec(
       `SELECT * FROM security_signals WHERE tenant_id = ? AND status IN ('open', 'triaging', 'escalated')
@@ -380,7 +384,11 @@ function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string
   const mappings = sql
     .exec(`SELECT * FROM asset_mappings WHERE tenant_id = ? ORDER BY created_at DESC`, tenantId)
     .map(rowToMapping);
-  const openFinds = listScanFindings(sql, tenantId, { status: 'active', limit: 3000 });
+  const openFinds = listScanFindings(sql, tenantId, {
+    status: 'active',
+    branch: 'default',
+    limit: 3000,
+  });
   const stories = sql
     .exec(
       `SELECT * FROM attack_stories WHERE tenant_id = ? AND status IN ('open', 'investigating')

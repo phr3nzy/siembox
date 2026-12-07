@@ -407,3 +407,116 @@ func TestConcurrentLargeTrivyContainerScanStress(t *testing.T) {
 		t.Fatalf("expected %d runtime_exposed_count across svc-0 and svc-3 without 5000-row cap, got %d", 2*vulnsPerReport, sum.RuntimeExposedCount)
 	}
 }
+
+func TestScanCrossTargetRepoDedupAndBranchPaginationAPI(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	cfg.SingleOrg = true
+
+	coord, err := engine.NewCoordinator(cfg)
+	if err != nil {
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+	if err := coord.Start(ctx); err != nil {
+		t.Fatalf("coord.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = coord.Close() })
+
+	srv := httptest.NewServer(api.NewServer(coord, cfg).Handler())
+	t.Cleanup(srv.Close)
+
+	boot := coord.BootstrapResult()
+	ingestCli := sdk.New(srv.URL, boot.IngestAPIKey)
+
+	trivyMisconfig := []byte(`{
+		"SchemaVersion": 2,
+		"ArtifactName": ".",
+		"ArtifactType": "filesystem",
+		"Results": [{
+			"Target": "deploy/docker/Dockerfile",
+			"Class": "config",
+			"Type": "dockerfile",
+			"Misconfigurations": [{
+				"ID": "DS002",
+				"Title": "Image user should not be 'root'",
+				"Description": "Specify at least 1 USER command in Dockerfile",
+				"Severity": "HIGH",
+				"Status": "FAIL",
+				"CauseMetadata": { "StartLine": 1, "EndLine": 1 }
+			}]
+		}]
+	}`)
+
+	if _, err := ingestCli.UploadScan(ctx, model.ScanIngestMetadata{
+		Repo:   "acme/repo",
+		Branch: "main",
+		Target: "fs",
+	}, trivyMisconfig); err != nil {
+		t.Fatalf("UploadScan target=fs: %v", err)
+	}
+	if _, err := ingestCli.UploadScan(ctx, model.ScanIngestMetadata{
+		Repo:   "acme/repo",
+		Branch: "main",
+		Target: "deploy-config",
+	}, trivyMisconfig); err != nil {
+		t.Fatalf("UploadScan target=deploy-config: %v", err)
+	}
+
+	// Same repo finding on a secondary feature branch must stay isolated from default-branch posture.
+	if _, err := ingestCli.UploadScan(ctx, model.ScanIngestMetadata{
+		Repo:   "acme/repo",
+		Branch: "feat/other",
+		Target: "fs",
+	}, trivyMisconfig); err != nil {
+		t.Fatalf("UploadScan branch=feat/other: %v", err)
+	}
+
+	getJSON := func(path string, dst any) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+path, nil)
+		req.Header.Set("Authorization", "Bearer "+boot.AdminAPIKey)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status=%d", path, resp.StatusCode)
+		}
+		if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+	}
+
+	var defSum model.ScanSummary
+	getJSON("/api/v1/scans/summary", &defSum)
+	if defSum.BranchScope != "default" || defSum.OpenFindings != 1 {
+		t.Fatalf("expected branch_scope=default & open_findings=1 after cross-target dedup, got %+v", defSum)
+	}
+	if defSum.DefaultBranches["acme/repo"] != "main" {
+		t.Fatalf("expected default branch main for acme/repo, got %+v", defSum.DefaultBranches)
+	}
+	if len(defSum.Branches) != 2 {
+		t.Fatalf("expected 2 branches listed, got %+v", defSum.Branches)
+	}
+
+	var allSum model.ScanSummary
+	getJSON("/api/v1/scans/summary?branch=all", &allSum)
+	if allSum.BranchScope != "all" || allSum.OpenFindings != 2 {
+		t.Fatalf("expected branch_scope=all & open_findings=2 across main+feat/other, got %+v", allSum)
+	}
+
+	var page0, page1 struct {
+		Findings []model.ScanFinding `json:"findings"`
+		Total    int                 `json:"total"`
+	}
+	getJSON("/api/v1/scans/findings?branch=all&limit=1&offset=0", &page0)
+	getJSON("/api/v1/scans/findings?branch=all&limit=1&offset=1", &page1)
+	if page0.Total != 2 || page1.Total != 2 {
+		t.Fatalf("expected total=2 on paginated responses, got page0=%d page1=%d", page0.Total, page1.Total)
+	}
+	if len(page0.Findings) != 1 || len(page1.Findings) != 1 || page0.Findings[0].ID == page1.Findings[0].ID {
+		t.Fatalf("expected distinct single-item pages, got %+v and %+v", page0.Findings, page1.Findings)
+	}
+}

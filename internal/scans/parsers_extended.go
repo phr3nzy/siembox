@@ -501,7 +501,7 @@ func parseCheckov(meta model.ScanIngestMetadata, raw []byte, now time.Time) (mod
 
 	effRepo := normalizeRepoSlug(firstNonEmpty(meta.Repo, run.Repo))
 	effBranch := firstNonEmpty(meta.Branch, run.Branch)
-	effTarget := firstNonEmpty(meta.Target, run.Target)
+	fpTarget := scopedTargetForFingerprint(effRepo, false, firstNonEmpty(meta.Target, run.Target))
 	var out []model.ScanFinding
 
 	for _, runner := range runners {
@@ -526,7 +526,7 @@ func parseCheckov(meta model.ScanIngestMetadata, raw []byte, now time.Time) (mod
 
 			fp := buildFingerprint(
 				"checkov", cat, ruleID,
-				effRepo, effBranch, effTarget,
+				effRepo, effBranch, fpTarget,
 				filePath, fc.Resource, strconv.Itoa(startLine),
 			)
 			out = append(out, model.ScanFinding{

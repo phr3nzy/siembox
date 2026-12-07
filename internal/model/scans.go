@@ -137,13 +137,17 @@ type FindingFilter struct {
 	MinTS         int64  `json:"min_ts,omitempty"`
 	MaxTS         int64  `json:"max_ts,omitempty"`
 	ActiveOverlap bool   `json:"-"`
+	Offset        int    `json:"offset,omitempty"`
 	Limit         int    `json:"limit,omitempty"`
 }
 
 // ScanSummary aggregates workspace vulnerability & secret posture across scanners and repositories.
 type ScanSummary struct {
-	TenantID            string         `json:"tenant_id"`
-	OpenFindings        int            `json:"open_findings"`
+	TenantID            string            `json:"tenant_id"`
+	BranchScope         string            `json:"branch_scope,omitempty"`
+	Branches            []string          `json:"branches,omitempty"`
+	DefaultBranches     map[string]string `json:"default_branches,omitempty"`
+	OpenFindings        int               `json:"open_findings"`
 	CriticalOpen        int            `json:"critical_open"`
 	HighOpen            int            `json:"high_open"`
 	MediumOpen          int            `json:"medium_open"`

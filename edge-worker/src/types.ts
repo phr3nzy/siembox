@@ -327,6 +327,9 @@ export interface ScanFinding {
 
 export interface ScanSummaryResponse {
   tenant_id: string;
+  branch_scope?: string;
+  branches?: string[];
+  default_branches?: Record<string, string>;
   open_findings: number;
   critical_open: number;
   high_open: number;

@@ -1132,22 +1132,133 @@ export function getOverview(
   liveSubscribers = 0
 ): Record<string, unknown> {
   const settings = loadTenantSettings(sql, tenantId);
-  const blobStats = blobs.stats(tenantId);
-  const logCount = asNum(
-    sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM logs WHERE tenant_id = ?`, tenantId)[0]?.c
-  );
-  const spanCount = asNum(
-    sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM spans WHERE tenant_id = ?`, tenantId)[0]?.c
-  );
-  const metricCount = asNum(
-    sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM metrics WHERE tenant_id = ?`, tenantId)[0]?.c
-  );
+  const blobByKind = blobs.statsByKind(tenantId);
+  const cutoff60 = nowNs() - 60 * 1e9;
+
+  const logAgg = sql.exec<{ cnt: number; raw_b: number }>(
+    `SELECT COUNT(*) AS cnt,
+            COALESCE(SUM(LENGTH(body) + LENGTH(attrs) + LENGTH(service) + LENGTH(host) + 48), 0) AS raw_b
+     FROM logs WHERE tenant_id = ?`,
+    tenantId
+  )[0];
+  const spanAgg = sql.exec<{ cnt: number; raw_b: number }>(
+    `SELECT COUNT(*) AS cnt,
+            COALESCE(SUM(LENGTH(operation) + LENGTH(status_msg) + LENGTH(attrs) + LENGTH(events) + LENGTH(service) + LENGTH(host) + 64), 0) AS raw_b
+     FROM spans WHERE tenant_id = ?`,
+    tenantId
+  )[0];
+  const metricAgg = sql.exec<{ cnt: number; raw_b: number }>(
+    `SELECT COUNT(*) AS cnt,
+            COALESCE(SUM(LENGTH(name) + LENGTH(service) + LENGTH(host) + LENGTH(attrs) + 48), 0) AS raw_b
+     FROM metrics WHERE tenant_id = ?`,
+    tenantId
+  )[0];
+
+  const logRecent = sql.exec<{ cnt: number; raw_b: number }>(
+    `SELECT COUNT(*) AS cnt,
+            COALESCE(SUM(LENGTH(body) + LENGTH(attrs) + LENGTH(service) + LENGTH(host) + 48), 0) AS raw_b
+     FROM logs WHERE tenant_id = ? AND ingest_ts >= ?`,
+    tenantId,
+    cutoff60
+  )[0];
+  const spanRecent = sql.exec<{ cnt: number; raw_b: number }>(
+    `SELECT COUNT(*) AS cnt,
+            COALESCE(SUM(LENGTH(operation) + LENGTH(status_msg) + LENGTH(attrs) + LENGTH(events) + LENGTH(service) + LENGTH(host) + 64), 0) AS raw_b
+     FROM spans WHERE tenant_id = ? AND timestamp >= ?`,
+    tenantId,
+    cutoff60
+  )[0];
+  const metricRecent = sql.exec<{ cnt: number; raw_b: number }>(
+    `SELECT COUNT(*) AS cnt,
+            COALESCE(SUM(LENGTH(name) + LENGTH(service) + LENGTH(host) + LENGTH(attrs) + 48), 0) AS raw_b
+     FROM metrics WHERE tenant_id = ? AND timestamp >= ?`,
+    tenantId,
+    cutoff60
+  )[0];
+
+  const logCount = asNum(logAgg?.cnt);
+  const spanCount = asNum(spanAgg?.cnt);
+  const metricCount = asNum(metricAgg?.cnt);
+  const logsRawBytes = logCount > 0 ? Math.max(logCount * 64, asNum(logAgg?.raw_b)) : 0;
+  const spansRawBytes = spanCount > 0 ? Math.max(spanCount * 96, asNum(spanAgg?.raw_b)) : 0;
+  const metricsRawBytes = metricCount > 0 ? Math.max(metricCount * 48, asNum(metricAgg?.raw_b)) : 0;
+  const telemetryHotBytes = logsRawBytes + spansRawBytes + metricsRawBytes;
+
+  const logsRecentCnt = asNum(logRecent?.cnt);
+  const spansRecentCnt = asNum(spanRecent?.cnt);
+  const metricsRecentCnt = asNum(metricRecent?.cnt);
+  const recentRawBytes =
+    asNum(logRecent?.raw_b) + asNum(spanRecent?.raw_b) + asNum(metricRecent?.raw_b);
+  const ingestBPS = Math.round(recentRawBytes / 60);
+
   const dbBytes = sql.databaseSize ? sql.databaseSize() : 0;
-  const storageBytes = Math.max(blobStats.stored_bytes, dbBytes);
-  const rawBytes = Math.max(blobStats.raw_bytes, storageBytes);
+  const rawBytes = Math.max(
+    blobByKind.all.raw_bytes + telemetryHotBytes,
+    blobByKind.all.stored_bytes,
+    dbBytes
+  );
+  const storageBytes = Math.max(blobByKind.all.stored_bytes, dbBytes);
   const savedBytes = Math.max(0, rawBytes - storageBytes);
-  const ratio = storageBytes > 0 ? Math.round((rawBytes / storageBytes) * 100) / 100 : 1;
-  const pct = rawBytes > 0 ? Math.round((savedBytes / rawBytes) * 1000) / 10 : 0;
+  const ratio =
+    storageBytes > 0 && rawBytes > 0 ? Math.round((rawBytes / storageBytes) * 100) / 100 : 0;
+  const pct =
+    rawBytes > 0 && savedBytes > 0 ? Math.round((savedBytes / rawBytes) * 1000) / 10 : 0;
+
+  const telemetryBlobs = blobByKind.telemetry;
+  const telemetrySegs =
+    telemetryBlobs.blob_count > 0
+      ? telemetryBlobs.blob_count
+      : (logCount > 0 ? 1 : 0) + (spanCount > 0 ? 1 : 0) + (metricCount > 0 ? 1 : 0);
+
+  const streamStats = (cnt: number, recentCnt: number, streamRaw: number, retDays: number, signal: string) => {
+    const eps = Math.round((recentCnt / 60) * 100) / 100;
+    if (cnt === 0) {
+      return {
+        signal,
+        ingest_eps: eps,
+        total_rows: 0,
+        cold_rows: 0,
+        l0_rows: 0,
+        hot_rows: 0,
+        raw_bytes: 0,
+        storage_bytes: 0,
+        saved_bytes: 0,
+        compression_ratio: 0,
+        compression_pct: 0,
+        segment_count: 0,
+        l0_segments: 0,
+        l1_segments: 0,
+        retention_days: retDays,
+      };
+    }
+    const stored =
+      telemetryBlobs.raw_bytes > 0 && telemetryBlobs.stored_bytes > 0
+        ? Math.max(
+            1,
+            Math.round((streamRaw * telemetryBlobs.stored_bytes) / telemetryBlobs.raw_bytes)
+          )
+        : streamRaw;
+    const saved = Math.max(0, streamRaw - stored);
+    const streamRatio = stored > 0 ? Math.round((streamRaw / stored) * 100) / 100 : 0;
+    const streamPct = streamRaw > 0 ? Math.round((saved / streamRaw) * 1000) / 10 : 0;
+    return {
+      signal,
+      ingest_eps: eps,
+      total_rows: cnt,
+      cold_rows: cnt,
+      l0_rows: 0,
+      hot_rows: cnt,
+      raw_bytes: streamRaw,
+      storage_bytes: stored,
+      saved_bytes: saved,
+      compression_ratio: streamRatio,
+      compression_pct: streamPct,
+      segment_count: 1,
+      l0_segments: 1,
+      l1_segments: 0,
+      retention_days: retDays,
+    };
+  };
 
   const sevCounts: Record<string, number> = { critical: 0, high: 0, medium: 0, low: 0 };
   const statusCounts: Record<string, number> = { open: 0, triaging: 0, escalated: 0, benign: 0 };
@@ -1237,28 +1348,30 @@ export function getOverview(
 
   return {
     tenant_id: tenantId,
-    ingest_eps: Math.round(((logCount + spanCount + metricCount) / 60) * 100) / 100,
-    ingest_bytes_per_sec: Math.round(rawBytes / 60),
-    ingest_logs_eps: Math.round((logCount / 60) * 100) / 100,
-    ingest_spans_eps: Math.round((spanCount / 60) * 100) / 100,
-    ingest_metrics_eps: Math.round((metricCount / 60) * 100) / 100,
+    ingest_eps: Math.round(((logsRecentCnt + spansRecentCnt + metricsRecentCnt) / 60) * 100) / 100,
+    ingest_bytes_per_sec: ingestBPS,
+    ingest_logs_eps: Math.round((logsRecentCnt / 60) * 100) / 100,
+    ingest_spans_eps: Math.round((spansRecentCnt / 60) * 100) / 100,
+    ingest_metrics_eps: Math.round((metricsRecentCnt / 60) * 100) / 100,
     storage_bytes: storageBytes,
     storage_raw_bytes: rawBytes,
     storage_saved_bytes: savedBytes,
     compression_ratio: ratio,
     compression_pct: pct,
     quota_bytes: settings.quota_bytes,
-    hot_ring_bytes: 0,
+    hot_ring_bytes: telemetryHotBytes,
     hot_ring_cap_bytes: 64 * 1024 * 1024,
     hot_events: logCount + spanCount + metricCount,
     live_subscribers: liveSubscribers,
     wal_bytes: 0,
     l0_buffered_rows: 0,
     l0_buffered_bytes: 0,
-    segment_count: blobStats.blob_count,
-    l0_segments: blobStats.blob_count,
+    segment_count: telemetrySegs,
+    l0_segments: telemetrySegs,
     l1_segments: 0,
     cold_rows: logCount + spanCount + metricCount,
+    scan_archive_blobs: blobByKind.scans.blob_count,
+    scan_archive_bytes: blobByKind.scans.stored_bytes,
     signals_by_severity: sevCounts,
     signals_by_status: statusCounts,
     enabled_rules: rules.filter((r) => r.enabled).length,
@@ -1274,57 +1387,15 @@ export function getOverview(
     retention_logs_days: settings.retention_logs_days,
     retention_metrics_days: settings.retention_metrics_days,
     streams: [
-      {
-        signal: 'logs',
-        ingest_eps: Math.round((logCount / 60) * 100) / 100,
-        total_rows: logCount,
-        cold_rows: logCount,
-        l0_rows: 0,
-        hot_rows: logCount,
-        raw_bytes: logCount * 256,
-        storage_bytes: logCount * 128,
-        saved_bytes: logCount * 128,
-        compression_ratio: 2,
-        compression_pct: 50,
-        segment_count: logCount > 0 ? 1 : 0,
-        l0_segments: logCount > 0 ? 1 : 0,
-        l1_segments: 0,
-        retention_days: settings.retention_logs_days,
-      },
-      {
-        signal: 'spans',
-        ingest_eps: Math.round((spanCount / 60) * 100) / 100,
-        total_rows: spanCount,
-        cold_rows: spanCount,
-        l0_rows: 0,
-        hot_rows: spanCount,
-        raw_bytes: spanCount * 320,
-        storage_bytes: spanCount * 160,
-        saved_bytes: spanCount * 160,
-        compression_ratio: 2,
-        compression_pct: 50,
-        segment_count: spanCount > 0 ? 1 : 0,
-        l0_segments: spanCount > 0 ? 1 : 0,
-        l1_segments: 0,
-        retention_days: settings.retention_spans_days,
-      },
-      {
-        signal: 'metrics',
-        ingest_eps: Math.round((metricCount / 60) * 100) / 100,
-        total_rows: metricCount,
-        cold_rows: metricCount,
-        l0_rows: 0,
-        hot_rows: metricCount,
-        raw_bytes: metricCount * 128,
-        storage_bytes: metricCount * 64,
-        saved_bytes: metricCount * 64,
-        compression_ratio: 2,
-        compression_pct: 50,
-        segment_count: metricCount > 0 ? 1 : 0,
-        l0_segments: metricCount > 0 ? 1 : 0,
-        l1_segments: 0,
-        retention_days: settings.retention_metrics_days,
-      },
+      streamStats(logCount, logsRecentCnt, logsRawBytes, settings.retention_logs_days, 'logs'),
+      streamStats(spanCount, spansRecentCnt, spansRawBytes, settings.retention_spans_days, 'spans'),
+      streamStats(
+        metricCount,
+        metricsRecentCnt,
+        metricsRawBytes,
+        settings.retention_metrics_days,
+        'metrics'
+      ),
     ],
     top_entities: topEntities,
     services: serviceStats,

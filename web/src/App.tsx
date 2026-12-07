@@ -897,6 +897,7 @@ export function App() {
           scansStatus: next.status !== undefined ? next.status : prev.scansStatus,
           scansSeverity: next.severity !== undefined ? next.severity : prev.scansSeverity,
           scansScanner: next.scanner !== undefined ? next.scanner : prev.scansScanner,
+          scansBranch: next.branch !== undefined ? next.branch : prev.scansBranch,
           scansCategory: next.category !== undefined ? next.category : prev.scansCategory,
           scansRuntime: next.runtime !== undefined ? next.runtime : prev.scansRuntime,
           scansFilter: next.filter !== undefined ? next.filter : prev.scansFilter,
@@ -1173,7 +1174,7 @@ export function App() {
           ) : (
             <Suspense fallback={<WorkspaceSkeleton />}>
               <div
-                key={activeView}
+                key={`${principal?.tenant_id ?? 'anon'}:${isDemoMode ? 'demo' : 'live'}:${activeView}`}
                 data-testid={`view-stage-${activeView}`}
                 className="sbx-view-stage"
                 data-instant={stageInstant ? 'true' : 'false'}
@@ -1266,6 +1267,7 @@ export function App() {
                     initialStatus={route.scansStatus}
                     initialSeverity={route.scansSeverity}
                     initialScanner={route.scansScanner}
+                    initialBranch={route.scansBranch}
                     initialCategory={route.scansCategory}
                     initialRuntime={route.scansRuntime}
                     initialFilter={route.scansFilter}

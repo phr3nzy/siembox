@@ -34,6 +34,8 @@ import {
   upsertCommandMapping,
 } from './posture';
 import {
+  countScanFindings,
+  dedupeRepoFileScanFindings,
   extractScanMetadataFromRequest,
   getScanSummary,
   ingestScanReport,
@@ -533,6 +535,7 @@ export function initWorkspaceSchema(sql: SqlAdapter): void {
   for (const stmt of statements) {
     sql.exec(stmt);
   }
+  dedupeRepoFileScanFindings(sql);
 }
 
 export interface TailAttachment {
@@ -1470,7 +1473,7 @@ export class WorkspaceCore {
     // --- Scans Routes ---
     if (path === '/api/v1/scans/summary' && method === 'GET') {
       if (!canQuery(p)) return jsonError(403, 'token scope cannot query');
-      return jsonResponse(getScanSummary(this.sql, p.tenant_id));
+      return jsonResponse(getScanSummary(this.sql, p.tenant_id, q.get('branch') ?? 'default'));
     }
     if (path === '/api/v1/scans/runs' && method === 'GET') {
       if (!canQuery(p)) return jsonError(403, 'token scope cannot query');
@@ -1484,18 +1487,23 @@ export class WorkspaceCore {
     }
     if (path === '/api/v1/scans/findings' && method === 'GET') {
       if (!canQuery(p)) return jsonError(403, 'token scope cannot query');
+      const filterOpts = {
+        status: q.get('status') ?? undefined,
+        severity: q.get('severity') ?? undefined,
+        scanner: q.get('scanner') ?? undefined,
+        category: q.get('category') ?? undefined,
+        repo: q.get('repo') ?? undefined,
+        branch: q.get('branch') ?? undefined,
+        service: q.get('service') ?? undefined,
+        search: q.get('search') ?? undefined,
+      };
       return jsonResponse({
         findings: listScanFindings(this.sql, p.tenant_id, {
-          status: q.get('status') ?? undefined,
-          severity: q.get('severity') ?? undefined,
-          scanner: q.get('scanner') ?? undefined,
-          category: q.get('category') ?? undefined,
-          repo: q.get('repo') ?? undefined,
-          branch: q.get('branch') ?? undefined,
-          service: q.get('service') ?? undefined,
-          search: q.get('search') ?? undefined,
+          ...filterOpts,
+          offset: asNum(q.get('offset'), 0),
           limit: asNum(q.get('limit'), 200),
         }),
+        total: countScanFindings(this.sql, p.tenant_id, filterOpts),
       });
     }
     if (path.startsWith('/api/v1/scans/findings/') && method === 'PATCH') {
