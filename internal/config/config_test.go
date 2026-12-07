@@ -193,7 +193,7 @@ func TestLoadValidationErrors(t *testing.T) {
 	}
 }
 
-func TestLoadStorageVaultAndK2Env(t *testing.T) {
+func TestLoadStorageVaultEnv(t *testing.T) {
 	envMap := map[string]string{
 		"SIEMBOX_ENCRYPTION_KEY":     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		"SIEMBOX_STORAGE_BACKEND":    "R2",
@@ -206,20 +206,11 @@ func TestLoadStorageVaultAndK2Env(t *testing.T) {
 		"SIEMBOX_S3_SESSION_TOKEN":   "sts-tok",
 		"SIEMBOX_S3_PATH_STYLE":      "true",
 		"SIEMBOX_OBJECT_CACHE_BYTES": "268435456",
-		"SIEMBOX_K2_STREAM_ID":       "siembox-events",
-		"SIEMBOX_K2_ENDPOINT":        "https://k2.example.invalid",
-		"SIEMBOX_K2_TOKEN":           "cf-k2-token",
-		"SIEMBOX_K2_TENANT_SLUG":     "default",
-		"SIEMBOX_K2_SUBSCRIPTION":    "sub-primary",
-		"SIEMBOX_K2_START_AT":        "earliest",
-		"SIEMBOX_K2_CONSUME_ENABLED": "true",
-		"SIEMBOX_K2_PRODUCE_ENABLED": "true",
-		"SIEMBOX_K2_MIRROR_SIGNALS":  "logs, signals, stories",
 	}
 
 	cfg, err := config.Load(nil, func(k string) string { return envMap[k] })
 	if err != nil {
-		t.Fatalf("Load storage/k2 env failed: %v", err)
+		t.Fatalf("Load storage env failed: %v", err)
 	}
 	if cfg.StorageBackend != "r2" {
 		t.Fatalf("StorageBackend = %q, want r2", cfg.StorageBackend)
@@ -232,11 +223,5 @@ func TestLoadStorageVaultAndK2Env(t *testing.T) {
 	}
 	if cfg.S3SessionToken != "sts-tok" || cfg.EncryptionKey != envMap["SIEMBOX_ENCRYPTION_KEY"] {
 		t.Fatalf("unexpected S3SessionToken/EncryptionKey")
-	}
-	if !cfg.K2ConsumeEnabled || !cfg.K2ProduceEnabled || cfg.K2StreamID != "siembox-events" || cfg.K2StartAt != "earliest" {
-		t.Fatalf("unexpected K2 config: %+v", cfg)
-	}
-	if len(cfg.K2MirrorSignals) != 3 || cfg.K2MirrorSignals[0] != "logs" || cfg.K2MirrorSignals[2] != "stories" {
-		t.Fatalf("K2MirrorSignals = %v, want [logs signals stories]", cfg.K2MirrorSignals)
 	}
 }

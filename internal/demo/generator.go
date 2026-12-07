@@ -821,14 +821,13 @@ func demoIntegrations(tenantID string, nowNS int64) []model.Integration {
 			ID:         "demo-int-cloudflare",
 			TenantID:   tenantID,
 			Provider:   model.IntegrationProviderCloudflare,
-			Name:       "Cloudflare Edge, R2 & K2",
+			Name:       "Cloudflare Edge & R2",
 			Config:     map[string]any{"account_id": "cf-demo-account-01"},
 			Status:     "connected",
 			LastSyncTS: syncTS,
 			Discovered: []model.DiscoveredResource{
 				{ID: "cf-zone:demo-01", Kind: "cf_zone", Name: "acme-shop.com", Meta: map[string]string{"status": "active"}},
 				{ID: "cf-r2:siembox-cold-demo", Kind: "cf_r2_bucket", Name: "siembox-cold-demo", Region: "auto", Endpoint: "https://cf-demo-account-01.r2.cloudflarestorage.com"},
-				{ID: "k2-commerce-edge-logs", Kind: "cf_k2_stream", Name: "k2-commerce-edge-logs", Endpoint: "https://k2-commerce-edge-logs.k2.cloudflarestorage.com"},
 			},
 			Selected: []model.SelectedResource{
 				{ID: "cf-zone:demo-01", Kind: "cf_zone", Name: "acme-shop.com"},
@@ -948,12 +947,6 @@ func demoTenantSettings(tenantID string) model.TenantSettings {
 		RetentionSpansDays:   30,
 		RetentionMetricsDays: 90,
 		OnboardingCompleted:  true,
-		K2StreamID:           "k2-commerce-edge-logs",
-		K2Endpoint:           "https://k2-commerce-edge-logs.k2.cloudflarestorage.com",
-		K2StartAt:            "latest",
-		K2ConsumeEnabled:     false,
-		K2ProduceEnabled:     false,
-		K2MirrorSignals:      []string{"signals", "stories"},
 	}
 }
 

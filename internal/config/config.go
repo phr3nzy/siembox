@@ -52,17 +52,6 @@ type Config struct {
 	S3SessionToken   string `yaml:"s3_session_token"`
 	S3PathStyle      *bool  `yaml:"s3_path_style"`
 	ObjectCacheBytes int64  `yaml:"object_cache_bytes"`
-
-	// Optional Cloudflare K2 Streams durable log consumer & mirror producer.
-	K2StreamID       string   `yaml:"k2_stream_id"`
-	K2Endpoint       string   `yaml:"k2_endpoint"`
-	K2Token          string   `yaml:"k2_token"`
-	K2TenantSlug     string   `yaml:"k2_tenant_slug"`
-	K2Subscription   string   `yaml:"k2_subscription"`
-	K2StartAt        string   `yaml:"k2_start_at"`
-	K2ConsumeEnabled bool     `yaml:"k2_consume_enabled"`
-	K2ProduceEnabled bool     `yaml:"k2_produce_enabled"`
-	K2MirrorSignals  []string `yaml:"k2_mirror_signals"`
 }
 
 // DefaultAllowedOrigins returns the default CORS and WebSocket allowed origin list.
@@ -104,8 +93,6 @@ func Default() *Config {
 		StorageBackend:          "local",
 		S3Region:                "auto",
 		ObjectCacheBytes:        1 << 30, // 1 GiB
-		K2StartAt:               "latest",
-		K2MirrorSignals:         []string{"signals", "stories"},
 	}
 }
 
@@ -365,30 +352,6 @@ func applyEnv(cfg *Config, env func(string) string) error {
 	}
 	if err := setInt64("SIEMBOX_OBJECT_CACHE_BYTES", &cfg.ObjectCacheBytes); err != nil {
 		return err
-	}
-
-	setStr("SIEMBOX_K2_STREAM_ID", &cfg.K2StreamID)
-	setStr("SIEMBOX_K2_ENDPOINT", &cfg.K2Endpoint)
-	setStr("SIEMBOX_K2_TOKEN", &cfg.K2Token)
-	setStr("SIEMBOX_K2_TENANT_SLUG", &cfg.K2TenantSlug)
-	setStr("SIEMBOX_K2_SUBSCRIPTION", &cfg.K2Subscription)
-	setStr("SIEMBOX_K2_START_AT", &cfg.K2StartAt)
-	if err := setBool("SIEMBOX_K2_CONSUME_ENABLED", &cfg.K2ConsumeEnabled); err != nil {
-		return err
-	}
-	if err := setBool("SIEMBOX_K2_PRODUCE_ENABLED", &cfg.K2ProduceEnabled); err != nil {
-		return err
-	}
-	if rawMirrors := strings.TrimSpace(env("SIEMBOX_K2_MIRROR_SIGNALS")); rawMirrors != "" {
-		var sigs []string
-		for _, part := range strings.Split(rawMirrors, ",") {
-			if p := strings.ToLower(strings.TrimSpace(part)); p != "" {
-				sigs = append(sigs, p)
-			}
-		}
-		if len(sigs) > 0 {
-			cfg.K2MirrorSignals = sigs
-		}
 	}
 	return nil
 }

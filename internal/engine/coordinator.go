@@ -22,7 +22,6 @@ import (
 	"github.com/phr3nzy/siembox/internal/crypto"
 	"github.com/phr3nzy/siembox/internal/demo"
 	"github.com/phr3nzy/siembox/internal/hotring"
-	"github.com/phr3nzy/siembox/internal/ingest"
 	"github.com/phr3nzy/siembox/internal/metrics"
 	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/scans"
@@ -131,11 +130,6 @@ type Coordinator struct {
 	cmdBufMu      sync.Mutex
 	pendingAssets map[runtimeAssetKey]*model.RuntimeAsset
 	pendingWAF    map[pendingWAFKey]*pendingWAFCounts
-
-	k2Mu         sync.Mutex
-	k2Consumers  map[string]*k2ConsumerHandle
-	k2Producer   atomic.Pointer[ingest.K2Producer]
-	k2ProdCancel context.CancelFunc
 
 	cleanupTokMu sync.Mutex
 	cleanupToks  map[string]cleanupConfirmRecord
@@ -290,7 +284,6 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 		rates:         make(map[string]*tenantRateRing),
 		pendingAssets: make(map[runtimeAssetKey]*model.RuntimeAsset),
 		pendingWAF:    make(map[pendingWAFKey]*pendingWAFCounts),
-		k2Consumers:   make(map[string]*k2ConsumerHandle),
 		cleanupToks:   make(map[string]cleanupConfirmRecord),
 		flushNotify:   make(chan struct{}, 1),
 		webhookCh:     make(chan webhookDispatchJob, 256),
@@ -380,16 +373,6 @@ func (c *Coordinator) Start(ctx context.Context) error {
 
 	c.bgWG.Add(1)
 	go c.webhookWorkerLoop(bgCtx)
-
-	if err := c.startConfiguredK2(ctx); err != nil {
-		cancel()
-		c.bgWG.Wait()
-		c.mu.Lock()
-		c.bgCancel = nil
-		c.started = false
-		c.mu.Unlock()
-		return err
-	}
 
 	return nil
 }
@@ -727,11 +710,6 @@ func (c *Coordinator) IngestLogs(ctx context.Context, tenantID string, rows []mo
 	c.observeIngestSignal(tenantID, model.SignalLogs, int64(len(batch)), payloadLen)
 	c.observeLogsForCommand(tenantID, batch)
 	c.BumpCommandEpoch(tenantID)
-	if prod := c.k2Producer.Load(); prod != nil {
-		for i := range batch {
-			prod.Enqueue(tenantID, "logs", batch[i])
-		}
-	}
 
 	if sigs, err := c.siem.ProcessLogs(ctx, tenantID, batch); err == nil && len(sigs) > 0 {
 		c.ring.PushSignals(tenantID, sigs)
