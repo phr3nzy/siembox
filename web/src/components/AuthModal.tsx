@@ -13,19 +13,11 @@ import type { LoginRequest } from '../types';
 import {
   guardAgentChange,
   recordAgentTelemetry,
-  updateConsoleAgentContext,
 } from '../agent/consoleAgent';
-import { IconClose, IconLock, SiemboxLogo } from '@siembox/ui/react';
-import { Modal } from '@siembox/ui/react';
-import { Tooltip } from '@siembox/ui/react';
 import {
-  Popover,
-  PopoverArrow,
-  PopoverClose,
-  PopoverContent,
-  PopoverDescription,
-  PopoverTitle,
-  PopoverTrigger,
+  IconClose,
+  Modal,
+  SiemboxLogo,
   Tabs,
   TabsIndicator,
   TabsList,
@@ -38,6 +30,7 @@ interface AuthModalProps {
   open: boolean;
   required: boolean;
   singleOrg?: boolean;
+  isAuthenticated?: boolean;
   onClose: () => void;
   onLogin: (req: LoginRequest) => Promise<void>;
 }
@@ -46,6 +39,7 @@ export function AuthModal({
   open,
   required,
   singleOrg = true,
+  isAuthenticated = false,
   onClose,
   onLogin,
 }: AuthModalProps) {
@@ -60,7 +54,6 @@ export function AuthModal({
 
   useEffect(() => {
     if (!open) return;
-    updateConsoleAgentContext({ openModals: ['auth'] });
     recordAgentTelemetry({
       kind: 'modal',
       name: 'auth.open',
@@ -111,48 +104,9 @@ export function AuthModal({
       initialFocus={() => emailInputRef.current}
     >
       <div className="sbx-panel-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
           <SiemboxLogo size={20} alt="" />
           <span className="sbx-panel-title">Sign in</span>
-          <Popover>
-            <PopoverTrigger
-              render={
-                <button
-                  type="button"
-                  className="sbx-m3b-info-btn"
-                  aria-label="Authentication security guide"
-                >
-                  <IconLock size={10} /> Security
-                </button>
-              }
-            />
-            <PopoverContent side="bottom" align="start">
-              <PopoverArrow />
-              <div className="sbx-m3b-popover-meta">
-                <div className="sbx-topbar-popover-head">
-                  <PopoverTitle>Session &amp; Secret Protection</PopoverTitle>
-                  <PopoverClose aria-label="Close authentication guide">
-                    <IconClose size={11} />
-                  </PopoverClose>
-                </div>
-                <PopoverDescription>
-                  Sign in with workspace email/password or a scoped <code className="mono">sbx_adm_</code> /{' '}
-                  <code className="mono">sbx_qry_</code> API key. Passwords and tokens are marked{' '}
-                  <code className="mono">data-agent-secret</code> and stay redacted from Agent Bridge snapshots.
-                </PopoverDescription>
-                <div className="sbx-m3b-kv-list mono">
-                  <div className="sbx-m3b-kv-row">
-                    <span>Demo mode</span>
-                    <span>{required ? 'Disabled (auth required)' : 'Read-only preview'}</span>
-                  </div>
-                  <div className="sbx-m3b-kv-row">
-                    <span>Tenant mode</span>
-                    <span>{singleOrg ? 'Single-org' : 'Multi-tenant slug'}</span>
-                  </div>
-                </div>
-              </div>
-            </PopoverContent>
-          </Popover>
         </div>
         {!required && (
           <button
@@ -195,15 +149,6 @@ export function AuthModal({
                     <FieldLabel htmlFor="sbx-auth-tenant" className="sbx-m3b-label">
                       Workspace Slug
                     </FieldLabel>
-                    <Tooltip content="Your multi-tenant organization slug (e.g. acme-prod)">
-                      <button
-                        type="button"
-                        className="sbx-m3b-info-btn"
-                        aria-label="Workspace slug help"
-                      >
-                        ?
-                      </button>
-                    </Tooltip>
                   </div>
                   <input
                     id="sbx-auth-tenant"
@@ -255,7 +200,7 @@ export function AuthModal({
                     data-agent-secret=""
                     onChange={(e) => setPassword(e.target.value)}
                   />
-                  <PasswordInputToggle aria-label="Show / Hide masked field (auth-pass)">
+                  <PasswordInputToggle aria-label="Show or hide password credential">
                     {(st) => (st.visible ? 'Hide' : 'Show')}
                   </PasswordInputToggle>
                 </PasswordInput>
@@ -268,47 +213,6 @@ export function AuthModal({
                   <FieldLabel htmlFor="sbx-auth-key" className="sbx-m3b-label">
                     API key
                   </FieldLabel>
-                  <Popover>
-                    <PopoverTrigger
-                      render={
-                        <button
-                          type="button"
-                          className="sbx-m3b-info-btn"
-                          aria-label="Key scopes: API key scope format"
-                        >
-                          Key scopes
-                        </button>
-                      }
-                    />
-                    <PopoverContent side="bottom" align="end">
-                      <PopoverArrow />
-                      <div className="sbx-m3b-popover-meta">
-                        <div className="sbx-topbar-popover-head">
-                          <PopoverTitle>Scoped API Key Prefixes</PopoverTitle>
-                          <PopoverClose aria-label="Close API key scope guide">
-                            <IconClose size={11} />
-                          </PopoverClose>
-                        </div>
-                        <PopoverDescription>
-                          Use an <code className="mono">admin</code> or <code className="mono">query</code> key to authenticate console sessions.
-                        </PopoverDescription>
-                        <div className="sbx-m3b-kv-list mono">
-                          <div className="sbx-m3b-kv-row">
-                            <span>sbx_adm_*</span>
-                            <span>Full admin &amp; settings</span>
-                          </div>
-                          <div className="sbx-m3b-kv-row">
-                            <span>sbx_qry_*</span>
-                            <span>Read-only SiQL &amp; posture</span>
-                          </div>
-                          <div className="sbx-m3b-kv-row">
-                            <span>sbx_ing_*</span>
-                            <span>Ingest-only (no UI login)</span>
-                          </div>
-                        </div>
-                      </div>
-                    </PopoverContent>
-                  </Popover>
                 </div>
                 <PasswordInput
                   value={apiKey}
@@ -323,12 +227,13 @@ export function AuthModal({
                     placeholder="sbx_adm_..."
                     onChange={(e) => setApiKey(e.target.value)}
                   />
-                  <PasswordInputToggle aria-label="Show / Hide masked field (auth-cred)">
+                  <PasswordInputToggle aria-label="Show or hide key credential">
                     {(st) => (st.visible ? 'Hide' : 'Show')}
                   </PasswordInputToggle>
                 </PasswordInput>
                 <FieldDescription style={{ margin: 0, fontSize: 11, color: 'var(--text-muted)' }}>
-                  Create scoped keys in Onboarding or Settings (API Keys).
+                  Use a scoped <code className="mono">sbx_adm_</code> or{' '}
+                  <code className="mono">sbx_qry_</code> key created in Onboarding or Settings.
                 </FieldDescription>
               </Field>
             </TabsPanel>
@@ -338,12 +243,10 @@ export function AuthModal({
         {error && <div className="sbx-toast" role="alert">{error}</div>}
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
-          {!required && (
-            <Tooltip content="Explore seeded posture, traces, SIEM, and scans without mutating state">
-              <button type="button" className="sbx-btn" onClick={onClose}>
-                Continue in demo
-              </button>
-            </Tooltip>
+          {!required && !isAuthenticated && (
+            <button type="button" className="sbx-btn" onClick={onClose}>
+              Continue in demo
+            </button>
           )}
           <button type="submit" className="sbx-btn sbx-btn-primary" disabled={submitting}>
             {submitting ? 'Signing in…' : 'Sign in'}

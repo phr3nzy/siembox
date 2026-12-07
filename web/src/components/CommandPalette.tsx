@@ -21,19 +21,19 @@ import {
   createCommandController,
 } from '@ui-sdk/react/command';
 import type { CommandFocus, ConsoleViewId, SiemTabId } from '../types';
+import { formatPlatformShortcut } from '../utils/format';
 import { highlightSiql, normalizeSignalSource } from '@siembox/ui/dom';
-import { IconChevronDown, IconClose, IconSearch } from '@siembox/ui/react';
-import { SiqlEditor } from '@siembox/ui/react';
+import { IconChevronDown, IconClose, IconSearch, SiqlEditor } from '@siembox/ui/react';
 
-function isShortcutHint(hint: string): boolean {
-  return hint === 'Enter' || hint.includes('+') || /^G\s+[A-Z]$/.test(hint);
+function isShortcutHint(hint: string | undefined): hint is string {
+  return Boolean(hint && (hint === 'Enter' || hint.includes('+') || /^G\s+[A-Z]$/.test(hint)));
 }
 
 export interface PaletteCommand {
   id: string;
   group: 'Views' | 'Posture' | 'SIEM' | 'SiQL presets' | 'Session';
   label: string;
-  hint: string;
+  hint?: string;
   siqlPreview?: string;
   keywords?: string[];
   action: () => void;
@@ -41,12 +41,14 @@ export interface PaletteCommand {
 
 interface CommandPaletteProps {
   open: boolean;
+  isAuthenticated?: boolean;
   onClose: () => void;
   onNavigate: (view: ConsoleViewId) => void;
   onNavigateCommand?: (focus?: CommandFocus) => void;
   onNavigateSiem: (tab: SiemTabId) => void;
   onRunSiqlPreset: (query: string) => void;
   onOpenAuthModal: () => void;
+  onLogout?: () => void;
   onOpenSettings?: () => void;
   onOpenSetupWizard?: () => void;
 }
@@ -108,29 +110,41 @@ function scoreCommandMatch(
 
 export function CommandPalette({
   open,
+  isAuthenticated = false,
   onClose,
   onNavigate,
   onNavigateCommand,
   onNavigateSiem,
   onRunSiqlPreset,
   onOpenAuthModal,
+  onLogout,
   onOpenSettings,
   onOpenSetupWizard,
 }: CommandPaletteProps) {
   const [search, setSearch] = useState('');
   const [pages, setPages] = useState<string[]>([]);
+  const [rendered, setRendered] = useState(open);
   const commandController = useMemo(() => createCommandController(), []);
   const dialogController = useMemo(() => createDialogController(), []);
   const openRef = useRef(open);
   openRef.current = open;
 
   useLayoutEffect(() => {
-    if (open && !dialogController.isOpen()) {
-      dialogController.setOpen(true);
-    } else if (!open && dialogController.isOpen()) {
+    if (open) {
+      setRendered(true);
+      if (!dialogController.isOpen()) {
+        dialogController.setOpen(true);
+      }
+    } else if (dialogController.isOpen()) {
       dialogController.setOpen(false);
     }
   }, [open, dialogController]);
+
+  useEffect(() => {
+    if (!open && rendered && !dialogController.isOpen()) {
+      setRendered(false);
+    }
+  }, [open, rendered, dialogController]);
 
   useEffect(() => {
     if (open) {
@@ -200,7 +214,7 @@ export function CommandPalette({
       {
         id: 'nav-onboarding',
         group: 'Views',
-        label: 'Settings & Onboarding',
+        label: 'Onboarding',
         hint: 'G K',
         keywords: ['ingest', 'otel', 'sdk', 'views'],
         action: () => onNavigate('onboarding'),
@@ -209,7 +223,6 @@ export function CommandPalette({
         id: 'cmd-stories',
         group: 'Posture',
         label: 'Active Attack Stories',
-        hint: 'Stories',
         keywords: ['posture', 'stories', 'attack'],
         action: () =>
           onNavigateCommand ? onNavigateCommand('stories') : onNavigate('posture'),
@@ -218,7 +231,6 @@ export function CommandPalette({
         id: 'cmd-toxic',
         group: 'Posture',
         label: 'Toxic Combinations',
-        hint: 'Risk',
         keywords: ['posture', 'toxic', 'risk'],
         action: () =>
           onNavigateCommand ? onNavigateCommand('toxic') : onNavigate('posture'),
@@ -227,7 +239,6 @@ export function CommandPalette({
         id: 'siem-mitre',
         group: 'SIEM',
         label: 'MITRE ATT&CK Matrix',
-        hint: 'Matrix',
         keywords: ['siem', 'mitre', 'attck', 'techniques'],
         action: () => onNavigateSiem('mitre'),
       },
@@ -235,7 +246,6 @@ export function CommandPalette({
         id: 'siem-replay',
         group: 'SIEM',
         label: 'Rule Studio & Replay',
-        hint: 'Sigma',
         keywords: ['siem', 'sigma', 'rules', 'replay'],
         action: () => onNavigateSiem('rules'),
       },
@@ -243,7 +253,6 @@ export function CommandPalette({
         id: 'siem-cases',
         group: 'SIEM',
         label: 'Caseboard',
-        hint: 'Cases',
         keywords: ['siem', 'cases', 'incidents'],
         action: () => onNavigateSiem('cases'),
       },
@@ -251,15 +260,13 @@ export function CommandPalette({
         id: 'siem-webhooks',
         group: 'SIEM',
         label: 'Alert Webhooks',
-        hint: 'Alerts',
-        keywords: ['siem', 'webhooks', 'notifications'],
+        keywords: ['siem', 'webhooks', 'notifications', 'alerts'],
         action: () => onNavigateSiem('webhooks'),
       },
       {
         id: 'siql-stories',
         group: 'SiQL presets',
-        label: 'Active Attack Stories',
-        hint: 'SiQL',
+        label: 'Query active attack stories',
         keywords: ['siql', 'stories', 'presets'],
         action: () =>
           onRunSiqlPreset(
@@ -270,7 +277,6 @@ export function CommandPalette({
         id: 'siql-audit',
         group: 'SiQL presets',
         label: 'AI Agent & Governance Audit Trail',
-        hint: 'SiQL',
         keywords: ['siql', 'audit', 'agent', 'governance'],
         action: () => onRunSiqlPreset('audit | sort by seq desc | limit 100'),
       },
@@ -278,7 +284,6 @@ export function CommandPalette({
         id: 'siql-errors',
         group: 'SiQL presets',
         label: 'Error logs across services',
-        hint: 'SiQL',
         keywords: ['siql', 'logs', 'error', 'presets'],
         action: () =>
           onRunSiqlPreset(
@@ -289,7 +294,6 @@ export function CommandPalette({
         id: 'siql-slow-spans',
         group: 'SiQL presets',
         label: 'Slow spans > 100ms or ERROR',
-        hint: 'SiQL',
         keywords: ['siql', 'spans', 'latency', 'traces', 'presets'],
         action: () =>
           onRunSiqlPreset(
@@ -300,7 +304,6 @@ export function CommandPalette({
         id: 'siql-open-findings',
         group: 'SiQL presets',
         label: 'Open critical & high scan findings',
-        hint: 'SiQL',
         keywords: ['siql', 'findings', 'scans', 'critical', 'presets'],
         action: () =>
           onRunSiqlPreset(
@@ -324,23 +327,31 @@ export function CommandPalette({
             {
               id: 'session-wizard',
               group: 'Session' as const,
-              label: 'Guided Setup Wizard',
-              hint: 'Setup',
+              label: 'Guided Setup',
               keywords: ['session', 'wizard', 'setup', 'onboarding'],
               action: () => onOpenSetupWizard(),
             },
           ]
         : []),
-      {
-        id: 'session-login',
-        group: 'Session',
-        label: 'Sign in with credentials or API key',
-        hint: 'Auth',
-        keywords: ['session', 'auth', 'login', 'api key'],
-        action: () => onOpenAuthModal(),
-      },
+      isAuthenticated && onLogout
+        ? {
+            id: 'session-logout',
+            group: 'Session',
+            label: 'Sign out',
+            keywords: ['session', 'auth', 'logout', 'sign out'],
+            action: () => onLogout(),
+          }
+        : {
+            id: 'session-login',
+            group: 'Session',
+            label: 'Sign in with credentials or API key',
+            keywords: ['session', 'auth', 'login', 'api key'],
+            action: () => onOpenAuthModal(),
+          },
     ],
     [
+      isAuthenticated,
+      onLogout,
       onNavigate,
       onNavigateCommand,
       onNavigateSiem,
@@ -356,8 +367,7 @@ export function CommandPalette({
       {
         id: 'siql-sub-stories',
         group: 'SiQL presets',
-        label: 'Active Attack Stories',
-        hint: 'SiQL',
+        label: 'Query active attack stories',
         keywords: ['siql', 'stories', 'presets'],
         action: () =>
           onRunSiqlPreset(
@@ -368,7 +378,6 @@ export function CommandPalette({
         id: 'siql-sub-errors',
         group: 'SiQL presets',
         label: 'Error logs across services',
-        hint: 'SiQL',
         keywords: ['siql', 'logs', 'error', 'presets'],
         action: () =>
           onRunSiqlPreset(
@@ -379,7 +388,6 @@ export function CommandPalette({
         id: 'siql-sub-findings',
         group: 'SiQL presets',
         label: 'Open critical & high scan findings',
-        hint: 'SiQL',
         keywords: ['siql', 'findings', 'scans', 'critical', 'presets'],
         action: () =>
           onRunSiqlPreset(
@@ -390,7 +398,6 @@ export function CommandPalette({
         id: 'siql-sub-signals',
         group: 'SiQL presets',
         label: 'High-severity SIEM signals (last 200)',
-        hint: 'SiQL',
         keywords: ['siql', 'signals', 'siem'],
         action: () =>
           onRunSiqlPreset(
@@ -401,7 +408,6 @@ export function CommandPalette({
         id: 'siql-sub-span-errors',
         group: 'SiQL presets',
         label: 'Failed distributed trace spans',
-        hint: 'SiQL',
         keywords: ['siql', 'spans', 'errors', 'traces'],
         action: () =>
           onRunSiqlPreset(
@@ -422,7 +428,6 @@ export function CommandPalette({
         id: 'agent-sub-audit',
         group: 'Session',
         label: 'Inspect Agent & Governance Audit Trail',
-        hint: 'SiQL',
         keywords: ['agent', 'audit', 'telemetry'],
         action: () => onRunSiqlPreset('audit | sort by seq desc | limit 100'),
       },
@@ -430,7 +435,6 @@ export function CommandPalette({
         id: 'agent-sub-posture',
         group: 'Posture',
         label: 'Inspect Attack Path Posture & Toxic Risks',
-        hint: 'Posture',
         keywords: ['agent', 'posture', 'toxic'],
         action: () =>
           onNavigateCommand ? onNavigateCommand('toxic') : onNavigate('posture'),
@@ -503,12 +507,12 @@ export function CommandPalette({
           ? [...groupItems].sort((a, b) => {
               const scoreB = scoreCommandMatch(
                 b.label,
-                [b.group, b.hint, ...(b.keywords ?? [])],
+                [b.group, ...(b.keywords ?? [])],
                 trimmed,
               );
               const scoreA = scoreCommandMatch(
                 a.label,
-                [a.group, a.hint, ...(a.keywords ?? [])],
+                [a.group, ...(a.keywords ?? [])],
                 trimmed,
               );
               return scoreB - scoreA;
@@ -521,6 +525,10 @@ export function CommandPalette({
       })
       .filter((entry) => entry.items.length > 0);
   }, [commands, trimmed]);
+
+  if (!open && !rendered) {
+    return null;
+  }
 
   const resolvedContainer = typeof document !== 'undefined' ? document.body : undefined;
   const currentSubpage = pages[pages.length - 1];
@@ -536,6 +544,11 @@ export function CommandPalette({
       onOpenChange={(nextOpen) => {
         if (!nextOpen && openRef.current) {
           onClose();
+        }
+      }}
+      onOpenChangeComplete={(nextOpen) => {
+        if (!nextOpen && !openRef.current) {
+          setRendered(false);
         }
       }}
     >
@@ -592,7 +605,10 @@ export function CommandPalette({
               onClick={onClose}
               aria-label="Close Command Palette"
             >
-              <IconClose size={12} /> <span className="sbx-hide-mobile" aria-hidden="true">Esc</span>
+              <IconClose size={12} />{' '}
+              <kbd className="sbx-kbd sbx-hide-mobile" aria-hidden="true">
+                Esc
+              </kbd>
             </button>
           </div>
 
@@ -604,7 +620,7 @@ export function CommandPalette({
                 onClick={() => setPages((prev) => prev.slice(0, -1))}
                 aria-label="Back to root commands"
               >
-                <span aria-hidden="true">←</span> Back
+                Back
               </button>
               <span className="sbx-palette-subpage-title">
                 {PAGE_LABELS[currentSubpage] ?? currentSubpage}
@@ -634,9 +650,8 @@ export function CommandPalette({
                         className="mono sbx-palette-siql-preview"
                         dangerouslySetInnerHTML={{ __html: highlightSiql(trimmed) }}
                       />
-                      <span className="sbx-palette-item-group">SiQL</span>
                     </div>
-                    <span className="sbx-kbd">Enter</span>
+                    <kbd className="sbx-kbd">Enter</kbd>
                   </CommandItem>
                 </CommandGroup>
               )}
@@ -653,17 +668,15 @@ export function CommandPalette({
                         key={cmd.id}
                         value={cmd.id}
                         label={cmd.label}
-                        keywords={[cmd.group, cmd.hint, ...(cmd.keywords ?? [])]}
+                        keywords={[cmd.group, ...(cmd.keywords ?? [])]}
                         className="sbx-palette-item"
                         render={<button type="button" />}
                       >
                         <div className="sbx-palette-item-main">
                           <CommandItemText className="sbx-palette-item-label" />
                         </div>
-                        {isShortcutHint(cmd.hint) ? (
-                          <span className="sbx-kbd">{cmd.hint}</span>
-                        ) : (
-                          <span className="sbx-palette-item-hint">{cmd.hint}</span>
+                        {isShortcutHint(cmd.hint) && (
+                          <kbd className="sbx-kbd">{formatPlatformShortcut(cmd.hint)}</kbd>
                         )}
                       </CommandItem>
                     ))}
@@ -686,7 +699,6 @@ export function CommandPalette({
                 >
                   <div className="sbx-palette-item-main">
                     <CommandItemText className="sbx-palette-item-label" />
-                    <span className="sbx-palette-item-group">Subpage</span>
                   </div>
                   <IconChevronDown size={13} className="sbx-palette-subpage-chevron" aria-hidden="true" />
                 </CommandItem>
@@ -700,7 +712,6 @@ export function CommandPalette({
                 >
                   <div className="sbx-palette-item-main">
                     <CommandItemText className="sbx-palette-item-label" />
-                    <span className="sbx-palette-item-group">Subpage</span>
                   </div>
                   <IconChevronDown size={13} className="sbx-palette-subpage-chevron" aria-hidden="true" />
                 </CommandItem>
@@ -714,7 +725,6 @@ export function CommandPalette({
                 >
                   <div className="sbx-palette-item-main">
                     <CommandItemText className="sbx-palette-item-label" />
-                    <span className="sbx-palette-item-group">Subpage</span>
                   </div>
                   <IconChevronDown size={13} className="sbx-palette-subpage-chevron" aria-hidden="true" />
                 </CommandItem>
@@ -731,17 +741,15 @@ export function CommandPalette({
                     key={cmd.id}
                     value={cmd.id}
                     label={cmd.label}
-                    keywords={[cmd.group, cmd.hint, ...(cmd.keywords ?? [])]}
+                    keywords={[cmd.group, ...(cmd.keywords ?? [])]}
                     className="sbx-palette-item"
                     render={<button type="button" />}
                   >
                     <div className="sbx-palette-item-main">
                       <CommandItemText className="sbx-palette-item-label" />
                     </div>
-                    {isShortcutHint(cmd.hint) ? (
-                      <span className="sbx-kbd">{cmd.hint}</span>
-                    ) : (
-                      <span className="sbx-palette-item-hint">{cmd.hint}</span>
+                    {isShortcutHint(cmd.hint) && (
+                      <kbd className="sbx-kbd">{formatPlatformShortcut(cmd.hint)}</kbd>
                     )}
                   </CommandItem>
                 ))}
@@ -758,17 +766,15 @@ export function CommandPalette({
                     key={cmd.id}
                     value={cmd.id}
                     label={cmd.label}
-                    keywords={[cmd.group, cmd.hint, ...(cmd.keywords ?? [])]}
+                    keywords={[cmd.group, ...(cmd.keywords ?? [])]}
                     className="sbx-palette-item"
                     render={<button type="button" />}
                   >
                     <div className="sbx-palette-item-main">
                       <CommandItemText className="sbx-palette-item-label" />
                     </div>
-                    {isShortcutHint(cmd.hint) ? (
-                      <span className="sbx-kbd">{cmd.hint}</span>
-                    ) : (
-                      <span className="sbx-palette-item-hint">{cmd.hint}</span>
+                    {isShortcutHint(cmd.hint) && (
+                      <kbd className="sbx-kbd">{formatPlatformShortcut(cmd.hint)}</kbd>
                     )}
                   </CommandItem>
                 ))}
@@ -785,17 +791,15 @@ export function CommandPalette({
                     key={cmd.id}
                     value={cmd.id}
                     label={cmd.label}
-                    keywords={[cmd.group, cmd.hint, ...(cmd.keywords ?? [])]}
+                    keywords={[cmd.group, ...(cmd.keywords ?? [])]}
                     className="sbx-palette-item"
                     render={<button type="button" />}
                   >
                     <div className="sbx-palette-item-main">
                       <CommandItemText className="sbx-palette-item-label" />
                     </div>
-                    {isShortcutHint(cmd.hint) ? (
-                      <span className="sbx-kbd">{cmd.hint}</span>
-                    ) : (
-                      <span className="sbx-palette-item-hint">{cmd.hint}</span>
+                    {isShortcutHint(cmd.hint) && (
+                      <kbd className="sbx-kbd">{formatPlatformShortcut(cmd.hint)}</kbd>
                     )}
                   </CommandItem>
                 ))}
