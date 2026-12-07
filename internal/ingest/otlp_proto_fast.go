@@ -673,6 +673,30 @@ func parseInstrumentationScope(b []byte, sc *otlpScope) error {
 
 const maxOTLPAttrMapHint = 4096
 
+// attrMapPreallocHint returns a constant power-of-two map capacity hint without
+// performing arithmetic on untrusted payload lengths. Go maps grow dynamically
+// when a record legitimately exceeds the hint.
+func attrMapPreallocHint(a, b int) int {
+	switch {
+	case a <= 2 && b <= 2:
+		return 8
+	case a <= 6 && b <= 6:
+		return 16
+	case a <= 12 && b <= 12:
+		return 32
+	case a <= 25 && b <= 25:
+		return 64
+	case a <= 50 && b <= 50:
+		return 128
+	case a <= 100 && b <= 100:
+		return 256
+	case a <= 400 && b <= 400:
+		return 1024
+	default:
+		return maxOTLPAttrMapHint
+	}
+}
+
 func buildScopeBase(
 	resAttrs map[string]string,
 	resSvc, resHost string,
@@ -680,26 +704,10 @@ func buildScopeBase(
 ) (baseAttrs map[string]string, svc, host string) {
 	svc = resSvc
 	host = resHost
-	resLen := len(resAttrs)
-	scopeLen := len(sc.attrs)
-	extra := 0
-	if sc.name != "" {
-		extra++
-	}
-	if sc.version != "" {
-		extra++
-	}
-	if resLen == 0 && scopeLen == 0 && extra == 0 {
+	if len(resAttrs) == 0 && len(sc.attrs) == 0 && sc.name == "" && sc.version == "" {
 		return nil, svc, host
 	}
-	hint := maxOTLPAttrMapHint
-	if resLen <= maxOTLPAttrMapHint && scopeLen <= maxOTLPAttrMapHint {
-		hint = resLen + scopeLen + extra
-		if hint > maxOTLPAttrMapHint {
-			hint = maxOTLPAttrMapHint
-		}
-	}
-	baseAttrs = make(map[string]string, hint)
+	baseAttrs = make(map[string]string, attrMapPreallocHint(len(resAttrs), len(sc.attrs)))
 	for k, v := range resAttrs {
 		baseAttrs[k] = v
 	}
@@ -728,20 +736,10 @@ func buildScopeBase(
 }
 
 func cloneScopeBase(base map[string]string, extraCap int) map[string]string {
-	baseLen := len(base)
-	if baseLen == 0 {
+	if len(base) == 0 {
 		return nil
 	}
-	hint := maxOTLPAttrMapHint
-	if baseLen <= maxOTLPAttrMapHint && extraCap >= 0 && extraCap <= maxOTLPAttrMapHint {
-		hint = baseLen + extraCap
-		if hint > maxOTLPAttrMapHint {
-			hint = maxOTLPAttrMapHint
-		}
-	} else if baseLen <= maxOTLPAttrMapHint && extraCap < 0 {
-		hint = baseLen
-	}
-	out := make(map[string]string, hint)
+	out := make(map[string]string, attrMapPreallocHint(len(base), extraCap))
 	for k, v := range base {
 		out[k] = v
 	}
