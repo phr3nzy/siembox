@@ -451,14 +451,14 @@ type acPattern struct {
 	ruleIdx int
 }
 
-type acState struct {
-	next     [128]int32
-	outLo    uint64 // bitmask for ruleIdx 0..63
-	outExtra []int  // overflow ruleIdx >= 64
-}
-
 type acAutomaton struct {
-	states      []acState
+	charClass   [128]uint8
+	strideLog2  uint8
+	next16      []uint16
+	next        [][128]int32
+	outLo       []uint64
+	outExtra    [][]int
+	hasExtra    bool
 	allRulesLo  uint64
 	allRulesExt []int
 }
@@ -467,7 +467,10 @@ func buildACAutomaton(patterns []acPattern) *acAutomaton {
 	if len(patterns) == 0 {
 		return nil
 	}
-	states := make([]acState, 1, 64)
+	nextTbl := make([][128]int32, 1, 64)
+	outLo := make([]uint64, 1, 64)
+	var outExtra [][]int
+	hasExtra := false
 	var allLo uint64
 	var allExt []int
 	seenAllExt := make(map[int]bool)
@@ -492,31 +495,36 @@ func buildACAutomaton(patterns []acPattern) *acAutomaton {
 				cur = -1
 				break
 			}
-			nxt := states[cur].next[c]
+			nxt := nextTbl[cur][c]
 			if nxt == 0 {
-				nxt = int32(len(states))
-				states = append(states, acState{})
-				states[cur].next[c] = nxt
+				nxt = int32(len(nextTbl))
+				nextTbl = append(nextTbl, [128]int32{})
+				outLo = append(outLo, 0)
+				nextTbl[cur][c] = nxt
 			}
 			cur = nxt
 		}
 		if cur > 0 {
 			if p.ruleIdx < 64 {
-				states[cur].outLo |= uint64(1) << uint(p.ruleIdx)
+				outLo[cur] |= uint64(1) << uint(p.ruleIdx)
 			} else {
-				states[cur].outExtra = append(states[cur].outExtra, p.ruleIdx)
+				hasExtra = true
+				for len(outExtra) <= int(cur) {
+					outExtra = append(outExtra, nil)
+				}
+				outExtra[cur] = append(outExtra[cur], p.ruleIdx)
 			}
 		}
 	}
-	if len(states) <= 1 {
+	if len(nextTbl) <= 1 {
 		return nil
 	}
 
 	// BFS to build failure links and fold transitions into a complete 128-byte DFA.
-	fail := make([]int32, len(states))
-	queue := make([]int32, 0, len(states))
+	fail := make([]int32, len(nextTbl))
+	queue := make([]int32, 0, len(nextTbl))
 	for c := 0; c < 128; c++ {
-		if nxt := states[0].next[c]; nxt != 0 {
+		if nxt := nextTbl[0][c]; nxt != 0 {
 			queue = append(queue, nxt)
 		}
 	}
@@ -524,40 +532,111 @@ func buildACAutomaton(patterns []acPattern) *acAutomaton {
 		u := queue[head]
 		f := fail[u]
 		// Merge outputs along failure chain.
-		states[u].outLo |= states[f].outLo
-		if len(states[f].outExtra) > 0 {
-			states[u].outExtra = append(states[u].outExtra, states[f].outExtra...)
+		outLo[u] |= outLo[f]
+		if hasExtra && int(f) < len(outExtra) && len(outExtra[f]) > 0 {
+			for len(outExtra) <= int(u) {
+				outExtra = append(outExtra, nil)
+			}
+			outExtra[u] = append(outExtra[u], outExtra[f]...)
 		}
 		for c := 0; c < 128; c++ {
-			v := states[u].next[c]
+			v := nextTbl[u][c]
 			if v != 0 {
-				fail[v] = states[f].next[c]
+				fail[v] = nextTbl[f][c]
 				queue = append(queue, v)
 			} else {
-				states[u].next[c] = states[f].next[c]
+				nextTbl[u][c] = nextTbl[f][c]
 			}
 		}
 	}
 
 	// Copy lowercase a-z transitions onto uppercase A-Z slots so scanning needs ZERO case-conversion!
-	for i := range states {
+	for i := range nextTbl {
 		for c := 'A'; c <= 'Z'; c++ {
-			states[i].next[c] = states[i].next[c+('a'-'A')]
+			nextTbl[i][c] = nextTbl[i][c+('a'-'A')]
 		}
-		if len(states[i].outExtra) > 1 {
-			sort.Ints(states[i].outExtra)
-			dedup := states[i].outExtra[:0]
-			for _, v := range states[i].outExtra {
-				if len(dedup) == 0 || dedup[len(dedup)-1] != v {
-					dedup = append(dedup, v)
+	}
+	if hasExtra {
+		for len(outExtra) < len(nextTbl) {
+			outExtra = append(outExtra, nil)
+		}
+		for i := range outExtra {
+			if len(outExtra[i]) > 1 {
+				sort.Ints(outExtra[i])
+				dedup := outExtra[i][:0]
+				for _, v := range outExtra[i] {
+					if len(dedup) == 0 || dedup[len(dedup)-1] != v {
+						dedup = append(dedup, v)
+					}
 				}
+				outExtra[i] = dedup
 			}
-			states[i].outExtra = dedup
 		}
 	}
 
+	// Compress alphabet into equivalence classes so the flat uint16 transition table fits in L1 cache.
+	var charClass [128]uint8
+	var repChar [128]byte
+	numClasses := uint8(1) // class 0 = all characters absent from patterns (all transition identically to state 0)
+	var seenRep0 bool
+	for c := 0; c < 128; c++ {
+		if c >= 'A' && c <= 'Z' {
+			continue
+		}
+		used := false
+		for i := range nextTbl {
+			if nextTbl[i][c] != 0 {
+				used = true
+				break
+			}
+		}
+		if !used {
+			if !seenRep0 {
+				repChar[0] = byte(c)
+				seenRep0 = true
+			}
+			continue
+		}
+		cls := numClasses
+		numClasses++
+		charClass[c] = cls
+		repChar[cls] = byte(c)
+		if c >= 'a' && c <= 'z' {
+			charClass[c-('a'-'A')] = cls
+		}
+	}
+
+	var strideLog2 uint8
+	for (1 << strideLog2) < int(numClasses) {
+		strideLog2++
+	}
+	if strideLog2 > 7 {
+		strideLog2 = 7
+	}
+
+	var next16 []uint16
+	var fallbackNext [][128]int32
+	if len(nextTbl) <= 65535 {
+		stride := 1 << strideLog2
+		next16 = make([]uint16, len(nextTbl)*stride)
+		for i := range nextTbl {
+			base := i << strideLog2
+			for cls := uint8(0); cls < numClasses; cls++ {
+				next16[base+int(cls)] = uint16(nextTbl[i][repChar[cls]])
+			}
+		}
+	} else {
+		fallbackNext = nextTbl
+	}
+
 	return &acAutomaton{
-		states:      states,
+		charClass:   charClass,
+		strideLog2:  strideLog2,
+		next16:      next16,
+		next:        fallbackNext,
+		outLo:       outLo,
+		outExtra:    outExtra,
+		hasExtra:    hasExtra,
 		allRulesLo:  allLo,
 		allRulesExt: allExt,
 	}
@@ -569,27 +648,107 @@ func (ac *acAutomaton) scanInto(text string, outLo *uint64, outExt *[]int) {
 	if ac == nil || len(text) == 0 {
 		return
 	}
-	states := ac.states
-	cur := int32(0)
+	outLoTbl := ac.outLo
 	var hitsLo uint64
+	if ac.next16 != nil {
+		next16 := ac.next16
+		charClass := &ac.charClass
+		shift := ac.strideLog2 & 7
+		cur := uint32(0)
+		if !ac.hasExtra {
+			for i := 0; i < len(text); i++ {
+				c := text[i]
+				if c >= 0x80 {
+					*outLo |= ac.allRulesLo
+					if len(ac.allRulesExt) > 0 {
+						*outExt = append(*outExt, ac.allRulesExt...)
+					}
+					return
+				}
+				cur = uint32(next16[(cur<<shift)|uint32(charClass[c])])
+				hitsLo |= outLoTbl[cur]
+			}
+			*outLo |= hitsLo
+			return
+		}
+		outExtra := ac.outExtra
+		for i := 0; i < len(text); i++ {
+			c := text[i]
+			if c >= 0x80 {
+				*outLo |= ac.allRulesLo
+				if len(ac.allRulesExt) > 0 {
+					*outExt = append(*outExt, ac.allRulesExt...)
+				}
+				return
+			}
+			cur = uint32(next16[(cur<<shift)|uint32(charClass[c])])
+			hitsLo |= outLoTbl[cur]
+			if len(outExtra[cur]) > 0 {
+				*outExt = append(*outExt, outExtra[cur]...)
+			}
+		}
+		*outLo |= hitsLo
+		return
+	}
+
+	next := ac.next
+	cur := int32(0)
+	outExtra := ac.outExtra
 	for i := 0; i < len(text); i++ {
 		c := text[i]
 		if c >= 0x80 {
-			// Conservative Unicode fallback: trigger all rules gated by this automaton.
 			*outLo |= ac.allRulesLo
 			if len(ac.allRulesExt) > 0 {
 				*outExt = append(*outExt, ac.allRulesExt...)
 			}
 			return
 		}
-		cur = states[cur].next[c]
-		st := &states[cur]
-		hitsLo |= st.outLo
-		if len(st.outExtra) > 0 {
-			*outExt = append(*outExt, st.outExtra...)
+		cur = next[cur][c]
+		hitsLo |= outLoTbl[cur]
+		if ac.hasExtra && len(outExtra[cur]) > 0 {
+			*outExt = append(*outExt, outExtra[cur]...)
 		}
 	}
 	*outLo |= hitsLo
+}
+
+// scanAnyASCII returns (true, true) if any pattern matches in pure ASCII text,
+// (false, true) if no pattern matches in pure ASCII text, or (_, false) if non-ASCII bytes appear.
+func (ac *acAutomaton) scanAnyASCII(text string) (matched bool, asciiOnly bool) {
+	if ac == nil || len(text) == 0 {
+		return false, true
+	}
+	outLoTbl := ac.outLo
+	if ac.next16 != nil {
+		next16 := ac.next16
+		charClass := &ac.charClass
+		shift := ac.strideLog2 & 7
+		cur := uint32(0)
+		for i := 0; i < len(text); i++ {
+			c := text[i]
+			if c >= 0x80 {
+				return false, false
+			}
+			cur = uint32(next16[(cur<<shift)|uint32(charClass[c])])
+			if outLoTbl[cur] != 0 {
+				return true, true
+			}
+		}
+		return false, true
+	}
+	next := ac.next
+	cur := int32(0)
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if c >= 0x80 {
+			return false, false
+		}
+		cur = next[cur][c]
+		if outLoTbl[cur] != 0 {
+			return true, true
+		}
+	}
+	return false, true
 }
 
 // --- Compiled Per-Tenant Rule Index ---
@@ -753,8 +912,8 @@ func (li *logRuleIndex) evalLog(
 		return
 	}
 
-	view.rec = *rec
-	view.rec.TenantID = tenantID
+	view.rec = rec
+	view.tenantID = tenantID
 
 	for mask := candLo; mask != 0; {
 		idx := bits.TrailingZeros64(mask)

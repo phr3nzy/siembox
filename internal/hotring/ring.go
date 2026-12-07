@@ -37,39 +37,74 @@ type TenantRingStats struct {
 	Hosts        map[string]struct{}        `json:"-"`
 }
 
-type entryNode struct {
-	tenantID string
-	signal   model.SignalType
-	traceID  string
-	seq      uint64
-	ts       int64
-	size     int64
+type ringNode struct {
+	tenantID   string
+	signal     model.SignalType
+	traceID    string
+	seq        uint64
+	ts         int64
+	size       int64
+	globalSeq  uint64
+	tenantPrev *ringNode
+	tenantNext *ringNode
+	tracePrev  *ringNode
+	traceNext  *ringNode
+	owner      any
+}
 
-	log     model.LogRecord
-	span    model.SpanRecord
-	metric  model.MetricPoint
-	secSig  model.SecuritySignal
-	finding model.ScanFinding
+type logNode struct {
+	hdr     ringNode
+	sigPrev *logNode
+	sigNext *logNode
+	rec     model.LogRecord
+}
 
-	globalPrev *entryNode
-	globalNext *entryNode
-	tenantPrev *entryNode
-	tenantNext *entryNode
-	tracePrev  *entryNode
-	traceNext  *entryNode
+type spanNode struct {
+	hdr     ringNode
+	sigPrev *spanNode
+	sigNext *spanNode
+	rec     model.SpanRecord
+}
+
+type metricNode struct {
+	hdr     ringNode
+	sigPrev *metricNode
+	sigNext *metricNode
+	rec     model.MetricPoint
+}
+
+type signalNode struct {
+	hdr     ringNode
+	sigPrev *signalNode
+	sigNext *signalNode
+	rec     model.SecuritySignal
+}
+
+type findingNode struct {
+	hdr ringNode
+	rec model.ScanFinding
 }
 
 type traceBucket struct {
-	head *entryNode
-	tail *entryNode
+	head *ringNode
+	tail *ringNode
 }
 
 type tenantBucket struct {
+	mu           sync.RWMutex
 	bytes        int64
 	signalCounts [6]int64
 	signalBytes  [6]int64
-	head         *entryNode
-	tail         *entryNode
+	head         *ringNode
+	tail         *ringNode
+	logHead      *logNode
+	logTail      *logNode
+	spanHead     *spanNode
+	spanTail     *spanNode
+	metricHead   *metricNode
+	metricTail   *metricNode
+	signalHead   *signalNode
+	signalTail   *signalNode
 	byTrace      map[string]*traceBucket
 }
 
@@ -117,13 +152,17 @@ type Ring struct {
 	globalCapBytes int64
 	tenantCapBytes int64
 
-	mu          sync.RWMutex
-	globalBytes int64
-	globalHead  *entryNode
-	globalTail  *entryNode
-	tenants     map[string]*tenantBucket
-	subs        map[uint64]*subscriber
-	nextSubID   atomic.Uint64
+	globalEvictMu sync.Mutex
+	globalBytes   atomic.Int64
+	nextGlobalSeq atomic.Uint64
+
+	tenantsMu sync.RWMutex
+	tenants   map[string]*tenantBucket
+
+	subsMu    sync.RWMutex
+	subs      map[uint64]*subscriber
+	subCount  atomic.Int64
+	nextSubID atomic.Uint64
 }
 
 // New creates a bounded Ring enforcing both per-tenant and global byte limits.
@@ -145,28 +184,113 @@ func New(globalCapBytes, tenantCapBytes int64) *Ring {
 	}
 }
 
-// PushLogs appends normalized log records for tenantID, enforcing byte caps and fanning out to subscribers.
+func (r *Ring) getTenantBucket(tenantID string) *tenantBucket {
+	r.tenantsMu.RLock()
+	tb := r.tenants[tenantID]
+	r.tenantsMu.RUnlock()
+	return tb
+}
+
+func (r *Ring) getOrCreateTenantBucket(tenantID string) *tenantBucket {
+	if tb := r.getTenantBucket(tenantID); tb != nil {
+		return tb
+	}
+	r.tenantsMu.Lock()
+	tb := r.tenants[tenantID]
+	if tb == nil {
+		tb = &tenantBucket{}
+		r.tenants[tenantID] = tb
+	}
+	r.tenantsMu.Unlock()
+	return tb
+}
+
+func (r *Ring) matchingSubscribers(tenantID string, signal model.SignalType) []*subscriber {
+	if r.subCount.Load() == 0 {
+		return nil
+	}
+	r.subsMu.RLock()
+	var matched []*subscriber
+	for _, sub := range r.subs {
+		if sub.tenantID == tenantID && (sub.signal == "" || sub.signal == signal) {
+			matched = append(matched, sub)
+		}
+	}
+	r.subsMu.RUnlock()
+	return matched
+}
+
+// PushLogs appends normalized log records for tenantID, deep-cloning Attrs, enforcing byte caps, and fanning out to subscribers.
 func (r *Ring) PushLogs(tenantID string, rows []model.LogRecord) {
+	r.pushLogsInternal(tenantID, rows, true)
+}
+
+// PushLogsOwned appends normalized log records for tenantID without cloning Attrs maps.
+// Callers must transfer exclusive or read-only-immutable ownership of rows[i].Attrs.
+func (r *Ring) PushLogsOwned(tenantID string, rows []model.LogRecord) {
+	r.pushLogsInternal(tenantID, rows, false)
+}
+
+func (r *Ring) pushLogsInternal(tenantID string, rows []model.LogRecord, clone bool) {
 	if tenantID == "" || len(rows) == 0 {
 		return
 	}
 
-	slab := make([]entryNode, len(rows))
+	slab := make([]logNode, len(rows))
+	tb := r.getOrCreateTenantBucket(tenantID)
+
+	tb.mu.Lock()
+	baseSeq := r.nextGlobalSeq.Add(uint64(len(rows))) - uint64(len(rows))
+	var deltaGlobal int64
 	for i := range rows {
-		cp := cloneLog(tenantID, rows[i])
-		slab[i] = entryNode{
-			tenantID: tenantID,
-			signal:   model.SignalLogs,
-			traceID:  cp.TraceID,
-			seq:      cp.Seq,
-			ts:       cp.Timestamp,
-			size:     estimateLogBytes(&cp),
-			log:      cp,
+		var cp model.LogRecord
+		if clone {
+			cp = cloneLog(tenantID, rows[i])
+		} else {
+			cp = rows[i]
+			cp.TenantID = tenantID
 		}
+		sz := estimateLogBytes(&cp)
+		if sz > r.tenantCapBytes || sz > r.globalCapBytes {
+			continue
+		}
+		for tb.bytes+sz > r.tenantCapBytes && tb.head != nil {
+			deltaGlobal -= r.removeNodeLocked(tb, tb.head)
+		}
+
+		nd := &slab[i]
+		nd.rec = cp
+		nd.hdr = ringNode{
+			tenantID:  tenantID,
+			signal:    model.SignalLogs,
+			traceID:   cp.TraceID,
+			seq:       cp.Seq,
+			ts:        cp.Timestamp,
+			size:      sz,
+			globalSeq: baseSeq + uint64(i) + 1,
+			owner:     nd,
+		}
+		linkTenantNodeLocked(tb, &nd.hdr)
+		nd.sigPrev = tb.logTail
+		nd.sigNext = nil
+		if tb.logTail != nil {
+			tb.logTail.sigNext = nd
+		} else {
+			tb.logHead = nd
+		}
+		tb.logTail = nd
+		deltaGlobal += sz
+	}
+	if deltaGlobal != 0 {
+		r.globalBytes.Add(deltaGlobal)
+	}
+	tb.mu.Unlock()
+
+	if r.globalBytes.Load() > r.globalCapBytes {
+		r.evictGlobal()
 	}
 
-	subs := r.insertSlabAndMatchingSubs(tenantID, model.SignalLogs, slab)
-	if len(subs) > 0 {
+	if subs := r.matchingSubscribers(tenantID, model.SignalLogs); len(subs) > 0 {
 		for i := range rows {
 			for _, sub := range subs {
 				if sub.tenantID == tenantID {
@@ -177,28 +301,77 @@ func (r *Ring) PushLogs(tenantID string, rows []model.LogRecord) {
 	}
 }
 
-// PushSpans appends normalized trace spans for tenantID, enforcing byte caps and fanning out to subscribers.
+// PushSpans appends normalized trace spans for tenantID, deep-cloning Attrs/Events, enforcing byte caps, and fanning out to subscribers.
 func (r *Ring) PushSpans(tenantID string, rows []model.SpanRecord) {
+	r.pushSpansInternal(tenantID, rows, true)
+}
+
+// PushSpansOwned appends normalized trace spans for tenantID without deep-cloning Attrs/Events.
+// Callers must transfer exclusive or read-only-immutable ownership of rows[i].Attrs and Events.
+func (r *Ring) PushSpansOwned(tenantID string, rows []model.SpanRecord) {
+	r.pushSpansInternal(tenantID, rows, false)
+}
+
+func (r *Ring) pushSpansInternal(tenantID string, rows []model.SpanRecord, clone bool) {
 	if tenantID == "" || len(rows) == 0 {
 		return
 	}
 
-	slab := make([]entryNode, len(rows))
+	slab := make([]spanNode, len(rows))
+	tb := r.getOrCreateTenantBucket(tenantID)
+
+	tb.mu.Lock()
+	baseSeq := r.nextGlobalSeq.Add(uint64(len(rows))) - uint64(len(rows))
+	var deltaGlobal int64
 	for i := range rows {
-		cp := cloneSpan(tenantID, rows[i])
-		slab[i] = entryNode{
-			tenantID: tenantID,
-			signal:   model.SignalSpans,
-			traceID:  cp.TraceID,
-			seq:      cp.Seq,
-			ts:       cp.Timestamp,
-			size:     estimateSpanBytes(&cp),
-			span:     cp,
+		var cp model.SpanRecord
+		if clone {
+			cp = cloneSpan(tenantID, rows[i])
+		} else {
+			cp = rows[i]
+			cp.TenantID = tenantID
 		}
+		sz := estimateSpanBytes(&cp)
+		if sz > r.tenantCapBytes || sz > r.globalCapBytes {
+			continue
+		}
+		for tb.bytes+sz > r.tenantCapBytes && tb.head != nil {
+			deltaGlobal -= r.removeNodeLocked(tb, tb.head)
+		}
+
+		nd := &slab[i]
+		nd.rec = cp
+		nd.hdr = ringNode{
+			tenantID:  tenantID,
+			signal:    model.SignalSpans,
+			traceID:   cp.TraceID,
+			seq:       cp.Seq,
+			ts:        cp.Timestamp,
+			size:      sz,
+			globalSeq: baseSeq + uint64(i) + 1,
+			owner:     nd,
+		}
+		linkTenantNodeLocked(tb, &nd.hdr)
+		nd.sigPrev = tb.spanTail
+		nd.sigNext = nil
+		if tb.spanTail != nil {
+			tb.spanTail.sigNext = nd
+		} else {
+			tb.spanHead = nd
+		}
+		tb.spanTail = nd
+		deltaGlobal += sz
+	}
+	if deltaGlobal != 0 {
+		r.globalBytes.Add(deltaGlobal)
+	}
+	tb.mu.Unlock()
+
+	if r.globalBytes.Load() > r.globalCapBytes {
+		r.evictGlobal()
 	}
 
-	subs := r.insertSlabAndMatchingSubs(tenantID, model.SignalSpans, slab)
-	if len(subs) > 0 {
+	if subs := r.matchingSubscribers(tenantID, model.SignalSpans); len(subs) > 0 {
 		for i := range rows {
 			for _, sub := range subs {
 				if sub.tenantID == tenantID {
@@ -209,27 +382,76 @@ func (r *Ring) PushSpans(tenantID string, rows []model.SpanRecord) {
 	}
 }
 
-// PushMetrics appends normalized metric points for tenantID, enforcing byte caps and fanning out to subscribers.
+// PushMetrics appends normalized metric points for tenantID, deep-cloning Attrs/Buckets, enforcing byte caps, and fanning out to subscribers.
 func (r *Ring) PushMetrics(tenantID string, rows []model.MetricPoint) {
+	r.pushMetricsInternal(tenantID, rows, true)
+}
+
+// PushMetricsOwned appends normalized metric points for tenantID without deep-cloning Attrs/Buckets.
+// Callers must transfer exclusive or read-only-immutable ownership of rows[i].
+func (r *Ring) PushMetricsOwned(tenantID string, rows []model.MetricPoint) {
+	r.pushMetricsInternal(tenantID, rows, false)
+}
+
+func (r *Ring) pushMetricsInternal(tenantID string, rows []model.MetricPoint, clone bool) {
 	if tenantID == "" || len(rows) == 0 {
 		return
 	}
 
-	slab := make([]entryNode, len(rows))
+	slab := make([]metricNode, len(rows))
+	tb := r.getOrCreateTenantBucket(tenantID)
+
+	tb.mu.Lock()
+	baseSeq := r.nextGlobalSeq.Add(uint64(len(rows))) - uint64(len(rows))
+	var deltaGlobal int64
 	for i := range rows {
-		cp := cloneMetric(tenantID, rows[i])
-		slab[i] = entryNode{
-			tenantID: tenantID,
-			signal:   model.SignalMetrics,
-			seq:      cp.Seq,
-			ts:       cp.Timestamp,
-			size:     estimateMetricBytes(&cp),
-			metric:   cp,
+		var cp model.MetricPoint
+		if clone {
+			cp = cloneMetric(tenantID, rows[i])
+		} else {
+			cp = rows[i]
+			cp.TenantID = tenantID
 		}
+		sz := estimateMetricBytes(&cp)
+		if sz > r.tenantCapBytes || sz > r.globalCapBytes {
+			continue
+		}
+		for tb.bytes+sz > r.tenantCapBytes && tb.head != nil {
+			deltaGlobal -= r.removeNodeLocked(tb, tb.head)
+		}
+
+		nd := &slab[i]
+		nd.rec = cp
+		nd.hdr = ringNode{
+			tenantID:  tenantID,
+			signal:    model.SignalMetrics,
+			seq:       cp.Seq,
+			ts:        cp.Timestamp,
+			size:      sz,
+			globalSeq: baseSeq + uint64(i) + 1,
+			owner:     nd,
+		}
+		linkTenantNodeLocked(tb, &nd.hdr)
+		nd.sigPrev = tb.metricTail
+		nd.sigNext = nil
+		if tb.metricTail != nil {
+			tb.metricTail.sigNext = nd
+		} else {
+			tb.metricHead = nd
+		}
+		tb.metricTail = nd
+		deltaGlobal += sz
+	}
+	if deltaGlobal != 0 {
+		r.globalBytes.Add(deltaGlobal)
+	}
+	tb.mu.Unlock()
+
+	if r.globalBytes.Load() > r.globalCapBytes {
+		r.evictGlobal()
 	}
 
-	subs := r.insertSlabAndMatchingSubs(tenantID, model.SignalMetrics, slab)
-	if len(subs) > 0 {
+	if subs := r.matchingSubscribers(tenantID, model.SignalMetrics); len(subs) > 0 {
 		for i := range rows {
 			for _, sub := range subs {
 				if sub.tenantID == tenantID {
@@ -246,20 +468,53 @@ func (r *Ring) PushSignals(tenantID string, rows []model.SecuritySignal) {
 		return
 	}
 
-	slab := make([]entryNode, len(rows))
+	slab := make([]signalNode, len(rows))
+	tb := r.getOrCreateTenantBucket(tenantID)
+
+	tb.mu.Lock()
+	baseSeq := r.nextGlobalSeq.Add(uint64(len(rows))) - uint64(len(rows))
+	var deltaGlobal int64
 	for i := range rows {
 		cp := cloneSignal(tenantID, rows[i])
-		slab[i] = entryNode{
-			tenantID: tenantID,
-			signal:   model.SignalSecurity,
-			ts:       cp.Timestamp,
-			size:     estimateSignalBytes(&cp),
-			secSig:   cp,
+		sz := estimateSignalBytes(&cp)
+		if sz > r.tenantCapBytes || sz > r.globalCapBytes {
+			continue
 		}
+		for tb.bytes+sz > r.tenantCapBytes && tb.head != nil {
+			deltaGlobal -= r.removeNodeLocked(tb, tb.head)
+		}
+
+		nd := &slab[i]
+		nd.rec = cp
+		nd.hdr = ringNode{
+			tenantID:  tenantID,
+			signal:    model.SignalSecurity,
+			ts:        cp.Timestamp,
+			size:      sz,
+			globalSeq: baseSeq + uint64(i) + 1,
+			owner:     nd,
+		}
+		linkTenantNodeLocked(tb, &nd.hdr)
+		nd.sigPrev = tb.signalTail
+		nd.sigNext = nil
+		if tb.signalTail != nil {
+			tb.signalTail.sigNext = nd
+		} else {
+			tb.signalHead = nd
+		}
+		tb.signalTail = nd
+		deltaGlobal += sz
+	}
+	if deltaGlobal != 0 {
+		r.globalBytes.Add(deltaGlobal)
+	}
+	tb.mu.Unlock()
+
+	if r.globalBytes.Load() > r.globalCapBytes {
+		r.evictGlobal()
 	}
 
-	subs := r.insertSlabAndMatchingSubs(tenantID, model.SignalSecurity, slab)
-	if len(subs) > 0 {
+	if subs := r.matchingSubscribers(tenantID, model.SignalSecurity); len(subs) > 0 {
 		for i := range rows {
 			for _, sub := range subs {
 				if sub.tenantID == tenantID {
@@ -276,24 +531,49 @@ func (r *Ring) PushFindings(tenantID string, rows []model.ScanFinding) {
 		return
 	}
 
-	slab := make([]entryNode, len(rows))
+	slab := make([]findingNode, len(rows))
+	tb := r.getOrCreateTenantBucket(tenantID)
+
+	tb.mu.Lock()
+	baseSeq := r.nextGlobalSeq.Add(uint64(len(rows))) - uint64(len(rows))
+	var deltaGlobal int64
 	for i := range rows {
 		cp := cloneFinding(tenantID, rows[i])
 		ts := cp.LastSeenTS
 		if ts <= 0 {
 			ts = cp.FirstSeenTS
 		}
-		slab[i] = entryNode{
-			tenantID: tenantID,
-			signal:   model.SignalFindings,
-			ts:       ts,
-			size:     estimateFindingBytes(&cp),
-			finding:  cp,
+		sz := estimateFindingBytes(&cp)
+		if sz > r.tenantCapBytes || sz > r.globalCapBytes {
+			continue
 		}
+		for tb.bytes+sz > r.tenantCapBytes && tb.head != nil {
+			deltaGlobal -= r.removeNodeLocked(tb, tb.head)
+		}
+
+		nd := &slab[i]
+		nd.rec = cp
+		nd.hdr = ringNode{
+			tenantID:  tenantID,
+			signal:    model.SignalFindings,
+			ts:        ts,
+			size:      sz,
+			globalSeq: baseSeq + uint64(i) + 1,
+			owner:     nd,
+		}
+		linkTenantNodeLocked(tb, &nd.hdr)
+		deltaGlobal += sz
+	}
+	if deltaGlobal != 0 {
+		r.globalBytes.Add(deltaGlobal)
+	}
+	tb.mu.Unlock()
+
+	if r.globalBytes.Load() > r.globalCapBytes {
+		r.evictGlobal()
 	}
 
-	subs := r.insertSlabAndMatchingSubs(tenantID, model.SignalFindings, slab)
-	if len(subs) > 0 {
+	if subs := r.matchingSubscribers(tenantID, model.SignalFindings); len(subs) > 0 {
 		for i := range rows {
 			for _, sub := range subs {
 				if sub.tenantID == tenantID {
@@ -310,22 +590,18 @@ func (r *Ring) SnapshotLogs(tenantID string, minTS, maxTS int64, afterSeq uint64
 	if tenantID == "" || maxTS < minTS {
 		return nil
 	}
-
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	tb := r.tenants[tenantID]
+	tb := r.getTenantBucket(tenantID)
 	if tb == nil {
 		return nil
 	}
 
+	tb.mu.RLock()
+	defer tb.mu.RUnlock()
+
 	var out []model.LogRecord
-	for cur := tb.head; cur != nil; cur = cur.tenantNext {
-		if cur.signal != model.SignalLogs || cur.tenantID != tenantID {
-			continue
-		}
-		if cur.seq > afterSeq && cur.ts >= minTS && cur.ts <= maxTS {
-			out = append(out, cloneLog(tenantID, cur.log))
+	for cur := tb.logHead; cur != nil; cur = cur.sigNext {
+		if cur.hdr.seq > afterSeq && cur.hdr.ts >= minTS && cur.hdr.ts <= maxTS {
+			out = append(out, cloneLog(tenantID, cur.rec))
 		}
 	}
 	return out
@@ -337,22 +613,18 @@ func (r *Ring) SnapshotSpans(tenantID string, minTS, maxTS int64, afterSeq uint6
 	if tenantID == "" || maxTS < minTS {
 		return nil
 	}
-
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	tb := r.tenants[tenantID]
+	tb := r.getTenantBucket(tenantID)
 	if tb == nil {
 		return nil
 	}
 
+	tb.mu.RLock()
+	defer tb.mu.RUnlock()
+
 	var out []model.SpanRecord
-	for cur := tb.head; cur != nil; cur = cur.tenantNext {
-		if cur.signal != model.SignalSpans || cur.tenantID != tenantID {
-			continue
-		}
-		if cur.seq > afterSeq && cur.ts >= minTS && cur.ts <= maxTS {
-			out = append(out, cloneSpan(tenantID, cur.span))
+	for cur := tb.spanHead; cur != nil; cur = cur.sigNext {
+		if cur.hdr.seq > afterSeq && cur.hdr.ts >= minTS && cur.hdr.ts <= maxTS {
+			out = append(out, cloneSpan(tenantID, cur.rec))
 		}
 	}
 	return out
@@ -364,22 +636,18 @@ func (r *Ring) SnapshotSpansNewest(tenantID string, minTS, maxTS int64, afterSeq
 	if tenantID == "" || maxTS < minTS {
 		return nil
 	}
-
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	tb := r.tenants[tenantID]
+	tb := r.getTenantBucket(tenantID)
 	if tb == nil {
 		return nil
 	}
 
+	tb.mu.RLock()
+	defer tb.mu.RUnlock()
+
 	var out []model.SpanRecord
-	for cur := tb.tail; cur != nil; cur = cur.tenantPrev {
-		if cur.signal != model.SignalSpans || cur.tenantID != tenantID {
-			continue
-		}
-		if cur.seq > afterSeq && cur.ts >= minTS && cur.ts <= maxTS {
-			out = append(out, cloneSpan(tenantID, cur.span))
+	for cur := tb.spanTail; cur != nil; cur = cur.sigPrev {
+		if cur.hdr.seq > afterSeq && cur.hdr.ts >= minTS && cur.hdr.ts <= maxTS {
+			out = append(out, cloneSpan(tenantID, cur.rec))
 			if limit > 0 && len(out) >= limit {
 				break
 			}
@@ -394,12 +662,15 @@ func (r *Ring) SnapshotTrace(tenantID, traceID string) ([]model.SpanRecord, []mo
 	if tenantID == "" || traceID == "" {
 		return nil, nil
 	}
+	tb := r.getTenantBucket(tenantID)
+	if tb == nil {
+		return nil, nil
+	}
 
-	r.mu.RLock()
-	defer r.mu.RUnlock()
+	tb.mu.RLock()
+	defer tb.mu.RUnlock()
 
-	tb := r.tenants[tenantID]
-	if tb == nil || tb.byTrace == nil {
+	if tb.byTrace == nil {
 		return nil, nil
 	}
 	tl := tb.byTrace[traceID]
@@ -412,14 +683,11 @@ func (r *Ring) SnapshotTrace(tenantID, traceID string) ([]model.SpanRecord, []mo
 		logs  []model.LogRecord
 	)
 	for cur := tl.head; cur != nil; cur = cur.traceNext {
-		if cur.tenantID != tenantID {
-			continue
-		}
-		switch cur.signal {
-		case model.SignalSpans:
-			spans = append(spans, cloneSpan(tenantID, cur.span))
-		case model.SignalLogs:
-			logs = append(logs, cloneLog(tenantID, cur.log))
+		switch nd := cur.owner.(type) {
+		case *spanNode:
+			spans = append(spans, cloneSpan(tenantID, nd.rec))
+		case *logNode:
+			logs = append(logs, cloneLog(tenantID, nd.rec))
 		}
 	}
 	return spans, logs
@@ -431,22 +699,18 @@ func (r *Ring) SnapshotMetrics(tenantID string, minTS, maxTS int64, afterSeq uin
 	if tenantID == "" || maxTS < minTS {
 		return nil
 	}
-
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	tb := r.tenants[tenantID]
+	tb := r.getTenantBucket(tenantID)
 	if tb == nil {
 		return nil
 	}
 
+	tb.mu.RLock()
+	defer tb.mu.RUnlock()
+
 	var out []model.MetricPoint
-	for cur := tb.head; cur != nil; cur = cur.tenantNext {
-		if cur.signal != model.SignalMetrics || cur.tenantID != tenantID {
-			continue
-		}
-		if cur.seq > afterSeq && cur.ts >= minTS && cur.ts <= maxTS {
-			out = append(out, cloneMetric(tenantID, cur.metric))
+	for cur := tb.metricHead; cur != nil; cur = cur.sigNext {
+		if cur.hdr.seq > afterSeq && cur.hdr.ts >= minTS && cur.hdr.ts <= maxTS {
+			out = append(out, cloneMetric(tenantID, cur.rec))
 		}
 	}
 	return out
@@ -457,22 +721,18 @@ func (r *Ring) SnapshotSignals(tenantID string, minTS, maxTS int64) []model.Secu
 	if tenantID == "" || maxTS < minTS {
 		return nil
 	}
-
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	tb := r.tenants[tenantID]
+	tb := r.getTenantBucket(tenantID)
 	if tb == nil {
 		return nil
 	}
 
+	tb.mu.RLock()
+	defer tb.mu.RUnlock()
+
 	var out []model.SecuritySignal
-	for cur := tb.head; cur != nil; cur = cur.tenantNext {
-		if cur.signal != model.SignalSecurity || cur.tenantID != tenantID {
-			continue
-		}
-		if cur.ts >= minTS && cur.ts <= maxTS {
-			out = append(out, cloneSignal(tenantID, cur.secSig))
+	for cur := tb.signalHead; cur != nil; cur = cur.sigNext {
+		if cur.hdr.ts >= minTS && cur.hdr.ts <= maxTS {
+			out = append(out, cloneSignal(tenantID, cur.rec))
 		}
 	}
 	return out
@@ -496,17 +756,19 @@ func (r *Ring) Subscribe(ctx context.Context, tenantID string, signal model.Sign
 		done:     make(chan struct{}),
 	}
 
-	r.mu.Lock()
+	r.subsMu.Lock()
 	r.subs[id] = sub
-	r.mu.Unlock()
+	r.subCount.Store(int64(len(r.subs)))
+	r.subsMu.Unlock()
 
 	unsub := func() {
 		sub.once.Do(func() {
 			close(sub.done)
 
-			r.mu.Lock()
+			r.subsMu.Lock()
 			delete(r.subs, id)
-			r.mu.Unlock()
+			r.subCount.Store(int64(len(r.subs)))
+			r.subsMu.Unlock()
 
 			sub.mu.Lock()
 			sub.closed = true
@@ -530,19 +792,34 @@ func (r *Ring) Subscribe(ctx context.Context, tenantID string, signal model.Sign
 
 // Stats returns a point-in-time snapshot of global and per-tenant byte usage and active subscribers.
 func (r *Ring) Stats() RingStats {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	tbMap := make(map[string]int64, len(r.tenants))
+	r.tenantsMu.RLock()
+	tbs := make([]struct {
+		id string
+		tb *tenantBucket
+	}, 0, len(r.tenants))
 	for k, tb := range r.tenants {
-		if tb.bytes > 0 {
-			tbMap[k] = tb.bytes
+		tbs = append(tbs, struct {
+			id string
+			tb *tenantBucket
+		}{id: k, tb: tb})
+	}
+	r.tenantsMu.RUnlock()
+
+	tbMap := make(map[string]int64, len(tbs))
+	for _, entry := range tbs {
+		entry.tb.mu.RLock()
+		b := entry.tb.bytes
+		entry.tb.mu.RUnlock()
+		if b > 0 {
+			tbMap[entry.id] = b
 		}
 	}
+
+	subs := int(r.subCount.Load())
 	return RingStats{
-		GlobalBytes: r.globalBytes,
+		GlobalBytes: r.globalBytes.Load(),
 		TenantBytes: tbMap,
-		Subscribers: len(r.subs),
+		Subscribers: subs,
 	}
 }
 
@@ -561,19 +838,23 @@ func (r *Ring) TenantStats(tenantID string) TenantRingStats {
 		return out
 	}
 
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	for _, sub := range r.subs {
-		if sub.tenantID == tenantID {
-			out.Subscribers++
+	if r.subCount.Load() > 0 {
+		r.subsMu.RLock()
+		for _, sub := range r.subs {
+			if sub.tenantID == tenantID {
+				out.Subscribers++
+			}
 		}
+		r.subsMu.RUnlock()
 	}
 
-	tb := r.tenants[tenantID]
+	tb := r.getTenantBucket(tenantID)
 	if tb == nil {
 		return out
 	}
+
+	tb.mu.RLock()
+	defer tb.mu.RUnlock()
 
 	out.Bytes = tb.bytes
 	for _, sig := range []model.SignalType{
@@ -594,19 +875,19 @@ func (r *Ring) TenantStats(tenantID string) TenantRingStats {
 	for cur := tb.tail; cur != nil && scanned < maxFacetScan; cur = cur.tenantPrev {
 		scanned++
 		var svc, host string
-		switch cur.signal {
-		case model.SignalLogs:
-			if cur.log.Attrs["activity_name"] == "ci_security_scan" {
+		switch nd := cur.owner.(type) {
+		case *logNode:
+			if nd.rec.Attrs["activity_name"] == "ci_security_scan" {
 				continue
 			}
-			svc = cur.log.Service
-			host = cur.log.Host
-		case model.SignalSpans:
-			svc = cur.span.Service
-			host = cur.span.Host
-		case model.SignalMetrics:
-			svc = cur.metric.Service
-			host = cur.metric.Host
+			svc = nd.rec.Service
+			host = nd.rec.Host
+		case *spanNode:
+			svc = nd.rec.Service
+			host = nd.rec.Host
+		case *metricNode:
+			svc = nd.rec.Service
+			host = nd.rec.Host
 		}
 		if s := strings.ToLower(strings.TrimSpace(svc)); s != "" && s != "ci-scanner" {
 			out.Services[s] = struct{}{}
@@ -618,97 +899,35 @@ func (r *Ring) TenantStats(tenantID string) TenantRingStats {
 	return out
 }
 
-func (r *Ring) insertSlabAndMatchingSubs(tenantID string, signal model.SignalType, slab []entryNode) []*subscriber {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+func (r *Ring) evictGlobal() {
+	r.globalEvictMu.Lock()
+	defer r.globalEvictMu.Unlock()
 
-	tb := r.tenants[tenantID]
-	if tb == nil {
-		tb = &tenantBucket{}
-		r.tenants[tenantID] = tb
-	}
-
-	for i := range slab {
-		n := &slab[i]
-		// Single oversized entry exceeding the entire cap is not buffered to preserve strict byte invariants.
-		if n.size > r.tenantCapBytes || n.size > r.globalCapBytes {
-			continue
-		}
-
-		for tb.bytes+n.size > r.tenantCapBytes && tb.head != nil {
-			r.removeNodeLocked(tb.head)
-		}
-		for r.globalBytes+n.size > r.globalCapBytes && r.globalHead != nil {
-			r.removeNodeLocked(r.globalHead)
-		}
-
-		// Eviction loops above may have drained tb and removed tenantID from r.tenants;
-		// re-attach tb before appending so it never becomes a detached zombie bucket.
-		if r.tenants[tenantID] == nil {
-			r.tenants[tenantID] = tb
-		}
-
-		// Append to tenant list.
-		n.tenantPrev = tb.tail
-		n.tenantNext = nil
-		if tb.tail != nil {
-			tb.tail.tenantNext = n
-		} else {
-			tb.head = n
-		}
-		tb.tail = n
-		tb.bytes += n.size
-		if idx := n.signal.Byte(); idx < uint8(len(tb.signalCounts)) {
-			tb.signalCounts[idx]++
-			tb.signalBytes[idx] += n.size
-		}
-
-		// Append to per-tenant trace index for O(1) trace lookup and eviction.
-		if n.traceID != "" {
-			if tb.byTrace == nil {
-				tb.byTrace = make(map[string]*traceBucket, 64)
+	for r.globalBytes.Load() > r.globalCapBytes {
+		r.tenantsMu.RLock()
+		var oldestTB *tenantBucket
+		var oldestSeq uint64
+		for _, tb := range r.tenants {
+			tb.mu.RLock()
+			head := tb.head
+			if head != nil && (oldestTB == nil || head.globalSeq < oldestSeq) {
+				oldestTB = tb
+				oldestSeq = head.globalSeq
 			}
-			tl := tb.byTrace[n.traceID]
-			if tl == nil {
-				tl = &traceBucket{}
-				tb.byTrace[n.traceID] = tl
-			}
-			n.tracePrev = tl.tail
-			n.traceNext = nil
-			if tl.tail != nil {
-				tl.tail.traceNext = n
-			} else {
-				tl.head = n
-			}
-			tl.tail = n
+			tb.mu.RUnlock()
 		}
+		r.tenantsMu.RUnlock()
 
-		// Append to global list.
-		n.globalPrev = r.globalTail
-		n.globalNext = nil
-		if r.globalTail != nil {
-			r.globalTail.globalNext = n
-		} else {
-			r.globalHead = n
+		if oldestTB == nil {
+			break
 		}
-		r.globalTail = n
-		r.globalBytes += n.size
-	}
-
-	if tb.bytes == 0 && tb.head == nil {
-		delete(r.tenants, tenantID)
-	}
-
-	if len(r.subs) == 0 {
-		return nil
-	}
-	var matched []*subscriber
-	for _, sub := range r.subs {
-		if sub.tenantID == tenantID && (sub.signal == "" || sub.signal == signal) {
-			matched = append(matched, sub)
+		oldestTB.mu.Lock()
+		if oldestTB.head != nil && r.globalBytes.Load() > r.globalCapBytes {
+			evicted := r.removeNodeLocked(oldestTB, oldestTB.head)
+			r.globalBytes.Add(-evicted)
 		}
+		oldestTB.mu.Unlock()
 	}
-	return matched
 }
 
 // PurgeTenant removes all buffered entries belonging to tenantID from the ring.
@@ -716,90 +935,165 @@ func (r *Ring) PurgeTenant(tenantID string) {
 	if tenantID == "" {
 		return
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	tb := r.tenants[tenantID]
+	tb := r.getTenantBucket(tenantID)
 	if tb == nil {
 		return
 	}
+	tb.mu.Lock()
+	var deltaGlobal int64
 	for tb.head != nil {
-		r.removeNodeLocked(tb.head)
+		deltaGlobal -= r.removeNodeLocked(tb, tb.head)
 	}
-	delete(r.tenants, tenantID)
+	tb.mu.Unlock()
+	if deltaGlobal != 0 {
+		r.globalBytes.Add(deltaGlobal)
+	}
 }
 
-func (r *Ring) removeNodeLocked(n *entryNode) {
-	tb := r.tenants[n.tenantID]
-	if tb != nil {
-		if n.tenantPrev != nil {
-			n.tenantPrev.tenantNext = n.tenantNext
+func linkTenantNodeLocked(tb *tenantBucket, n *ringNode) {
+	n.tenantPrev = tb.tail
+	n.tenantNext = nil
+	if tb.tail != nil {
+		tb.tail.tenantNext = n
+	} else {
+		tb.head = n
+	}
+	tb.tail = n
+	tb.bytes += n.size
+	if idx := n.signal.Byte(); idx < uint8(len(tb.signalCounts)) {
+		tb.signalCounts[idx]++
+		tb.signalBytes[idx] += n.size
+	}
+
+	if n.traceID != "" {
+		if tb.byTrace == nil {
+			tb.byTrace = make(map[string]*traceBucket, 64)
+		}
+		tl := tb.byTrace[n.traceID]
+		if tl == nil {
+			tl = &traceBucket{}
+			tb.byTrace[n.traceID] = tl
+		}
+		n.tracePrev = tl.tail
+		n.traceNext = nil
+		if tl.tail != nil {
+			tl.tail.traceNext = n
 		} else {
-			tb.head = n.tenantNext
+			tl.head = n
 		}
-		if n.tenantNext != nil {
-			n.tenantNext.tenantPrev = n.tenantPrev
-		} else {
-			tb.tail = n.tenantPrev
+		tl.tail = n
+	}
+}
+
+func (r *Ring) removeNodeLocked(tb *tenantBucket, n *ringNode) int64 {
+	if n.tenantPrev != nil {
+		n.tenantPrev.tenantNext = n.tenantNext
+	} else {
+		tb.head = n.tenantNext
+	}
+	if n.tenantNext != nil {
+		n.tenantNext.tenantPrev = n.tenantPrev
+	} else {
+		tb.tail = n.tenantPrev
+	}
+	tb.bytes -= n.size
+	if tb.bytes < 0 || tb.head == nil {
+		tb.bytes = 0
+	}
+	if idx := n.signal.Byte(); idx < uint8(len(tb.signalCounts)) {
+		if tb.signalCounts[idx] > 0 {
+			tb.signalCounts[idx]--
 		}
-		tb.bytes -= n.size
-		if idx := n.signal.Byte(); idx < uint8(len(tb.signalCounts)) {
-			if tb.signalCounts[idx] > 0 {
-				tb.signalCounts[idx]--
+		tb.signalBytes[idx] = max(0, tb.signalBytes[idx]-n.size)
+	}
+
+	if n.traceID != "" && tb.byTrace != nil {
+		if tl := tb.byTrace[n.traceID]; tl != nil {
+			if n.tracePrev != nil {
+				n.tracePrev.traceNext = n.traceNext
+			} else {
+				tl.head = n.traceNext
 			}
-			tb.signalBytes[idx] = max(0, tb.signalBytes[idx]-n.size)
-		}
-		if n.traceID != "" && tb.byTrace != nil {
-			if tl := tb.byTrace[n.traceID]; tl != nil {
-				if n.tracePrev != nil {
-					n.tracePrev.traceNext = n.traceNext
-				} else {
-					tl.head = n.traceNext
-				}
-				if n.traceNext != nil {
-					n.traceNext.tracePrev = n.tracePrev
-				} else {
-					tl.tail = n.tracePrev
-				}
-				if tl.head == nil {
-					delete(tb.byTrace, n.traceID)
-				}
+			if n.traceNext != nil {
+				n.traceNext.tracePrev = n.tracePrev
+			} else {
+				tl.tail = n.tracePrev
 			}
-		}
-		if tb.bytes <= 0 || tb.head == nil {
-			tb.bytes = 0
-			if tb.head == nil {
-				delete(r.tenants, n.tenantID)
+			if tl.head == nil {
+				delete(tb.byTrace, n.traceID)
 			}
 		}
 	}
 
-	if n.globalPrev != nil {
-		n.globalPrev.globalNext = n.globalNext
-	} else {
-		r.globalHead = n.globalNext
-	}
-	if n.globalNext != nil {
-		n.globalNext.globalPrev = n.globalPrev
-	} else {
-		r.globalTail = n.globalPrev
-	}
-	r.globalBytes -= n.size
-	if r.globalBytes < 0 || r.globalHead == nil {
-		r.globalBytes = 0
+	switch nd := n.owner.(type) {
+	case *logNode:
+		if nd.sigPrev != nil {
+			nd.sigPrev.sigNext = nd.sigNext
+		} else {
+			tb.logHead = nd.sigNext
+		}
+		if nd.sigNext != nil {
+			nd.sigNext.sigPrev = nd.sigPrev
+		} else {
+			tb.logTail = nd.sigPrev
+		}
+		nd.sigPrev = nil
+		nd.sigNext = nil
+		nd.rec = model.LogRecord{}
+	case *spanNode:
+		if nd.sigPrev != nil {
+			nd.sigPrev.sigNext = nd.sigNext
+		} else {
+			tb.spanHead = nd.sigNext
+		}
+		if nd.sigNext != nil {
+			nd.sigNext.sigPrev = nd.sigPrev
+		} else {
+			tb.spanTail = nd.sigPrev
+		}
+		nd.sigPrev = nil
+		nd.sigNext = nil
+		nd.rec = model.SpanRecord{}
+	case *metricNode:
+		if nd.sigPrev != nil {
+			nd.sigPrev.sigNext = nd.sigNext
+		} else {
+			tb.metricHead = nd.sigNext
+		}
+		if nd.sigNext != nil {
+			nd.sigNext.sigPrev = nd.sigPrev
+		} else {
+			tb.metricTail = nd.sigPrev
+		}
+		nd.sigPrev = nil
+		nd.sigNext = nil
+		nd.rec = model.MetricPoint{}
+	case *signalNode:
+		if nd.sigPrev != nil {
+			nd.sigPrev.sigNext = nd.sigNext
+		} else {
+			tb.signalHead = nd.sigNext
+		}
+		if nd.sigNext != nil {
+			nd.sigNext.sigPrev = nd.sigPrev
+		} else {
+			tb.signalTail = nd.sigPrev
+		}
+		nd.sigPrev = nil
+		nd.sigNext = nil
+		nd.rec = model.SecuritySignal{}
+	case *findingNode:
+		nd.rec = model.ScanFinding{}
 	}
 
+	evicted := n.size
 	n.tenantPrev = nil
 	n.tenantNext = nil
-	n.globalPrev = nil
-	n.globalNext = nil
 	n.tracePrev = nil
 	n.traceNext = nil
 	n.traceID = ""
-	n.log = model.LogRecord{}
-	n.span = model.SpanRecord{}
-	n.metric = model.MetricPoint{}
-	n.secSig = model.SecuritySignal{}
-	n.finding = model.ScanFinding{}
+	n.owner = nil
+	return evicted
 }
 
 func cloneMap(src map[string]string) map[string]string {
