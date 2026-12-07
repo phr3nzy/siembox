@@ -79,8 +79,7 @@ input {
   top: 0;
   z-index: 40;
   height: 56px;
-  background: rgba(9, 10, 13, 0.92);
-  backdrop-filter: blur(12px);
+  background: rgba(9, 10, 13, 0.96);
   border-bottom: 1px solid var(--border-hairline);
 }
 

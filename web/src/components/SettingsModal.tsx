@@ -2487,7 +2487,7 @@ export function SettingsModal({
                         <button
                           type="button"
                           className="sbx-badge sbx-badge-ok mono"
-                          aria-label={`${(settingsData?.active_backend || storageBackend).toUpperCase()} — Active storage backend summary`}
+                          aria-label={`${(settingsData?.active_backend || storageBackend).toUpperCase()}: Active storage backend summary`}
                         >
                           {(settingsData?.active_backend || storageBackend).toUpperCase()}
                         </button>
@@ -2496,13 +2496,13 @@ export function SettingsModal({
                     <HoverCardContent side="bottom" align="start">
                       <HoverCardArrow />
                       <div className="sbx-ui-card-meta">
-                        <div className="sbx-ui-card-title">Active Storage Architecture</div>
+                        <div className="sbx-ui-card-title">Active Storage</div>
                         <div className="sbx-ui-card-row">
                           <span>Format</span>
-                          <span className="mono">Apache Parquet + Zstd</span>
+                          <span className="mono">Columnar compressed</span>
                         </div>
                         <div className="sbx-ui-card-row">
-                          <span>LRU cache</span>
+                          <span>Read cache</span>
                           <span className="mono">{cacheMiB} MiB local NVMe</span>
                         </div>
                         <div className="sbx-ui-card-row">
@@ -2518,7 +2518,7 @@ export function SettingsModal({
                         <button
                           type="button"
                           className="sbx-m3b-info-btn"
-                          aria-label="S3/R2 guide — Storage and quota guide"
+                          aria-label="S3/R2 guide: Storage and quota guide"
                         >
                           S3/R2 guide
                         </button>
@@ -2534,7 +2534,7 @@ export function SettingsModal({
                           </PopoverClose>
                         </div>
                         <PopoverDescription>
-                          Local disk (Parquet + Zstd) is the default backend. AWS S3 and Cloudflare R2 add tiered cold storage with an aligned LRU Range Cache; Cloudflare R2 requires path-style URLs and region <code className="mono">auto</code>.
+                          Local disk is the default backend. AWS S3 and Cloudflare R2 add tiered cold storage with a local read cache; Cloudflare R2 requires path-style URLs and region <code className="mono">auto</code>.
                         </PopoverDescription>
                         <div className="sbx-m3b-kv-list mono">
                           <div className="sbx-m3b-kv-row">
@@ -2580,9 +2580,9 @@ export function SettingsModal({
                       value={storageBackend}
                       disabled={isDemo || !settingsData?.can_manage_storage}
                       options={[
-                        { value: 'local', label: 'Local Disk (Parquet + Zstd)' },
-                        { value: 's3', label: 'AWS S3 (+ LRU Range Cache)' },
-                        { value: 'r2', label: 'Cloudflare R2 ($0 egress + LRU Cache)' },
+                        { value: 'local', label: 'Local Disk (default)' },
+                        { value: 's3', label: 'AWS S3 (object storage)' },
+                        { value: 'r2', label: 'Cloudflare R2 ($0 egress)' },
                       ]}
                       onChange={(v) => {
                         const next = v as 'local' | 's3' | 'r2';
@@ -2649,9 +2649,9 @@ export function SettingsModal({
                       />
                     </label>
                     <label style={{ display: 'grid', gap: 4 }}>
-                      <span className="sbx-kpi-label">Local LRU Cache (MiB)</span>
+                      <span className="sbx-kpi-label">Local Read Cache (MiB)</span>
                       <input
-                        aria-label="LRU Cache MiB"
+                        aria-label="Read Cache MiB"
                         type="number"
                         min={64}
                         className="sbx-input mono"
@@ -2785,7 +2785,7 @@ export function SettingsModal({
               {/* Live Cost Estimator */}
               <div className="sbx-settings-card" data-testid="storage-cost-estimator">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <span className="sbx-panel-title">Monthly Object Storage Estimator (7.5x Zstd)</span>
+                  <span className="sbx-panel-title">Monthly Object Storage Estimator</span>
                   <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5 }}>
                     <span style={{ color: 'var(--text-secondary)' }}>Daily ingest (GB/day)</span>
                     <input
@@ -2808,7 +2808,7 @@ export function SettingsModal({
                           type="button"
                           className="sbx-dossier-meta-card"
                           style={{ textAlign: 'left', cursor: 'pointer' }}
-                          aria-label={`Compressed Footprint ${costEstimate.compressedGb.toFixed(1)} GB from ${costEstimate.rawGb.toFixed(0)} GB raw — calculation details`}
+                          aria-label={`Compressed Footprint ${costEstimate.compressedGb.toFixed(1)} GB from ${costEstimate.rawGb.toFixed(0)} GB raw: calculation details`}
                         >
                           <span className="sbx-kpi-label">Compressed Footprint</span>
                           <strong>{costEstimate.compressedGb.toFixed(1)} GB</strong>
@@ -2821,7 +2821,7 @@ export function SettingsModal({
                     <HoverCardContent side="top" align="start">
                       <HoverCardArrow />
                       <div className="sbx-ui-card-meta">
-                        <div className="sbx-ui-card-title">Parquet + Zstd Compression</div>
+                        <div className="sbx-ui-card-title">Compression Estimate</div>
                         <div className="sbx-ui-card-row">
                           <span>Retention window</span>
                           <span className="mono">{logsDays} days</span>
@@ -2831,8 +2831,8 @@ export function SettingsModal({
                           <span className="mono">{costEstimate.rawGb.toFixed(0)} GB</span>
                         </div>
                         <div className="sbx-ui-card-row">
-                          <span>Compression ratio</span>
-                          <span className="mono">7.5x Zstd</span>
+                          <span>Estimated ratio</span>
+                          <span className="mono">~7.5:1 compressed</span>
                         </div>
                       </div>
                     </HoverCardContent>

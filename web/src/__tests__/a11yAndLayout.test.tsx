@@ -733,7 +733,7 @@ describe('Accessibility, Semantic Controls & Fixed-Layout Contracts', () => {
     window.history.replaceState(null, '', '/');
     const { container } = render(<App />);
 
-    await screen.findByText('Connected');
+    await screen.findByRole('button', { name: 'Workspace acme' });
     await screen.findByRole('button', { name: /1\.2k open/i });
     assertLabelInName(container);
 

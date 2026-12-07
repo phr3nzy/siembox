@@ -626,7 +626,7 @@ export function SetupWizardModal({
                     <button
                       type="button"
                       className="sbx-m3b-info-btn"
-                      aria-label="Storage trade-offs — Compare Local, AWS S3, and Cloudflare R2 storage engines"
+                      aria-label="Storage trade-offs: Compare Local, AWS S3, and Cloudflare R2 storage engines"
                     >
                       Storage trade-offs
                     </button>
@@ -642,7 +642,7 @@ export function SetupWizardModal({
                       </PopoverClose>
                     </div>
                     <PopoverDescription>
-                      All engines store Apache Parquet segments compressed with Zstd (~7.5x ratio).
+                      All engines store compressed columnar segments (estimated ~7.5:1 ratio).
                     </PopoverDescription>
                     <div className="sbx-m3b-kv-list mono">
                       <div className="sbx-m3b-kv-row">
@@ -651,7 +651,7 @@ export function SetupWizardModal({
                       </div>
                       <div className="sbx-m3b-kv-row">
                         <span>AWS S3</span>
-                        <span>$0.023/GB · cross-AZ + LRU cache</span>
+                        <span>$0.023/GB · cross-AZ + local cache</span>
                       </div>
                       <div className="sbx-m3b-kv-row">
                         <span>Cloudflare R2</span>
@@ -685,7 +685,7 @@ export function SetupWizardModal({
                         <button
                           type="button"
                           className="sbx-m3b-info-btn"
-                          aria-label={`${storageBackend.toUpperCase()} info — Selected storage backend details`}
+                          aria-label={`${storageBackend.toUpperCase()} info: Selected storage backend details`}
                         >
                           {storageBackend.toUpperCase()} info
                         </button>
@@ -699,14 +699,14 @@ export function SetupWizardModal({
                             ? 'Cloudflare R2 Object Storage'
                             : storageBackend === 's3'
                             ? 'AWS S3 Object Storage'
-                            : 'Local Parquet + Zstd Volume'}
+                            : 'Local Disk Volume'}
                         </div>
                         <p style={{ margin: 0, fontSize: 11.5, color: 'var(--text-secondary)' }}>
                           {storageBackend === 'r2'
                             ? 'Zero egress fees with path-style addressing and region "auto".'
                             : storageBackend === 's3'
-                            ? 'Virtual-hosted S3 bucket with local LRU byte-range cache for fast SiQL cold scans.'
-                            : 'Stores immutable Parquet partitions directly on the SIEMbox node disk.'}
+                            ? 'Virtual-hosted S3 bucket with a local byte-range cache for cold queries.'
+                            : 'Stores immutable segments directly on the Siembox node disk.'}
                         </p>
                       </div>
                     </HoverCardContent>
@@ -717,7 +717,7 @@ export function SetupWizardModal({
                   value={storageBackend}
                   disabled={isDemo || !settingsResp?.can_manage_storage}
                   options={[
-                    { value: 'local', label: 'Local Disk (Parquet + Zstd)' },
+                    { value: 'local', label: 'Local Disk (default)' },
                     { value: 's3', label: 'AWS S3' },
                     { value: 'r2', label: 'Cloudflare R2' },
                   ]}
@@ -1424,7 +1424,7 @@ export function SetupWizardModal({
                       <div className="sbx-ui-card-meta">
                         <div className="sbx-ui-card-title">Tamper-Evident Audit Chain</div>
                         <p style={{ margin: 0, fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                          Every governance action links <code className="mono">prev_hash → entry_hash</code>{' '}
+                          Every audit action links <code className="mono">prev_hash</code> to <code className="mono">entry_hash</code>{' '}
                           from genesis <code className="mono">seq=1</code>.
                         </p>
                       </div>

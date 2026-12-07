@@ -1362,9 +1362,9 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     expect(screen.getByRole('button', { name: '40 rules' })).toBeInTheDocument();
     expect(screen.getByText('18 corr keys')).toBeInTheDocument();
     expect(screen.getByText('2 tail')).toBeInTheDocument();
-    expect(screen.getByText('WAL 1.0 MB')).toBeInTheDocument();
-    expect(screen.getByText('L0 430 rows')).toBeInTheDocument();
-    expect(screen.getByText(/950 segments \(933 L1\)/i)).toBeInTheDocument();
+    expect(screen.getByText('Buffer 1.0 MB')).toBeInTheDocument();
+    expect(screen.getByText('Pending 430 rows')).toBeInTheDocument();
+    expect(screen.getByText(/950 segments \(933 compacted\)/i)).toBeInTheDocument();
     expect(screen.getByText('1 open, 2 active')).toBeInTheDocument();
 
     // 3. Telemetry streams table renders per-signal live EPS, compression & pivots to Metrics

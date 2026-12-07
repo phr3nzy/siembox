@@ -274,7 +274,7 @@ export function AuthModal({
                         <button
                           type="button"
                           className="sbx-m3b-info-btn"
-                          aria-label="Key scopes — API key scope format"
+                          aria-label="Key scopes: API key scope format"
                         >
                           Key scopes
                         </button>
@@ -328,7 +328,7 @@ export function AuthModal({
                   </PasswordInputToggle>
                 </PasswordInput>
                 <FieldDescription style={{ margin: 0, fontSize: 11, color: 'var(--text-muted)' }}>
-                  Mint scoped keys in Onboarding or Settings → API Keys.
+                  Create scoped keys in Onboarding or Settings (API Keys).
                 </FieldDescription>
               </Field>
             </TabsPanel>

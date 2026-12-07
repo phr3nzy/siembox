@@ -2079,7 +2079,7 @@ export function ExplorerView({
                     </span>
                     <span>
                       Rows scanned: <strong>{formatNumber(result.stats.rows_scanned, 0)}</strong> (
-                      {formatNumber(result.stats.hot_rows_scanned, 0)} HotRing)
+                      {formatNumber(result.stats.hot_rows_scanned, 0)} in memory)
                     </span>
                     <span>
                       Segments: <strong>{result.stats.segments_evaluated} evaluated</strong>,{' '}

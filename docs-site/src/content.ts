@@ -534,14 +534,14 @@ export SIEMBOX_S3_PATH_STYLE="false"`,
   {
     slug: 'posture-scans',
     group: 'Data & Security',
-    title: 'Posture, Service & Threat Map & 7-pillar security scans',
-    shortTitle: 'Posture & 7-pillar scans',
+    title: 'Posture, Service & Threat Map & security scans',
+    shortTitle: 'Posture & security scans',
     summary:
       'Correlate SARIF, Trivy, Semgrep, Gitleaks, Checkov, Nuclei, OWASP ZAP, Prowler, AWS Security Hub, and Docker Scout findings against running containers, image digests, and live Attack Stories.',
     sections: [
       {
         id: 'seven-pillars',
-        heading: 'Supported 7-pillar scanners',
+        heading: 'Supported security scanners',
         blocks: [
           {
             type: 'p',
@@ -943,7 +943,7 @@ siembox rules replay \\
     title: 'AI agents, MCP server & immutable audit trail',
     shortTitle: 'AI agents, MCP & audit',
     summary:
-      'Connect Claude Code, Cursor, Codex, and Gemini to Siembox over Streamable HTTP (/mcp) or stdio (siembox mcp) with scoped sbx_agt_ keys, 13 tools, dry-run confirmation tokens, and a forever append-only SHA-256 audit chain.',
+      'Connect Claude Code, Cursor, Codex, and Gemini to Siembox over Streamable HTTP (/mcp) or stdio (siembox mcp) with scoped sbx_agt_ keys, 13 tools, dry-run confirmation tokens, and an append-only SHA-256 audit chain.',
     sections: [
       {
         id: 'mcp-transports',
@@ -1019,7 +1019,7 @@ curl -fsS -X POST https://app.siembox.com/mcp \\
             headers: ['Tool', 'Min tier', 'Parameters & action'],
             rows: [
               ['`siembox_query_siql`', '`read`', '`(query, range)` Execute SiQL across logs, spans, metrics, signals, findings, stories, and audit (own `actor_id` for `read`, full tenant for `triage`/`ops_admin`).'],
-              ['`siembox_get_posture_sitrep`', '`read`', '`(range)` Return live Attack Stories, Toxic Combinations, 7-pillar posture summary, and drift/anomaly counts.'],
+              ['`siembox_get_posture_sitrep`', '`read`', '`(range)` Return live Attack Stories, Toxic Combinations, 7-category posture summary, and drift/anomaly counts.'],
               ['`siembox_inspect_asset`', '`read`', '`(asset_type, asset_id, range)` Fetch full Asset Inspector dossier: containers, digest drift, LoC findings, egress/TLS, traces, and stories.'],
               ['`siembox_get_trace`', '`read`', '`(trace_id)` Return full span waterfall and correlated logs for a distributed trace.'],
               ['`siembox_query_audit_log`', '`read`', '`(actor_type, action, limit)` Inspect agent and human audit records (scoped to own `actor_id` for `read`).'],

@@ -6,14 +6,14 @@
 
 **[Documentation](https://docs.siembox.com)** · **[Website](https://siembox.com)** · **[Live Demo](https://app.siembox.com)**
 
-Single-binary Go (`CGO_ENABLED=0`) observability, security posture, streaming SIEM, and auditable AI-agent platform. Unifies OTLP logs, distributed traces, metrics with exemplars, 7-pillar security scans, tiered Local / AWS S3 / Cloudflare R2 storage, 40 built-in Sigma rules, native cloud/repo integrations, 5-role RBAC, an immutable SHA-256 audit log, and a native MCP server inside one ~26 MiB binary with an embedded React console.
+Single-binary Go observability, security posture, streaming SIEM, and auditable AI-agent platform. Unifies OTLP logs, distributed traces, metrics with exemplars, 7 security scan categories, tiered Local / AWS S3 / Cloudflare R2 storage, 40 built-in Sigma rules, native cloud/repo integrations, 5-role RBAC, an immutable SHA-256 audit log, and a native MCP server inside one ~26 MiB binary with an embedded React console.
 
 ## What's New in v2.0.0
 
-- **Posture, Service & Threat Map & Asset Inspector**: Pan/pinch/`Ctrl+scroll`-zoom/fullscreen topology canvas, equal-height expandable dossiers with redacted offending source lines, runtime container image digest drift, 2-hop Toxic Combinations, and 7-pillar scan correlation (SARIF, Trivy, Semgrep, Gitleaks, Checkov, Nuclei, OWASP ZAP, Prowler, AWS Security Hub ASFF, Docker Scout).
-- **Tiered Storage (Local, AWS S3 & Cloudflare R2)**: CRC32C WAL + HotRing on local disk (default) backed by Zstd Parquet + `.sbidx` Bloom sidecars on local disk, AWS S3, or Cloudflare R2 (`$0` egress) with a `256 KiB` aligned LRU Range Cache and zero-downtime `Local -> S3/R2` switchover.
+- **Posture, Service & Threat Map & Asset Inspector**: Pan/pinch/`Ctrl+scroll`-zoom/fullscreen topology canvas, equal-height expandable dossiers with redacted offending source lines, runtime container image digest drift, 2-hop Toxic Combinations, and 7 security scan categories (SARIF, Trivy, Semgrep, Gitleaks, Checkov, Nuclei, OWASP ZAP, Prowler, AWS Security Hub ASFF, Docker Scout).
+- **Tiered Storage (Local, AWS S3 & Cloudflare R2)**: CRC32C WAL + HotRing on local disk (default) backed by Zstd Parquet + `.sbidx` Bloom sidecars on local disk, AWS S3, or Cloudflare R2 (`$0` egress) with a local read cache and live `Local -> S3/R2` switchover.
 - **Native Integrations**: Connect GitHub, GitLab, AWS (zero-SDK SigV4), and Cloudflare (Zones/WAF/R2) with live resource discovery and repo-to-service linking (`MappingKindRepo`).
-- **Auditable AI-Agent Platform (MCP)**: Streamable HTTP (`POST /mcp`) + stdio bridge (`siembox mcp`) for Claude Code, Cursor, Codex, and Gemini, backed by strictly `/mcp`-confined `sbx_agt_` keys (`read`/`triage`/`ops_admin`), 13 tools, two-phase dry-run `confirm_token` cleanup, and a forever append-only SHA-256 hash-chained `audit_logs` table (`GET /api/v1/admin/audit/verify` + SiQL `audit`).
+- **Auditable AI-Agent Platform (MCP)**: Streamable HTTP (`POST /mcp`) + stdio bridge (`siembox mcp`) for Claude Code, Cursor, Codex, and Gemini, backed by strictly `/mcp`-confined `sbx_agt_` keys (`read`/`triage`/`ops_admin`), 13 tools, two-phase dry-run `confirm_token` cleanup, and an append-only SHA-256 hash-chained `audit_logs` table (`GET /api/v1/admin/audit/verify` + SiQL `audit`).
 - **Enterprise Hardening**: 5-role RBAC (`owner`, `admin`, `operator`, `analyst`, `viewer`), AES-256-GCM secret vault (`SIEMBOX_ENCRYPTION_KEY` or auto-generated `0600` `<DataDir>/master.key`), First-Run Guided Setup Wizard, centered global Settings modal (`Ctrl+,`), and isolated Prometheus self-metrics (`--metrics-addr 127.0.0.1:9090`).
 
 ## Verified v2.0.0 Benchmarks (`v1.6.1 -> v2.0.0`)
@@ -108,7 +108,7 @@ res, err := cli.Query(ctx, `logs | where service == "checkout-api" | limit 50`)
 - **Durability & Hot Path:** CRC32C-framed segmented WAL (`internal/wal`) + byte-bounded multi-tenant `hotring` (`internal/hotring`) with secondary `traceID -> slots` index for `<50ms` tail and trace lookups.
 - **Tiered Columnar Storage:** Zstd-compressed Apache Parquet segments with `.sbidx` XXH3 Bloom + row-group posting sidecars on local disk (default), AWS S3, or Cloudflare R2 wrapped in a `256 KiB` aligned LRU Range Cache (`internal/storage`) and split RO/RW SQLite WAL metadata (`internal/store/meta`).
 - **Query Engine:** `SiQL` (`internal/siql`) merges parallel cold Parquet scans, HotRing records deduplicated by monotonic `seq`, CI security findings (`findings`), Attack Stories (`stories`), and authorization-gated audit records (`audit`).
-- **SIEM, Posture & MCP:** 40 built-in rules (`rules/builtin/*.yml`) with compile-time literal prefilters, stateful cross-signal sequences, behavioral baselines, 7-pillar scan reconciliation, and native JSON-RPC 2.0 MCP tooling (`internal/mcp`).
+- **SIEM, Posture & MCP:** 40 built-in rules (`rules/builtin/*.yml`) with compile-time literal prefilters, stateful cross-signal sequences, behavioral baselines, 7-category scan reconciliation, and native JSON-RPC 2.0 MCP tooling (`internal/mcp`).
 
 ## Documentation & Deployment
 

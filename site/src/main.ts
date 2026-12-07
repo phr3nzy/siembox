@@ -577,7 +577,7 @@ function renderSite(): void {
         <div class="container">
           <h1>Trace live attacks from edge to source line in one 26 MiB binary.</h1>
           <p class="hero-lead">
-            Siembox unifies OTLP telemetry, 7-pillar Posture, streaming Sigma SIEM, and a governed MCP server in a single static Go binary with zero cluster tax.
+            Siembox unifies OTLP telemetry, security posture across 7 scan categories, streaming Sigma rules, and an auditable MCP server in one static Go binary.
           </p>
 
           <div class="hero-actions">
@@ -598,7 +598,7 @@ function renderSite(): void {
           <div class="proof-ledger" aria-label="Verified ${SIEMBOX_VERSION} engineering specifications">
             <div class="proof-primary">
               <div class="proof-primary-val">26 MiB</div>
-              <div class="proof-primary-lbl">Static <code>CGO_ENABLED=0</code> Go binary, zero external DB</div>
+              <div class="proof-primary-lbl">Static Go binary with embedded SQLite and no external DB</div>
             </div>
             <div class="proof-cell">
               <div class="proof-val">6.74 µs</div>
@@ -606,7 +606,7 @@ function renderSite(): void {
             </div>
             <div class="proof-cell">
               <div class="proof-val">125 µs</div>
-              <div class="proof-lbl">Benign SIEM evaluation (55x faster, 1 alloc)</div>
+              <div class="proof-lbl">Benign rule check vs 6.83 ms in v1.6.1 (1 alloc)</div>
             </div>
             <div class="proof-cell">
               <div class="proof-val">13 MCP tools</div>
@@ -747,7 +747,7 @@ function renderSite(): void {
           <div class="section-head">
             <h2>Monthly S3 &amp; R2 cost estimator</h2>
             <p class="section-sub">
-              Estimate self-hosted cold Zstd Parquet storage with a 256 KiB aligned LRU Range Cache against legacy SaaS SIEM and APM list pricing.
+              Estimate self-hosted compressed object storage with local read caching against legacy SaaS SIEM and APM list pricing.
             </p>
           </div>
 
@@ -779,10 +779,10 @@ function renderSite(): void {
 
                 <div class="slider-field">
                   <div class="slider-label-row">
-                    <label for="cost-compression">Zstd Parquet compression ratio</label>
+                    <label for="cost-compression">Storage compression ratio</label>
                     <span class="mono slider-val" id="cost-compression-val">10x</span>
                   </div>
-                  <input id="cost-compression" class="range-input" type="range" min="6" max="14" step="1" value="10" />
+                  <input id="cost-compression" class="range-input" type="range" min="6" max="45" step="1" value="10" />
                 </div>
               </div>
             </div>
@@ -819,7 +819,7 @@ function renderSite(): void {
           <div class="section-head">
             <h2>MCP AI agents &amp; hash-chained audit trail</h2>
             <p class="section-sub">
-              Expose 13 permission-gated tools over Streamable HTTP (<code>/mcp</code>) or <code>siembox mcp</code> stdio with scoped <code>sbx_agt_</code> keys and forever append-only SHA-256 audit verification.
+              Expose 13 permission-gated tools over Streamable HTTP (<code>/mcp</code>) or <code>siembox mcp</code> stdio with scoped <code>sbx_agt_</code> keys and an append-only SHA-256 audit log.
             </p>
           </div>
 
@@ -870,12 +870,12 @@ function renderSite(): void {
       <section id="capabilities" class="section">
         <div class="container capabilities-stack">
           <div class="section-head" style="margin-bottom:0;">
-            <h2>Built for production SRE and SecOps teams</h2>
+            <h2>Built for self-hosted operations and security triage</h2>
           </div>
 
           <div class="cap-grid">
             <div class="cap-cell">
-              <h3>Posture &amp; 7-pillar scans</h3>
+              <h3>Posture &amp; security scans</h3>
               <p>
                 Reconcile SARIF, Trivy, Semgrep, Gitleaks, Checkov, Nuclei, ZAP, Prowler, ASFF, and Docker Scout against running container digests and Service &amp; Threat Map topology.
               </p>
@@ -883,7 +883,7 @@ function renderSite(): void {
             <div class="cap-cell">
               <h3>Tiered Local, S3 &amp; R2 storage</h3>
               <p>
-                Switch live from local disk (default) to AWS S3 or Cloudflare R2 with zero downtime and 256 KiB aligned LRU Range caching.
+                Switch live from local disk (default) to AWS S3 or Cloudflare R2 with no downtime and local read caching.
               </p>
             </div>
             <div class="cap-cell">
@@ -925,14 +925,14 @@ function renderSite(): void {
                   </tr>
                   <tr>
                     <td>Posture: Service &amp; Threat Map + Asset Inspector</td>
-                    <td class="cmp-highlight">Built-in (7 pillars + drift)</td>
+                    <td class="cmp-highlight">Built-in (7 categories + drift)</td>
                     <td>Not included</td>
                     <td>Separate AppSec + CSM SKUs</td>
                     <td>External integrations</td>
                   </tr>
                   <tr>
                     <td>Tiered cold storage</td>
-                    <td class="cmp-highlight">Local (default) / S3 / R2 LRU</td>
+                    <td class="cmp-highlight">Local (default) / S3 / R2 + local cache</td>
                     <td>S3 object storage</td>
                     <td>Metered SaaS retention</td>
                     <td>Stateful disk + snapshots</td>

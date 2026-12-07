@@ -846,7 +846,7 @@ export function OverviewView({
                     <PopoverClose aria-label="Close ingest breakdown">×</PopoverClose>
                   </div>
                   <PopoverDescription>
-                    10-second sliding ingestion throughput and durability WAL/L0 backlog.
+                    10-second sliding ingestion throughput and buffered backlog.
                   </PopoverDescription>
                   <div className="sbx-ui-card-meta" style={{ marginTop: 8 }}>
                     <div className="sbx-ui-card-row">
@@ -864,11 +864,11 @@ export function OverviewView({
                       </span>
                     </div>
                     <div className="sbx-ui-card-row">
-                      <span>Unflushed WAL</span>
+                      <span>Write buffer</span>
                       <span className="mono">{formatBytes(posture?.wal_bytes ?? 0)}</span>
                     </div>
                     <div className="sbx-ui-card-row">
-                      <span>L0 compaction backlog</span>
+                      <span>Compaction queue</span>
                       <span className="mono">
                         {formatNumber(posture?.l0_buffered_rows ?? 0, 0)} rows (
                         {formatBytes(posture?.l0_buffered_bytes ?? 0)})
@@ -941,22 +941,22 @@ export function OverviewView({
                       <button
                         type="button"
                         className="sbx-m2b-inline-btn"
-                        aria-label={`WAL ${formatBytes(posture?.wal_bytes ?? 0)} — WAL durability buffer`}
+                        aria-label={`Buffer ${formatBytes(posture?.wal_bytes ?? 0)}: Pending disk flush`}
                       >
-                        WAL {formatBytes(posture?.wal_bytes ?? 0)}
+                        Buffer {formatBytes(posture?.wal_bytes ?? 0)}
                       </button>
                     }
                   />
                   <HoverCardContent side="bottom" align="start">
                     <HoverCardArrow />
                     <div className="sbx-ui-card-meta">
-                      <div className="sbx-ui-card-title">Durability WAL Frames</div>
+                      <div className="sbx-ui-card-title">Write Buffer</div>
                       <div className="sbx-ui-card-row">
-                        <span>Unflushed WAL</span>
+                        <span>Pending flush</span>
                         <span className="mono">{formatBytes(posture?.wal_bytes ?? 0)}</span>
                       </div>
                       <div className="sbx-m2b-card-note">
-                        Append-only tenant write-ahead log synced before L0 Parquet flush.
+                        Tenant write buffer synced before cold segment compaction.
                       </div>
                     </div>
                   </HoverCardContent>
@@ -967,22 +967,22 @@ export function OverviewView({
                       <button
                         type="button"
                         className="sbx-m2b-inline-btn"
-                        aria-label={`L0 ${formatCompactCount(posture?.l0_buffered_rows ?? 0)} rows — L0 buffer`}
+                        aria-label={`Pending ${formatCompactCount(posture?.l0_buffered_rows ?? 0)} rows: Uncompacted rows`}
                       >
-                        L0 {formatCompactCount(posture?.l0_buffered_rows ?? 0)} rows
+                        Pending {formatCompactCount(posture?.l0_buffered_rows ?? 0)} rows
                       </button>
                     }
                   />
                   <HoverCardContent side="bottom" align="end">
                     <HoverCardArrow />
                     <div className="sbx-ui-card-meta">
-                      <div className="sbx-ui-card-title">L0 → L1 Compaction Queue</div>
+                      <div className="sbx-ui-card-title">Compaction Queue</div>
                       <div className="sbx-ui-card-row">
-                        <span>Buffered L0 rows</span>
+                        <span>Uncompacted rows</span>
                         <span className="mono">{formatNumber(posture?.l0_buffered_rows ?? 0, 0)}</span>
                       </div>
                       <div className="sbx-ui-card-row">
-                        <span>Buffered L0 bytes</span>
+                        <span>Uncompacted bytes</span>
                         <span className="mono">{formatBytes(posture?.l0_buffered_bytes ?? 0)}</span>
                       </div>
                       <div className="sbx-ui-card-row">
@@ -1041,7 +1041,7 @@ export function OverviewView({
                 <HoverCardContent side="bottom" align="start">
                   <HoverCardArrow />
                   <div className="sbx-ui-card-meta">
-                    <div className="sbx-ui-card-title">Zstd Parquet Storage Tiering</div>
+                    <div className="sbx-ui-card-title">Storage Tiering</div>
                     <div className="sbx-ui-card-row">
                       <span>On disk / Quota</span>
                       <span className="mono">
@@ -1049,7 +1049,7 @@ export function OverviewView({
                       </span>
                     </div>
                     <div className="sbx-ui-card-row">
-                      <span>Cold Parquet rows</span>
+                      <span>Cold rows</span>
                       <span className="mono">{formatNumber(coldRows, 0)}</span>
                     </div>
                     <div className="sbx-ui-card-row">
@@ -1140,51 +1140,51 @@ export function OverviewView({
                             : storageCompression
                             ? `${storageCompression.ratioText} ratio`
                             : (posture?.l0_buffered_rows ?? 0) > 0
-                            ? 'L0 pending'
-                            : 'Zstd Parquet'
-                        } — Storage compression and L0 to L1 compaction breakdown`}
+                            ? 'Pending flush'
+                            : 'Compressed'
+                        }: Storage compression and compaction breakdown`}
                       >
                         {storageCompression?.isCompressing && storageCompression.savedPctText
                           ? `${storageCompression.ratioText} (${storageCompression.savedPctText})`
                           : storageCompression
                           ? `${storageCompression.ratioText} ratio`
                           : (posture?.l0_buffered_rows ?? 0) > 0
-                          ? 'L0 pending'
-                          : 'Zstd Parquet'}
+                          ? 'Pending flush'
+                          : 'Compressed'}
                       </button>
                     }
                   />
                   <PopoverContent side="bottom" align="end" className="sbx-m2b-popover-wide">
                     <PopoverArrow />
                     <div className="sbx-topbar-popover-head">
-                      <PopoverTitle>Compression &amp; Compaction Formula</PopoverTitle>
+                      <PopoverTitle>Compression &amp; Compaction</PopoverTitle>
                       <PopoverClose aria-label="Close compression breakdown">×</PopoverClose>
                     </div>
                     <PopoverDescription>
-                      Zstd Parquet + Bloom sidecar efficiency and L0 → L1 compaction backlog.
+                      Compressed segment ratio and uncompacted backlog.
                     </PopoverDescription>
                     <div className="sbx-ui-card-meta" style={{ marginTop: 8 }}>
                       <div className="sbx-m2b-card-formula">
                         {posture?.storage_raw_bytes && posture.storage_bytes > 0
                           ? `${formatBytes(posture.storage_raw_bytes)} / ${formatBytes(posture.storage_bytes)} = ${storageCompression?.ratioText ?? '—'}`
-                          : 'Awaiting initial cold Parquet flush'}
+                          : 'Awaiting initial cold segment flush'}
                       </div>
                       <div className="sbx-ui-card-row">
                         <span>Bytes saved</span>
                         <span className="mono">
                           {storageCompression?.savedBytes
                             ? `${formatBytes(storageCompression.savedBytes)} (${storageCompression.savedPctText ?? '—'})`
-                            : '0 B (L0 header overhead)'}
+                            : '0 B (small segment header overhead)'}
                         </span>
                       </div>
                       <div className="sbx-ui-card-row">
-                        <span>L0 → L1 compaction</span>
+                        <span>Compaction</span>
                         <span className="mono">
-                          {formatNumber(l0Segs, 0)} L0 / {formatNumber(l1Segs, 0)} L1 compacted
+                          {formatNumber(l0Segs, 0)} uncompacted / {formatNumber(l1Segs, 0)} compacted
                         </span>
                       </div>
                       <div className="sbx-ui-card-row">
-                        <span>L0 pending flush</span>
+                        <span>Pending flush</span>
                         <span className="mono">
                           {formatNumber(posture?.l0_buffered_rows ?? 0, 0)} rows
                         </span>
@@ -1207,16 +1207,16 @@ export function OverviewView({
                       <button
                         type="button"
                         className="sbx-m2b-inline-btn"
-                        aria-label={`HotRing ${posture ? formatBytes(posture.hot_ring_bytes) : '—'} — HotRing memory buffer details`}
+                        aria-label={`Memory ${posture ? formatBytes(posture.hot_ring_bytes) : '—'}: In-memory buffer details`}
                       >
-                        HotRing {posture ? formatBytes(posture.hot_ring_bytes) : '—'}
+                        Memory {posture ? formatBytes(posture.hot_ring_bytes) : '—'}
                       </button>
                     }
                   />
                   <HoverCardContent side="bottom" align="start">
                     <HoverCardArrow />
                     <div className="sbx-ui-card-meta">
-                      <div className="sbx-ui-card-title">HotRing In-Memory Buffer</div>
+                      <div className="sbx-ui-card-title">In-Memory Buffer</div>
                       <div className="sbx-ui-card-row">
                         <span>Used / Capacity</span>
                         <span className="mono">
@@ -1239,25 +1239,25 @@ export function OverviewView({
                       <button
                         type="button"
                         className="sbx-m2b-inline-btn"
-                        aria-label={`${formatCompactCount(segCount)} segments${l1Segs > 0 ? ` (${formatCompactCount(l1Segs)} L1)` : ''} — Segment tiering breakdown`}
+                        aria-label={`${formatCompactCount(segCount)} segments${l1Segs > 0 ? ` (${formatCompactCount(l1Segs)} compacted)` : ''}: Segment breakdown`}
                       >
                         {formatCompactCount(segCount)} segments
-                        {l1Segs > 0 ? ` (${formatCompactCount(l1Segs)} L1)` : ''}
+                        {l1Segs > 0 ? ` (${formatCompactCount(l1Segs)} compacted)` : ''}
                       </button>
                     }
                   />
                   <HoverCardContent side="bottom" align="end">
                     <HoverCardArrow />
                     <div className="sbx-ui-card-meta">
-                      <div className="sbx-ui-card-title">Parquet Segments Breakdown</div>
+                      <div className="sbx-ui-card-title">Segments Breakdown</div>
                       <div className="sbx-ui-card-row">
                         <span>Total segments</span>
                         <span className="mono">{formatNumber(segCount, 0)}</span>
                       </div>
                       <div className="sbx-ui-card-row">
-                        <span>L0 / L1 compacted</span>
+                        <span>Uncompacted / compacted</span>
                         <span className="mono">
-                          {formatNumber(l0Segs, 0)} L0 / {formatNumber(l1Segs, 0)} L1
+                          {formatNumber(l0Segs, 0)} / {formatNumber(l1Segs, 0)}
                         </span>
                       </div>
                       <div className="sbx-ui-card-row">
@@ -1607,11 +1607,11 @@ export function OverviewView({
                                       <span className="mono">{formatNumber(st.total_rows, 0)}</span>
                                     </div>
                                     <div className="sbx-ui-card-row">
-                                      <span>Cold Parquet</span>
+                                      <span>Cold segments</span>
                                       <span className="mono">{formatNumber(st.cold_rows, 0)}</span>
                                     </div>
                                     <div className="sbx-ui-card-row">
-                                      <span>Unflushed L0 / HotRing</span>
+                                      <span>Unflushed / memory</span>
                                       <span className="mono">
                                         {formatNumber(st.l0_rows, 0)} / {formatNumber(st.hot_rows, 0)}
                                       </span>
@@ -1630,7 +1630,7 @@ export function OverviewView({
                                     <button
                                       type="button"
                                       className="sbx-m2b-inline-btn"
-                                      aria-label={`${l0Only ? 'pending' : formatBytes(st.raw_bytes)} — ${label} raw size`}
+                                      aria-label={`${l0Only ? 'pending' : formatBytes(st.raw_bytes)}: ${label} raw size`}
                                     >
                                       {l0Only ? (
                                         <span style={{ color: 'var(--text-muted)' }}>pending</span>
@@ -1678,7 +1678,7 @@ export function OverviewView({
                                             ? 'sbx-badge sbx-badge-ok'
                                             : 'sbx-badge sbx-badge-low'
                                         }
-                                        aria-label={`${comp.ratioText} — Compression details for ${st.signal} stream`}
+                                        aria-label={`${comp.ratioText}: Compression details for ${st.signal} stream`}
                                       >
                                         {comp.ratioText}
                                       </button>
@@ -1687,7 +1687,7 @@ export function OverviewView({
                                   <PopoverContent side="bottom" align="end" className="sbx-m2b-popover-wide">
                                     <PopoverArrow />
                                     <div className="sbx-topbar-popover-head">
-                                      <PopoverTitle>{label} Compression &amp; L0→L1</PopoverTitle>
+                                      <PopoverTitle>{label} Compression &amp; Compaction</PopoverTitle>
                                       <PopoverClose aria-label={`Close ${st.signal} compression`}>
                                         ×
                                       </PopoverClose>
@@ -1702,18 +1702,18 @@ export function OverviewView({
                                         <span className="mono">
                                           {comp.savedPctText
                                             ? `${comp.savedPctText} (${formatBytes(comp.savedBytes)})`
-                                            : 'Header overhead on small L0'}
+                                            : 'Header overhead on small segment'}
                                         </span>
                                       </div>
                                       <div className="sbx-ui-card-row">
-                                        <span>L0 → L1 segments</span>
+                                        <span>Uncompacted / compacted</span>
                                         <span className="mono">
-                                          {formatNumber(st.l0_segments, 0)} L0 /{' '}
-                                          {formatNumber(st.l1_segments, 0)} L1
+                                          {formatNumber(st.l0_segments, 0)} /{' '}
+                                          {formatNumber(st.l1_segments, 0)}
                                         </span>
                                       </div>
                                       <div className="sbx-ui-card-row">
-                                        <span>Unflushed L0 rows</span>
+                                        <span>Unflushed rows</span>
                                         <span className="mono">{formatNumber(st.l0_rows, 0)}</span>
                                       </div>
                                     </div>
@@ -1901,7 +1901,7 @@ export function OverviewView({
               <span>Tiering &amp; compaction pipeline</span>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                 <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                  {formatCompactCount(l0Segs)} L0 · {formatCompactCount(l1Segs)} L1 · WAL{' '}
+                  {formatCompactCount(l0Segs)} uncompacted · {formatCompactCount(l1Segs)} compacted · buffer{' '}
                   {formatBytes(posture?.wal_bytes ?? 0)}
                 </span>
                 <IconChevronDown size={12} className="sbx-m2b-collapse-chevron" />
@@ -1910,7 +1910,7 @@ export function OverviewView({
             <CollapsiblePanel>
               <div className="sbx-ui-card-meta">
                 <div className="sbx-ui-card-row">
-                  <span>HotRing utilization</span>
+                  <span>Memory buffer utilization</span>
                   <span className="mono">
                     {posture
                       ? `${formatBytes(posture.hot_ring_bytes)} / ${formatBytes(posture.hot_ring_cap_bytes ?? 0)} (${formatNumber(posture.hot_events ?? 0, 0)} events)`
@@ -1918,14 +1918,14 @@ export function OverviewView({
                   </span>
                 </div>
                 <div className="sbx-ui-card-row">
-                  <span>L0 buffered awaiting Parquet flush</span>
+                  <span>Buffered awaiting flush</span>
                   <span className="mono">
                     {formatNumber(posture?.l0_buffered_rows ?? 0, 0)} rows (
                     {formatBytes(posture?.l0_buffered_bytes ?? 0)})
                   </span>
                 </div>
                 <div className="sbx-ui-card-row">
-                  <span>Cold Parquet rows</span>
+                  <span>Cold stored rows</span>
                   <span className="mono">{formatNumber(coldRows, 0)}</span>
                 </div>
               </div>

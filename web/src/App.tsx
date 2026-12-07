@@ -1006,60 +1006,48 @@ export function App() {
               </HoverCardContent>
             </HoverCard>
 
-            <Popover>
-              <PopoverTrigger
-                render={
-                  <button
-                    type="button"
-                    className={
-                      isDemoMode
-                        ? 'sbx-demo-banner sbx-status-trigger'
-                        : 'sbx-status-pill sbx-status-trigger'
-                    }
-                    aria-label={isDemoMode ? 'READ-ONLY DEMO — Demo mode status' : 'Connected — Workspace status'}
-                  >
-                    {isDemoMode ? 'READ-ONLY DEMO' : 'Connected'}
-                  </button>
-                }
-              />
-              <PopoverContent side="bottom" align="start" className="sbx-topbar-popover">
-                <PopoverArrow />
-                <div className="sbx-topbar-popover-head">
-                  <PopoverTitle>
-                    {isDemoMode ? 'Read-Only Demo Workspace' : 'Live Console Connected'}
-                  </PopoverTitle>
-                  <PopoverClose
-                    aria-label={
-                      isDemoMode ? 'Close demo status' : 'Close connection status'
-                    }
-                  >
-                    <IconClose size={11} />
-                  </PopoverClose>
-                </div>
-                <PopoverDescription>
-                  {isDemoMode
-                    ? 'Exploratory telemetry is active. Configuration updates and destructive operations require signing in.'
-                    : `Connected as ${principal?.email ?? principal?.scope ?? 'operator'} on workspace ${principal?.tenant_id ?? 'default'}.`}
-                </PopoverDescription>
-                <div className="sbx-topbar-popover-actions">
-                  {isDemoMode && (
+            {isDemoMode && (
+              <Popover>
+                <PopoverTrigger
+                  render={
+                    <button
+                      type="button"
+                      className="sbx-demo-banner sbx-status-trigger"
+                      aria-label="READ-ONLY DEMO: Demo mode status"
+                    >
+                      READ-ONLY DEMO
+                    </button>
+                  }
+                />
+                <PopoverContent side="bottom" align="start" className="sbx-topbar-popover">
+                  <PopoverArrow />
+                  <div className="sbx-topbar-popover-head">
+                    <PopoverTitle>Read-Only Demo Workspace</PopoverTitle>
+                    <PopoverClose aria-label="Close demo status">
+                      <IconClose size={11} />
+                    </PopoverClose>
+                  </div>
+                  <PopoverDescription>
+                    Sample data only. Sign in to change settings or update alerts.
+                  </PopoverDescription>
+                  <div className="sbx-topbar-popover-actions">
                     <Button
                       className="sbx-btn sbx-btn-xs sbx-btn-primary"
                       onClick={() => setAuthModalOpen(true)}
                     >
                       <IconLock size={11} /> Sign in
                     </Button>
-                  )}
-                  <Button
-                    className="sbx-btn sbx-btn-xs"
-                    onClick={() => openSettings()}
-                    disabled={authRequiredGate}
-                  >
-                    Settings
-                  </Button>
-                </div>
-              </PopoverContent>
-            </Popover>
+                    <Button
+                      className="sbx-btn sbx-btn-xs"
+                      onClick={() => openSettings()}
+                      disabled={authRequiredGate}
+                    >
+                      Settings
+                    </Button>
+                  </div>
+                </PopoverContent>
+              </Popover>
+            )}
 
             {chordArmed && (
               <span className="sbx-chord-pill" role="status">
