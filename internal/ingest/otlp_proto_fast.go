@@ -671,6 +671,8 @@ func parseInstrumentationScope(b []byte, sc *otlpScope) error {
 	return nil
 }
 
+const maxOTLPAttrMapHint = 4096
+
 func buildScopeBase(
 	resAttrs map[string]string,
 	resSvc, resHost string,
@@ -678,17 +680,26 @@ func buildScopeBase(
 ) (baseAttrs map[string]string, svc, host string) {
 	svc = resSvc
 	host = resHost
-	n := len(resAttrs) + len(sc.attrs)
+	resLen := len(resAttrs)
+	scopeLen := len(sc.attrs)
+	extra := 0
 	if sc.name != "" {
-		n++
+		extra++
 	}
 	if sc.version != "" {
-		n++
+		extra++
 	}
-	if n == 0 {
+	if resLen == 0 && scopeLen == 0 && extra == 0 {
 		return nil, svc, host
 	}
-	baseAttrs = make(map[string]string, n)
+	hint := maxOTLPAttrMapHint
+	if resLen <= maxOTLPAttrMapHint && scopeLen <= maxOTLPAttrMapHint {
+		hint = resLen + scopeLen + extra
+		if hint > maxOTLPAttrMapHint {
+			hint = maxOTLPAttrMapHint
+		}
+	}
+	baseAttrs = make(map[string]string, hint)
 	for k, v := range resAttrs {
 		baseAttrs[k] = v
 	}
@@ -717,10 +728,20 @@ func buildScopeBase(
 }
 
 func cloneScopeBase(base map[string]string, extraCap int) map[string]string {
-	if len(base) == 0 {
+	baseLen := len(base)
+	if baseLen == 0 {
 		return nil
 	}
-	out := make(map[string]string, len(base)+extraCap)
+	hint := maxOTLPAttrMapHint
+	if baseLen <= maxOTLPAttrMapHint && extraCap >= 0 && extraCap <= maxOTLPAttrMapHint {
+		hint = baseLen + extraCap
+		if hint > maxOTLPAttrMapHint {
+			hint = maxOTLPAttrMapHint
+		}
+	} else if baseLen <= maxOTLPAttrMapHint && extraCap < 0 {
+		hint = baseLen
+	}
+	out := make(map[string]string, hint)
 	for k, v := range base {
 		out[k] = v
 	}

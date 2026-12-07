@@ -1,6 +1,7 @@
 package ingest_test
 
 import (
+	"fmt"
 	"math"
 	"reflect"
 	"testing"
@@ -487,4 +488,86 @@ func TestOTLPProtoFastUnpackedHistogramAndMalformedInputs(t *testing.T) {
 	}
 
 	_ = model.LogRecord{}
+}
+
+func TestOTLPScopeBaseLargeAttrMaps(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+
+	const resCount = 4120
+	const scopeCount = 32
+	resAttrs := make([]*commonpb.KeyValue, 0, resCount)
+	for i := 0; i < resCount; i++ {
+		resAttrs = append(resAttrs, &commonpb.KeyValue{
+			Key:   fmt.Sprintf("res.k.%d", i),
+			Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "v"}},
+		})
+	}
+	scopeAttrs := make([]*commonpb.KeyValue, 0, scopeCount)
+	for i := 0; i < scopeCount; i++ {
+		scopeAttrs = append(scopeAttrs, &commonpb.KeyValue{
+			Key:   fmt.Sprintf("scope.k.%d", i),
+			Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "s"}},
+		})
+	}
+
+	req := &collogspb.ExportLogsServiceRequest{
+		ResourceLogs: []*logspb.ResourceLogs{
+			{
+				Resource: &resourcepb.Resource{Attributes: resAttrs},
+				ScopeLogs: []*logspb.ScopeLogs{
+					{
+						Scope: &commonpb.InstrumentationScope{
+							Name:       "svc.logger",
+							Version:    "3.0.0",
+							Attributes: scopeAttrs,
+						},
+						LogRecords: []*logspb.LogRecord{
+							{
+								TimeUnixNano: 1700000000123456789,
+								Body:         &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "hello"}},
+								Attributes: []*commonpb.KeyValue{
+									{Key: "log.k", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "lv"}}},
+								},
+							},
+						},
+					},
+				},
+			},
+			{
+				ScopeLogs: []*logspb.ScopeLogs{
+					{
+						LogRecords: []*logspb.LogRecord{
+							{
+								TimeUnixNano: 1700000000123456789,
+								Body:         &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "empty-scope"}},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	raw, err := proto.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	recs, err := ingest.DecodeOTLPLogsProto("t", raw, now)
+	if err != nil {
+		t.Fatalf("DecodeOTLPLogsProto: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 records, got %d", len(recs))
+	}
+	if len(recs[0].Attrs) != resCount+scopeCount+3 {
+		t.Fatalf("expected %d merged attrs, got %d", resCount+scopeCount+3, len(recs[0].Attrs))
+	}
+	if recs[0].Attrs["res.k.4119"] != "v" || recs[0].Attrs["scope.k.31"] != "s" || recs[0].Attrs["log.k"] != "lv" {
+		t.Fatalf("missing expected merged attributes")
+	}
+	if recs[0].Attrs["otel.scope.name"] != "svc.logger" || recs[0].Attrs["otel.scope.version"] != "3.0.0" {
+		t.Fatalf("missing otel scope metadata attrs: %v", recs[0].Attrs)
+	}
+	if len(recs[1].Attrs) != 0 {
+		t.Fatalf("expected empty attrs on second record, got %d", len(recs[1].Attrs))
+	}
 }
