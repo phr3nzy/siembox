@@ -118,12 +118,19 @@ func ParseSyslog(tenantID string, line string, now time.Time) model.LogRecord {
 		rec.Attrs = nilIfEmpty(rec.Attrs)
 		return rec
 	}
+	if strings.HasPrefix(rest, "LEEF:") {
+		applyLEEF(&rec, rest)
+		rec.Attrs = nilIfEmpty(rec.Attrs)
+		return rec
+	}
 
 	// Detect RFC5424: version token "1 " immediately following <PRI>
 	if strings.HasPrefix(rest, "1 ") {
 		if parseRFC5424(&rec, rest[2:], now) {
 			if strings.HasPrefix(rec.Body, "CEF:") {
 				applyCEF(&rec, rec.Body)
+			} else if strings.HasPrefix(rec.Body, "LEEF:") {
+				applyLEEF(&rec, rec.Body)
 			}
 			rec.Attrs = nilIfEmpty(rec.Attrs)
 			return rec
@@ -133,6 +140,8 @@ func ParseSyslog(tenantID string, line string, now time.Time) model.LogRecord {
 	parseRFC3164(&rec, rest, now)
 	if strings.HasPrefix(rec.Body, "CEF:") {
 		applyCEF(&rec, rec.Body)
+	} else if strings.HasPrefix(rec.Body, "LEEF:") {
+		applyLEEF(&rec, rec.Body)
 	}
 	rec.Attrs = nilIfEmpty(rec.Attrs)
 	return rec
@@ -289,7 +298,7 @@ func parseRFC3164(rec *model.LogRecord, s string, now time.Time) {
 	rec.Host = hostTok
 	rest = afterHost
 
-	if strings.HasPrefix(rest, "CEF:") {
+	if strings.HasPrefix(rest, "CEF:") || strings.HasPrefix(rest, "LEEF:") {
 		rec.Body = rest
 		return
 	}
@@ -364,6 +373,97 @@ func applyCEF(rec *model.LogRecord, cefRaw string) {
 			rec.Host = dhost
 		}
 	}
+}
+
+func applyLEEF(rec *model.LogRecord, leefRaw string) {
+	if !strings.HasPrefix(leefRaw, "LEEF:") {
+		return
+	}
+	parts := strings.SplitN(leefRaw[5:], "|", 7)
+	if len(parts) < 5 {
+		return
+	}
+	version := strings.TrimSpace(parts[0])
+	vendor := strings.TrimSpace(parts[1])
+	product := strings.TrimSpace(parts[2])
+	devVer := strings.TrimSpace(parts[3])
+	eventID := strings.TrimSpace(parts[4])
+
+	delim := "\t"
+	ext := ""
+	if strings.HasPrefix(version, "2.") && len(parts) >= 7 {
+		if d := parseLEEFDelimiter(parts[5]); d != "" {
+			delim = d
+		}
+		ext = parts[6]
+	} else if len(parts) >= 6 {
+		ext = parts[5]
+	}
+
+	setRecAttr(rec, "leef.version", version)
+	if vendor != "" {
+		rec.Attrs["leef.vendor"] = vendor
+	}
+	if product != "" {
+		rec.Attrs["leef.product"] = product
+		if rec.Service == "" || rec.Service == "syslog" {
+			rec.Service = strings.ToLower(strings.ReplaceAll(product, " ", "-"))
+		}
+	}
+	if devVer != "" {
+		rec.Attrs["leef.device_version"] = devVer
+	}
+	if eventID != "" {
+		rec.Attrs["leef.event_id"] = eventID
+		rec.Attrs["cloud.event_name"] = eventID
+		rec.Body = eventID
+	}
+
+	for _, pair := range strings.Split(ext, delim) {
+		eq := strings.IndexByte(pair, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(pair[:eq])
+		v := strings.TrimSpace(pair[eq+1:])
+		if k != "" && v != "" {
+			rec.Attrs[k] = v
+		}
+	}
+	promoteAttr := func(dst, src string) {
+		if v := strings.TrimSpace(rec.Attrs[src]); v != "" && rec.Attrs[dst] == "" {
+			rec.Attrs[dst] = v
+		}
+	}
+	promoteAttr("src_ip", "src")
+	promoteAttr("dst_ip", "dst")
+	promoteAttr("network.src_port", "srcPort")
+	promoteAttr("network.dst_port", "dstPort")
+	promoteAttr("network.protocol", "proto")
+	promoteAttr("user.name", "usrName")
+	promoteAttr("event.action", "action")
+	promoteAttr("http.target", "url")
+	if rec.Host == "" {
+		if h := rec.Attrs["devHostName"]; h != "" {
+			rec.Host = h
+		}
+	}
+	if sevRaw := rec.Attrs["sev"]; sevRaw != "" {
+		rec.Severity, rec.SeverityNum = mapCEFSeverity(sevRaw)
+	}
+}
+
+func parseLEEFDelimiter(tok string) string {
+	s := strings.TrimSpace(tok)
+	if s == "" {
+		return "\t"
+	}
+	if strings.HasPrefix(strings.ToLower(s), "0x") && len(s) > 2 {
+		if v, err := strconv.ParseUint(s[2:], 16, 8); err == nil && v > 0 {
+			return string(rune(v))
+		}
+	}
+	return s[:1]
 }
 
 func splitCEFPipes(s string, maxParts int) []string {

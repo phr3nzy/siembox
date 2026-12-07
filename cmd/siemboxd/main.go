@@ -18,6 +18,7 @@ import (
 	"github.com/phr3nzy/siembox/internal/config"
 	"github.com/phr3nzy/siembox/internal/engine"
 	"github.com/phr3nzy/siembox/internal/ingest"
+	"github.com/phr3nzy/siembox/internal/scans"
 	"github.com/phr3nzy/siembox/internal/tenant"
 )
 
@@ -34,6 +35,20 @@ func main() {
 	cfg, err := config.Load(os.Args[1:], os.Getenv)
 	if err != nil {
 		log.Fatalf("siemboxd: %v", err)
+	}
+	if strings.TrimSpace(cfg.MappersDir) != "" {
+		mappers, mErr := ingest.LoadLogMappersFromDir(cfg.MappersDir)
+		if mErr != nil {
+			log.Fatalf("siemboxd: load log mappers: %v", mErr)
+		}
+		ingest.SetCustomLogMappers(mappers)
+	}
+	if strings.TrimSpace(cfg.ScanMappersDir) != "" {
+		scanMappers, sErr := scans.LoadScanMappersFromDir(cfg.ScanMappersDir)
+		if sErr != nil {
+			log.Fatalf("siemboxd: load scan mappers: %v", sErr)
+		}
+		scans.SetCustomScanParsers(scanMappers)
 	}
 
 	coord, err := engine.NewCoordinator(cfg)

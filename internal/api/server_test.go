@@ -1423,3 +1423,117 @@ func TestOverviewRichStatsCompressionRowInvarianceAndTenantIsolation(t *testing.
 		}
 	}
 }
+
+func TestSplunkHECEndpointsAndSIQLQuery(t *testing.T) {
+	cfg := newTestConfig(t.TempDir())
+	coord, _, ts := startTestServer(t, cfg)
+	defer func() {
+		ts.Close()
+		_ = coord.Close()
+	}()
+
+	ctx := context.Background()
+	ten, err := coord.Tenants().CreateTenant(ctx, "hec-org", "HEC Org")
+	if err != nil {
+		t.Fatalf("CreateTenant: %v", err)
+	}
+	ingKey, _, err := coord.Tenants().CreateAPIKey(ctx, ten.ID, "hec-ingest", tenant.ScopeIngest)
+	if err != nil {
+		t.Fatalf("CreateAPIKey(ingest): %v", err)
+	}
+	qryKey, _, err := coord.Tenants().CreateAPIKey(ctx, ten.ID, "hec-query", tenant.ScopeQuery)
+	if err != nil {
+		t.Fatalf("CreateAPIKey(query): %v", err)
+	}
+
+	// 1. GET /services/collector/health
+	respH, err := http.Get(ts.URL + "/services/collector/health")
+	if err != nil {
+		t.Fatalf("GET /services/collector/health: %v", err)
+	}
+	var healthDTO struct {
+		Text string `json:"text"`
+		Code int    `json:"code"`
+	}
+	_ = json.NewDecoder(respH.Body).Decode(&healthDTO)
+	_ = respH.Body.Close()
+	if respH.StatusCode != http.StatusOK || healthDTO.Code != 17 {
+		t.Fatalf("expected 200 code=17 on HEC health, got %d %+v", respH.StatusCode, healthDTO)
+	}
+
+	doHEC := func(path, authHeader, payload string) (int, string) {
+		req, err := http.NewRequest(http.MethodPost, ts.URL+path, strings.NewReader(payload))
+		if err != nil {
+			t.Fatalf("NewRequest(%s): %v", path, err)
+		}
+		if authHeader != "" {
+			req.Header.Set("Authorization", authHeader)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do(%s): %v", path, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		return resp.StatusCode, buf.String()
+	}
+
+	// 2. Auth enforcement (invalid -> 401, query scope -> 403)
+	if code, body := doHEC("/services/collector/event", "Splunk bogus-key", `{"event":"x"}`); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bogus Splunk token, got %d body=%s", code, body)
+	}
+	if code, body := doHEC("/services/collector/event", "Splunk "+qryKey, `{"event":"x"}`); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for query-scoped Splunk token, got %d body=%s", code, body)
+	}
+
+	// 3. POST /services/collector/event and /services/collector
+	nowSec := time.Now().UTC().Unix()
+	ev1 := fmt.Sprintf(`{"time":%d,"host":"hec-node-1","sourcetype":"app:auth","event":{"service":"hec-auth-svc","severity":"ERROR","msg":"Splunk HEC failed mfa challenge","user":"alice"}}`, nowSec)
+	if code, body := doHEC("/services/collector/event", "Splunk "+ingKey, ev1); code != http.StatusOK || !strings.Contains(body, `"code":0`) {
+		t.Fatalf("POST /services/collector/event failed: code=%d body=%s", code, body)
+	}
+
+	ev2 := fmt.Sprintf(`{"time":%d,"host":"hec-node-2","sourcetype":"app:edge","event":{"service":"hec-edge-svc","severity":"WARN","msg":"Splunk HEC rate limit triggered"}}`, nowSec)
+	if code, body := doHEC("/services/collector", "Splunk "+ingKey, ev2); code != http.StatusOK || !strings.Contains(body, `"code":0`) {
+		t.Fatalf("POST /services/collector failed: code=%d body=%s", code, body)
+	}
+
+	// 4. POST /services/collector/raw?source=fw&sourcetype=ibm:leef
+	rawLEEF := "<14>1 2026-06-01T12:00:00Z fw-edge qradar - - - LEEF:2.0|IBM|QRadar|11.5|SQLInjection|^|src=198.51.100.77^dst=10.0.0.12^sev=8"
+	if code, body := doHEC("/services/collector/raw?source=fw&sourcetype=ibm:leef", "Splunk "+ingKey, rawLEEF); code != http.StatusOK || !strings.Contains(body, `"code":0`) {
+		t.Fatalf("POST /services/collector/raw failed: code=%d body=%s", code, body)
+	}
+
+	// 5. Flush and verify records are queryable via SIQL POST /api/v1/query
+	if err := coord.FlushAll(ctx); err != nil {
+		t.Fatalf("coord.FlushAll: %v", err)
+	}
+
+	respQ, bodyQ := doJSON(t, http.MethodPost, ts.URL+"/api/v1/query", qryKey, map[string]string{
+		"query": `logs | where service == "hec-auth-svc"`,
+	})
+	if respQ.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/v1/query (hec-auth-svc) status=%d body=%s", respQ.StatusCode, bodyQ)
+	}
+	var qRes struct {
+		Rows []model.LogRecord `json:"rows"`
+	}
+	if err := json.Unmarshal(bodyQ, &qRes); err != nil || len(qRes.Rows) != 1 {
+		t.Fatalf("expected 1 hec-auth-svc row from SIQL, got len=%d err=%v body=%s", len(qRes.Rows), err, bodyQ)
+	}
+
+	respQ2, bodyQ2 := doJSON(t, http.MethodPost, ts.URL+"/api/v1/query", qryKey, map[string]string{
+		"query": `logs | where service == "qradar"`,
+	})
+	if respQ2.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/v1/query (qradar) status=%d body=%s", respQ2.StatusCode, bodyQ2)
+	}
+	var qRes2 struct {
+		Rows []model.LogRecord `json:"rows"`
+	}
+	if err := json.Unmarshal(bodyQ2, &qRes2); err != nil || len(qRes2.Rows) != 1 || qRes2.Rows[0].Attrs["leef.event_id"] != "SQLInjection" {
+		t.Fatalf("expected 1 LEEF qradar row from SIQL, got len=%d err=%v body=%s", len(qRes2.Rows), err, bodyQ2)
+	}
+}

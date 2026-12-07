@@ -709,14 +709,14 @@ func TestOTLPJSONHexIDEdgeCases(t *testing.T) {
 	}
 }
 
-func TestStructuredNormalizationAWSWafECSCloudTrailAndNestJSPino(t *testing.T) {
+func TestStructuredNormalizationMultiCloudAndGenericJSON(t *testing.T) {
 	fix := setupIngestAuth(t, nil)
 	sink := &memSink{}
 	h := ingest.NewOTLPHTTPHandler(sink, fix.tenants, fix.meta)
 
 	ndjsonLines := strings.Join([]string{
-		// 1. NestJS Pino error (level=50) from AuthAuditHook
-		`{"level":50,"time":1764350000123,"pid":1,"hostname":"ecs-api-1","traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7","context":"AuthAuditHook","securityAudit":true,"eventCategory":"identity","activityName":"org_role_updated","actorId":"usr_42","merchantId":"merch_7","role":"ADMIN","msg":"Admin role granted"}`,
+		// 1. Numeric-level structured JSON audit event (level=50 -> ERROR)
+		`{"level":50,"time":1764350000123,"pid":1,"hostname":"api-node-1","traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7","context":"AuthAudit","eventCategory":"identity","activityName":"org_role_updated","actorId":"usr_42","org_id":"org_7","role":"ADMIN","msg":"Admin role granted"}`,
 		// 2. AWS WAFv2 Regional JSON
 		`{"timestamp":1764350001000,"action":"BLOCK","terminatingRuleId":"RateLimitAuthBurst","terminatingRuleType":"RATE_BASED","webaclId":"arn:aws:wafv2:eu-west-1:123:regional/webacl/prod-api-waf/1","httpRequest":{"clientIp":"198.51.100.77","country":"DE","uri":"/v1/auth/otp/request","httpMethod":"POST"}}`,
 		// 3. AWS EventBridge ECS Task State Change
@@ -740,7 +740,7 @@ func TestStructuredNormalizationAWSWafECSCloudTrailAndNestJSPino(t *testing.T) {
 			"scopeLogs": [{
 				"logRecords": [{
 					"timeUnixNano": "1764350005000000000",
-					"body": {"stringValue": "{\"level\":40,\"activityName\":\"payment_failed\",\"merchantId\":\"merch_99\",\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"msg\":\"Card declined\"}"}
+					"body": {"stringValue": "{\"level\":40,\"activityName\":\"payment_failed\",\"org_id\":\"org_99\",\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"msg\":\"Card declined\"}"}
 				}]
 			}]
 		}]
@@ -759,10 +759,10 @@ func TestStructuredNormalizationAWSWafECSCloudTrailAndNestJSPino(t *testing.T) {
 		t.Fatalf("expected 5 normalized logs, got %d", len(logs))
 	}
 
-	// Verify Pino numeric level 50 -> ERROR and AuthAuditHook promotions
+	// Verify numeric level 50 -> ERROR and generic structured audit promotions
 	if logs[0].Severity != "ERROR" || logs[0].TraceID != "4bf92f3577b34da6a3ce929d0e0e4736" ||
 		logs[0].Attrs["activity_name"] != "org_role_updated" || logs[0].Attrs["user.name"] != "usr_42" {
-		t.Fatalf("Pino audit normalization mismatch: %+v", logs[0])
+		t.Fatalf("structured JSON audit normalization mismatch: %+v", logs[0])
 	}
 	// Verify AWS WAFv2 promotions
 	if logs[1].Service != "aws-waf" || logs[1].Severity != "WARN" ||
@@ -787,18 +787,18 @@ func TestStructuredNormalizationAWSWafECSCloudTrailAndNestJSPino(t *testing.T) {
 		t.Fatalf("OTLP CloudWatch JSON body normalization mismatch: %+v", logs[4])
 	}
 
-	// 6. Verify NestJS pino-http nested req / res / err objects (including ::ffff: IPv4-mapped remoteAddress)
-	pinoHTTP := `{"level":50,"time":1764350010000,"hostname":"ecs-api-2","req":{"id":"req-99","method":"POST","url":"/v1/auth/login","remoteAddress":"::ffff:198.51.100.44","headers":{"host":"api.acme-shop.example","user-agent":"sqlmap/1.8","x-forwarded-for":"203.0.113.88, 10.0.1.5"}},"res":{"statusCode":401},"err":{"type":"UnauthorizedException","message":"JsonWebTokenError: invalid signature"},"msg":"request errored"}`
-	reqPino := httptest.NewRequest(http.MethodPost, "/api/v1/ingest/ndjson", strings.NewReader(pinoHTTP))
-	reqPino.Header.Set("Authorization", "Bearer "+fix.ingestKey)
-	recPino := httptest.NewRecorder()
-	h.HandleNDJSONHTTP(recPino, reqPino)
-	if recPino.Code != http.StatusOK {
-		t.Fatalf("HandleNDJSONHTTP pino-http status=%d body=%s", recPino.Code, recPino.Body.String())
+	// 6. Verify generic HTTP structured req / res / err objects (including ::ffff: IPv4-mapped remoteAddress)
+	httpJSON := `{"level":50,"time":1764350010000,"hostname":"api-node-2","req":{"id":"req-99","method":"POST","url":"/v1/auth/login","remoteAddress":"::ffff:198.51.100.44","headers":{"host":"api.acme-shop.example","user-agent":"sqlmap/1.8","x-forwarded-for":"203.0.113.88, 10.0.1.5"}},"res":{"statusCode":401},"err":{"type":"UnauthorizedException","message":"JsonWebTokenError: invalid signature"},"msg":"request errored"}`
+	reqHTTP := httptest.NewRequest(http.MethodPost, "/api/v1/ingest/ndjson", strings.NewReader(httpJSON))
+	reqHTTP.Header.Set("Authorization", "Bearer "+fix.ingestKey)
+	recHTTP := httptest.NewRecorder()
+	h.HandleNDJSONHTTP(recHTTP, reqHTTP)
+	if recHTTP.Code != http.StatusOK {
+		t.Fatalf("HandleNDJSONHTTP structured HTTP status=%d body=%s", recHTTP.Code, recHTTP.Body.String())
 	}
 	logsAfter, _, _ := sink.snapshot()
 	if len(logsAfter) != 6 {
-		t.Fatalf("expected 6 logs after pino-http ingest, got %d", len(logsAfter))
+		t.Fatalf("expected 6 logs after structured HTTP ingest, got %d", len(logsAfter))
 	}
 	pl := logsAfter[5]
 	if pl.Attrs["http.method"] != "POST" ||
@@ -809,6 +809,6 @@ func TestStructuredNormalizationAWSWafECSCloudTrailAndNestJSPino(t *testing.T) {
 		pl.Attrs["correlation_id"] != "req-99" ||
 		pl.Attrs["error.type"] != "UnauthorizedException" ||
 		!strings.Contains(pl.Body, "JsonWebTokenError: invalid signature") {
-		t.Fatalf("NestJS pino-http req/res/err normalization mismatch: %+v", pl)
+		t.Fatalf("structured HTTP req/res/err normalization mismatch: %+v", pl)
 	}
 }
