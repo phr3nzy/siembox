@@ -21,7 +21,7 @@ func makeWAFLogCorpus(n int, rng *rand.Rand, baseTS int64, seqStart uint64) []mo
 	actions := []string{"ALLOW", "ALLOW", "ALLOW", "ALLOW", "BLOCK"}
 	rules := []string{"Default_Action", "AWS-AWSManagedRulesCommonRuleSet", "AWS-AWSManagedRulesKnownBadInputsRuleSet", "CrowdSecBlockIP"}
 	ruleTypes := []string{"REGULAR", "MANAGED_RULE_GROUP", "RATE_BASED"}
-	hosts := []string{"api.increo.ai", "portal.increo.ai", "app.increo.ai", "snbl.increo.ai"}
+	hosts := []string{"api.acme-shop.com", "portal.acme-shop.com", "app.acme-shop.com", "shop.acme-shop.com"}
 	uris := []string{"/v1/payments/quotes", "/v1/auth/session", "/v1/transfers", "/graphql", "/assets/app.js", "/wp-login.php", "/.env"}
 	methods := []string{"GET", "POST", "PUT", "OPTIONS"}
 	uas := []string{
@@ -56,7 +56,7 @@ func makeWAFLogCorpus(n int, rng *rand.Rand, baseTS int64, seqStart uint64) []mo
 		}
 
 		body := fmt.Sprintf(
-			`{"timestamp":%d,"formatVersion":1,"webaclId":"arn:aws:wafv2:eu-west-1:123456789012:regional/webacl/increo-prod-api/a1b2c3d4-5678-90ab-cdef-111122223333","terminatingRuleId":%q,"terminatingRuleType":%q,"action":%q,"terminatingRuleMatchDetails":[],"httpSourceName":"ALB","httpSourceId":"123456789012-app/increo-prod-alb/0123456789abcdef","ruleGroupList":[{"ruleGroupId":"AWS#AWSManagedRulesCommonRuleSet","terminatingRule":null,"nonTerminatingMatchingRules":[],"excludedRules":null},{"ruleGroupId":"AWS#AWSManagedRulesBotControlRuleSet","terminatingRule":null,"nonTerminatingMatchingRules":[{"ruleId":"awswaf:managed:aws:bot-control:signal:non_browser_user_agent","action":"COUNT","ruleMatchDetails":[]}],"excludedRules":null}],"rateBasedRuleList":[],"nonTerminatingMatchingRules":[],"requestHeadersInserted":null,"responseCodeSent":null,"httpRequest":{"clientIp":%q,"country":%q,"headers":[{"name":"Host","value":%q},{"name":"User-Agent","value":%q},{"name":"Accept","value":"application/json, text/plain, */*"},{"name":"Accept-Encoding","value":"gzip, deflate, br"},{"name":"Accept-Language","value":"en-US,en;q=0.9"},{"name":"X-Forwarded-For","value":%q},{"name":"X-Forwarded-Proto","value":"https"},{"name":"X-Forwarded-Port","value":"443"},{"name":"X-Amzn-Trace-Id","value":%q},{"name":"Connection","value":"keep-alive"}],"uri":%q,"args":%q,"httpVersion":"HTTP/1.1","httpMethod":%q,"requestId":%q}}`,
+			`{"timestamp":%d,"formatVersion":1,"webaclId":"arn:aws:wafv2:eu-west-1:123456789012:regional/webacl/acme-prod-api/a1b2c3d4-5678-90ab-cdef-111122223333","terminatingRuleId":%q,"terminatingRuleType":%q,"action":%q,"terminatingRuleMatchDetails":[],"httpSourceName":"ALB","httpSourceId":"123456789012-app/acme-prod-alb/0123456789abcdef","ruleGroupList":[{"ruleGroupId":"AWS#AWSManagedRulesCommonRuleSet","terminatingRule":null,"nonTerminatingMatchingRules":[],"excludedRules":null},{"ruleGroupId":"AWS#AWSManagedRulesBotControlRuleSet","terminatingRule":null,"nonTerminatingMatchingRules":[{"ruleId":"awswaf:managed:aws:bot-control:signal:non_browser_user_agent","action":"COUNT","ruleMatchDetails":[]}],"excludedRules":null}],"rateBasedRuleList":[],"nonTerminatingMatchingRules":[],"requestHeadersInserted":null,"responseCodeSent":null,"httpRequest":{"clientIp":%q,"country":%q,"headers":[{"name":"Host","value":%q},{"name":"User-Agent","value":%q},{"name":"Accept","value":"application/json, text/plain, */*"},{"name":"Accept-Encoding","value":"gzip, deflate, br"},{"name":"Accept-Language","value":"en-US,en;q=0.9"},{"name":"X-Forwarded-For","value":%q},{"name":"X-Forwarded-Proto","value":"https"},{"name":"X-Forwarded-Port","value":"443"},{"name":"X-Amzn-Trace-Id","value":%q},{"name":"Connection","value":"keep-alive"}],"uri":%q,"args":%q,"httpVersion":"HTTP/1.1","httpMethod":%q,"requestId":%q}}`,
 			tsMillis, rule, rtype, action, clientIP, country, host, ua, clientIP, traceHdr, uri, args, method, reqID,
 		)
 
@@ -67,17 +67,17 @@ func makeWAFLogCorpus(n int, rng *rand.Rand, baseTS int64, seqStart uint64) []mo
 			sevNum = 13
 		}
 		rows[i] = model.LogRecord{
-			TenantID:    "increo",
+			TenantID:    "acme-prod",
 			Seq:         seqStart + uint64(i),
 			Timestamp:   ts,
 			IngestTS:    ts + int64(20*time.Millisecond),
 			Severity:    sev,
 			SeverityNum: sevNum,
 			Service:     "aws-waf",
-			Host:        "increo-siem-node",
+			Host:        "acme-siem-node",
 			Body:        body,
 			Attrs: map[string]string{
-				"cloudwatch.log.group.name": "aws-waf-logs-increo-prod-api",
+				"cloudwatch.log.group.name": "aws-waf-logs-acme-prod-api",
 				"aws.region":                "eu-west-1",
 				"http.client_ip":            clientIP,
 				"waf.action":                action,
@@ -122,17 +122,17 @@ func makeVPCFlowCorpus(n int, rng *rand.Rand, baseTS int64, seqStart uint64) []m
 			sevNum = 13
 		}
 		rows[i] = model.LogRecord{
-			TenantID:    "increo",
+			TenantID:    "acme-prod",
 			Seq:         seqStart + uint64(i),
 			Timestamp:   ts,
 			IngestTS:    ts + int64(50*time.Millisecond),
 			Severity:    sev,
 			SeverityNum: sevNum,
 			Service:     "vpc-flow",
-			Host:        "increo-siem-node",
+			Host:        "acme-siem-node",
 			Body:        body,
 			Attrs: map[string]string{
-				"cloudwatch.log.group.name": "/aws/vpc/increo-prod-flow-logs",
+				"cloudwatch.log.group.name": "/aws/vpc/acme-prod-flow-logs",
 				"cloudwatch.log.stream":     eni + "-all",
 			},
 		}
@@ -141,7 +141,7 @@ func makeVPCFlowCorpus(n int, rng *rand.Rand, baseTS int64, seqStart uint64) []m
 }
 
 func makeECSCorpus(n int, rng *rand.Rand, baseTS int64, seqStart uint64) []model.LogRecord {
-	services := []string{"increo-prod-api", "increo-prod-web"}
+	services := []string{"acme-prod-api", "acme-prod-web"}
 	routes := []string{"/v1/quotes", "/v1/transfers", "/v1/accounts/me", "/v1/webhooks/stripe", "/api/orders"}
 	methods := []string{"GET", "POST", "PUT"}
 	statuses := []int{200, 200, 200, 201, 400, 401, 500}
@@ -173,7 +173,7 @@ func makeECSCorpus(n int, rng *rand.Rand, baseTS int64, seqStart uint64) []model
 			time.Unix(0, ts).UTC().Format(time.RFC3339Nano), level, svc, method, route, status, durMS, reqID, userID, clientIP,
 		)
 		rows[i] = model.LogRecord{
-			TenantID:    "increo",
+			TenantID:    "acme-prod",
 			Seq:         seqStart + uint64(i),
 			Timestamp:   ts,
 			IngestTS:    ts + int64(15*time.Millisecond),
@@ -204,7 +204,7 @@ func makeCloudTrailCorpus(n int, rng *rand.Rand, baseTS int64, seqStart uint64) 
 		{"ec2.amazonaws.com", "DescribeInstances", ""},
 		{"iam.amazonaws.com", "CreateAccessKey", "AccessDenied"},
 	}
-	roles := []string{"increo-prod-api-task", "increo-prod-worker-task", "github-actions-deploy", "secops-audit"}
+	roles := []string{"acme-prod-api-task", "acme-prod-worker-task", "github-actions-deploy", "secops-audit"}
 	rows := make([]model.LogRecord, n)
 	for i := 0; i < n; i++ {
 		ts := baseTS + int64(i)*int64(time.Millisecond)*5
@@ -223,17 +223,17 @@ func makeCloudTrailCorpus(n int, rng *rand.Rand, baseTS int64, seqStart uint64) 
 			sevNum = 13
 		}
 		rows[i] = model.LogRecord{
-			TenantID:    "increo",
+			TenantID:    "acme-prod",
 			Seq:         seqStart + uint64(i),
 			Timestamp:   ts,
 			IngestTS:    ts + int64(30*time.Millisecond),
 			Severity:    sev,
 			SeverityNum: sevNum,
 			Service:     "cloudtrail",
-			Host:        "increo-siem-node",
+			Host:        "acme-siem-node",
 			Body:        body,
 			Attrs: map[string]string{
-				"cloudwatch.log.group.name": "/aws/events/increo-prod-ecs-security",
+				"cloudwatch.log.group.name": "/aws/events/acme-prod-ecs-security",
 				"aws.region":                "eu-west-1",
 			},
 		}
@@ -242,7 +242,7 @@ func makeCloudTrailCorpus(n int, rng *rand.Rand, baseTS int64, seqStart uint64) 
 }
 
 func makeCISupplyChainCorpus(n int, rng *rand.Rand, baseTS int64, seqStart uint64) []model.LogRecord {
-	projects := []string{"increo/core-api", "increo/web-app", "increo/payments-worker"}
+	projects := []string{"acme/checkout-api", "acme/storefront-web", "acme/billing-worker"}
 	branches := []string{"main", "main", "release/v2.4", "feat/siem"}
 	sources := []string{"push", "schedule", "merge_request_event"}
 	rows := make([]model.LogRecord, n)
@@ -256,7 +256,7 @@ func makeCISupplyChainCorpus(n int, rng *rand.Rand, baseTS int64, seqStart uint6
 		digest := fmt.Sprintf("sha256:%016x%016x%016x%016x", rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64())
 		body := fmt.Sprintf(`{"activity_name":"ci_security_scan","project":%q,"ref":%q,"pipeline_source":%q,"critical_count":%d,"high_count":%d,"image_digest":%q}`, proj, branch, src, crit, high, digest)
 		rows[i] = model.LogRecord{
-			TenantID:    "increo",
+			TenantID:    "acme-prod",
 			Seq:         seqStart + uint64(i),
 			Timestamp:   ts,
 			IngestTS:    ts + int64(10*time.Millisecond),
@@ -266,7 +266,7 @@ func makeCISupplyChainCorpus(n int, rng *rand.Rand, baseTS int64, seqStart uint6
 			Host:        "gitlab-runner-01",
 			Body:        body,
 			Attrs: map[string]string{
-				"cloudwatch.log.group.name": "/increo/prod/ci-supply-chain",
+				"cloudwatch.log.group.name": "/acme/prod/ci-supply-chain",
 				"activity_name":             "ci_security_scan",
 				"project":                   proj,
 				"ref":                       branch,
@@ -280,7 +280,7 @@ func makeCISupplyChainCorpus(n int, rng *rand.Rand, baseTS int64, seqStart uint6
 	return rows
 }
 
-func makeMixedIncreoCorpus(n int) []model.LogRecord {
+func makeMixedAcmeCorpus(n int) []model.LogRecord {
 	rng := rand.New(rand.NewPCG(42, 1337))
 	baseTS := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).UnixNano()
 	wafN := (n * 40) / 100
@@ -317,7 +317,7 @@ func makeOTLPRandomIDsCorpus(n int) []model.LogRecord {
 	for i := 0; i < n; i++ {
 		ts := baseTS + int64(i)*int64(time.Millisecond)
 		rows[i] = model.LogRecord{
-			TenantID:    "increo",
+			TenantID:    "acme-prod",
 			Seq:         uint64(i + 1),
 			Timestamp:   ts,
 			IngestTS:    ts + int64(10*time.Millisecond),
@@ -359,7 +359,7 @@ func makeCorpusSpans(n int) []model.SpanRecord {
 			}}
 		}
 		rows[i] = model.SpanRecord{
-			TenantID:     "increo",
+			TenantID:     "acme-prod",
 			Seq:          uint64(i + 1),
 			Timestamp:    ts,
 			EndTimestamp: ts + dur,
@@ -367,7 +367,7 @@ func makeCorpusSpans(n int) []model.SpanRecord {
 			TraceID:      fmt.Sprintf("%016x%016x", rng.Uint64(), rng.Uint64()),
 			SpanID:       fmt.Sprintf("%016x", rng.Uint64()),
 			ParentSpanID: fmt.Sprintf("%016x", rng.Uint64()),
-			Service:      fmt.Sprintf("increo-svc-%d", i%5),
+			Service:      fmt.Sprintf("acme-svc-%d", i%5),
 			Operation:    ops[i%len(ops)],
 			Kind:         "SERVER",
 			StatusCode:   status,
@@ -422,7 +422,7 @@ func makeHostMetricsCorpus(n int) []model.MetricPoint {
 			sum = 4210.5
 		}
 		rows[i] = model.MetricPoint{
-			TenantID:     "increo",
+			TenantID:     "acme-prod",
 			Seq:          uint64(i + 1),
 			Timestamp:    ts,
 			Name:         name,
@@ -433,9 +433,9 @@ func makeHostMetricsCorpus(n int) []model.MetricPoint {
 			Buckets:      b,
 			BucketCounts: bc,
 			Service:      "otelcol-hostmetrics",
-			Host:         "increo-siem-node",
+			Host:         "acme-siem-node",
 			Attrs: map[string]string{
-				"host.name": "increo-siem-node",
+				"host.name": "acme-siem-node",
 				"state":     states[i%len(states)],
 				"device":    fmt.Sprintf("nvme%dn1", i%2),
 			},
@@ -456,7 +456,7 @@ func benchLogCorpus(b *testing.B, name string, rows []model.LogRecord, level int
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			seg, err := eng.WriteLogSegment(ctx, "increo", level, rows)
+			seg, err := eng.WriteLogSegment(ctx, "acme-prod", level, rows)
 			if err != nil {
 				b.Fatalf("WriteLogSegment: %v", err)
 			}
@@ -479,7 +479,7 @@ func benchLogCorpus(b *testing.B, name string, rows []model.LogRecord, level int
 	b.Run(name+"/ScanFull", func(b *testing.B) {
 		ctx := context.Background()
 		eng, _, _, _ := newCorpusBenchEngine(b)
-		seg, err := eng.WriteLogSegment(ctx, "increo", level, rows)
+		seg, err := eng.WriteLogSegment(ctx, "acme-prod", level, rows)
 		if err != nil {
 			b.Fatalf("WriteLogSegment: %v", err)
 		}
@@ -516,9 +516,9 @@ func BenchmarkCorpus(b *testing.B) {
 	benchLogCorpus(b, "vpcflow_L0_4096", makeVPCFlowCorpus(4096, rand.New(rand.NewPCG(3, 4)), baseTS, 1), 0)
 	benchLogCorpus(b, "ecs_L0_4096", makeECSCorpus(4096, rand.New(rand.NewPCG(5, 6)), baseTS, 1), 0)
 	benchLogCorpus(b, "cloudtrail_L0_4096", makeCloudTrailCorpus(4096, rand.New(rand.NewPCG(7, 8)), baseTS, 1), 0)
-	benchLogCorpus(b, "mixed_increo_L0_4096", makeMixedIncreoCorpus(4096), 0)
-	benchLogCorpus(b, "mixed_increo_L1_65536", makeMixedIncreoCorpus(65536), 1)
-	benchLogCorpus(b, "mixed_increo_L2_65536", makeMixedIncreoCorpus(65536), 2)
+	benchLogCorpus(b, "mixed_acme_L0_4096", makeMixedAcmeCorpus(4096), 0)
+	benchLogCorpus(b, "mixed_acme_L1_65536", makeMixedAcmeCorpus(65536), 1)
+	benchLogCorpus(b, "mixed_acme_L2_65536", makeMixedAcmeCorpus(65536), 2)
 	benchLogCorpus(b, "otlp_random_ids_L0_4096", makeOTLPRandomIDsCorpus(4096), 0)
 
 	spanRows := makeCorpusSpans(4096)
@@ -533,7 +533,7 @@ func BenchmarkCorpus(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			seg, err := eng.WriteSpanSegment(ctx, "increo", 0, spanRows)
+			seg, err := eng.WriteSpanSegment(ctx, "acme-prod", 0, spanRows)
 			if err != nil {
 				b.Fatalf("WriteSpanSegment: %v", err)
 			}
@@ -555,7 +555,7 @@ func BenchmarkCorpus(b *testing.B) {
 	b.Run("spans_L0_4096/ScanFull", func(b *testing.B) {
 		ctx := context.Background()
 		eng, _, _, _ := newCorpusBenchEngine(b)
-		seg, err := eng.WriteSpanSegment(ctx, "increo", 0, spanRows)
+		seg, err := eng.WriteSpanSegment(ctx, "acme-prod", 0, spanRows)
 		if err != nil {
 			b.Fatalf("WriteSpanSegment: %v", err)
 		}
@@ -586,7 +586,7 @@ func BenchmarkCorpus(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			seg, err := eng.WriteMetricSegment(ctx, "increo", 0, metricRows)
+			seg, err := eng.WriteMetricSegment(ctx, "acme-prod", 0, metricRows)
 			if err != nil {
 				b.Fatalf("WriteMetricSegment: %v", err)
 			}
@@ -608,7 +608,7 @@ func BenchmarkCorpus(b *testing.B) {
 	b.Run("hostmetrics_L0_4096/ScanFull", func(b *testing.B) {
 		ctx := context.Background()
 		eng, _, _, _ := newCorpusBenchEngine(b)
-		seg, err := eng.WriteMetricSegment(ctx, "increo", 0, metricRows)
+		seg, err := eng.WriteMetricSegment(ctx, "acme-prod", 0, metricRows)
 		if err != nil {
 			b.Fatalf("WriteMetricSegment: %v", err)
 		}
@@ -646,7 +646,7 @@ func TestCorpusRoundTrip(t *testing.T) {
 
 	checkLogs := func(name string, rows []model.LogRecord, level int) {
 		t.Helper()
-		seg, err := eng.WriteLogSegment(ctx, "increo", level, rows)
+		seg, err := eng.WriteLogSegment(ctx, "acme-prod", level, rows)
 		if err != nil {
 			t.Fatalf("%s WriteLogSegment(L%d): %v", name, level, err)
 		}
@@ -683,14 +683,14 @@ func TestCorpusRoundTrip(t *testing.T) {
 	checkLogs("vpcflow", makeVPCFlowCorpus(512, rand.New(rand.NewPCG(3, 4)), baseTS, 1), 0)
 	checkLogs("ecs", makeECSCorpus(512, rand.New(rand.NewPCG(5, 6)), baseTS, 1), 0)
 	checkLogs("cloudtrail", makeCloudTrailCorpus(512, rand.New(rand.NewPCG(7, 8)), baseTS, 1), 0)
-	checkLogs("mixed_increo", makeMixedIncreoCorpus(512), 0)
-	checkLogs("mixed_increo", makeMixedIncreoCorpus(512), 1)
-	checkLogs("mixed_increo", makeMixedIncreoCorpus(512), 2)
+	checkLogs("mixed_acme", makeMixedAcmeCorpus(512), 0)
+	checkLogs("mixed_acme", makeMixedAcmeCorpus(512), 1)
+	checkLogs("mixed_acme", makeMixedAcmeCorpus(512), 2)
 	checkLogs("otlp_random_ids", makeOTLPRandomIDsCorpus(512), 0)
 
 	// Spans round-trip
 	spanRows := makeCorpusSpans(512)
-	spanSeg, err := eng.WriteSpanSegment(ctx, "increo", 0, spanRows)
+	spanSeg, err := eng.WriteSpanSegment(ctx, "acme-prod", 0, spanRows)
 	if err != nil {
 		t.Fatalf("spans WriteSpanSegment: %v", err)
 	}
@@ -710,7 +710,7 @@ func TestCorpusRoundTrip(t *testing.T) {
 
 	// HostMetrics round-trip
 	metricRows := makeHostMetricsCorpus(512)
-	metricSeg, err := eng.WriteMetricSegment(ctx, "increo", 0, metricRows)
+	metricSeg, err := eng.WriteMetricSegment(ctx, "acme-prod", 0, metricRows)
 	if err != nil {
 		t.Fatalf("hostmetrics WriteMetricSegment: %v", err)
 	}

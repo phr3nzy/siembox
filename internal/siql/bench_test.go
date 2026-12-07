@@ -105,7 +105,7 @@ func setupBenchEngine(b *testing.B) (*siql.Engine, *storage.Engine, *hotring.Rin
 	return siql.New(ms, ring, eng), eng, ring
 }
 
-func makeIncreoWAFLogs(n int, baseTS int64) []model.LogRecord {
+func makeAcmeWAFLogs(n int, baseTS int64) []model.LogRecord {
 	countries := []string{"US", "DE", "GB", "JP", "BR", "FR", "SG", "CA", "IN", "AU"}
 	actions := []string{"ALLOW", "ALLOW", "ALLOW", "ALLOW", "BLOCK"}
 	rules := []string{"Default_Action", "AWS-AWSManagedRulesCommonRuleSet", "RateLimitRule", "SQLiRule"}
@@ -134,14 +134,14 @@ func makeIncreoWAFLogs(n int, baseTS int64) []model.LogRecord {
 			IngestTS:    ts,
 			Severity:    sev,
 			SeverityNum: sevNum,
-			Service:     "aws-waf-logs-increo-prod-api",
-			Host:        "increo-siem-node",
+			Service:     "aws-waf-logs-acme-prod-api",
+			Host:        "acme-siem-node",
 			Body: fmt.Sprintf(
-				`{"timestamp":%d,"formatVersion":1,"webaclId":"arn:aws:wafv2:us-east-1:123456789012:regional/webacl/increo-prod/abc","terminatingRuleId":%q,"action":%q,"httpSourceName":"ALB","httpRequest":{"clientIp":%q,"country":%q,"uri":%q,"httpVersion":"HTTP/1.1","httpMethod":%q,"requestId":"req-%08x"}}`,
+				`{"timestamp":%d,"formatVersion":1,"webaclId":"arn:aws:wafv2:us-east-1:123456789012:regional/webacl/acme-prod/abc","terminatingRuleId":%q,"action":%q,"httpSourceName":"ALB","httpRequest":{"clientIp":%q,"country":%q,"uri":%q,"httpVersion":"HTTP/1.1","httpMethod":%q,"requestId":"req-%08x"}}`,
 				ts/int64(time.Millisecond), rule, action, ip, country, uri, method, i,
 			),
 			Attrs: map[string]string{
-				"cloudwatch.log.group.name": "aws-waf-logs-increo-prod-api",
+				"cloudwatch.log.group.name": "aws-waf-logs-acme-prod-api",
 				"action":                    action,
 				"country":                   country,
 				"client_ip":                 ip,
@@ -152,7 +152,7 @@ func makeIncreoWAFLogs(n int, baseTS int64) []model.LogRecord {
 	return rows
 }
 
-func makeIncreoVPCFlowLogs(n int, baseTS int64) []model.LogRecord {
+func makeAcmeVPCFlowLogs(n int, baseTS int64) []model.LogRecord {
 	actions := []string{"ACCEPT", "ACCEPT", "ACCEPT", "REJECT"}
 	protos := []string{"6", "17", "1"}
 	rows := make([]model.LogRecord, n)
@@ -176,10 +176,10 @@ func makeIncreoVPCFlowLogs(n int, baseTS int64) []model.LogRecord {
 			Severity:    sev,
 			SeverityNum: 9,
 			Service:     "vpcflow",
-			Host:        "increo-siem-node",
+			Host:        "acme-siem-node",
 			Body:        fmt.Sprintf("2 123456789012 eni-0a1b2c3d%02x %s %s %d 443 %s 12 %s %d %d %s OK", i%16, src, dst, 30000+(i%20000), proto, bytesStr, tsSec, tsSec+60, action),
 			Attrs: map[string]string{
-				"cloudwatch.log.group.name": "/aws/vpc/increo-prod-flow-logs",
+				"cloudwatch.log.group.name": "/aws/vpc/acme-prod-flow-logs",
 				"action":                    action,
 				"protocol":                  proto,
 				"bytes":                     bytesStr,
@@ -206,15 +206,15 @@ func seedColdAndHotLogs(b *testing.B, ctx context.Context, eng *storage.Engine, 
 	}
 }
 
-func BenchmarkSIQLIncreoWAFStats(b *testing.B) {
+func BenchmarkSIQLAcmeWAFStats(b *testing.B) {
 	ctx := context.Background()
 	qe, eng, ring := setupBenchEngine(b)
 	baseTS := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC).UnixNano()
-	rows := makeIncreoWAFLogs(50000, baseTS)
+	rows := makeAcmeWAFLogs(50000, baseTS)
 	seedColdAndHotLogs(b, ctx, eng, ring, rows, 48000, 6000)
 
 	req := model.QueryRequest{
-		Query:   `logs | where service == "aws-waf-logs-increo-prod-api" | stats count() as hits, dc(client_ip) as uniq_ips by country, action | sort by hits desc | limit 20`,
+		Query:   `logs | where service == "aws-waf-logs-acme-prod-api" | stats count() as hits, dc(client_ip) as uniq_ips by country, action | sort by hits desc | limit 20`,
 		StartNS: baseTS - int64(time.Second),
 		EndNS:   baseTS + int64(51000)*int64(time.Millisecond),
 	}
@@ -231,11 +231,11 @@ func BenchmarkSIQLIncreoWAFStats(b *testing.B) {
 	}
 }
 
-func BenchmarkSIQLIncreoVPCFlowStats(b *testing.B) {
+func BenchmarkSIQLAcmeVPCFlowStats(b *testing.B) {
 	ctx := context.Background()
 	qe, eng, ring := setupBenchEngine(b)
 	baseTS := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC).UnixNano()
-	rows := makeIncreoVPCFlowLogs(50000, baseTS)
+	rows := makeAcmeVPCFlowLogs(50000, baseTS)
 	seedColdAndHotLogs(b, ctx, eng, ring, rows, 48000, 6000)
 
 	req := model.QueryRequest{
@@ -256,11 +256,11 @@ func BenchmarkSIQLIncreoVPCFlowStats(b *testing.B) {
 	}
 }
 
-func BenchmarkSIQLIncreoSearchLimit(b *testing.B) {
+func BenchmarkSIQLAcmeSearchLimit(b *testing.B) {
 	ctx := context.Background()
 	qe, eng, ring := setupBenchEngine(b)
 	baseTS := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC).UnixNano()
-	rows := makeIncreoWAFLogs(50000, baseTS)
+	rows := makeAcmeWAFLogs(50000, baseTS)
 	seedColdAndHotLogs(b, ctx, eng, ring, rows, 48000, 6000)
 
 	req := model.QueryRequest{
@@ -281,11 +281,11 @@ func BenchmarkSIQLIncreoSearchLimit(b *testing.B) {
 	}
 }
 
-func BenchmarkSIQLIncreoTopKDesc(b *testing.B) {
+func BenchmarkSIQLAcmeTopKDesc(b *testing.B) {
 	ctx := context.Background()
 	qe, eng, ring := setupBenchEngine(b)
 	baseTS := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC).UnixNano()
-	rows := makeIncreoWAFLogs(50000, baseTS)
+	rows := makeAcmeWAFLogs(50000, baseTS)
 	seedColdAndHotLogs(b, ctx, eng, ring, rows, 48000, 6000)
 
 	req := model.QueryRequest{

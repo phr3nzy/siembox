@@ -138,7 +138,7 @@ func FuzzCLPRoundTrip(f *testing.F) {
 		"",
 		"{",
 		"{}",
-		`{"timestamp":1764583200000,"action":"BLOCK","httpRequest":{"clientIp":"198.51.100.1","headers":[{"name":"Host","value":"api.increo.ai"}]}}`,
+		`{"timestamp":1764583200000,"action":"BLOCK","httpRequest":{"clientIp":"198.51.100.1","headers":[{"name":"Host","value":"api.acme-shop.com"}]}}`,
 		"2 123456789012 eni-0a1b 10.0.0.1 10.0.0.2 443 8080 6 10 1000 1764583200 1764583230 ACCEPT OK",
 		"hello \x10\x11\x12\x13 world 007 -0 +1 18446744073709551615",
 		`{"esc":"a\"b\\c","raw":"` + "\xff\xfe\x10\x11\x12\x13" + `"}`,
@@ -163,7 +163,7 @@ func BenchmarkCLPWAFHeaderModes(b *testing.B) {
 	samples := make([]string, 256)
 	for i := range samples {
 		samples[i] = `{"timestamp":1764583200000,"action":"ALLOW","httpRequest":{"clientIp":"198.51.100.` +
-			strconv.Itoa(1+rng.IntN(250)) + `","country":"US","headers":[{"name":"Host","value":"api.increo.ai"},{"name":"User-Agent","value":"Mozilla/5.0"},{"name":"Accept","value":"*/*"},{"name":"Accept-Encoding","value":"gzip"},{"name":"Accept-Language","value":"en-US"},{"name":"X-Forwarded-For","value":"198.51.100.` +
+			strconv.Itoa(1+rng.IntN(250)) + `","country":"US","headers":[{"name":"Host","value":"api.acme-shop.com"},{"name":"User-Agent","value":"Mozilla/5.0"},{"name":"Accept","value":"*/*"},{"name":"Accept-Encoding","value":"gzip"},{"name":"Accept-Language","value":"en-US"},{"name":"X-Forwarded-For","value":"198.51.100.` +
 			strconv.Itoa(1+rng.IntN(250)) + `"},{"name":"X-Forwarded-Proto","value":"https"},{"name":"X-Forwarded-Port","value":"443"},{"name":"X-Amzn-Trace-Id","value":"1-67543210-abcdef` +
 			strconv.Itoa(i) + `"},{"name":"Connection","value":"keep-alive"}],"uri":"/v1/quotes","httpMethod":"POST","requestId":"req` +
 			strconv.Itoa(i) + `"}}`

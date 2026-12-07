@@ -722,13 +722,13 @@ func BenchmarkTryAggregateLogSegmentWAF(b *testing.B) {
 			act = "BLOCK"
 		}
 		rows[i] = model.LogRecord{
-			TenantID:    "increo",
+			TenantID:    "acme-prod",
 			Seq:         uint64(i + 1),
 			Timestamp:   baseTS + int64(i)*int64(time.Millisecond)*5,
 			Severity:    "INFO",
 			SeverityNum: 9,
 			Service:     "aws-waf",
-			Host:        "increo-siem-node",
+			Host:        "acme-siem-node",
 			Body:        "waf",
 			Attrs: map[string]string{
 				"waf.action":     act,
@@ -736,7 +736,7 @@ func BenchmarkTryAggregateLogSegmentWAF(b *testing.B) {
 			},
 		}
 	}
-	seg, err := eng.WriteLogSegment(ctx, "increo", 0, rows)
+	seg, err := eng.WriteLogSegment(ctx, "acme-prod", 0, rows)
 	if err != nil {
 		b.Fatal(err)
 	}
