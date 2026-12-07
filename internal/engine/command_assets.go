@@ -82,8 +82,21 @@ type cmdExtractedAttrs struct {
 	clientIPPrio   uint8
 }
 
+func trimFast(s string) string {
+	if s == "" {
+		return ""
+	}
+	if s[0] > ' ' && s[len(s)-1] > ' ' {
+		return s
+	}
+	return strings.TrimSpace(s)
+}
+
 func extractCommandAttrs(attrs map[string]string, isSpan bool) cmdExtractedAttrs {
 	var out cmdExtractedAttrs
+	if len(attrs) == 0 {
+		return out
+	}
 	for k, raw := range attrs {
 		switch k {
 		case "activity_name":
@@ -91,55 +104,55 @@ func extractCommandAttrs(attrs map[string]string, isSpan bool) cmdExtractedAttrs
 				out.isCIScan = true
 			}
 		case "deployment.environment":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				out.env, out.envPrio = tv, 1
 			}
 		case "env":
 			if out.envPrio == 0 || out.envPrio > 2 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.env, out.envPrio = tv, 2
 				}
 			}
 		case "environment":
 			if out.envPrio == 0 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.env, out.envPrio = tv, 3
 				}
 			}
 		case "cloud.region":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				out.region, out.regionPrio = tv, 1
 			}
 		case "aws.region":
 			if out.regionPrio == 0 || out.regionPrio > 2 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.region, out.regionPrio = tv, 2
 				}
 			}
 		case "region":
 			if out.regionPrio == 0 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.region, out.regionPrio = tv, 3
 				}
 			}
 		case "cloud.account.id":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				out.acct, out.acctPrio = tv, 1
 			}
 		case "cloud.account_id":
 			if out.acctPrio == 0 || out.acctPrio > 2 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.acct, out.acctPrio = tv, 2
 				}
 			}
 		case "aws.account_id":
 			if out.acctPrio == 0 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.acct, out.acctPrio = tv, 3
 				}
 			}
 		case "http.host":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				out.httpHost, out.httpHostPrio = tv, 1
 				if out.upstreamPrio == 0 {
 					out.upstream, out.upstreamPrio = tv, 5
@@ -147,17 +160,17 @@ func extractCommandAttrs(attrs map[string]string, isSpan bool) cmdExtractedAttrs
 			}
 		case "url.domain":
 			if out.httpHostPrio == 0 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.httpHost, out.httpHostPrio = tv, 2
 				}
 			}
 		case "waf.action":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				out.wafAction, out.wafActionPrio = tv, 1
 			}
 		case "aws.waf.action":
 			if out.wafActionPrio == 0 || out.wafActionPrio > 2 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.wafAction, out.wafActionPrio = tv, 2
 				}
 			}
@@ -166,37 +179,37 @@ func extractCommandAttrs(attrs map[string]string, isSpan bool) cmdExtractedAttrs
 				out.hasCFWAFAction = true
 			}
 			if out.wafActionPrio == 0 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.wafAction, out.wafActionPrio = tv, 3
 				}
 			}
 		case "waf.webacl":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				out.wafWebACL, out.wafWebACLPrio = tv, 1
 			}
 		case "aws.waf.webacl_id":
 			if out.wafWebACLPrio == 0 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.wafWebACL, out.wafWebACLPrio = tv, 2
 				}
 			}
 		case "target_service":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				out.svcHint, out.svcHintPrio = tv, 1
 			}
 		case "waf.target_service":
 			if out.svcHintPrio == 0 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.svcHint, out.svcHintPrio = tv, 2
 				}
 			}
 		case "git.commit":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				out.commitSHA, out.commitPrio = tv, 1
 				out.ctrCommitSHA, out.ctrCommitPrio = tv, 1
 			}
 		case "commit_sha":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				if out.commitPrio == 0 || out.commitPrio > 2 {
 					out.commitSHA, out.commitPrio = tv, 2
 				}
@@ -206,66 +219,66 @@ func extractCommandAttrs(attrs map[string]string, isSpan bool) cmdExtractedAttrs
 			}
 		case "service.commit":
 			if out.commitPrio == 0 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.commitSHA, out.commitPrio = tv, 3
 				}
 			}
 		case "service.version":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				out.version, out.versionPrio = tv, 1
 			}
 		case "version":
 			if out.versionPrio == 0 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.version, out.versionPrio = tv, 2
 				}
 			}
 		case "container.image.name":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				out.imgName, out.imgNamePrio = tv, 1
 			}
 		case "image.name":
 			if out.imgNamePrio == 0 || out.imgNamePrio > 2 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.imgName, out.imgNamePrio = tv, 2
 				}
 			}
 		case "image_name":
 			if out.imgNamePrio == 0 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.imgName, out.imgNamePrio = tv, 3
 				}
 			}
 		case "container.image.digest":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				out.imgDigest, out.imgDigestPrio = tv, 1
 			}
 		case "image.digest":
 			if out.imgDigestPrio == 0 || out.imgDigestPrio > 2 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.imgDigest, out.imgDigestPrio = tv, 2
 				}
 			}
 		case "image_digest":
 			if out.imgDigestPrio == 0 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.imgDigest, out.imgDigestPrio = tv, 3
 				}
 			}
 		case "container.id":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				out.ctrID, out.ctrIDPrio = tv, 1
 				out.containerID, out.containerPrio = tv, 1
 			}
 		case "aws.ecs.task.arn":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				out.ecsTaskARN = tv
 				if out.ctrIDPrio == 0 || out.ctrIDPrio > 2 {
 					out.ctrID, out.ctrIDPrio = tv, 2
 				}
 			}
 		case "k8s.pod.name":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				if out.ctrIDPrio == 0 {
 					out.ctrID, out.ctrIDPrio = tv, 3
 				}
@@ -274,7 +287,7 @@ func extractCommandAttrs(attrs map[string]string, isSpan bool) cmdExtractedAttrs
 				}
 			}
 		case "dst_host":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				out.dstHost, out.dstHostPrio = tv, 1
 				if out.upstreamPrio == 0 || out.upstreamPrio > 3 {
 					out.upstream, out.upstreamPrio = tv, 3
@@ -282,14 +295,14 @@ func extractCommandAttrs(attrs map[string]string, isSpan bool) cmdExtractedAttrs
 			}
 		case "egress.host":
 			if out.dstHostPrio == 0 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.dstHost, out.dstHostPrio = tv, 2
 				}
 			}
 		case "dst_ip":
-			out.dstIP = strings.TrimSpace(raw)
+			out.dstIP = trimFast(raw)
 		case "net.peer.name":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				out.peerHost, out.peerHostPrio = tv, 1
 				out.upstream, out.upstreamPrio = tv, 1
 				if out.dsHostPrio == 0 {
@@ -297,7 +310,7 @@ func extractCommandAttrs(attrs map[string]string, isSpan bool) cmdExtractedAttrs
 				}
 			}
 		case "server.address":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				if out.peerHostPrio == 0 {
 					out.peerHost, out.peerHostPrio = tv, 2
 				}
@@ -309,62 +322,62 @@ func extractCommandAttrs(attrs map[string]string, isSpan bool) cmdExtractedAttrs
 				}
 			}
 		case "tls.issuer":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				out.tlsIssuer, out.tlsIssuerPrio = tv, 1
 			}
 		case "tls.ca.issuer":
 			if out.tlsIssuerPrio == 0 || out.tlsIssuerPrio > 2 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.tlsIssuer, out.tlsIssuerPrio = tv, 2
 				}
 			}
 		case "tls.cert.issuer":
 			if out.tlsIssuerPrio == 0 || out.tlsIssuerPrio > 3 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.tlsIssuer, out.tlsIssuerPrio = tv, 3
 				}
 			}
 		case "tls.server.issuer":
 			if out.tlsIssuerPrio == 0 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.tlsIssuer, out.tlsIssuerPrio = tv, 4
 				}
 			}
 		case "tls.server.name":
 			if out.upstreamPrio == 0 || out.upstreamPrio > 4 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.upstream, out.upstreamPrio = tv, 4
 				}
 			}
 		case "db.system":
-			out.dbSys = strings.TrimSpace(raw)
+			out.dbSys = trimFast(raw)
 		case "db.name":
-			out.dbName = strings.TrimSpace(raw)
+			out.dbName = trimFast(raw)
 		case "db.host":
-			if tv := strings.TrimSpace(raw); tv != "" {
+			if tv := trimFast(raw); tv != "" {
 				out.dbHost = normalizeHostName(tv)
 				out.dsHost, out.dsHostPrio = tv, 1
 			}
 		case "client.address":
 			if isSpan {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.clientIP, out.clientIPPrio = tv, 1
 				}
 			}
 		case "src_ip":
 			if isSpan && (out.clientIPPrio == 0 || out.clientIPPrio > 2) {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.clientIP, out.clientIPPrio = tv, 2
 				}
 			}
 		case "net.peer.ip":
 			if isSpan && out.clientIPPrio == 0 {
-				if tv := strings.TrimSpace(raw); tv != "" {
+				if tv := trimFast(raw); tv != "" {
 					out.clientIP, out.clientIPPrio = tv, 3
 				}
 			}
 		case "internet_facing":
-			if isSpan && strings.EqualFold(strings.TrimSpace(raw), "true") {
+			if isSpan && strings.EqualFold(trimFast(raw), "true") {
 				out.internetFacingAttr = true
 			}
 		}
@@ -470,17 +483,39 @@ func (c *Coordinator) flushLocalAssetsAndWAFLocked(tenantID string, assets *loca
 		if src.FirstSeenTS > 0 && (dst.FirstSeenTS == 0 || src.FirstSeenTS < dst.FirstSeenTS) {
 			dst.FirstSeenTS = src.FirstSeenTS
 		}
-		dst.Service = pickStr(dst.Service, src.Service)
-		dst.Environment = pickStr(dst.Environment, src.Environment)
-		dst.Host = pickStr(dst.Host, src.Host)
-		dst.Region = pickStr(dst.Region, src.Region)
-		dst.CloudAccount = pickStr(dst.CloudAccount, src.CloudAccount)
-		dst.CommitSHA = pickStr(dst.CommitSHA, src.CommitSHA)
-		dst.Version = pickStr(dst.Version, src.Version)
-		dst.ImageName = pickStr(dst.ImageName, src.ImageName)
-		dst.ImageDigest = pickStr(dst.ImageDigest, src.ImageDigest)
-		dst.ContainerID = pickStr(dst.ContainerID, src.ContainerID)
-		dst.ECSTaskARN = pickStr(dst.ECSTaskARN, src.ECSTaskARN)
+		if dst.Service == "" && src.Service != "" {
+			dst.Service = src.Service
+		}
+		if dst.Environment == "" && src.Environment != "" {
+			dst.Environment = src.Environment
+		}
+		if dst.Host == "" && src.Host != "" {
+			dst.Host = src.Host
+		}
+		if dst.Region == "" && src.Region != "" {
+			dst.Region = src.Region
+		}
+		if dst.CloudAccount == "" && src.CloudAccount != "" {
+			dst.CloudAccount = src.CloudAccount
+		}
+		if dst.CommitSHA == "" && src.CommitSHA != "" {
+			dst.CommitSHA = src.CommitSHA
+		}
+		if dst.Version == "" && src.Version != "" {
+			dst.Version = src.Version
+		}
+		if dst.ImageName == "" && src.ImageName != "" {
+			dst.ImageName = src.ImageName
+		}
+		if dst.ImageDigest == "" && src.ImageDigest != "" {
+			dst.ImageDigest = src.ImageDigest
+		}
+		if dst.ContainerID == "" && src.ContainerID != "" {
+			dst.ContainerID = src.ContainerID
+		}
+		if dst.ECSTaskARN == "" && src.ECSTaskARN != "" {
+			dst.ECSTaskARN = src.ECSTaskARN
+		}
 		if src.InternetFacing {
 			dst.InternetFacing = true
 		}
@@ -525,9 +560,15 @@ func (c *Coordinator) observeLogsForCommand(tenantID string, rows []model.LogRec
 		return
 	}
 
-	var fallbackNow int64
-	var localAssets localAssetBatch
-	var localWAF map[pendingWAFKey]pendingWAFCounts
+	var (
+		fallbackNow int64
+		localAssets localAssetBatch
+		localWAF    map[pendingWAFKey]pendingWAFCounts
+		lastSvc     string
+		lastSA      *model.RuntimeAsset
+		lastHost    string
+		lastHA      *model.RuntimeAsset
+	)
 
 	for i := range rows {
 		r := &rows[i]
@@ -540,9 +581,15 @@ func (c *Coordinator) observeLogsForCommand(tenantID string, rows []model.LogRec
 		}
 
 		ext := extractCommandAttrs(r.Attrs, false)
-		svc := strings.TrimSpace(r.Service)
-		httpHost := normalizeHostName(ext.httpHost)
-		wafAction := strings.ToUpper(ext.wafAction)
+		svc := trimFast(r.Service)
+		httpHost := ""
+		if ext.httpHost != "" {
+			httpHost = normalizeHostName(ext.httpHost)
+		}
+		wafAction := ""
+		if ext.wafAction != "" {
+			wafAction = strings.ToUpper(ext.wafAction)
+		}
 
 		if wafAction != "" {
 			wafID := svc
@@ -555,9 +602,15 @@ func (c *Coordinator) observeLogsForCommand(tenantID string, rows []model.LogRec
 			}
 			wa := localAssets.getOrInit(tenantID, model.AssetTypeWAF, wafID, ts)
 			wa.Service = wafID
-			wa.Environment = pickStr(wa.Environment, ext.env)
-			wa.Region = pickStr(wa.Region, ext.region)
-			wa.CloudAccount = pickStr(wa.CloudAccount, ext.acct)
+			if wa.Environment == "" && ext.env != "" {
+				wa.Environment = ext.env
+			}
+			if wa.Region == "" && ext.region != "" {
+				wa.Region = ext.region
+			}
+			if wa.CloudAccount == "" && ext.acct != "" {
+				wa.CloudAccount = ext.acct
+			}
 			wa.InternetFacing = true
 			if httpHost != "" {
 				appendUniqueHost(&wa.ObservedHosts, httpHost)
@@ -586,20 +639,51 @@ func (c *Coordinator) observeLogsForCommand(tenantID string, rows []model.LogRec
 		}
 
 		if svc != "" && svc != "ci-scanner" && svc != "ndjson" && svc != "unknown" {
-			sa := localAssets.getOrInit(tenantID, model.AssetTypeService, svc, ts)
-			sa.Service = svc
-			sa.Environment = pickStr(sa.Environment, ext.env)
-			sa.Host = pickStr(sa.Host, r.Host)
-			sa.Region = pickStr(sa.Region, ext.region)
-			sa.CloudAccount = pickStr(sa.CloudAccount, ext.acct)
-			sa.CommitSHA = pickStr(sa.CommitSHA, ext.commitSHA)
-			sa.Version = pickStr(sa.Version, ext.version)
+			var sa *model.RuntimeAsset
+			if lastSA != nil && svc == lastSvc {
+				sa = lastSA
+				if ts < sa.FirstSeenTS || sa.FirstSeenTS == 0 {
+					sa.FirstSeenTS = ts
+				}
+				if ts > sa.LastSeenTS {
+					sa.LastSeenTS = ts
+				}
+			} else {
+				sa = localAssets.getOrInit(tenantID, model.AssetTypeService, svc, ts)
+				sa.Service = svc
+				lastSvc = svc
+				lastSA = sa
+			}
+			if sa.Environment == "" && ext.env != "" {
+				sa.Environment = ext.env
+			}
+			if sa.Host == "" && r.Host != "" {
+				if th := trimFast(r.Host); th != "" {
+					sa.Host = th
+				}
+			}
+			if sa.Region == "" && ext.region != "" {
+				sa.Region = ext.region
+			}
+			if sa.CloudAccount == "" && ext.acct != "" {
+				sa.CloudAccount = ext.acct
+			}
+			if sa.CommitSHA == "" && ext.commitSHA != "" {
+				sa.CommitSHA = ext.commitSHA
+			}
+			if sa.Version == "" && ext.version != "" {
+				sa.Version = ext.version
+			}
 			if httpHost != "" {
 				appendUniqueHost(&sa.ObservedHosts, httpHost)
 			}
 			if !ext.isCIScan {
-				sa.ImageName = pickStr(sa.ImageName, ext.imgName)
-				sa.ImageDigest = pickStr(sa.ImageDigest, ext.imgDigest)
+				if sa.ImageName == "" && ext.imgName != "" {
+					sa.ImageName = ext.imgName
+				}
+				if sa.ImageDigest == "" && ext.imgDigest != "" {
+					sa.ImageDigest = ext.imgDigest
+				}
 
 				ctrID := ext.ctrID
 				if ctrID != "" || ext.imgDigest != "" {
@@ -608,20 +692,44 @@ func (c *Coordinator) observeLogsForCommand(tenantID string, rows []model.LogRec
 					}
 					ca := localAssets.getOrInit(tenantID, model.AssetTypeContainer, ctrID, ts)
 					ca.Service = svc
-					ca.Environment = pickStr(ca.Environment, ext.env)
-					ca.Host = pickStr(ca.Host, r.Host)
-					ca.Region = pickStr(ca.Region, ext.region)
-					ca.CloudAccount = pickStr(ca.CloudAccount, ext.acct)
-					ca.ContainerID = pickStr(ca.ContainerID, ext.containerID)
-					ca.ECSTaskARN = pickStr(ca.ECSTaskARN, ext.ecsTaskARN)
-					ca.ImageName = pickStr(ca.ImageName, ext.imgName)
-					ca.ImageDigest = pickStr(ca.ImageDigest, ext.imgDigest)
-					ca.CommitSHA = pickStr(ca.CommitSHA, ext.ctrCommitSHA)
-					ca.Version = pickStr(ca.Version, ext.version)
+					if ca.Environment == "" && ext.env != "" {
+						ca.Environment = ext.env
+					}
+					if ca.Host == "" && r.Host != "" {
+						if th := trimFast(r.Host); th != "" {
+							ca.Host = th
+						}
+					}
+					if ca.Region == "" && ext.region != "" {
+						ca.Region = ext.region
+					}
+					if ca.CloudAccount == "" && ext.acct != "" {
+						ca.CloudAccount = ext.acct
+					}
+					if ca.ContainerID == "" && ext.containerID != "" {
+						ca.ContainerID = ext.containerID
+					}
+					if ca.ECSTaskARN == "" && ext.ecsTaskARN != "" {
+						ca.ECSTaskARN = ext.ecsTaskARN
+					}
+					if ca.ImageName == "" && ext.imgName != "" {
+						ca.ImageName = ext.imgName
+					}
+					if ca.ImageDigest == "" && ext.imgDigest != "" {
+						ca.ImageDigest = ext.imgDigest
+					}
+					if ca.CommitSHA == "" && ext.ctrCommitSHA != "" {
+						ca.CommitSHA = ext.ctrCommitSHA
+					}
+					if ca.Version == "" && ext.version != "" {
+						ca.Version = ext.version
+					}
 				}
 
-				if egress := ext.outboundDestination(false); egress != "" {
-					recordPendingEgress(&sa.ObservedEgress, egress, ts)
+				if ext.dstHost != "" || ext.dstIP != "" {
+					if egress := ext.outboundDestination(false); egress != "" {
+						recordPendingEgress(&sa.ObservedEgress, egress, ts)
+					}
 				}
 				if ext.tlsIssuer != "" {
 					upstream := normalizeHostName(ext.upstream)
@@ -633,21 +741,46 @@ func (c *Coordinator) observeLogsForCommand(tenantID string, rows []model.LogRec
 			}
 		}
 
-		if h := strings.TrimSpace(r.Host); h != "" && !ext.isCIScan {
-			ha := localAssets.getOrInit(tenantID, model.AssetTypeHost, h, ts)
-			ha.Host = h
-			if svc != "" && svc != "ci-scanner" {
-				ha.Service = pickStr(ha.Service, svc)
+		if h := trimFast(r.Host); h != "" && !ext.isCIScan {
+			var ha *model.RuntimeAsset
+			if lastHA != nil && h == lastHost {
+				ha = lastHA
+				if ts < ha.FirstSeenTS || ha.FirstSeenTS == 0 {
+					ha.FirstSeenTS = ts
+				}
+				if ts > ha.LastSeenTS {
+					ha.LastSeenTS = ts
+				}
+			} else {
+				ha = localAssets.getOrInit(tenantID, model.AssetTypeHost, h, ts)
+				ha.Host = h
+				lastHost = h
+				lastHA = ha
 			}
-			ha.Environment = pickStr(ha.Environment, ext.env)
-			ha.Region = pickStr(ha.Region, ext.region)
+			if ha.Service == "" && svc != "" && svc != "ci-scanner" {
+				ha.Service = svc
+			}
+			if ha.Environment == "" && ext.env != "" {
+				ha.Environment = ext.env
+			}
+			if ha.Region == "" && ext.region != "" {
+				ha.Region = ext.region
+			}
 		}
 
-		if dsID := ext.datastoreID(); dsID != "" {
-			da := localAssets.getOrInit(tenantID, model.AssetTypeDatastore, dsID, ts)
-			da.Environment = pickStr(da.Environment, ext.env)
-			da.Region = pickStr(da.Region, ext.region)
-			da.Host = pickStr(da.Host, ext.dsHost)
+		if ext.dbSys != "" || ext.dbName != "" || ext.dbHost != "" {
+			if dsID := ext.datastoreID(); dsID != "" {
+				da := localAssets.getOrInit(tenantID, model.AssetTypeDatastore, dsID, ts)
+				if da.Environment == "" && ext.env != "" {
+					da.Environment = ext.env
+				}
+				if da.Region == "" && ext.region != "" {
+					da.Region = ext.region
+				}
+				if da.Host == "" && ext.dsHost != "" {
+					da.Host = ext.dsHost
+				}
+			}
 		}
 	}
 
@@ -661,8 +794,14 @@ func (c *Coordinator) observeSpansForCommand(tenantID string, rows []model.SpanR
 		return
 	}
 
-	var fallbackNow int64
-	var localAssets localAssetBatch
+	var (
+		fallbackNow int64
+		localAssets localAssetBatch
+		lastSvc     string
+		lastSA      *model.RuntimeAsset
+		lastHost    string
+		lastHA      *model.RuntimeAsset
+	)
 
 	for i := range rows {
 		sp := &rows[i]
@@ -675,27 +814,61 @@ func (c *Coordinator) observeSpansForCommand(tenantID string, rows []model.SpanR
 		}
 
 		ext := extractCommandAttrs(sp.Attrs, true)
-		svc := strings.TrimSpace(sp.Service)
-		httpHost := normalizeHostName(ext.httpHost)
+		svc := trimFast(sp.Service)
+		httpHost := ""
+		if ext.httpHost != "" {
+			httpHost = normalizeHostName(ext.httpHost)
+		}
 		isServer := strings.EqualFold(sp.Kind, "SERVER")
 		isClient := strings.EqualFold(sp.Kind, "CLIENT")
 
 		if svc != "" {
-			sa := localAssets.getOrInit(tenantID, model.AssetTypeService, svc, ts)
-			sa.Service = svc
-			sa.Environment = pickStr(sa.Environment, ext.env)
-			sa.Host = pickStr(sa.Host, sp.Host)
-			sa.Region = pickStr(sa.Region, ext.region)
-			sa.CloudAccount = pickStr(sa.CloudAccount, ext.acct)
-			sa.CommitSHA = pickStr(sa.CommitSHA, ext.commitSHA)
-			sa.Version = pickStr(sa.Version, ext.version)
-			sa.ImageName = pickStr(sa.ImageName, ext.imgName)
-			sa.ImageDigest = pickStr(sa.ImageDigest, ext.imgDigest)
+			var sa *model.RuntimeAsset
+			if lastSA != nil && svc == lastSvc {
+				sa = lastSA
+				if ts < sa.FirstSeenTS || sa.FirstSeenTS == 0 {
+					sa.FirstSeenTS = ts
+				}
+				if ts > sa.LastSeenTS {
+					sa.LastSeenTS = ts
+				}
+			} else {
+				sa = localAssets.getOrInit(tenantID, model.AssetTypeService, svc, ts)
+				sa.Service = svc
+				lastSvc = svc
+				lastSA = sa
+			}
+			if sa.Environment == "" && ext.env != "" {
+				sa.Environment = ext.env
+			}
+			if sa.Host == "" && sp.Host != "" {
+				if th := trimFast(sp.Host); th != "" {
+					sa.Host = th
+				}
+			}
+			if sa.Region == "" && ext.region != "" {
+				sa.Region = ext.region
+			}
+			if sa.CloudAccount == "" && ext.acct != "" {
+				sa.CloudAccount = ext.acct
+			}
+			if sa.CommitSHA == "" && ext.commitSHA != "" {
+				sa.CommitSHA = ext.commitSHA
+			}
+			if sa.Version == "" && ext.version != "" {
+				sa.Version = ext.version
+			}
+			if sa.ImageName == "" && ext.imgName != "" {
+				sa.ImageName = ext.imgName
+			}
+			if sa.ImageDigest == "" && ext.imgDigest != "" {
+				sa.ImageDigest = ext.imgDigest
+			}
 
 			if httpHost != "" && isServer {
 				appendUniqueHost(&sa.ObservedHosts, httpHost)
 			}
-			if isServer {
+			if isServer && !sa.InternetFacing {
 				if (ext.clientIP != "" && isPublicIP(ext.clientIP)) || ext.internetFacingAttr {
 					sa.InternetFacing = true
 				}
@@ -708,20 +881,44 @@ func (c *Coordinator) observeSpansForCommand(tenantID string, rows []model.SpanR
 				}
 				ca := localAssets.getOrInit(tenantID, model.AssetTypeContainer, ctrID, ts)
 				ca.Service = svc
-				ca.Environment = pickStr(ca.Environment, ext.env)
-				ca.Host = pickStr(ca.Host, sp.Host)
-				ca.Region = pickStr(ca.Region, ext.region)
-				ca.CloudAccount = pickStr(ca.CloudAccount, ext.acct)
-				ca.ContainerID = pickStr(ca.ContainerID, ext.containerID)
-				ca.ECSTaskARN = pickStr(ca.ECSTaskARN, ext.ecsTaskARN)
-				ca.ImageName = pickStr(ca.ImageName, ext.imgName)
-				ca.ImageDigest = pickStr(ca.ImageDigest, ext.imgDigest)
-				ca.CommitSHA = pickStr(ca.CommitSHA, ext.ctrCommitSHA)
-				ca.Version = pickStr(ca.Version, ext.version)
+				if ca.Environment == "" && ext.env != "" {
+					ca.Environment = ext.env
+				}
+				if ca.Host == "" && sp.Host != "" {
+					if th := trimFast(sp.Host); th != "" {
+						ca.Host = th
+					}
+				}
+				if ca.Region == "" && ext.region != "" {
+					ca.Region = ext.region
+				}
+				if ca.CloudAccount == "" && ext.acct != "" {
+					ca.CloudAccount = ext.acct
+				}
+				if ca.ContainerID == "" && ext.containerID != "" {
+					ca.ContainerID = ext.containerID
+				}
+				if ca.ECSTaskARN == "" && ext.ecsTaskARN != "" {
+					ca.ECSTaskARN = ext.ecsTaskARN
+				}
+				if ca.ImageName == "" && ext.imgName != "" {
+					ca.ImageName = ext.imgName
+				}
+				if ca.ImageDigest == "" && ext.imgDigest != "" {
+					ca.ImageDigest = ext.imgDigest
+				}
+				if ca.CommitSHA == "" && ext.ctrCommitSHA != "" {
+					ca.CommitSHA = ext.ctrCommitSHA
+				}
+				if ca.Version == "" && ext.version != "" {
+					ca.Version = ext.version
+				}
 			}
 
-			if egress := ext.outboundDestination(isClient); egress != "" {
-				recordPendingEgress(&sa.ObservedEgress, egress, ts)
+			if ext.dstHost != "" || ext.dstIP != "" || (isClient && ext.peerHost != "") {
+				if egress := ext.outboundDestination(isClient); egress != "" {
+					recordPendingEgress(&sa.ObservedEgress, egress, ts)
+				}
 			}
 			if ext.tlsIssuer != "" {
 				upstream := normalizeHostName(ext.upstream)
@@ -732,26 +929,51 @@ func (c *Coordinator) observeSpansForCommand(tenantID string, rows []model.SpanR
 			}
 		}
 
-		if h := strings.TrimSpace(sp.Host); h != "" {
-			ha := localAssets.getOrInit(tenantID, model.AssetTypeHost, h, ts)
-			ha.Host = h
-			if svc != "" {
-				ha.Service = pickStr(ha.Service, svc)
+		if h := trimFast(sp.Host); h != "" {
+			var ha *model.RuntimeAsset
+			if lastHA != nil && h == lastHost {
+				ha = lastHA
+				if ts < ha.FirstSeenTS || ha.FirstSeenTS == 0 {
+					ha.FirstSeenTS = ts
+				}
+				if ts > ha.LastSeenTS {
+					ha.LastSeenTS = ts
+				}
+			} else {
+				ha = localAssets.getOrInit(tenantID, model.AssetTypeHost, h, ts)
+				ha.Host = h
+				lastHost = h
+				lastHA = ha
 			}
-			ha.Environment = pickStr(ha.Environment, ext.env)
-			ha.Region = pickStr(ha.Region, ext.region)
+			if ha.Service == "" && svc != "" {
+				ha.Service = svc
+			}
+			if ha.Environment == "" && ext.env != "" {
+				ha.Environment = ext.env
+			}
+			if ha.Region == "" && ext.region != "" {
+				ha.Region = ext.region
+			}
 		}
 
-		if dsID := ext.datastoreID(); dsID != "" {
-			da := localAssets.getOrInit(tenantID, model.AssetTypeDatastore, dsID, ts)
-			da.Environment = pickStr(da.Environment, ext.env)
-			da.Region = pickStr(da.Region, ext.region)
-			da.Host = pickStr(da.Host, ext.dsHost)
-			if ext.dbSys != "" {
-				if da.Attrs == nil {
-					da.Attrs = map[string]string{}
+		if ext.dbSys != "" || ext.dbName != "" || ext.dbHost != "" {
+			if dsID := ext.datastoreID(); dsID != "" {
+				da := localAssets.getOrInit(tenantID, model.AssetTypeDatastore, dsID, ts)
+				if da.Environment == "" && ext.env != "" {
+					da.Environment = ext.env
 				}
-				da.Attrs["db.system"] = ext.dbSys
+				if da.Region == "" && ext.region != "" {
+					da.Region = ext.region
+				}
+				if da.Host == "" && ext.dsHost != "" {
+					da.Host = ext.dsHost
+				}
+				if ext.dbSys != "" {
+					if da.Attrs == nil {
+						da.Attrs = map[string]string{}
+					}
+					da.Attrs["db.system"] = ext.dbSys
+				}
 			}
 		}
 	}
