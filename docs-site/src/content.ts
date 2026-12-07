@@ -444,10 +444,10 @@ curl -fsS -X POST https://ingest.siembox.com/api/v1/ingest/ndjson \\
           {
             type: 'list',
             items: [
-              'Binary WAL (`SBWL` magic + Castagnoli CRC32C): every ingest batch receives a monotonic per-tenant `uint64` sequence number and fsync-safe framing. Torn trailing frames after power loss truncate cleanly on replay.',
-              'HotRing (`256 MiB` global, `64 MiB` per-tenant default): lock-lean in-memory ring serving live WebSocket `/api/v1/tail`, zero-lag SiQL queries, and O(k) trace lookups via a secondary `traceID -> slots` index (`14.1 µs` vs `2.22 ms` in v1.6.1).',
-              'Cold Parquet + `.sbidx`: flushed every `10s` or `32 MiB` into Zstd-compressed Apache Parquet files paired with `.sbidx` sidecars containing XXH3 Bloom filters (`trace_id`, `span_id`, `service`, `host`, `user`, `src_ip`) and token-to-row-group bitsets.',
-              '`CachedBlobStore` LRU Range Cache (`<DataDir>/cache/blobs`, default `1 GiB`): wraps S3/R2 with a 256 KiB aligned coalescing `RangeReaderAt` and Parquet footer tail prefetch so `parquet.OpenFile` issues 1 to 2 HTTP `Range` requests per cold segment instead of dozens of small round-trips.',
+              'Binary WAL (`SBWL` magic + Castagnoli CRC32C): every ingest batch receives a monotonic per-tenant `uint64` sequence number, coalesced 0-alloc appends (`9.52 µs`, `0 B/op`), and torn trailing frames truncate cleanly on replay.',
+              'HotRing (`256 MiB` global, `64 MiB` per-tenant default): sharded typed ring buffer serving live WebSocket `/api/v1/tail`, zero-copy `VisitLogs`/`VisitSpans`/`VisitMetrics` SiQL scans, and O(k) trace lookups via a secondary `traceID -> slots` index (`10.9 µs` vs `2.22 ms` in v1.6.1, `204x`).',
+              'Cold Parquet V2 + `.sbidx` v3: flushed into Zstd-compressed Apache Parquet files with lossless CLP template/variable shredding (binary-packed IPv4, UUID, and hex tokens), promoted `attr.*`/`attr_ip.*` columns, L0/L1/L2 compaction, and `.sbidx` v3 sidecars containing XXH3 Bloom filters and row-group bitsets.',
+              '`CachedBlobStore` LRU Range Cache (`<DataDir>/cache/blobs`, default `1 GiB`): wraps S3/R2 with a 256 KiB aligned coalescing `RangeReaderAt` and remote footer-only tail prefetch, paired with a LocalFS Parquet handle cache on local disks.',
             ],
           },
         ],
@@ -515,7 +515,21 @@ export SIEMBOX_S3_PATH_STYLE="false"`,
         blocks: [
           {
             type: 'p',
-            text: 'Control cold storage spend with per-signal retention windows, per-tenant quota ceilings, and Zstd Parquet compaction (typically 8x to 12x compression on JSON/OTLP telemetry).',
+            text: 'Control cold storage spend with per-signal retention windows, per-tenant quota ceilings, and Parquet V2 CLP shredding + L2 compaction (`11.15x` to `46.78x` measured corpus ratios):',
+          },
+          {
+            type: 'table',
+            headers: ['Workload (`BenchmarkCorpus`)', 'Ratio', 'Raw -> Stored', 'Write', 'Scan'],
+            rows: [
+              ['`waf_L0_4096`', '**46.78x**', '`8.06 MB` -> `172.3 KB`', '`274.2 MB/s`', '`1,744.7 MB/s`'],
+              ['`mixed_acme_L2_65536`', '**41.16x**', '`74.87 MB` -> `1.82 MB`', '`101.5 MB/s`', '`791.5 MB/s`'],
+              ['`cloudtrail_L0_4096`', '**41.06x**', '`4.39 MB` -> `106.8 KB`', '`184.2 MB/s`', '`1,156.8 MB/s`'],
+              ['`hostmetrics_L0_4096`', '**36.78x**', '`1.16 MB` -> `31.4 KB`', '`147.7 MB/s`', '`784.1 MB/s`'],
+              ['`ecs_L0_4096`', '**30.39x**', '`2.12 MB` -> `69.8 KB`', '`125.4 MB/s`', '`712.4 MB/s`'],
+              ['`vpcflow_L0_4096`', '**23.08x**', '`1.73 MB` -> `75.0 KB`', '`133.8 MB/s`', '`599.9 MB/s`'],
+              ['`otlp_random_ids_L0_4096`', '**12.78x**', '`1.54 MB` -> `120.3 KB`', '`109.2 MB/s`', '`764.1 MB/s`'],
+              ['`spans_L0_4096`', '**11.15x**', '`1.85 MB` -> `165.7 KB`', '`128.6 MB/s`', '`981.1 MB/s`'],
+            ],
           },
           {
             type: 'table',
@@ -816,7 +830,7 @@ jobs:
         blocks: [
           {
             type: 'p',
-            text: 'SiQL compiles equality and token predicates directly into `.sbidx` Bloom and row-group bitset pruning plans, reads cold Parquet row groups in parallel workers (`min(NumCPU, 8)`), and merges un-flushed HotRing records deduplicated by monotonic `seq`.',
+            text: 'SiQL compiles equality and token predicates directly into `.sbidx` v3 Bloom and row-group bitset pruning plans, reads cold Parquet row groups via `TryAggregateLogSegment` vectorized dictionary stats (`640 µs` on 50k rows, `622 µs` WAF segment stats) and newest-first limit pruning, and scans un-flushed HotRing records via zero-copy `Visit*` visitors (`607 µs` on 10k rows) deduplicated by monotonic `seq`.',
           },
           {
             type: 'table',
@@ -865,7 +879,7 @@ audit | where actor_type == "agent" | sort by timestamp desc | limit 50`,
           },
           {
             type: 'p',
-            text: 'At compile time, the SIEM engine partitions rules by signal (`logs`, `spans`, `any`) and extracts required literal field/substring prefilters before any RE2 regular expression executes. Benign log batches short-circuit in `125 µs` with `1 alloc` (55x faster than v1.6.1’s `6.83 ms`).',
+            text: 'At compile time, the SIEM engine partitions rules by signal (`logs`, `spans`, `any`) and extracts required literal field/substring prefilters before any RE2 regular expression executes. Benign log batches short-circuit in `97.3 µs` with `1 alloc` (`70x` faster than v1.6.1’s `6.83 ms`).',
           },
         ],
       },
@@ -1233,7 +1247,13 @@ rsync -a /var/lib/siembox/segments/ "\${BACKUP_DIR}/segments/" 2>/dev/null || tr
           },
           {
             type: 'p',
-            text: 'To upgrade `siemboxd`: back up `meta.db` and `master.key`, replace `/usr/local/bin/siemboxd`, and restart the service. All v2.x SQLite schema migrations are additive and idempotent, legacy plaintext webhook rows remain backward-readable and upgrade transparently to `enc:v1:...` on next write, and uncommitted WAL frames replay automatically on boot.',
+            text: 'To upgrade `siemboxd`: back up `meta.db` and `master.key`, replace `/usr/local/bin/siemboxd`, and restart the service. SQLite schema migrations remain additive and idempotent, legacy plaintext webhook rows remain backward-readable and upgrade transparently to `enc:v1:...` on next write, and uncommitted WAL frames replay automatically on boot.',
+          },
+          {
+            type: 'callout',
+            tone: 'warn',
+            title: 'Upgrading to v3.0.0 (Breaking Changes)',
+            text: 'v3.0.0 removes Cloudflare K2 Streams support (`k2_*` YAML keys, `SIEMBOX_K2_*` env vars, and `TenantSettings.k2_*` / `SelectedResource.attach_k2` / `k2_start_at` API/MCP fields). Remove deprecated `k2_*` keys from configuration files before restarting; existing SQLite `tenant_settings` rows retaining legacy `k2_*` columns open without manual migration. Storage backends are Local Disk (default), AWS S3, and Cloudflare R2.',
           },
         ],
       },

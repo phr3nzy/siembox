@@ -222,7 +222,7 @@ async function discoverGitHub(
   const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
-    'User-Agent': 'siembox-edge/2.4.0',
+    'User-Agent': 'siembox-edge/3.0.0',
   };
   if (token) {
     headers.Authorization = `Bearer ${token}`;
@@ -314,7 +314,7 @@ async function discoverGitLab(
 
   const headers: Record<string, string> = {
     Accept: 'application/json',
-    'User-Agent': 'siembox-edge/2.4.0',
+    'User-Agent': 'siembox-edge/3.0.0',
   };
   if (token) headers['PRIVATE-TOKEN'] = token;
 
@@ -364,7 +364,7 @@ async function discoverCloudflare(
   const headers = {
     Authorization: `Bearer ${token}`,
     Accept: 'application/json',
-    'User-Agent': 'siembox-edge/2.4.0',
+    'User-Agent': 'siembox-edge/3.0.0',
   };
 
   const resources: DiscoveredResource[] = [];

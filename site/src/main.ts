@@ -260,63 +260,63 @@ interface BenchmarkRow {
   allocDelta: string;
 }
 
-// Exact verified Wave 1 v1.6.1 -> v2.0.0 go test -bench measurements.
-const V2_BENCHMARKS: BenchmarkRow[] = [
+// Exact verified v1.6.1 -> v3.0.0 go test -bench measurements (i7-14700K, CGO_ENABLED=0).
+const V3_BENCHMARKS: BenchmarkRow[] = [
   {
     subsystem: 'Posture Fleet (20 services)',
     before: '11.15 ms',
-    after: '6.74 µs',
-    speedup: '1,654x',
-    speedupFactor: 1654,
-    allocDelta: '-99.9% allocs',
+    after: '7.79 µs',
+    speedup: '1,431x',
+    speedupFactor: 1431,
+    allocDelta: '79 allocs/op',
   },
   {
-    subsystem: 'HotRing Trace Lookup',
+    subsystem: 'Memory Trace Lookup',
     before: '2.22 ms',
-    after: '14.1 µs',
-    speedup: '158x',
-    speedupFactor: 158,
-    allocDelta: '-99.1% allocs',
-  },
-  {
-    subsystem: 'SIEM Rule Engine (benign hot path)',
-    before: '6.83 ms',
-    after: '125 µs',
-    speedup: '55x',
-    speedupFactor: 55,
-    allocDelta: '1 alloc',
-  },
-  {
-    subsystem: 'SQLite Concurrent R/W Metadata',
-    before: '108.6 µs',
-    after: '4.22 µs',
-    speedup: '26x',
-    speedupFactor: 26,
-    allocDelta: '-99.4% allocs',
+    after: '10.9 µs',
+    speedup: '204x',
+    speedupFactor: 204,
+    allocDelta: '108 allocs/op',
   },
   {
     subsystem: 'SiQL Aggregation (50k rows)',
     before: '96.9 ms',
-    after: '3.86 ms',
-    speedup: '25x',
-    speedupFactor: 25,
-    allocDelta: '-99.2% allocs',
+    after: '640 µs',
+    speedup: '151x',
+    speedupFactor: 151,
+    allocDelta: '2,563 allocs/op',
   },
   {
-    subsystem: 'Token-Pruned Parquet Scan',
+    subsystem: 'SIEM Rule Engine (benign hot path)',
+    before: '6.83 ms',
+    after: '97.3 µs',
+    speedup: '70x',
+    speedupFactor: 70,
+    allocDelta: '1 alloc (24 B)',
+  },
+  {
+    subsystem: 'SQLite Concurrent R/W Metadata',
+    before: '108.6 µs',
+    after: '4.03 µs',
+    speedup: '27x',
+    speedupFactor: 27,
+    allocDelta: '5 allocs/op',
+  },
+  {
+    subsystem: 'Token-Pruned Parquet Scan (4k rows)',
     before: '8.53 ms',
-    after: '813 µs',
-    speedup: '10.5x',
-    speedupFactor: 10.5,
-    allocDelta: '-99.6% allocs',
+    after: '351 µs',
+    speedup: '24x',
+    speedupFactor: 24,
+    allocDelta: '524 allocs/op',
   },
   {
     subsystem: 'End-to-End Coordinator Ingest',
     before: '2.33 ms',
-    after: '389 µs',
-    speedup: '6.0x',
-    speedupFactor: 6.0,
-    allocDelta: '-65% allocs',
+    after: '309 µs',
+    speedup: '7.5x',
+    speedupFactor: 7.5,
+    allocDelta: '212 allocs/op',
   },
 ];
 
@@ -575,7 +575,7 @@ function renderSite(): void {
     <main>
       <section class="hero">
         <div class="container">
-          <h1>Trace live attacks from edge to source line in one 26 MiB binary.</h1>
+          <h1>Trace live attacks from edge to source line in one 30 MiB binary.</h1>
           <p class="hero-lead">
             Siembox unifies OTLP telemetry, security posture across 7 scan categories, streaming Sigma rules, and an auditable MCP server in one static Go binary.
           </p>
@@ -597,15 +597,15 @@ function renderSite(): void {
 
           <div class="proof-ledger" aria-label="Verified ${SIEMBOX_VERSION} engineering specifications">
             <div class="proof-primary">
-              <div class="proof-primary-val">26 MiB</div>
+              <div class="proof-primary-val">30 MiB</div>
               <div class="proof-primary-lbl">Static Go binary with embedded SQLite and no external DB</div>
             </div>
             <div class="proof-cell">
-              <div class="proof-val">6.74 µs</div>
-              <div class="proof-lbl">Posture fleet build (20 services in ${SIEMBOX_VERSION})</div>
+              <div class="proof-val">46.8x</div>
+              <div class="proof-lbl">WAF log compression (41.2x mixed L2 in ${SIEMBOX_VERSION})</div>
             </div>
             <div class="proof-cell">
-              <div class="proof-val">125 µs</div>
+              <div class="proof-val">97.3 µs</div>
               <div class="proof-lbl">Benign rule check vs 6.83 ms in v1.6.1 (1 alloc)</div>
             </div>
             <div class="proof-cell">
@@ -694,11 +694,11 @@ function renderSite(): void {
 
           <div class="bench-layout">
             <div class="bench-hero-card">
-              <div class="bench-hero-value">1,654x</div>
+              <div class="bench-hero-value">1,431x</div>
               <div class="bench-hero-label">Posture fleet snapshot (20 services)</div>
-              <div class="bench-hero-delta mono">11.15 ms -> 6.74 µs · -99.9% allocs</div>
+              <div class="bench-hero-delta mono">11.15 ms -> 7.79 µs · 79 allocs/op</div>
               <p class="bench-hero-note">
-                Incremental RED rollups, batched drift SQL, epoch-invalidated singleflight cache, and O(k) HotRing trace indexing.
+                Lossless CLP columnar shredding (up to 46.8x compression), 0-alloc write buffering (9.52 µs), vectorized SiQL (640 µs on 50k rows), and O(k) trace indexing.
               </p>
             </div>
 
@@ -711,12 +711,12 @@ function renderSite(): void {
                       <th>v1.6.1</th>
                       <th>${SIEMBOX_VERSION}</th>
                       <th>Speedup</th>
-                      <th>Alloc delta</th>
+                      <th>Allocations</th>
                     </tr>
                   </thead>
                   <tbody>
-                    ${V2_BENCHMARKS.map((row) => {
-                      const pct = Math.max(8, Math.round((Math.log10(row.speedupFactor) / Math.log10(1654)) * 100));
+                    ${V3_BENCHMARKS.map((row) => {
+                      const pct = Math.max(8, Math.round((Math.log10(row.speedupFactor) / Math.log10(1431)) * 100));
                       return `
                         <tr>
                           <td class="bench-name">${escapeHtml(row.subsystem)}</td>
@@ -747,7 +747,7 @@ function renderSite(): void {
           <div class="section-head">
             <h2>Monthly S3 &amp; R2 cost estimator</h2>
             <p class="section-sub">
-              Estimate self-hosted compressed object storage with local read caching against legacy SaaS SIEM and APM list pricing.
+              Estimate self-hosted compressed object storage with local read caching against legacy SaaS SIEM and APM list pricing (measured corpus ratios span 11.15x to 46.78x; 41.16x on mixed L2 logs).
             </p>
           </div>
 
@@ -918,7 +918,7 @@ function renderSite(): void {
                 <tbody>
                   <tr>
                     <td>Runtime footprint</td>
-                    <td class="cmp-highlight">Single 26 MiB Go binary</td>
+                    <td class="cmp-highlight">Single 30 MiB Go binary</td>
                     <td>Single Rust binary</td>
                     <td>Managed SaaS</td>
                     <td>Multi-node JVM cluster</td>

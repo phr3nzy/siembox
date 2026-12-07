@@ -2910,7 +2910,7 @@ export async function testWebhook(
     const resp = await fetchImpl(targetUrl, {
       method: 'POST',
       redirect: 'manual',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'siembox-edge/2.4.0' },
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'siembox-edge/3.0.0' },
       body: JSON.stringify({
         event: 'test',
         title: 'Siembox Edge Test Sitrep',

@@ -1508,7 +1508,7 @@ export class MockServer {
         image_name: `ghcr.io/acme/${assetId}`,
         image_digest: 'sha256:abcdef1234567890',
         commit_sha: 'a1b2c3d4',
-        version: 'v2.4.0',
+        version: 'v3.0.0',
         internet_facing: assetType !== 'datastore',
         observed_hosts: ['checkout.acme.test'],
         first_seen_ts: t0 - 48 * 3_600_000_000_000,
