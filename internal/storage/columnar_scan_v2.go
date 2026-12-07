@@ -3088,7 +3088,7 @@ func (c *optStrCol) at(i int) (string, bool) {
 }
 
 func readOptStrOrDictAll(chunk parquet.ColumnChunk, numRows int, sharePage bool) (optStrCol, bool, error) {
-	if dc, ok := readDictColData(chunk, numRows, true); ok {
+	if dc, ok := readDictColData(chunk, numRows, true, false); ok {
 		return optStrCol{isDict: true, dc: dc}, true, nil
 	}
 	vals := make([]string, numRows)
@@ -3107,7 +3107,7 @@ type dictColData struct {
 	present []bool
 }
 
-func readDictColData(chunk parquet.ColumnChunk, numRows int, optional bool) (dictColData, bool) {
+func readDictColData(chunk parquet.ColumnChunk, numRows int, optional bool, synthDict bool) (dictColData, bool) {
 	pages := chunk.Pages()
 	defer func() { _ = pages.Close() }()
 
@@ -3137,17 +3137,75 @@ func readDictColData(chunk parquet.ColumnChunk, numRows int, optional bool) (dic
 			rowBase += pRows
 			continue
 		}
-		dict := page.Dictionary()
-		if dict == nil {
+		defLevels := page.DefinitionLevels()
+		if numNulls > 0 && len(defLevels) < limit {
 			parquet.Release(page)
 			return out, false
 		}
+
+		dict := page.Dictionary()
+		if dict == nil {
+			if !synthDict {
+				parquet.Release(page)
+				return out, false
+			}
+			pVals := page.Data()
+			pData, pOffs := pVals.ByteArray()
+			pBacking := string(pData)
+			if dictMap == nil {
+				dictMap = make(map[string]int32, min(numRows, 4096))
+			}
+			if numNulls == 0 {
+				if len(pOffs) <= limit {
+					parquet.Release(page)
+					return out, false
+				}
+				for i := 0; i < limit; i++ {
+					s := pBacking[pOffs[i]:pOffs[i+1]]
+					gid, ok := dictMap[s]
+					if !ok {
+						gid = int32(len(dictList))
+						dictList = append(dictList, s)
+						dictMap[s] = gid
+					}
+					codes[rowBase+i] = gid
+				}
+			} else {
+				vi := 0
+				for i := 0; i < limit; i++ {
+					if defLevels[i] != 0 {
+						if vi+1 >= len(pOffs) {
+							parquet.Release(page)
+							return out, false
+						}
+						s := pBacking[pOffs[vi]:pOffs[vi+1]]
+						vi++
+						gid, ok := dictMap[s]
+						if !ok {
+							gid = int32(len(dictList))
+							dictList = append(dictList, s)
+							dictMap[s] = gid
+						}
+						codes[rowBase+i] = gid
+					} else {
+						codes[rowBase+i] = -1
+					}
+				}
+			}
+			parquet.Release(page)
+			rowBase += pRows
+			continue
+		}
+
 		dictVals := dict.Page().Data()
 		dData, dOffs := dictVals.ByteArray()
 		dLen := len(dOffs) - 1
+		if dLen < 0 {
+			parquet.Release(page)
+			return out, false
+		}
 		pVals := page.Data()
 		idxs := pVals.Int32()
-		defLevels := page.DefinitionLevels()
 
 		dictBacking := string(dData)
 		if rowBase == 0 && pRows >= numRows {
@@ -3157,11 +3215,19 @@ func readDictColData(chunk parquet.ColumnChunk, numRows int, optional bool) (dic
 				dictList[di] = dictBacking[dOffs[di]:dOffs[di+1]]
 			}
 			if numNulls == 0 {
+				if len(idxs) < limit {
+					parquet.Release(page)
+					return out, false
+				}
 				copy(codes, idxs[:limit])
 			} else {
 				vi := 0
 				for i := 0; i < limit; i++ {
 					if defLevels[i] != 0 {
+						if vi >= len(idxs) {
+							parquet.Release(page)
+							return out, false
+						}
 						codes[i] = idxs[vi]
 						vi++
 					} else {
@@ -3190,6 +3256,10 @@ func readDictColData(chunk parquet.ColumnChunk, numRows int, optional bool) (dic
 			}
 		}
 		if numNulls == 0 {
+			if len(idxs) < limit {
+				parquet.Release(page)
+				return out, false
+			}
 			for i := 0; i < limit; i++ {
 				codes[rowBase+i] = remap[idxs[i]]
 			}
@@ -3197,6 +3267,10 @@ func readDictColData(chunk parquet.ColumnChunk, numRows int, optional bool) (dic
 			vi := 0
 			for i := 0; i < limit; i++ {
 				if defLevels[i] != 0 {
+					if vi >= len(idxs) {
+						parquet.Release(page)
+						return out, false
+					}
 					codes[rowBase+i] = remap[idxs[vi]]
 					vi++
 				} else {
@@ -3459,7 +3533,7 @@ func (e *Engine) TryAggregateLogSegment(
 			if d, ok := colCache[ci]; ok {
 				return d, true
 			}
-			d, ok := readDictColData(chunks[ci], numRows, optional)
+			d, ok := readDictColData(chunks[ci], numRows, optional, true)
 			if ok {
 				colCache[ci] = d
 			}
@@ -3669,7 +3743,7 @@ func (e *Engine) TryAggregateLogSegment(
 						if needAnyDC {
 							acc.dcBits = make([][]uint64, numAggs)
 							for ai, ag := range aggs {
-								if ag[0] == "dc" && !aggAbsent[ai] && len(aggDictCols[ai].dict) > 0 {
+								if ag[0] == "dc" && !aggAbsent[ai] && len(aggDictCols[ai].dict) > 0 && len(aggDictCols[ai].dict) <= 2048 {
 									acc.dcBits[ai] = make([]uint64, (len(aggDictCols[ai].dict)+63)/64)
 								}
 							}
@@ -3708,7 +3782,17 @@ func (e *Engine) TryAggregateLogSegment(
 							} else {
 								dcCode := aggDictCols[ai].codes[ri]
 								if dcCode >= 0 {
-									acc.dcBits[ai][dcCode>>6] |= 1 << (uint(dcCode) & 63)
+									if acc.dcBits[ai] != nil {
+										acc.dcBits[ai][dcCode>>6] |= 1 << (uint(dcCode) & 63)
+									} else {
+										if acc.dcExtra == nil {
+											acc.dcExtra = make([]map[string]struct{}, numAggs)
+										}
+										if acc.dcExtra[ai] == nil {
+											acc.dcExtra[ai] = make(map[string]struct{}, 16)
+										}
+										acc.dcExtra[ai][aggDictCols[ai].dict[dcCode]] = struct{}{}
+									}
 								}
 							}
 						}
@@ -4034,6 +4118,9 @@ func tryDirectDictTableAgg(
 			needFieldCount = true
 		} else if ag[0] == "dc" && !aggAbsent[ai] && len(aggCols[ai].dict) > 0 {
 			w := (len(aggCols[ai].dict) + 63) / 64
+			if totalSlots*w > 65536 {
+				return false
+			}
 			dcWords[ai] = w
 			dcFlats[ai] = make([]uint64, totalSlots*w)
 		}
