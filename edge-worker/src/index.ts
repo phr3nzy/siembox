@@ -132,7 +132,7 @@ export default {
       return applyCors(res, corsOrigin);
     }
 
-    // Full v3.1.0 React Console SPA served via Cloudflare Workers Static Assets
+    // Full v3.1.1 React Console SPA served via Cloudflare Workers Static Assets
     if (env.ASSETS) {
       return env.ASSETS.fetch(request);
     }
