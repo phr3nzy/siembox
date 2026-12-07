@@ -1,48 +1,32 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { SiemboxApiClient } from '../api/client';
-import { recordAgentTelemetry, updateConsoleAgentContext } from '../agent/consoleAgent';
-import type { MetricSamplePoint, MetricSeriesResponse } from '../types';
-import { escapeSiqlString, formatNsTimestamp, formatShortTime } from '../utils/format';
-import { useContainerWidth } from '../utils/useContainerWidth';
-import { IconCheck, IconChevronDown, IconEye, IconRefresh, IconTraces } from '@siembox/ui/react';
-import { ExpandableSegment } from '@siembox/ui/react';
-import { Select } from '@siembox/ui/react';
-import { Switch } from '@siembox/ui/react';
-import { toast } from '@siembox/ui/react';
-import { ChartSkeleton, SectionSpinner, TableSkeleton } from '@siembox/ui/react';
 import {
-  DataGrid,
-  DataGridBody,
-  DataGridCell,
-  DataGridCheckbox,
-  DataGridColumn,
-  DataGridEmpty,
-  DataGridHeader,
-  DataGridHeaderRow,
-  DataGridRow,
-  HoverCard,
-  HoverCardArrow,
-  HoverCardContent,
-  HoverCardTrigger,
+  ChartSkeleton,
+  IconChevronDown,
   Menu,
-  MenuCheckboxItem,
   MenuContent,
   MenuGroup,
   MenuGroupLabel,
   MenuItem,
-  MenuSeparator,
   MenuTrigger,
-  Popover,
-  PopoverArrow,
-  PopoverClose,
-  PopoverContent,
-  PopoverDescription,
-  PopoverTitle,
-  PopoverTrigger,
-  useRovingFocus,
-  useSelection,
-  type DataGridSortDirection,
+  Select,
+  Switch,
+  toast,
 } from '@siembox/ui/react';
+import type { SiemboxApiClient } from '../api/client';
+import { recordAgentTelemetry, updateConsoleAgentContext } from '../agent/consoleAgent';
+import { EmptyState, ViewHeader, useCopyFeedback, useTimeRange } from '../components/shared';
+import type { MetricSeriesResponse } from '../types';
+import { useContainerWidth } from '../utils/useContainerWidth';
+import { ExemplarsTable } from './metrics/ExemplarsTable';
+import { MetricsChart } from './metrics/MetricsChart';
+import { MetricsLegend } from './metrics/MetricsLegend';
+import {
+  CHART_HEIGHT,
+  buildMetricPromQlQuery,
+  buildMetricSiqlQuery,
+  buildMetricsChartModel,
+  type SeriesSummaryStats,
+} from './metrics/metricsUtils';
 import '../styles/views-m2b.css';
 
 interface MetricsViewProps {
@@ -55,93 +39,6 @@ interface MetricsViewProps {
   onPivotExplorer?: (query: string) => void;
 }
 
-const SERIES_COLORS = ['#38bdf8', '#a855f7', '#10b981', '#f59e0b', '#f43f5e'];
-const CHART_HEIGHT = 250;
-
-function toSeconds(ts: number): number {
-  if (ts > 1e15) return ts / 1e9;
-  if (ts > 1e12) return ts / 1e3;
-  return ts;
-}
-
-function sortIndicator(
-  activeKey: string | null,
-  activeDir: DataGridSortDirection,
-  colKey: string
-): string {
-  if (activeKey !== colKey || activeDir === 'none') return '↕';
-  return activeDir === 'ascending' ? '↑' : '↓';
-}
-
-interface SeriesSummaryStats {
-  min: number;
-  max: number;
-  avg: number;
-  latest: number;
-  p50: number | null;
-  p95: number | null;
-  p99: number | null;
-  ratePerSec: number | null;
-  samplesPerMin: number | null;
-  exemplarCount: number;
-}
-
-function computeSeriesStats(points: MetricSamplePoint[]): SeriesSummaryStats {
-  if (points.length === 0) {
-    return {
-      min: 0,
-      max: 0,
-      avg: 0,
-      latest: 0,
-      p50: null,
-      p95: null,
-      p99: null,
-      ratePerSec: null,
-      samplesPerMin: null,
-      exemplarCount: 0,
-    };
-  }
-  let min = Infinity;
-  let max = -Infinity;
-  let sum = 0;
-  const p50Vals: number[] = [];
-  const p95Vals: number[] = [];
-  const p99Vals: number[] = [];
-  let exemplarCount = 0;
-
-  for (const pt of points) {
-    if (pt.value < min) min = pt.value;
-    if (pt.value > max) max = pt.value;
-    sum += pt.value;
-    if (pt.p50 !== undefined) p50Vals.push(pt.p50);
-    if (pt.p95 !== undefined) p95Vals.push(pt.p95);
-    if (pt.p99 !== undefined) p99Vals.push(pt.p99);
-    if (pt.exemplar_trace_id) exemplarCount += 1;
-  }
-
-  const sortedVals = [...points].map((p) => p.value).sort((a, b) => a - b);
-  const medianVal = sortedVals[Math.floor(sortedVals.length / 2)] ?? 0;
-  const avgOf = (arr: number[]) =>
-    arr.length > 0 ? arr.reduce((a, b) => a + b, 0) / arr.length : null;
-
-  const first = points[0];
-  const last = points[points.length - 1];
-  const spanSec = points.length >= 2 ? toSeconds(last.timestamp) - toSeconds(first.timestamp) : 0;
-
-  return {
-    min,
-    max,
-    avg: sum / points.length,
-    latest: last.value,
-    p50: avgOf(p50Vals) ?? medianVal,
-    p95: avgOf(p95Vals),
-    p99: avgOf(p99Vals),
-    ratePerSec: spanSec > 0 ? (last.value - first.value) / spanSec : null,
-    samplesPerMin: spanSec > 0 ? (points.length / spanSec) * 60 : null,
-    exemplarCount,
-  };
-}
-
 export function MetricsView({
   api,
   initialName,
@@ -151,6 +48,9 @@ export function MetricsView({
   onJumpToTrace,
   onPivotExplorer,
 }: MetricsViewProps) {
+  const { range, getResolved } = useTimeRange();
+  const { copy } = useCopyFeedback();
+
   const [metricNames, setMetricNames] = useState<string[]>([]);
   const [selectedName, setSelectedName] = useState(initialName ?? 'http.server.duration_ms');
   const [step, setStep] = useState(initialStep ?? '1m');
@@ -158,44 +58,15 @@ export function MetricsView({
   const [showExemplarsOverlay, setShowExemplarsOverlay] = useState(true);
 
   const [seriesRes, setSeriesRes] = useState<MetricSeriesResponse | null>(null);
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-  const [scrubPoint, setScrubPoint] = useState<{
-    x: number;
-    timestamp: number;
-    rows: Array<{ service: string; color: string; pt: MetricSamplePoint }>;
-  } | null>(null);
   const [hiddenServices, setHiddenServices] = useState<Set<string>>(() => new Set());
-  const [exemplarSort, setExemplarSort] = useState<{
-    key: string | null;
-    direction: DataGridSortDirection;
-  }>({ key: null, direction: 'none' });
-
-  const [contextExemplar, setContextExemplar] = useState<{
-    service: string;
-    pt: MetricSamplePoint;
-    anchor: HTMLElement;
-  } | null>(null);
 
   const chartWrapRef = useRef<HTMLDivElement>(null);
-  const svgRef = useRef<SVGSVGElement>(null);
   const svgWidth = useContainerWidth(chartWrapRef, 760);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const seriesReqGenRef = useRef(0);
   const seriesAbortRef = useRef<AbortController | null>(null);
-
-  const seriesRoving = useRovingFocus({
-    orientation: 'horizontal',
-    loop: true,
-    remember: true,
-  });
-
-  const exemplarStripRoving = useRovingFocus({
-    orientation: 'horizontal',
-    loop: true,
-    remember: true,
-  });
 
   const pivotToExplorer = useCallback(
     (query: string) => {
@@ -212,7 +83,7 @@ export function MetricsView({
       window.history.pushState(null, '', `/explorer?${qs.toString()}`);
       window.dispatchEvent(new PopStateEvent('popstate'));
     },
-    [onPivotExplorer]
+    [onPivotExplorer],
   );
 
   const pivotToTracesService = useCallback((service: string) => {
@@ -235,14 +106,13 @@ export function MetricsView({
       });
       onJumpToTrace(traceId, spanId);
     },
-    [onJumpToTrace, selectedName]
+    [onJumpToTrace, selectedName],
   );
 
   useEffect(() => {
     updateConsoleAgentContext({ view: 'metrics' });
   }, []);
 
-  // Sync from URL back/forward navigation (including restoring defaults when query params are cleared)
   useEffect(() => {
     const nextName = initialName ?? metricNames[0] ?? 'http.server.duration_ms';
     if (nextName !== selectedName) setSelectedName(nextName);
@@ -263,7 +133,6 @@ export function MetricsView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialShowQuantiles]);
 
-  // Section 1: Metric catalog names load independently without blocking chart series
   useEffect(() => {
     let cancelled = false;
     api
@@ -285,7 +154,6 @@ export function MetricsView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api]);
 
-  // Section 2: Time-series rollup + exemplars load independently with AbortController cancellation
   const loadSeries = useCallback(async () => {
     if (!selectedName) return;
     seriesAbortRef.current?.abort();
@@ -293,12 +161,17 @@ export function MetricsView({
     seriesAbortRef.current = ctrl;
     const gen = ++seriesReqGenRef.current;
 
+    const { start_ns, end_ns } = getResolved();
+
     setLoading(true);
     setError(null);
-    setScrubPoint(null);
-    setContextExemplar(null);
     try {
-      const res = await api.getMetricSeries({ name: selectedName, step, signal: ctrl.signal });
+      const res = await api.getMetricSeries({
+        name: selectedName,
+        step,
+        ...(range !== 'all' ? { start_ns, end_ns } : {}),
+        signal: ctrl.signal,
+      });
       if (ctrl.signal.aborted || seriesReqGenRef.current !== gen) return;
       setSeriesRes(res);
     } catch (err) {
@@ -309,7 +182,7 @@ export function MetricsView({
         setLoading(false);
       }
     }
-  }, [api, selectedName, step]);
+  }, [api, selectedName, step, range, getResolved]);
 
   useEffect(() => {
     void loadSeries();
@@ -323,153 +196,17 @@ export function MetricsView({
     step?: string;
     quantiles?: boolean;
   }) => {
-    const merged = {
+    onSyncRoute?.({
       name: next.name ?? selectedName,
       step: next.step ?? step,
       quantiles: next.quantiles ?? showQuantiles,
-    };
-    onSyncRoute?.(merged);
+    });
   };
 
-  // Compute responsive SVG chart geometry matching container width 1:1
-  const chart = useMemo(() => {
-    const padL = 54;
-    const padT = 18;
-    const padB = 30;
-    const series = seriesRes?.series ?? [];
-    const padR = svgWidth >= 640 && series.length > 0 && series.length <= 4 ? 124 : 24;
-    const plotW = Math.max(120, svgWidth - padL - padR);
-    const plotH = CHART_HEIGHT - padT - padB;
-    const allPoints: Array<{ service: string; pt: MetricSamplePoint }> = [];
-    for (const s of series) {
-      for (const pt of s.points) {
-        allPoints.push({ service: s.service, pt });
-      }
-    }
-    if (allPoints.length === 0) {
-      return {
-        series: [],
-        minTs: 0,
-        maxTs: 0,
-        spanTs: 1,
-        maxVal: 100,
-        exemplars: [] as Array<{
-          service: string;
-          color: string;
-          pt: MetricSamplePoint;
-          x: number;
-          y: number;
-          isPrimaryForTrace: boolean;
-        }>,
-        padL,
-        padR,
-        padT,
-        padB,
-        plotW,
-        plotH,
-      };
-    }
-
-    const timestamps = allPoints.map((x) => x.pt.timestamp);
-    const minTs = Math.min(...timestamps);
-    const maxTs = Math.max(...timestamps);
-    const spanTs = Math.max(1, maxTs - minTs);
-
-    let maxVal = 1;
-    for (const { pt } of allPoints) {
-      maxVal = Math.max(
-        maxVal,
-        pt.value ?? 0,
-        showQuantiles ? pt.p99 ?? 0 : 0,
-        showQuantiles ? pt.p95 ?? 0 : 0
-      );
-    }
-    maxVal *= 1.12;
-
-    const toX = (ts: number) =>
-      allPoints.length === 1 || minTs === maxTs
-        ? padL + plotW / 2
-        : padL + ((ts - minTs) / spanTs) * plotW;
-    const toY = (v: number) => padT + plotH - (v / maxVal) * plotH;
-
-    const seenExemplarIds = new Set<string>();
-    const exemplars: Array<{
-      service: string;
-      color: string;
-      pt: MetricSamplePoint;
-      x: number;
-      y: number;
-      isPrimaryForTrace: boolean;
-    }> = [];
-
-    const mappedSeries = series.map((s, sIdx) => {
-      const color = SERIES_COLORS[sIdx % SERIES_COLORS.length];
-      const sorted = [...s.points].sort((a, b) => a.timestamp - b.timestamp);
-      const stats = computeSeriesStats(sorted);
-      const valPath = sorted
-        .map(
-          (p, i) => `${i === 0 ? 'M' : 'L'} ${toX(p.timestamp).toFixed(1)} ${toY(p.value).toFixed(1)}`
-        )
-        .join(' ');
-      const p95Path = sorted
-        .filter((p) => p.p95 !== undefined)
-        .map(
-          (p, i) =>
-            `${i === 0 ? 'M' : 'L'} ${toX(p.timestamp).toFixed(1)} ${toY(p.p95 ?? p.value).toFixed(1)}`
-        )
-        .join(' ');
-      const p99Path = sorted
-        .filter((p) => p.p99 !== undefined)
-        .map(
-          (p, i) =>
-            `${i === 0 ? 'M' : 'L'} ${toX(p.timestamp).toFixed(1)} ${toY(p.p99 ?? p.value).toFixed(1)}`
-        )
-        .join(' ');
-
-      for (const pt of sorted) {
-        if (pt.exemplar_trace_id) {
-          const isPrimary = !seenExemplarIds.has(pt.exemplar_trace_id);
-          seenExemplarIds.add(pt.exemplar_trace_id);
-          const yVal = showQuantiles && pt.p99 !== undefined ? pt.p99 : pt.value;
-          exemplars.push({
-            service: s.service,
-            color,
-            pt,
-            x: toX(pt.timestamp),
-            y: toY(yVal),
-            isPrimaryForTrace: isPrimary,
-          });
-        }
-      }
-
-      return {
-        service: s.service,
-        color,
-        points: sorted,
-        stats,
-        valPath,
-        p95Path,
-        p99Path,
-      };
-    });
-
-    return {
-      series: mappedSeries,
-      minTs,
-      maxTs,
-      spanTs,
-      maxVal,
-      exemplars,
-      padL,
-      padR,
-      padT,
-      padB,
-      plotW,
-      plotH,
-      toX,
-      toY,
-    };
-  }, [seriesRes, showQuantiles, svgWidth]);
+  const chart = useMemo(
+    () => buildMetricsChartModel(seriesRes, showQuantiles, svgWidth),
+    [seriesRes, showQuantiles, svgWidth],
+  );
 
   const seriesStatsByService = useMemo(() => {
     const map = new Map<string, SeriesSummaryStats>();
@@ -478,99 +215,6 @@ export function MetricsView({
     }
     return map;
   }, [chart.series]);
-
-  const sortedExemplars = useMemo(() => {
-    const list = [...chart.exemplars];
-    if (!exemplarSort.key || exemplarSort.direction === 'none') return list;
-    const mul = exemplarSort.direction === 'ascending' ? 1 : -1;
-    list.sort((a, b) => {
-      switch (exemplarSort.key) {
-        case 'timestamp':
-          return mul * (a.pt.timestamp - b.pt.timestamp);
-        case 'service':
-          return mul * a.service.localeCompare(b.service);
-        case 'value':
-          return mul * (a.pt.value - b.pt.value);
-        case 'p95':
-          return mul * ((a.pt.p95 ?? 0) - (b.pt.p95 ?? 0));
-        case 'trace':
-          return mul * (a.pt.exemplar_trace_id ?? '').localeCompare(b.pt.exemplar_trace_id ?? '');
-        default:
-          return 0;
-      }
-    });
-    return list;
-  }, [chart.exemplars, exemplarSort]);
-
-  const exemplarRowKeys = useMemo(
-    () => sortedExemplars.map((ex, i) => `${ex.pt.exemplar_trace_id ?? 'ex'}-${i}`),
-    [sortedExemplars]
-  );
-
-  const exemplarSelection = useSelection({
-    order: exemplarRowKeys,
-    multiple: true,
-  });
-
-  // Exact aspect-ratio-safe SVG coordinate conversion + strict 2D plot bounds guard
-  const handleSvgPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    const svg = svgRef.current;
-    if (!svg || chart.series.length === 0) return;
-    const rect = svg.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-
-    const scale = Math.min(rect.width / svgWidth, rect.height / CHART_HEIGHT);
-    if (scale <= 0) return;
-    const renderedW = svgWidth * scale;
-    const renderedH = CHART_HEIGHT * scale;
-    const offsetX = (rect.width - renderedW) / 2;
-    const offsetY = (rect.height - renderedH) / 2;
-
-    const localX = e.clientX - rect.left - offsetX;
-    const localY = e.clientY - rect.top - offsetY;
-    if (localX < 0 || localX > renderedW || localY < 0 || localY > renderedH) {
-      if (scrubPoint !== null) setScrubPoint(null);
-      return;
-    }
-
-    const svgX = localX / scale;
-    const svgY = localY / scale;
-    const { padL, padT, plotW, plotH } = chart;
-
-    // Strictly reject pointer positions outside the inner plot rectangle (axes, gutters, margins)
-    if (svgX < padL || svgX > padL + plotW || svgY < padT || svgY > padT + plotH) {
-      if (scrubPoint !== null) setScrubPoint(null);
-      return;
-    }
-
-    const frac = Math.max(0, Math.min(1, (svgX - padL) / plotW));
-    const targetTs = chart.minTs + frac * chart.spanTs;
-    const rows: Array<{ service: string; color: string; pt: MetricSamplePoint }> = [];
-    let snappedX = svgX;
-    let snappedTs = targetTs;
-    let bestOverallDist = Infinity;
-
-    for (const s of chart.series) {
-      if (hiddenServices.has(s.service) || s.points.length === 0) continue;
-      let best = s.points[0];
-      let bestDist = Math.abs(best.timestamp - targetTs);
-      for (const pt of s.points) {
-        const d = Math.abs(pt.timestamp - targetTs);
-        if (d < bestDist) {
-          best = pt;
-          bestDist = d;
-        }
-      }
-      rows.push({ service: s.service, color: s.color, pt: best });
-      if (bestDist < bestOverallDist) {
-        bestOverallDist = bestDist;
-        if (chart.toX) snappedX = chart.toX(best.timestamp);
-        snappedTs = best.timestamp;
-      }
-    }
-
-    setScrubPoint(rows.length > 0 ? { x: snappedX, timestamp: snappedTs, rows } : null);
-  };
 
   const toggleServiceVisibility = (svc: string) => {
     setHiddenServices((prev) => {
@@ -595,36 +239,16 @@ export function MetricsView({
     });
   };
 
-  const buildSiqlQuery = (serviceFilter?: string) => {
-    const escapedMetric = escapeSiqlString(selectedName);
-    if (serviceFilter) {
-      return `metrics | where name == "${escapedMetric}" and service == "${escapeSiqlString(serviceFilter)}" | sort by timestamp desc | limit 200`;
-    }
-    return `metrics | where name == "${escapedMetric}" | sort by timestamp desc | limit 200`;
-  };
-
-  const buildPromQlQuery = (serviceFilter?: string) => {
-    const metricIdent = selectedName.replace(/[^a-zA-Z0-9_:]/g, '_');
-    const labels = serviceFilter ? `{service="${serviceFilter}"}` : '';
-    return showQuantiles
-      ? `histogram_quantile(0.95, sum by (le, service) (rate(${metricIdent}_bucket${labels}[${step}])))`
-      : `rate(${metricIdent}${labels}[${step}])`;
-  };
-
   const copyText = (label: string, text: string) => {
     recordAgentTelemetry({
       kind: 'action',
       name: 'metrics_copy_query',
       detail: { label, metric: selectedName },
     });
-    if (navigator.clipboard?.writeText) {
-      void navigator.clipboard
-        .writeText(text)
-        .then(() => toast.success(`Copied ${label}`))
-        .catch(() => toast.info(text));
-    } else {
-      toast.info(text);
-    }
+    void copy(text, label).then((ok) => {
+      if (ok) toast.success(`Copied ${label}`);
+      else toast.info(text);
+    });
   };
 
   const exportSeries = (format: 'json' | 'csv') => {
@@ -643,7 +267,7 @@ export function MetricsView({
           })),
         },
         null,
-        2
+        2,
       );
     } else {
       mime = 'text/csv';
@@ -660,7 +284,7 @@ export function MetricsView({
               p.p99 ?? '',
               p.exemplar_trace_id ?? '',
               p.exemplar_span_id ?? '',
-            ].join(',')
+            ].join(','),
           );
         }
       }
@@ -687,32 +311,26 @@ export function MetricsView({
     }
   };
 
+  const switchTo1hStep = () => {
+    setStep('1h');
+    updateRouteParams({ step: '1h' });
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
-      <div className="sbx-view-header">
-        <div className="sbx-view-title-group">
-          <h1 className="sbx-view-title">Metrics</h1>
-          {loading && seriesRes !== null && <SectionSpinner label="Refreshing" />}
-        </div>
-        <div className="sbx-view-actions">
-          <button
-            type="button"
-            className="sbx-btn"
-            onClick={() => {
-              recordAgentTelemetry({ kind: 'action', name: 'metrics_refresh' });
-              void loadSeries();
-            }}
-            disabled={loading}
-          >
-            <IconRefresh size={13} /> Refresh
-          </button>
-        </div>
-      </div>
+      <ViewHeader
+        title="Metrics"
+        refreshing={loading && seriesRes !== null}
+        onRefresh={() => {
+          recordAgentTelemetry({ kind: 'action', name: 'metrics_refresh' });
+          void loadSeries();
+        }}
+      />
 
       <div className="sbx-panel">
         <div className="sbx-panel-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <span className="sbx-panel-title">Time series</span>
+            <h2 className="sbx-panel-title mono">{selectedName}</h2>
             <Select
               ariaLabel="Metric Name"
               mono
@@ -765,6 +383,11 @@ export function MetricsView({
               }}
               label="Overlay p95 / p99 Quantiles"
             />
+            <Switch
+              checked={showExemplarsOverlay}
+              onChange={setShowExemplarsOverlay}
+              label="Exemplars"
+            />
           </div>
 
           <Menu>
@@ -778,30 +401,30 @@ export function MetricsView({
             <MenuContent align="end" sideOffset={6}>
               <MenuGroup>
                 <MenuGroupLabel>Display</MenuGroupLabel>
-                <MenuCheckboxItem
-                  value="exemplars"
-                  checked={showExemplarsOverlay}
-                  onCheckedChange={(checked) => setShowExemplarsOverlay(checked)}
-                >
-                  Show Trace Exemplars
-                </MenuCheckboxItem>
-                <MenuItem
-                  disabled={hiddenServices.size === 0}
-                  onSelect={showAllSeries}
-                >
+                <MenuItem disabled={hiddenServices.size === 0} onSelect={showAllSeries}>
                   Show All Series ({chart.series.length})
                 </MenuItem>
               </MenuGroup>
-              <MenuSeparator />
               <MenuGroup>
                 <MenuGroupLabel>Query &amp; Export</MenuGroupLabel>
-                <MenuItem onSelect={() => copyText('SiQL query', buildSiqlQuery())}>
+                <MenuItem
+                  onSelect={() =>
+                    copyText('SiQL query', buildMetricSiqlQuery(selectedName))
+                  }
+                >
                   Copy SiQL Query
                 </MenuItem>
-                <MenuItem onSelect={() => copyText('PromQL expression', buildPromQlQuery())}>
+                <MenuItem
+                  onSelect={() =>
+                    copyText(
+                      'PromQL expression',
+                      buildMetricPromQlQuery(selectedName, step, showQuantiles),
+                    )
+                  }
+                >
                   Copy PromQL Expression
                 </MenuItem>
-                <MenuItem onSelect={() => pivotToExplorer(buildSiqlQuery())}>
+                <MenuItem onSelect={() => pivotToExplorer(buildMetricSiqlQuery(selectedName))}>
                   Open in Explorer
                 </MenuItem>
                 <MenuItem onSelect={() => exportSeries('json')}>Export Series JSON</MenuItem>
@@ -816,1042 +439,64 @@ export function MetricsView({
           className="sbx-panel-body sbx-section-dim"
           data-refreshing={loading && seriesRes !== null ? 'true' : 'false'}
         >
-          {error && <div className="sbx-toast" role="alert">{error}</div>}
+          {error && (
+            <div className="sbx-toast" role="alert">
+              {error}
+            </div>
+          )}
 
           {seriesRes === null && loading ? (
             <ChartSkeleton height={CHART_HEIGHT} variant="line" />
           ) : chart.series.length === 0 ? (
-            <div
-              style={{
-                minHeight: CHART_HEIGHT,
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 8,
-                color: 'var(--text-muted)',
-                fontSize: 12,
-                textAlign: 'center',
-              }}
-            >
-              <span>No metric samples recorded for {selectedName} at {step} rollup.</span>
-              <div className="sbx-pill-row">
-                {step !== '1h' && (
-                  <button
-                    type="button"
-                    className="sbx-btn sbx-btn-xs"
-                    onClick={() => {
-                      setStep('1h');
-                      updateRouteParams({ step: '1h' });
-                    }}
-                  >
-                    Switch to 1h step
-                  </button>
-                )}
-                <button type="button" className="sbx-btn sbx-btn-xs" onClick={loadSeries}>
-                  Refresh
-                </button>
-              </div>
-            </div>
+            <EmptyState
+              title={`No metric samples recorded for ${selectedName}`}
+              detail={`No data points found at the ${step} rollup interval.`}
+              actionLabel={step !== '1h' ? 'Switch to 1h step' : undefined}
+              onAction={step !== '1h' ? switchTo1hStep : undefined}
+            />
           ) : (
-            <svg
-              ref={svgRef}
-              viewBox={`0 0 ${svgWidth} ${CHART_HEIGHT}`}
-              style={{ width: '100%', height: CHART_HEIGHT, display: 'block', cursor: 'default' }}
-              role="img"
-              aria-label={`Time-series chart for ${selectedName}`}
-              onPointerMove={handleSvgPointerMove}
-              onPointerLeave={() => {
-                setScrubPoint(null);
-                setHoverIdx(null);
-              }}
-              onMouseLeave={() => {
-                setScrubPoint(null);
-                setHoverIdx(null);
-              }}
-            >
-              {/* Horizontal Y Gridlines */}
-              {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
-                const y = chart.padT + (1 - frac) * chart.plotH;
-                const labelVal = (chart.maxVal * frac).toFixed(1);
-                return (
-                  <g key={frac}>
-                    <line
-                      x1={chart.padL}
-                      y1={y}
-                      x2={chart.padL + chart.plotW}
-                      y2={y}
-                      stroke="var(--border-hairline)"
-                      strokeOpacity={frac === 0 ? 1 : 0.45}
-                    />
-                    <text
-                      x={chart.padL - 6}
-                      y={y + 3}
-                      textAnchor="end"
-                      fill="var(--text-muted)"
-                      fontSize={10}
-                      fontFamily="var(--font-mono)"
-                    >
-                      {labelVal}
-                    </text>
-                  </g>
-                );
-              })}
-
-              {/* Exact Plot-Area Crosshair Hit Surface */}
-              <rect
-                data-testid="metrics-plot-bounds"
-                x={chart.padL}
-                y={chart.padT}
-                width={chart.plotW}
-                height={chart.plotH}
-                fill="transparent"
-                style={{ cursor: 'crosshair' }}
-              />
-
-              {/* Multi-series Lines */}
-              {(() => {
-                const visibleSeries = chart.series.filter((s) => !hiddenServices.has(s.service));
-                const showDirectLabels =
-                  svgWidth >= 640 && visibleSeries.length > 0 && visibleSeries.length <= 4;
-                const labelYByService = new Map<string, number>();
-                if (showDirectLabels && chart.toY) {
-                  const minY = chart.padT + 10;
-                  const maxY = chart.padT + chart.plotH - 6;
-                  const minGap = 16;
-                  const candidates = visibleSeries
-                    .map((s) => {
-                      const lastPt = s.points[s.points.length - 1];
-                      if (!lastPt || !chart.toY) return null;
-                      return {
-                        service: s.service,
-                        y: Math.max(minY, Math.min(maxY, chart.toY(lastPt.value))),
-                      };
-                    })
-                    .filter((item): item is { service: string; y: number } => item !== null)
-                    .sort((a, b) => a.y - b.y);
-                  const placed: number[] = [];
-                  for (let i = 0; i < candidates.length; i++) {
-                    const prev = i === 0 ? -Infinity : placed[i - 1] + minGap;
-                    placed.push(Math.max(candidates[i].y, prev));
-                  }
-                  if (placed.length > 0 && placed[placed.length - 1] > maxY) {
-                    placed[placed.length - 1] = maxY;
-                    for (let i = placed.length - 2; i >= 0; i--) {
-                      placed[i] = Math.min(placed[i], placed[i + 1] - minGap);
-                    }
-                    if (placed[0] < minY) {
-                      placed[0] = minY;
-                      for (let i = 1; i < placed.length; i++) {
-                        placed[i] = Math.max(placed[i], placed[i - 1] + minGap);
-                      }
-                    }
-                  }
-                  for (let i = 0; i < candidates.length; i++) {
-                    if (placed[i] >= minY && placed[i] <= maxY) {
-                      labelYByService.set(candidates[i].service, placed[i]);
-                    }
-                  }
-                }
-                return visibleSeries.map((s) => {
-                  const placedY = labelYByService.get(s.service);
-                  return (
-                    <g key={s.service} pointerEvents="none">
-                      <path d={s.valPath} fill="none" stroke={s.color} strokeWidth={2.2} />
-                      {showQuantiles && s.p95Path && (
-                        <path
-                          d={s.p95Path}
-                          fill="none"
-                          stroke="var(--sev-high)"
-                          strokeWidth={1.5}
-                          strokeDasharray="5 3"
-                        />
-                      )}
-                      {showQuantiles && s.p99Path && (
-                        <path
-                          d={s.p99Path}
-                          fill="none"
-                          stroke="var(--sev-critical)"
-                          strokeWidth={1.5}
-                          strokeDasharray="2 3"
-                        />
-                      )}
-                      {placedY !== undefined && (
-                        <text
-                          x={chart.padL + chart.plotW + 8}
-                          y={placedY}
-                          textAnchor="start"
-                          dominantBaseline="central"
-                          fill={s.color}
-                          fontSize={10}
-                          fontWeight={600}
-                          fontFamily="var(--font-mono)"
-                        >
-                          {s.service} {s.stats.latest.toFixed(1)}
-                        </text>
-                      )}
-                    </g>
-                  );
-                });
-              })()}
-
-              {/* Interactive Crosshair Scrub Readout */}
-              {scrubPoint && (() => {
-                const rowLabels = scrubPoint.rows.map(
-                  (r) =>
-                    `${r.service}: ${r.pt.value.toFixed(1)}${
-                      showQuantiles && r.pt.p95 !== undefined ? ` (p95 ${r.pt.p95.toFixed(1)})` : ''
-                    }`
-                );
-                const maxLen = Math.max(14, ...rowLabels.map((l) => l.length));
-                const maxAllowedW = Math.max(140, chart.plotW - 12);
-                const cardW = Math.min(maxAllowedW, 340, Math.max(180, Math.ceil(maxLen * 6.4 + 18)));
-                const cardH = 24 + scrubPoint.rows.length * 16;
-                const maxCardX = Math.max(chart.padL + 4, chart.padL + chart.plotW - cardW);
-                const cardX = Math.min(maxCardX, Math.max(chart.padL + 4, scrubPoint.x + 10));
-
-                let minOccupiedY = Infinity;
-                if (chart.toY) {
-                  for (const r of scrubPoint.rows) {
-                    minOccupiedY = Math.min(minOccupiedY, chart.toY(r.pt.value));
-                    if (showQuantiles && r.pt.p99 !== undefined) {
-                      minOccupiedY = Math.min(minOccupiedY, chart.toY(r.pt.p99));
-                    }
-                  }
-                }
-                for (const ex of chart.exemplars) {
-                  if (ex.x >= cardX - 10 && ex.x <= cardX + cardW + 10) {
-                    minOccupiedY = Math.min(minOccupiedY, ex.y - 8);
-                  }
-                }
-                const placeLow = minOccupiedY < chart.padT + cardH + 14;
-                const cardY = placeLow
-                  ? Math.max(chart.padT + 4, chart.padT + chart.plotH - cardH - 6)
-                  : chart.padT + 4;
-
-                return (
-                  <g data-testid="metrics-scrub-tooltip" pointerEvents="none">
-                    <line
-                      x1={scrubPoint.x}
-                      y1={chart.padT}
-                      x2={scrubPoint.x}
-                      y2={chart.padT + chart.plotH}
-                      stroke="var(--border-strong)"
-                      strokeDasharray="3 3"
-                    />
-                    {hoverIdx === null && (
-                      <g transform={`translate(${cardX}, ${cardY})`}>
-                        <rect
-                          width={cardW}
-                          height={cardH}
-                          rx={5}
-                          fill="var(--bg-elevated)"
-                          stroke="var(--border-strong)"
-                        />
-                        <text
-                          x={8}
-                          y={15}
-                          fill="var(--text-muted)"
-                          fontSize={10}
-                          fontFamily="var(--font-mono)"
-                        >
-                          {formatShortTime(scrubPoint.timestamp)}
-                        </text>
-                        {scrubPoint.rows.map((r, rIdx) => (
-                          <text
-                            key={r.service}
-                            x={8}
-                            y={31 + rIdx * 16}
-                            fill={r.color}
-                            fontSize={10}
-                            fontFamily="var(--font-mono)"
-                          >
-                            {rowLabels[rIdx]}
-                          </text>
-                        ))}
-                      </g>
-                    )}
-                  </g>
-                );
-              })()}
-
-              {/* Clickable Trace Exemplar Diamonds */}
-              {showExemplarsOverlay &&
-                chart.exemplars
-                  .filter((ex) => !hiddenServices.has(ex.service))
-                  .map((ex, idx) => {
-                    const r = hoverIdx === idx ? 7.5 : 5.5;
-                    const tipY = ex.y - 48 < chart.padT ? ex.y + 12 : ex.y - 48;
-                    return (
-                      <g
-                        key={`${ex.pt.exemplar_trace_id}-${idx}`}
-                        className="sbx-exemplar-node"
-                        data-testid={
-                          ex.isPrimaryForTrace
-                            ? `exemplar-${ex.pt.exemplar_trace_id}`
-                            : undefined
-                        }
-                        role="button"
-                        tabIndex={0}
-                        aria-label={`Jump to exemplar trace ${ex.pt.exemplar_trace_id} (row ${idx + 1})`}
-                        style={{ cursor: 'pointer' }}
-                        onMouseEnter={() => setHoverIdx(idx)}
-                        onMouseLeave={() => setHoverIdx(null)}
-                        onFocus={() => setHoverIdx(idx)}
-                        onBlur={() => setHoverIdx(null)}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          if (chartWrapRef.current) {
-                            setContextExemplar({
-                              service: ex.service,
-                              pt: ex.pt,
-                              anchor: chartWrapRef.current,
-                            });
-                          }
-                        }}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          jumpToTraceWithTelemetry(ex.pt.exemplar_trace_id!, ex.pt.exemplar_span_id);
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            jumpToTraceWithTelemetry(
-                              ex.pt.exemplar_trace_id!,
-                              ex.pt.exemplar_span_id
-                            );
-                          }
-                        }}
-                      >
-                        <circle cx={ex.x} cy={ex.y} r={12} fill="transparent" />
-                        <polygon
-                          points={`${ex.x},${ex.y - r} ${ex.x + r},${ex.y} ${ex.x},${ex.y + r} ${ex.x - r},${ex.y}`}
-                          fill="var(--sev-critical)"
-                          stroke="#ffffff"
-                          strokeWidth={1.3}
-                        />
-                        {hoverIdx === idx && (() => {
-                          const tipW = Math.min(236, Math.max(140, chart.plotW - 4));
-                          const tipX = Math.min(
-                            Math.max(chart.padL, chart.padL + chart.plotW - tipW),
-                            Math.max(chart.padL, ex.x - tipW / 2)
-                          );
-                          return (
-                            <g aria-hidden="true" pointerEvents="none" transform={`translate(${tipX}, ${tipY})`}>
-                              <rect
-                                width={tipW}
-                                height={38}
-                                rx={4}
-                                fill="var(--bg-elevated)"
-                                stroke="var(--accent-cyan)"
-                              />
-                              <text
-                                x={8}
-                                y={15}
-                                fill="var(--text-primary)"
-                                fontSize={10}
-                                fontFamily="var(--font-mono)"
-                              >
-                                {ex.service} · {ex.pt.value.toFixed(1)}
-                                {ex.pt.p99 !== undefined ? ` (p99 ${ex.pt.p99.toFixed(1)})` : ''}
-                              </text>
-                              <text
-                                x={8}
-                                y={29}
-                                fill="var(--text-muted)"
-                                fontSize={9.5}
-                                fontFamily="var(--font-mono)"
-                              >
-                                {ex.pt.exemplar_trace_id?.slice(0, 10)}…
-                                {ex.pt.exemplar_span_id ? ` · ${ex.pt.exemplar_span_id.slice(0, 8)}` : ''}
-                              </text>
-                            </g>
-                          );
-                        })()}
-                      </g>
-                    );
-                  })}
-
-              {/* X-axis Start/End Timestamps */}
-              {chart.minTs > 0 && (
-                <>
-                  <text
-                    x={chart.padL}
-                    y={CHART_HEIGHT - 8}
-                    fill="var(--text-muted)"
-                    fontSize={10}
-                    fontFamily="var(--font-mono)"
-                  >
-                    {formatShortTime(chart.minTs)}
-                  </text>
-                  <text
-                    x={chart.padL + chart.plotW}
-                    y={CHART_HEIGHT - 8}
-                    textAnchor="end"
-                    fill="var(--text-muted)"
-                    fontSize={10}
-                    fontFamily="var(--font-mono)"
-                  >
-                    {formatShortTime(chart.maxTs)}
-                  </text>
-                </>
-              )}
-            </svg>
+            <MetricsChart
+              selectedName={selectedName}
+              chart={chart}
+              svgWidth={svgWidth}
+              showQuantiles={showQuantiles}
+              showExemplarsOverlay={showExemplarsOverlay}
+              hiddenServices={hiddenServices}
+              chartWrapRef={chartWrapRef}
+              onJumpToTrace={jumpToTraceWithTelemetry}
+              onPivotExplorer={pivotToExplorer}
+            />
           )}
 
-          {/* Controlled Popover for right-clicked SVG Exemplar diamond */}
-          <Popover
-            open={contextExemplar !== null}
-            onOpenChange={(open) => {
-              if (!open) setContextExemplar(null);
-            }}
-          >
-            <PopoverContent
-              anchor={contextExemplar?.anchor ?? null}
-              side="top"
-              align="center"
-              className="sbx-m2b-popover-wide"
-            >
-              {contextExemplar && (
-                <>
-                  <PopoverArrow />
-                  <div className="sbx-topbar-popover-head">
-                    <PopoverTitle>Exemplar Preview · {contextExemplar.service}</PopoverTitle>
-                    <PopoverClose aria-label="Close exemplar diamond preview">×</PopoverClose>
-                  </div>
-                  <PopoverDescription>
-                    Trace sample captured at {formatNsTimestamp(contextExemplar.pt.timestamp)}.
-                  </PopoverDescription>
-                  <div className="sbx-ui-card-meta" style={{ marginTop: 8 }}>
-                    <div className="sbx-ui-card-row">
-                      <span>Sample value</span>
-                      <span className="mono">{contextExemplar.pt.value.toFixed(2)}</span>
-                    </div>
-                    <div className="sbx-ui-card-row">
-                      <span>p95 / p99</span>
-                      <span className="mono">
-                        {contextExemplar.pt.p95?.toFixed(1) ?? '—'} /{' '}
-                        {contextExemplar.pt.p99?.toFixed(1) ?? '—'}
-                      </span>
-                    </div>
-                    <div className="sbx-ui-card-row">
-                      <span>Trace ID</span>
-                      <span className="mono">{contextExemplar.pt.exemplar_trace_id}</span>
-                    </div>
-                  </div>
-                  <div className="sbx-m2b-popover-actions">
-                    <button
-                      type="button"
-                      className="sbx-btn sbx-btn-primary sbx-btn-xs"
-                      onClick={() => {
-                        const pt = contextExemplar.pt;
-                        setContextExemplar(null);
-                        jumpToTraceWithTelemetry(pt.exemplar_trace_id!, pt.exemplar_span_id);
-                      }}
-                    >
-                      Inspect Waterfall
-                    </button>
-                    <button
-                      type="button"
-                      className="sbx-btn sbx-btn-xs"
-                      onClick={() => {
-                        const tid = contextExemplar.pt.exemplar_trace_id ?? '';
-                        setContextExemplar(null);
-                        pivotToExplorer(
-                          `logs | where trace_id == "${escapeSiqlString(tid)}" | sort by timestamp desc | limit 200`
-                        );
-                      }}
-                    >
-                      Logs SiQL
-                    </button>
-                  </div>
-                </>
-              )}
-            </PopoverContent>
-          </Popover>
-
-          {/* Interactive Series Legend Strip with Roving Focus & HoverCard Stats */}
-          <div className="sbx-m2b-chip-strip" role="group" aria-label="Chart series legend">
-            {chart.series.map((s, idx) => {
-              const isHidden = hiddenServices.has(s.service);
-              const { stats } = s;
-              return (
-                <HoverCard key={s.service} delay={240} closeDelay={110}>
-                  <HoverCardTrigger
-                    render={
-                      <button
-                        type="button"
-                        className="sbx-chip"
-                        aria-pressed={!isHidden}
-                        aria-label={`${s.service}${s.points.length > 0 ? ` ${stats.latest.toFixed(1)}` : ''} — Toggle series visibility`}
-                        {...seriesRoving.getItemProps<HTMLButtonElement>(s.service, {
-                          preferred: idx === 0,
-                          props: {
-                            style: { opacity: isHidden ? 0.45 : 1 },
-                            onClick: () => {
-                              seriesRoving.remember(s.service);
-                              toggleServiceVisibility(s.service);
-                            },
-                          },
-                        })}
-                      >
-                        <span
-                          style={{ width: 8, height: 8, borderRadius: 2, background: s.color }}
-                        />
-                        <span>{s.service}</span>
-                        {!(svgWidth >= 640 && chart.series.filter((item) => !hiddenServices.has(item.service)).length <= 4) &&
-                          s.points.length > 0 && <span> {stats.latest.toFixed(1)}</span>}
-                      </button>
-                    }
-                  />
-                  <HoverCardContent side="top" align="start" className="sbx-m2b-popover-wide">
-                    <HoverCardArrow />
-                    <div className="sbx-ui-card-meta">
-                      <div className="sbx-ui-card-title">
-                        {s.service} · {selectedName}
-                      </div>
-                      <div className="sbx-ui-card-row">
-                        <span>min / avg / max</span>
-                        <span className="mono">
-                          {stats.min.toFixed(1)} / {stats.avg.toFixed(1)} / {stats.max.toFixed(1)}
-                        </span>
-                      </div>
-                      <div className="sbx-ui-card-row">
-                        <span>p50 / p95 / p99</span>
-                        <span className="mono">
-                          {stats.p50 !== null ? stats.p50.toFixed(1) : '—'} /{' '}
-                          {stats.p95 !== null ? stats.p95.toFixed(1) : '—'} /{' '}
-                          {stats.p99 !== null ? stats.p99.toFixed(1) : '—'}
-                        </span>
-                      </div>
-                      <div className="sbx-ui-card-row">
-                        <span>Rate / Cadence</span>
-                        <span className="mono">
-                          {stats.ratePerSec !== null
-                            ? (() => {
-                                const normRate = Math.abs(stats.ratePerSec) < 0.005 ? 0 : stats.ratePerSec;
-                                return `${normRate > 0 ? '+' : ''}${normRate.toFixed(2)}/s`;
-                              })()
-                            : '—'}{' '}
-                          ·{' '}
-                          {stats.samplesPerMin !== null
-                            ? `${stats.samplesPerMin.toFixed(1)} samp/m`
-                            : `${s.points.length} pts`}
-                        </span>
-                      </div>
-                      <div className="sbx-ui-card-row">
-                        <span>Trace exemplars</span>
-                        <span className="mono">{stats.exemplarCount}</span>
-                      </div>
-                      <div className="sbx-m2b-popover-actions">
-                        <button
-                          type="button"
-                          className="sbx-btn sbx-btn-xs"
-                          onClick={() => pivotToExplorer(buildSiqlQuery(s.service))}
-                        >
-                          Open in Explorer
-                        </button>
-                        <button
-                          type="button"
-                          className="sbx-btn sbx-btn-xs"
-                          onClick={() => pivotToTracesService(s.service)}
-                        >
-                          Traces
-                        </button>
-                      </div>
-                    </div>
-                  </HoverCardContent>
-                </HoverCard>
-              );
-            })}
-
-            {hiddenServices.size > 0 && (
-              <button
-                type="button"
-                className="sbx-btn sbx-btn-compact"
-                aria-label="Restore all hidden series"
-                {...seriesRoving.getItemProps<HTMLButtonElement>('__show_all__', {
-                  props: { onClick: showAllSeries },
-                })}
-              >
-                Show all
-              </button>
-            )}
-
-            {showQuantiles && (
-              <>
-                <span className="mono" style={{ color: 'var(--sev-high)' }}>
-                  -- p95
-                </span>
-                <span className="mono" style={{ color: 'var(--sev-critical-text)' }}>
-                  ·· p99
-                </span>
-              </>
-            )}
-            <span className="mono" style={{ color: 'var(--sev-critical-text)' }}>
-              ◆ Exemplar
-            </span>
-          </div>
-
-          {/* Interactive Exemplar Preview Quick-Strip */}
-          {chart.exemplars.length > 0 && (
-            <div
-              className="sbx-m2b-exemplar-quick-strip"
-              role="group"
-              aria-label="Quick exemplar trace previews"
-            >
-              <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                Exemplar previews:
-              </span>
-              {chart.exemplars.slice(0, 6).map((ex, idx) => {
-                const traceId = ex.pt.exemplar_trace_id ?? `ex-${idx}`;
-                const seriesStats = seriesStatsByService.get(ex.service);
-                const delta =
-                  seriesStats !== undefined ? ex.pt.value - seriesStats.avg : null;
-                return (
-                  <Popover key={`${traceId}-${idx}`}>
-                    <PopoverTrigger
-                      render={
-                        <button
-                          type="button"
-                          className="sbx-badge sbx-badge-low"
-                          aria-label={`${ex.service} ${ex.pt.value.toFixed(1)} — Preview exemplar ${traceId} (#${idx + 1})`}
-                          {...exemplarStripRoving.getItemProps<HTMLButtonElement>(
-                            `${traceId}-${idx}`,
-                            {
-                              preferred: idx === 0,
-                              props: {
-                                onClick: () => exemplarStripRoving.remember(`${traceId}-${idx}`),
-                              },
-                            }
-                          )}
-                        >
-                          <span aria-hidden="true">◆</span> {ex.service} {ex.pt.value.toFixed(1)}
-                        </button>
-                      }
-                    />
-                    <PopoverContent side="top" align="start" className="sbx-m2b-popover-wide">
-                      <PopoverArrow />
-                      <div className="sbx-topbar-popover-head">
-                        <PopoverTitle>Exemplar · {ex.service}</PopoverTitle>
-                        <PopoverClose aria-label={`Close preview for ${traceId}`}>×</PopoverClose>
-                      </div>
-                      <PopoverDescription>
-                        Trace sample captured at {formatNsTimestamp(ex.pt.timestamp)}.
-                      </PopoverDescription>
-                      <div className="sbx-ui-card-meta" style={{ marginTop: 8 }}>
-                        <div className="sbx-ui-card-row">
-                          <span>Sample / Series avg</span>
-                          <span className="mono">
-                            {ex.pt.value.toFixed(2)}
-                            {delta !== null
-                              ? ` (${delta >= 0 ? '+' : ''}${delta.toFixed(1)})`
-                              : ''}
-                          </span>
-                        </div>
-                        <div className="sbx-ui-card-row">
-                          <span>p50 / p95 / p99</span>
-                          <span className="mono">
-                            {ex.pt.p50?.toFixed(1) ?? '—'} / {ex.pt.p95?.toFixed(1) ?? '—'} /{' '}
-                            {ex.pt.p99?.toFixed(1) ?? '—'}
-                          </span>
-                        </div>
-                        <div className="sbx-ui-card-row">
-                          <span>Trace ID</span>
-                          <span className="mono">{traceId}</span>
-                        </div>
-                        {ex.pt.exemplar_span_id && (
-                          <div className="sbx-ui-card-row">
-                            <span>Span ID</span>
-                            <span className="mono">{ex.pt.exemplar_span_id}</span>
-                          </div>
-                        )}
-                      </div>
-                      <div className="sbx-m2b-popover-actions">
-                        <button
-                          type="button"
-                          className="sbx-btn sbx-btn-primary sbx-btn-xs"
-                          onClick={() =>
-                            jumpToTraceWithTelemetry(
-                              ex.pt.exemplar_trace_id!,
-                              ex.pt.exemplar_span_id
-                            )
-                          }
-                        >
-                          Inspect Waterfall
-                        </button>
-                        <button
-                          type="button"
-                          className="sbx-btn sbx-btn-xs"
-                          onClick={() => copyText('Trace ID', traceId)}
-                        >
-                          Copy Trace ID
-                        </button>
-                        <button
-                          type="button"
-                          className="sbx-btn sbx-btn-xs"
-                          onClick={() =>
-                            pivotToExplorer(
-                              `logs | where trace_id == "${escapeSiqlString(traceId)}" | sort by timestamp desc | limit 200`
-                            )
-                          }
-                        >
-                          Logs SiQL
-                        </button>
-                      </div>
-                    </PopoverContent>
-                  </Popover>
-                );
-              })}
-            </div>
-          )}
+          <MetricsLegend
+            selectedName={selectedName}
+            chart={chart}
+            svgWidth={svgWidth}
+            showQuantiles={showQuantiles}
+            showExemplarsOverlay={showExemplarsOverlay}
+            hiddenServices={hiddenServices}
+            onToggleService={toggleServiceVisibility}
+            onShowAll={showAllSeries}
+            onPivotExplorer={pivotToExplorer}
+            onPivotTracesService={pivotToTracesService}
+          />
         </div>
       </div>
 
-      {/* Captured Exemplars Table (Sortable & Selectable DataGrid with HoverCard & Popover previews) */}
-      <div
-        className="sbx-panel sbx-section-dim"
-        data-refreshing={loading && seriesRes !== null ? 'true' : 'false'}
-      >
-        <div className="sbx-panel-header">
-          <span className="sbx-panel-title">
-            Trace exemplars ({seriesRes === null && loading ? '…' : chart.exemplars.length})
-          </span>
-          {exemplarSelection.selected.length > 0 && (
-            <div className="sbx-m2b-header-bulk">
-              <span className="mono">{exemplarSelection.selected.length} selected</span>
-              <button
-                type="button"
-                className="sbx-btn sbx-btn-compact"
-                onClick={() => {
-                  const traceIds = exemplarSelection.selected
-                    .map((key) => {
-                      const idx = exemplarRowKeys.indexOf(key);
-                      return idx >= 0 ? sortedExemplars[idx]?.pt.exemplar_trace_id : undefined;
-                    })
-                    .filter((id): id is string => Boolean(id));
-                  if (traceIds.length === 0) return;
-                  const pred = traceIds
-                    .map((id) => `trace_id == "${escapeSiqlString(id)}"`)
-                    .join(' or ');
-                  pivotToExplorer(`logs | where ${pred} | sort by timestamp desc | limit 200`);
-                }}
-              >
-                Open in Explorer
-              </button>
-              <button
-                type="button"
-                className="sbx-btn sbx-btn-compact"
-                onClick={() => exemplarSelection.setSelected([])}
-              >
-                Clear
-              </button>
-            </div>
-          )}
-        </div>
-
-        <div className="sbx-m2b-grid-wrap sbx-scroll-x" style={{ minHeight: 168 }}>
-          {seriesRes === null && loading ? (
-            <div className="sbx-table-wrap sbx-table-scroll-sm">
-              <table className="sbx-table">
-                <tbody>
-                  <TableSkeleton columns={7} rows={4} />
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <DataGrid
-              className="sbx-m2b-grid sbx-m2b-grid-exemplars"
-              aria-label="Trace exemplars"
-              multiple
-              value={exemplarSelection.selected}
-              onValueChange={(next) => exemplarSelection.setSelected(next)}
-              sortKey={exemplarSort.key}
-              sortDir={exemplarSort.direction}
-              onSortChange={(sort) => {
-                setExemplarSort(sort);
-                recordAgentTelemetry({
-                  kind: 'action',
-                  name: 'metrics_exemplars_sort',
-                  detail: sort,
-                });
-              }}
-            >
-              <DataGridHeader>
-                <DataGridHeaderRow>
-                  <DataGridColumn value="select" aria-label="Select all exemplars">
-                    <button
-                      type="button"
-                      role="checkbox"
-                      data-slot="data-grid-checkbox"
-                      className="sbx-ui-data-grid-checkbox"
-                      aria-label="Toggle all trace exemplars"
-                      aria-checked={
-                        sortedExemplars.length > 0 &&
-                        exemplarSelection.selected.length === sortedExemplars.length
-                          ? 'true'
-                          : exemplarSelection.selected.length > 0
-                          ? 'mixed'
-                          : 'false'
-                      }
-                      data-checked={
-                        sortedExemplars.length > 0 &&
-                        exemplarSelection.selected.length === sortedExemplars.length
-                          ? ''
-                          : undefined
-                      }
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        exemplarSelection.toggleAll();
-                      }}
-                    >
-                      {sortedExemplars.length > 0 &&
-                      exemplarSelection.selected.length === sortedExemplars.length ? (
-                        <IconCheck size={11} />
-                      ) : null}
-                    </button>
-                  </DataGridColumn>
-                  <DataGridColumn value="timestamp" sortable>
-                    Timestamp {sortIndicator(exemplarSort.key, exemplarSort.direction, 'timestamp')}
-                  </DataGridColumn>
-                  <DataGridColumn value="service" sortable>
-                    Service {sortIndicator(exemplarSort.key, exemplarSort.direction, 'service')}
-                  </DataGridColumn>
-                  <DataGridColumn value="value" sortable>
-                    Sample Value {sortIndicator(exemplarSort.key, exemplarSort.direction, 'value')}
-                  </DataGridColumn>
-                  <DataGridColumn value="p95" sortable>
-                    p95 / p99 {sortIndicator(exemplarSort.key, exemplarSort.direction, 'p95')}
-                  </DataGridColumn>
-                  <DataGridColumn value="trace" sortable>
-                    Trace ID {sortIndicator(exemplarSort.key, exemplarSort.direction, 'trace')}
-                  </DataGridColumn>
-                  <DataGridColumn value="span">Span ID</DataGridColumn>
-                  <DataGridColumn value="actions" aria-label="Exemplar actions" />
-                </DataGridHeaderRow>
-              </DataGridHeader>
-              <DataGridBody>
-                {sortedExemplars.length === 0 ? (
-                  <DataGridEmpty>
-                    <span>No trace exemplars in current window.</span>
-                    {step !== '1h' && (
-                      <button
-                        type="button"
-                        className="sbx-btn sbx-btn-xs"
-                        style={{ marginLeft: 8 }}
-                        onClick={() => {
-                          setStep('1h');
-                          updateRouteParams({ step: '1h' });
-                        }}
-                      >
-                        Switch to 1h step
-                      </button>
-                    )}
-                  </DataGridEmpty>
-                ) : (
-                  sortedExemplars.map((ex, i) => {
-                    const rowKey = `${ex.pt.exemplar_trace_id ?? 'ex'}-${i}`;
-                    const traceId = ex.pt.exemplar_trace_id ?? '';
-                    const seriesStats = seriesStatsByService.get(ex.service);
-                    return (
-                      <DataGridRow key={rowKey} value={rowKey}>
-                        <DataGridCell>
-                          <DataGridCheckbox
-                            value={rowKey}
-                            aria-label={`Select exemplar ${traceId} row ${i + 1}`}
-                          >
-                            {exemplarSelection.isSelected(rowKey) ? <IconCheck size={11} /> : null}
-                          </DataGridCheckbox>
-                        </DataGridCell>
-                        <DataGridCell className="mono" title={formatNsTimestamp(ex.pt.timestamp)}>
-                          <ExpandableSegment>{formatNsTimestamp(ex.pt.timestamp).slice(11, 19)}</ExpandableSegment>
-                        </DataGridCell>
-                        <DataGridCell className="mono">
-                          <button
-                            type="button"
-                            className="sbx-m2b-inline-btn"
-                            style={{ maxWidth: '100%' }}
-                            aria-label={`${ex.service} — Traces for ${ex.service} row ${i + 1}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              pivotToTracesService(ex.service);
-                            }}
-                          >
-                            <ExpandableSegment>{ex.service}</ExpandableSegment>
-                          </button>
-                        </DataGridCell>
-                        <DataGridCell className="mono">{ex.pt.value.toFixed(1)}</DataGridCell>
-                        <DataGridCell className="mono">
-                          {ex.pt.p95?.toFixed(1) ?? '—'} / {ex.pt.p99?.toFixed(1) ?? '—'}
-                        </DataGridCell>
-                        <DataGridCell className="mono">
-                          <HoverCard delay={240} closeDelay={100}>
-                            <HoverCardTrigger
-                              render={
-                                <button
-                                  type="button"
-                                  className="sbx-link-btn"
-                                  style={{ width: '100%', textAlign: 'left' }}
-                                  aria-label={`${traceId} — Jump to trace row ${i + 1}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    jumpToTraceWithTelemetry(traceId, ex.pt.exemplar_span_id);
-                                  }}
-                                >
-                                  <ExpandableSegment>{traceId}</ExpandableSegment>
-                                </button>
-                              }
-                            />
-                            <HoverCardContent side="top" align="start" stopPropagation>
-                              <HoverCardArrow />
-                              <div className="sbx-ui-card-meta">
-                                <div className="sbx-ui-card-title">Trace Exemplar Preview</div>
-                                <div className="sbx-ui-card-row">
-                                  <span>Service</span>
-                                  <span className="mono">{ex.service}</span>
-                                </div>
-                                <div className="sbx-ui-card-row">
-                                  <span>Sample / Avg</span>
-                                  <span className="mono">
-                                    {ex.pt.value.toFixed(2)} /{' '}
-                                    {seriesStats ? seriesStats.avg.toFixed(2) : '—'}
-                                  </span>
-                                </div>
-                                <div className="sbx-ui-card-row">
-                                  <span>p95 / p99</span>
-                                  <span className="mono">
-                                    {ex.pt.p95?.toFixed(1) ?? '—'} / {ex.pt.p99?.toFixed(1) ?? '—'}
-                                  </span>
-                                </div>
-                                <div className="sbx-m2b-card-note">
-                                  Click to jump directly to trace waterfall.
-                                </div>
-                              </div>
-                            </HoverCardContent>
-                          </HoverCard>
-                        </DataGridCell>
-                        <DataGridCell className="mono">
-                          {ex.pt.exemplar_span_id ? (
-                            <button
-                              type="button"
-                              className="sbx-link-btn mono"
-                              style={{ width: '100%', textAlign: 'left', overflow: 'hidden', display: 'block' }}
-                              aria-label={`${ex.pt.exemplar_span_id} — Jump to span row ${i + 1}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                jumpToTraceWithTelemetry(traceId, ex.pt.exemplar_span_id);
-                              }}
-                            >
-                              <ExpandableSegment>{ex.pt.exemplar_span_id}</ExpandableSegment>
-                            </button>
-                          ) : (
-                            '—'
-                          )}
-                        </DataGridCell>
-                        <DataGridCell style={{ textAlign: 'right' }}>
-                          <div className="sbx-m2b-row-actions">
-                            <Popover>
-                              <PopoverTrigger
-                                stopPropagation
-                                render={
-                                  <button
-                                    type="button"
-                                    className="sbx-btn sbx-btn-xs"
-                                    aria-label={`Preview exemplar ${traceId} row ${i + 1}`}
-                                  >
-                                    <IconEye size={11} /> Preview
-                                  </button>
-                                }
-                              />
-                              <PopoverContent
-                                side="top"
-                                align="end"
-                                className="sbx-m2b-popover-wide"
-                                stopPropagation
-                              >
-                                <PopoverArrow />
-                                <div className="sbx-topbar-popover-head">
-                                  <PopoverTitle>Exemplar · {ex.service}</PopoverTitle>
-                                  <PopoverClose aria-label={`Close exemplar row preview ${i + 1}`}>
-                                    ×
-                                  </PopoverClose>
-                                </div>
-                                <div className="sbx-ui-card-meta">
-                                  <div className="sbx-ui-card-row">
-                                    <span>Metric</span>
-                                    <span className="mono">{selectedName}</span>
-                                  </div>
-                                  <div className="sbx-ui-card-row">
-                                    <span>Timestamp</span>
-                                    <span className="mono">{formatNsTimestamp(ex.pt.timestamp)}</span>
-                                  </div>
-                                  <div className="sbx-ui-card-row">
-                                    <span>Value / p95 / p99</span>
-                                    <span className="mono">
-                                      {ex.pt.value.toFixed(1)} / {ex.pt.p95?.toFixed(1) ?? '—'} /{' '}
-                                      {ex.pt.p99?.toFixed(1) ?? '—'}
-                                    </span>
-                                  </div>
-                                  <div className="sbx-ui-card-row">
-                                    <span>Trace ID</span>
-                                    <span className="mono">{traceId}</span>
-                                  </div>
-                                </div>
-                                <div className="sbx-m2b-popover-actions">
-                                  <button
-                                    type="button"
-                                    className="sbx-btn sbx-btn-primary sbx-btn-xs"
-                                    onClick={() =>
-                                      jumpToTraceWithTelemetry(traceId, ex.pt.exemplar_span_id)
-                                    }
-                                  >
-                                    Inspect Waterfall
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="sbx-btn sbx-btn-xs"
-                                    onClick={() =>
-                                      pivotToExplorer(
-                                        `logs | where trace_id == "${escapeSiqlString(traceId)}" | sort by timestamp desc | limit 200`
-                                      )
-                                    }
-                                  >
-                                    Logs SiQL
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="sbx-btn sbx-btn-xs"
-                                    onClick={() => copyText('Trace ID', traceId)}
-                                  >
-                                    Copy ID
-                                  </button>
-                                </div>
-                              </PopoverContent>
-                            </Popover>
-
-                            <button
-                              type="button"
-                              className="sbx-btn sbx-btn-primary sbx-btn-xs"
-                              aria-label={`Inspect Waterfall for ${traceId} row ${i + 1}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                jumpToTraceWithTelemetry(traceId, ex.pt.exemplar_span_id);
-                              }}
-                            >
-                              <IconTraces size={11} /> Inspect Waterfall
-                            </button>
-                          </div>
-                        </DataGridCell>
-                      </DataGridRow>
-                    );
-                  })
-                )}
-              </DataGridBody>
-            </DataGrid>
-          )}
-        </div>
-      </div>
+      <ExemplarsTable
+        selectedName={selectedName}
+        step={step}
+        loading={loading}
+        seriesRes={seriesRes}
+        chartHasSeries={chart.series.length > 0}
+        exemplars={chart.exemplars}
+        seriesStatsByService={seriesStatsByService}
+        onSwitchTo1hStep={switchTo1hStep}
+        onJumpToTrace={jumpToTraceWithTelemetry}
+        onPivotTracesService={pivotToTracesService}
+        onPivotExplorer={pivotToExplorer}
+        onCopyText={copyText}
+      />
     </div>
   );
 }
