@@ -135,7 +135,7 @@ jobs:
             exit 1
           fi
       - name: Deploy edge-worker to Cloudflare
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@v4
         with:
           workingDirectory: edge-worker
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -171,7 +171,7 @@ jobs:
             exit 1
           fi
       - name: Deploy docs-site to Cloudflare
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@v4
         with:
           workingDirectory: docs-site
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -207,7 +207,7 @@ jobs:
             exit 1
           fi
       - name: Deploy site to Cloudflare
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@v4
         with:
           workingDirectory: site
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
