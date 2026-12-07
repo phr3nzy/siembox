@@ -17,7 +17,9 @@ import (
 // for the isolated --metrics-addr listener (never colliding with the Console SPA /metrics route).
 func (s *Server) PrometheusHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/metrics", s.writePrometheusMetrics)
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		s.writePrometheusMetrics(w, r, true, "")
+	})
 	return mux
 }
 
@@ -26,7 +28,7 @@ func (s *Server) handlePrometheusMetrics(w http.ResponseWriter, r *http.Request)
 	metricsToken := strings.TrimSpace(s.cfg.MetricsToken)
 	rawTok := extractToken(r)
 	if metricsToken != "" && rawTok != "" && subtle.ConstantTimeCompare([]byte(rawTok), []byte(metricsToken)) == 1 {
-		s.writePrometheusMetrics(w, r)
+		s.writePrometheusMetrics(w, r, true, "")
 		return
 	}
 
@@ -51,10 +53,11 @@ func (s *Server) handlePrometheusMetrics(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusForbidden, "admin scope or metrics token required")
 		return
 	}
-	s.writePrometheusMetrics(w, r)
+	isPlatform := p.TenantID == "default"
+	s.writePrometheusMetrics(w, r, isPlatform, p.TenantID)
 }
 
-func (s *Server) writePrometheusMetrics(w http.ResponseWriter, r *http.Request) {
+func (s *Server) writePrometheusMetrics(w http.ResponseWriter, r *http.Request, isPlatform bool, scopedTenantID string) {
 	ctx := r.Context()
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
@@ -92,19 +95,34 @@ func (s *Server) writePrometheusMetrics(w http.ResponseWriter, r *http.Request) 
 	fmt.Fprintf(&sb, "siembox_http_requests_total %d\n", s.httpRequests.Load())
 
 	if s.coord != nil {
-		fmt.Fprintln(&sb, "# HELP siembox_webhook_dropped_total Total alert webhook jobs dropped due to full queue.")
-		fmt.Fprintln(&sb, "# TYPE siembox_webhook_dropped_total counter")
-		fmt.Fprintf(&sb, "siembox_webhook_dropped_total %d\n", s.coord.WebhookDrops())
+		if isPlatform {
+			fmt.Fprintln(&sb, "# HELP siembox_webhook_dropped_total Total alert webhook jobs dropped due to full queue.")
+			fmt.Fprintln(&sb, "# TYPE siembox_webhook_dropped_total counter")
+			fmt.Fprintf(&sb, "siembox_webhook_dropped_total %d\n", s.coord.WebhookDrops())
+		}
 
 		if s.coord.Meta() != nil {
-			fmt.Fprintln(&sb, "# HELP siembox_sqlite_write_epoch Monotonic SQLite metadata write commit counter.")
-			fmt.Fprintln(&sb, "# TYPE siembox_sqlite_write_epoch counter")
-			fmt.Fprintf(&sb, "siembox_sqlite_write_epoch %d\n", s.coord.Meta().WriteEpoch())
+			if isPlatform {
+				fmt.Fprintln(&sb, "# HELP siembox_sqlite_write_epoch Monotonic SQLite metadata write commit counter.")
+				fmt.Fprintln(&sb, "# TYPE siembox_sqlite_write_epoch counter")
+				fmt.Fprintf(&sb, "siembox_sqlite_write_epoch %d\n", s.coord.Meta().WriteEpoch())
+			}
 
-			if tenants, err := s.coord.Meta().ListTenants(ctx); err == nil {
-				fmt.Fprintln(&sb, "# HELP siembox_tenants_total Total registered tenant workspaces.")
-				fmt.Fprintln(&sb, "# TYPE siembox_tenants_total gauge")
-				fmt.Fprintf(&sb, "siembox_tenants_total %d\n", len(tenants))
+			var tenants []model.Tenant
+			if isPlatform {
+				if listed, err := s.coord.Meta().ListTenants(ctx); err == nil {
+					tenants = listed
+					fmt.Fprintln(&sb, "# HELP siembox_tenants_total Total registered tenant workspaces.")
+					fmt.Fprintln(&sb, "# TYPE siembox_tenants_total gauge")
+					fmt.Fprintf(&sb, "siembox_tenants_total %d\n", len(tenants))
+				}
+			} else if scopedTenantID != "" {
+				if ten, err := s.coord.Meta().GetTenant(ctx, scopedTenantID); err == nil && ten != nil {
+					tenants = []model.Tenant{*ten}
+				}
+			}
+
+			if len(tenants) > 0 {
 
 				fmt.Fprintln(&sb, "# HELP siembox_tenant_storage_bytes Cold segment storage bytes per tenant.")
 				fmt.Fprintln(&sb, "# TYPE siembox_tenant_storage_bytes gauge")

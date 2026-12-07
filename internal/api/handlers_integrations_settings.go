@@ -447,17 +447,19 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	ts := s.loadEffectiveTenantSettings(r.Context(), p.TenantID)
 
-	is := s.loadEffectiveInstanceSettings(r.Context())
-	is.S3AccessKey = ""
-	is.S3SecretKey = ""
-	is.S3SessionToken = ""
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"tenant_settings":     ts,
-		"instance_settings":   is,
-		"can_manage_storage":  s.cfg.SingleOrg && p.CanManageOwners(),
-		"active_backend":      s.coord.ActiveStorageBackend(),
-	})
+	resp := map[string]any{
+		"tenant_settings":    ts,
+		"can_manage_storage": s.cfg.SingleOrg && p.CanManageOwners(),
+		"active_backend":     s.coord.ActiveStorageBackend(),
+	}
+	if p != nil && !p.IsDemo && p.Scope != model.ScopeReadOnlyDemo && p.CanAdmin() {
+		is := s.loadEffectiveInstanceSettings(r.Context())
+		is.S3AccessKey = ""
+		is.S3SecretKey = ""
+		is.S3SessionToken = ""
+		resp["instance_settings"] = is
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handlePatchSettings serves PATCH /api/v1/settings (admin/owner only; storage backend switchover requires single-org owner).
@@ -559,6 +561,15 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusForbidden, "instance storage switchover requires single-org owner role")
 			return
 		}
+		var (
+			prevIS    *model.InstanceSettings
+			hadPrevIS bool
+		)
+		if existingIS, getErr := s.coord.Meta().GetInstanceSettings(r.Context()); getErr == nil && existingIS != nil {
+			prevIS = existingIS
+			hadPrevIS = true
+		}
+
 		if body.StorageBackend != nil {
 			b := strings.ToLower(strings.TrimSpace(*body.StorageBackend))
 			if b != "local" && b != "s3" && b != "r2" {
@@ -607,6 +618,13 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 			effectiveS3Endpoint = "https://s3." + is.S3Region + ".amazonaws.com"
 			is.S3Endpoint = effectiveS3Endpoint
 		}
+
+		// Persist SQLite settings before storage hot-swap and roll back if the backend switch fails.
+		savedIS, err := s.coord.Meta().UpsertInstanceSettings(r.Context(), *is)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 		if err := s.coord.SwitchStorageBackend(is.StorageBackend, storage.S3Config{
 			Endpoint:     effectiveS3Endpoint,
 			Region:       is.S3Region,
@@ -616,21 +634,21 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 			SecretKey:    is.S3SecretKey,
 			SessionToken: is.S3SessionToken,
 			UsePathStyle: is.S3PathStyle,
+			HTTPClient:   integrations.NewSafeHTTPClient(s.cfg.AllowPrivateWebhooks, 60*time.Second),
 		}); err != nil {
+			rbCtx := context.WithoutCancel(r.Context())
+			if hadPrevIS && prevIS != nil {
+				_, _ = s.coord.Meta().UpsertInstanceSettings(rbCtx, *prevIS)
+			} else {
+				_ = s.coord.Meta().DeleteInstanceSettings(rbCtx)
+			}
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("switch storage backend: %v", err))
 			return
 		}
+		is = savedIS
 	}
 
-	// Phase 2: All validation & backend switches succeeded — commit persistence changes cleanly.
-	if storageTouch {
-		if savedIS, err := s.coord.Meta().UpsertInstanceSettings(r.Context(), *is); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
-			return
-		} else {
-			is = savedIS
-		}
-	}
+	// Phase 2: All validation & backend switches succeeded — commit tenant persistence changes cleanly.
 	if newWorkspaceName != "" {
 		if err := s.coord.Meta().UpdateTenantName(r.Context(), p.TenantID, newWorkspaceName); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())

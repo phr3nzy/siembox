@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -25,7 +26,36 @@ const (
 	WAFPenetrationWindow         = 10 * time.Minute
 	maxTrackedWAFBlockEntries    = 8192
 	maxTrackedWAFAlertCooldowns  = 4096
+	maxCachedBaselines           = 16384
+	baselineFlushBatchSize       = 64
+	baselineFlushInterval        = 2 * time.Second
+	baselineShardCount           = 64
 )
+
+type baselineCacheKey struct {
+	tenantID string
+	scope    string
+	kind     string
+	value    string
+}
+
+type scopeStatsKey struct {
+	tenantID string
+	scope    string
+	kind     string
+}
+
+type cachedBaselineEntry struct {
+	baseline    model.TenantBaseline
+	pendingHits int64
+	epoch       uint64
+}
+
+type cachedScopeStats struct {
+	totalHits     int64
+	earliestFirst int64
+	epoch         uint64
+}
 
 type wafBlockKey struct {
 	tenantID string
@@ -47,11 +77,17 @@ type wafPenAlertKey struct {
 // AnomalyDetector evaluates persistent behavioral baselines and emits early-warning SecuritySignals
 // for novel egress destinations, TLS CA issuer changes, strict image digest drift, and WAF-to-origin penetrations.
 type AnomalyDetector struct {
-	meta          *meta.Store
-	warmupEvents  int
-	warmupDur     time.Duration
+	meta         *meta.Store
+	warmupEvents int
+	warmupDur    time.Duration
 
-	evalMu       sync.Mutex
+	shardMus      [baselineShardCount]sync.Mutex
+	cacheMu       sync.Mutex
+	baselineCache map[baselineCacheKey]*cachedBaselineEntry
+	scopeCache    map[scopeStatsKey]*cachedScopeStats
+	dirty         map[baselineCacheKey]model.TenantBaseline
+	lastFlush     time.Time
+
 	mu           sync.Mutex
 	nowFn        func() time.Time
 	wafBlocks    map[wafBlockKey]wafBlockEntry
@@ -68,12 +104,89 @@ func NewAnomalyDetector(metaStore *meta.Store, warmupEvents int, warmupDur time.
 		warmupDur = 10 * time.Minute
 	}
 	return &AnomalyDetector{
-		meta:         metaStore,
-		warmupEvents: warmupEvents,
-		warmupDur:    warmupDur,
-		nowFn:        func() time.Time { return time.Now().UTC() },
-		wafBlocks:    make(map[wafBlockKey]wafBlockEntry),
-		wafPenAlert:  make(map[wafPenAlertKey]int64),
+		meta:          metaStore,
+		warmupEvents:  warmupEvents,
+		warmupDur:     warmupDur,
+		baselineCache: make(map[baselineCacheKey]*cachedBaselineEntry, 256),
+		scopeCache:    make(map[scopeStatsKey]*cachedScopeStats, 64),
+		dirty:         make(map[baselineCacheKey]model.TenantBaseline, 64),
+		lastFlush:     time.Now().UTC(),
+		nowFn:         func() time.Time { return time.Now().UTC() },
+		wafBlocks:     make(map[wafBlockKey]wafBlockEntry),
+		wafPenAlert:   make(map[wafPenAlertKey]int64),
+	}
+}
+
+func (d *AnomalyDetector) shardFor(tenantID, scope, kind string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(tenantID))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(scope))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(kind))
+	return &d.shardMus[h.Sum32()%baselineShardCount]
+}
+
+// Flush persists all buffered in-memory baseline updates to SQLite in a single batch transaction.
+func (d *AnomalyDetector) Flush(ctx context.Context) error {
+	if d == nil || d.meta == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.cacheMu.Lock()
+	if len(d.dirty) == 0 {
+		d.lastFlush = time.Now().UTC()
+		d.cacheMu.Unlock()
+		return nil
+	}
+	batch := make([]model.TenantBaseline, 0, len(d.dirty))
+	keys := make([]baselineCacheKey, 0, len(d.dirty))
+	for k, v := range d.dirty {
+		batch = append(batch, v)
+		keys = append(keys, k)
+	}
+	clear(d.dirty)
+	for _, k := range keys {
+		if ent, ok := d.baselineCache[k]; ok {
+			ent.pendingHits = 0
+		}
+	}
+	d.lastFlush = time.Now().UTC()
+	d.cacheMu.Unlock()
+
+	if err := d.meta.UpsertBaselinesBatch(ctx, batch); err != nil {
+		d.cacheMu.Lock()
+		for i, k := range keys {
+			if _, exists := d.dirty[k]; !exists {
+				d.dirty[k] = batch[i]
+			}
+		}
+		d.cacheMu.Unlock()
+		return err
+	}
+	newEpoch := d.meta.BaselineEpoch()
+	d.cacheMu.Lock()
+	for _, k := range keys {
+		if ent, ok := d.baselineCache[k]; ok {
+			ent.epoch = newEpoch
+		}
+		sk := scopeStatsKey{tenantID: k.tenantID, scope: k.scope, kind: k.kind}
+		if sc, ok := d.scopeCache[sk]; ok {
+			sc.epoch = newEpoch
+		}
+	}
+	d.cacheMu.Unlock()
+	return nil
+}
+
+func (d *AnomalyDetector) maybePeriodicFlush(ctx context.Context) {
+	d.cacheMu.Lock()
+	due := len(d.dirty) >= baselineFlushBatchSize || (len(d.dirty) > 0 && time.Since(d.lastFlush) >= baselineFlushInterval)
+	d.cacheMu.Unlock()
+	if due {
+		_ = d.Flush(ctx)
 	}
 }
 
@@ -339,6 +452,7 @@ func (d *AnomalyDetector) ObserveLogs(ctx context.Context, tenantID string, rows
 	if len(wafBatch) > 0 {
 		d.recordWAFBlocksBatch(tenantID, wafBatch)
 	}
+	d.maybePeriodicFlush(ctx)
 	return out
 }
 
@@ -574,6 +688,7 @@ func (d *AnomalyDetector) ObserveSpans(ctx context.Context, tenantID string, row
 			}
 		}
 	}
+	d.maybePeriodicFlush(ctx)
 	return out
 }
 
@@ -638,6 +753,7 @@ func (d *AnomalyDetector) ObserveLog(ctx context.Context, tenantID string, rec m
 		}
 	}
 
+	d.maybePeriodicFlush(ctx)
 	return out
 }
 
@@ -687,6 +803,7 @@ func (d *AnomalyDetector) ObserveSpan(ctx context.Context, tenantID string, sp m
 		out = append(out, *sig)
 	}
 
+	d.maybePeriodicFlush(ctx)
 	return out
 }
 
@@ -697,37 +814,101 @@ func (d *AnomalyDetector) evalBaselineAnomaly(
 	traceID, spanID, host string,
 	evAttrs map[string]string,
 ) *model.SecuritySignal {
-	d.evalMu.Lock()
-	defer d.evalMu.Unlock()
+	shard := d.shardFor(tenantID, scope, kind)
+	shard.Lock()
+	defer shard.Unlock()
 
-	existing, err := d.meta.GetBaseline(ctx, tenantID, scope, kind, value)
-	if err != nil && !errors.Is(err, meta.ErrNotFound) {
-		return nil
+	key := baselineCacheKey{tenantID: tenantID, scope: scope, kind: kind, value: value}
+	sk := scopeStatsKey{tenantID: tenantID, scope: scope, kind: kind}
+	curEpoch := d.meta.BaselineEpoch()
+
+	var (
+		existing       *model.TenantBaseline
+		pendingForKey  int64
+		hadDirtyForKey bool
+	)
+	d.cacheMu.Lock()
+	if ent, ok := d.baselineCache[key]; ok && ent.epoch == curEpoch {
+		cp := ent.baseline
+		existing = &cp
+	} else if dirtyRow, hasDirty := d.dirty[key]; hasDirty {
+		pendingForKey = dirtyRow.HitCount
+		hadDirtyForKey = true
+	}
+	d.cacheMu.Unlock()
+
+	if existing == nil {
+		loaded, err := d.meta.GetBaseline(ctx, tenantID, scope, kind, value)
+		if err != nil && !errors.Is(err, meta.ErrNotFound) {
+			return nil
+		}
+		if loaded != nil {
+			if hadDirtyForKey {
+				loaded.HitCount += pendingForKey
+			}
+			existing = loaded
+			d.cacheMu.Lock()
+			d.putBaselineCacheLocked(key, *loaded, pendingForKey, curEpoch)
+			d.cacheMu.Unlock()
+		} else if hadDirtyForKey {
+			d.cacheMu.Lock()
+			if dirtyRow, ok := d.dirty[key]; ok {
+				cp := dirtyRow
+				existing = &cp
+				d.putBaselineCacheLocked(key, cp, cp.HitCount, curEpoch)
+			}
+			d.cacheMu.Unlock()
+		}
 	}
 
 	if existing != nil {
 		switch existing.State {
 		case model.BaselineStateBaseline, model.BaselineStateTrusted:
-			_, _ = d.meta.UpsertBaseline(ctx, model.TenantBaseline{
+			d.cacheMu.Lock()
+			ent := d.baselineCache[key]
+			if ent == nil {
+				d.putBaselineCacheLocked(key, *existing, 1, curEpoch)
+				ent = d.baselineCache[key]
+			} else {
+				ent.pendingHits++
+			}
+			if ts > ent.baseline.LastSeenTS {
+				ent.baseline.LastSeenTS = ts
+			}
+			ent.baseline.HitCount++
+			d.dirty[key] = model.TenantBaseline{
 				TenantID:    tenantID,
 				ScopeKey:    scope,
 				Kind:        kind,
 				Value:       value,
 				State:       existing.State,
-				FirstSeenTS: existing.FirstSeenTS,
-				LastSeenTS:  ts,
-				LastAlertTS: existing.LastAlertTS,
-				HitCount:    1,
-			})
+				FirstSeenTS: ent.baseline.FirstSeenTS,
+				LastSeenTS:  ent.baseline.LastSeenTS,
+				LastAlertTS: ent.baseline.LastAlertTS,
+				HitCount:    ent.pendingHits,
+			}
+			if sc, ok := d.scopeCache[sk]; ok && sc.epoch == curEpoch {
+				sc.totalHits++
+			}
+			d.cacheMu.Unlock()
 			return nil
+
 		case model.BaselineStateAnomalous:
-			// Unblessed post-warmup anomaly: increment hit_count; re-alert only after 1h cooldown.
 			shouldAlert := existing.LastAlertTS == 0 || (ts-existing.LastAlertTS) >= AnomalyCooldown.Nanoseconds()
 			nextAlertTS := existing.LastAlertTS
 			if shouldAlert {
 				nextAlertTS = ts
 			}
-			_, _ = d.meta.UpsertBaseline(ctx, model.TenantBaseline{
+			d.cacheMu.Lock()
+			var extraHits int64
+			if ent, ok := d.baselineCache[key]; ok {
+				extraHits = ent.pendingHits
+				ent.pendingHits = 0
+			}
+			delete(d.dirty, key)
+			d.cacheMu.Unlock()
+
+			saved, uErr := d.meta.UpsertBaseline(ctx, model.TenantBaseline{
 				TenantID:    tenantID,
 				ScopeKey:    scope,
 				Kind:        kind,
@@ -736,8 +917,18 @@ func (d *AnomalyDetector) evalBaselineAnomaly(
 				FirstSeenTS: existing.FirstSeenTS,
 				LastSeenTS:  ts,
 				LastAlertTS: nextAlertTS,
-				HitCount:    1,
+				HitCount:    1 + extraHits,
 			})
+			if uErr == nil && saved != nil {
+				newEpoch := d.meta.BaselineEpoch()
+				d.cacheMu.Lock()
+				d.putBaselineCacheLocked(key, *saved, 0, newEpoch)
+				if sc, ok := d.scopeCache[sk]; ok {
+					sc.totalHits += 1 + extraHits
+					sc.epoch = newEpoch
+				}
+				d.cacheMu.Unlock()
+			}
 			if !shouldAlert {
 				return nil
 			}
@@ -746,10 +937,41 @@ func (d *AnomalyDetector) evalBaselineAnomaly(
 	}
 
 	// Never seen this exact value before in (tenantID, scope, kind). Check whether scope has warmed up.
-	totalHits, earliestFirst, err := d.meta.GetBaselineScopeStats(ctx, tenantID, scope, kind)
-	if err != nil {
-		return nil
+	var totalHits, earliestFirst int64
+	d.cacheMu.Lock()
+	sc, scOK := d.scopeCache[sk]
+	if scOK && sc.epoch == curEpoch {
+		totalHits = sc.totalHits
+		earliestFirst = sc.earliestFirst
 	}
+	d.cacheMu.Unlock()
+
+	if !scOK || sc.epoch != curEpoch {
+		var err error
+		totalHits, earliestFirst, err = d.meta.GetBaselineScopeStats(ctx, tenantID, scope, kind)
+		if err != nil {
+			return nil
+		}
+		d.cacheMu.Lock()
+		for dk, dv := range d.dirty {
+			if dk.tenantID == tenantID && dk.scope == scope && dk.kind == kind {
+				totalHits += dv.HitCount
+				if earliestFirst == 0 || (dv.FirstSeenTS > 0 && dv.FirstSeenTS < earliestFirst) {
+					earliestFirst = dv.FirstSeenTS
+				}
+			}
+		}
+		if len(d.scopeCache) >= maxCachedBaselines {
+			clear(d.scopeCache)
+		}
+		d.scopeCache[sk] = &cachedScopeStats{
+			totalHits:     totalHits,
+			earliestFirst: earliestFirst,
+			epoch:         curEpoch,
+		}
+		d.cacheMu.Unlock()
+	}
+
 	warmed := false
 	if d.warmupEvents == 0 && d.warmupDur == 0 {
 		warmed = true
@@ -763,7 +985,7 @@ func (d *AnomalyDetector) evalBaselineAnomaly(
 	}
 
 	if !warmed {
-		_, _ = d.meta.UpsertBaseline(ctx, model.TenantBaseline{
+		nb := model.TenantBaseline{
 			TenantID:    tenantID,
 			ScopeKey:    scope,
 			Kind:        kind,
@@ -772,12 +994,21 @@ func (d *AnomalyDetector) evalBaselineAnomaly(
 			FirstSeenTS: ts,
 			LastSeenTS:  ts,
 			HitCount:    1,
-		})
+		}
+		d.cacheMu.Lock()
+		d.putBaselineCacheLocked(key, nb, 1, curEpoch)
+		d.dirty[key] = nb
+		if sc, ok := d.scopeCache[sk]; ok {
+			sc.totalHits++
+			if sc.earliestFirst == 0 || ts < sc.earliestFirst {
+				sc.earliestFirst = ts
+			}
+		}
+		d.cacheMu.Unlock()
 		return nil
 	}
 
-	// Post-warmup novel value -> persist unblessed as 'anomalous' and emit early-warning signal.
-	_, _ = d.meta.UpsertBaseline(ctx, model.TenantBaseline{
+	saved, uErr := d.meta.UpsertBaseline(ctx, model.TenantBaseline{
 		TenantID:    tenantID,
 		ScopeKey:    scope,
 		Kind:        kind,
@@ -788,7 +1019,35 @@ func (d *AnomalyDetector) evalBaselineAnomaly(
 		LastAlertTS: ts,
 		HitCount:    1,
 	})
+	if uErr == nil && saved != nil {
+		newEpoch := d.meta.BaselineEpoch()
+		d.cacheMu.Lock()
+		d.putBaselineCacheLocked(key, *saved, 0, newEpoch)
+		if sc, ok := d.scopeCache[sk]; ok {
+			sc.totalHits++
+			sc.epoch = newEpoch
+		}
+		d.cacheMu.Unlock()
+	}
 	return d.buildBaselineSignal(ctx, tenantID, scope, kind, value, ts, traceID, spanID, host, evAttrs)
+}
+
+func (d *AnomalyDetector) putBaselineCacheLocked(key baselineCacheKey, b model.TenantBaseline, pendingHits int64, epoch uint64) {
+	if len(d.baselineCache) >= maxCachedBaselines {
+		for k := range d.baselineCache {
+			if _, isDirty := d.dirty[k]; !isDirty {
+				delete(d.baselineCache, k)
+				if len(d.baselineCache) < maxCachedBaselines {
+					break
+				}
+			}
+		}
+	}
+	d.baselineCache[key] = &cachedBaselineEntry{
+		baseline:    b,
+		pendingHits: pendingHits,
+		epoch:       epoch,
+	}
 }
 
 func (d *AnomalyDetector) buildBaselineSignal(
@@ -907,8 +1166,9 @@ func (d *AnomalyDetector) evalImageDigestDrift(
 	if digest == "" {
 		return nil
 	}
-	d.evalMu.Lock()
-	defer d.evalMu.Unlock()
+	shard := d.shardFor(tenantID, scope, model.BaselineKindImageDigest)
+	shard.Lock()
+	defer shard.Unlock()
 
 	// Strict authoritative container scan verification (bypasses warm-up!).
 	latestAuth, _ := d.meta.LatestAuthoritativeContainerScan(ctx, tenantID, scope, env)

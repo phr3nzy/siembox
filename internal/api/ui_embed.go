@@ -20,6 +20,7 @@ func newSPAHandler() http.Handler {
 }
 
 func (h *spaHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	applySecurityHeaders(w)
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return

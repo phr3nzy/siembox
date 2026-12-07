@@ -42,6 +42,9 @@ func (h *OTLPHTTPHandler) HandleSyslogHTTP(w http.ResponseWriter, r *http.Reques
 
 	now := time.Now().UTC()
 	lineHint := bytes.Count(payload, []byte{'\n'}) + 1
+	if lineHint > maxBatchEvents {
+		lineHint = maxBatchEvents
+	}
 	rows := make([]model.LogRecord, 0, lineHint)
 	rem := payload
 	for len(rem) > 0 {
@@ -57,12 +60,16 @@ func (h *OTLPHTTPHandler) HandleSyslogHTTP(w http.ResponseWriter, r *http.Reques
 		if len(trimmed) == 0 {
 			continue
 		}
+		if len(rows) >= maxBatchEvents {
+			writeJSONError(w, http.StatusBadRequest, "syslog batch exceeds max event limit")
+			return
+		}
 		rows = append(rows, ParseSyslog(tenantID, string(trimmed), now))
 	}
 
 	if len(rows) > 0 && h.sink != nil {
 		if err := h.sink.IngestLogs(r.Context(), tenantID, rows); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			writeSinkIngestError(w, err)
 			return
 		}
 	}

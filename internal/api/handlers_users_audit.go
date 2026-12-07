@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -14,17 +14,6 @@ import (
 	"github.com/phr3nzy/siembox/internal/store/meta"
 	"github.com/phr3nzy/siembox/internal/tenant"
 )
-
-func clientIPFromRequest(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	host := strings.TrimSpace(r.RemoteAddr)
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		return h
-	}
-	return host
-}
 
 func marshalAuditPayload(v any) string {
 	if v == nil {
@@ -74,7 +63,7 @@ func (s *Server) recordAudit(r *http.Request, p *tenant.Principal, action, resou
 	if r != nil {
 		ctx = context.WithoutCancel(r.Context())
 	}
-	_, _ = s.coord.Meta().AppendAuditLog(ctx, model.AuditLog{
+	if _, err := s.coord.Meta().AppendAuditLog(ctx, model.AuditLog{
 		TenantID:     p.TenantID,
 		Timestamp:    time.Now().UTC().UnixNano(),
 		ActorType:    actorType,
@@ -85,10 +74,12 @@ func (s *Server) recordAudit(r *http.Request, p *tenant.Principal, action, resou
 		ResourceType: resourceType,
 		ResourceID:   resourceID,
 		Status:       firstNonEmptyAPI(status, "ok"),
-		IP:           clientIPFromRequest(r),
+		IP:           s.clientIP(r),
 		BeforeJSON:   marshalAuditPayload(before),
 		AfterJSON:    marshalAuditPayload(after),
-	})
+	}); err != nil {
+		slog.Warn("audit log append failed", "tenant_id", p.TenantID, "action", action, "error", err)
+	}
 }
 
 func isPrivilegedRole(role string) bool {

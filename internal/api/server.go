@@ -5,10 +5,13 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -27,14 +30,18 @@ type principalCtxKey struct{}
 
 // Server exposes the unified Siembox HTTP, OTLP, WebSocket, and embedded SPA API.
 type Server struct {
-	coord        *engine.Coordinator
-	cfg          *config.Config
-	router       chi.Router
-	discoverer   *integrations.Discoverer
-	httpRequests atomic.Uint64
-	fleetCacheMu sync.RWMutex
-	fleetCache   map[fleetCacheKey]fleetCacheEntry
-	fleetSF      singleflight.Group
+	coord               *engine.Coordinator
+	cfg                 *config.Config
+	router              chi.Router
+	discoverer          *integrations.Discoverer
+	httpRequests        atomic.Uint64
+	fleetCacheMu        sync.RWMutex
+	fleetCache          map[fleetCacheKey]fleetCacheEntry
+	fleetSF             singleflight.Group
+	loginIPLimiter      *slidingWindowLimiter
+	loginAccountLimiter *slidingWindowLimiter
+	trustedProxyMu      sync.RWMutex
+	trustedProxies      []*net.IPNet
 }
 
 // NewServer builds a Chi router wiring ingest, query, traces, metrics, SIEM, admin, and embedded SPA routes.
@@ -47,16 +54,21 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 	}
 
 	s := &Server{
-		coord:      coord,
-		cfg:        cfg,
-		discoverer: integrations.NewDiscoverer(cfg.AllowPrivateWebhooks, 0),
-		fleetCache: make(map[fleetCacheKey]fleetCacheEntry, 16),
+		coord:               coord,
+		cfg:                 cfg,
+		discoverer:          integrations.NewDiscoverer(cfg.AllowPrivateWebhooks, 0),
+		fleetCache:          make(map[fleetCacheKey]fleetCacheEntry, 16),
+		loginIPLimiter:      newSlidingWindowLimiter(loginIPRateLimit, loginRateWindow),
+		loginAccountLimiter: newSlidingWindowLimiter(loginAccountRateLimit, loginRateWindow),
+	}
+	if rawProxies := strings.TrimSpace(os.Getenv("SIEMBOX_TRUSTED_PROXIES")); rawProxies != "" {
+		_ = s.SetTrustedProxies(strings.Split(rawProxies, ","))
 	}
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
+	r.Use(securityHeadersMiddleware)
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			s.httpRequests.Add(1)
@@ -97,9 +109,15 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
-	r.Get("/readyz", func(w http.ResponseWriter, _ *http.Request) {
-		if s.coord == nil {
+	r.Get("/readyz", func(w http.ResponseWriter, req *http.Request) {
+		if s.coord == nil || s.coord.Meta() == nil {
 			writeJSONError(w, http.StatusServiceUnavailable, "coordinator not initialized")
+			return
+		}
+		pingCtx, cancel := context.WithTimeout(req.Context(), 2*time.Second)
+		defer cancel()
+		if err := s.coord.Meta().PingContext(pingCtx); err != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "metadata store unavailable")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
@@ -158,7 +176,7 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 			authed.With(requireQuery).Get("/siem/mitre", s.handleGetMITRE)
 			authed.With(requireQuery).Get("/siem/entities", s.handleListEntities)
 			authed.With(requireQuery).Get("/siem/rules", s.handleListRules)
-			authed.With(requireQuery).Post("/siem/replay", s.handleReplayRule)
+			authed.With(requireOperate).Post("/siem/replay", s.handleReplayRule)
 			authed.With(requireQuery).Get("/siem/cases", s.handleListCases)
 			authed.With(requireQuery).Get("/siem/cases/{id}", s.handleGetCase)
 
@@ -296,13 +314,6 @@ func (s *Server) resolvePrincipal(r *http.Request, allowDemoFallback bool) (*ten
 			IsDemo:   true,
 		}, nil
 	}
-	if r.Header.Get("X-Siembox-Demo") == "1" && s.cfg.DemoWorkspace {
-		return &tenant.Principal{
-			TenantID: "demo",
-			Scope:    model.ScopeReadOnlyDemo,
-			IsDemo:   true,
-		}, nil
-	}
 	return nil, tenant.ErrUnauthorized
 }
 
@@ -321,10 +332,110 @@ func extractToken(r *http.Request) string {
 	if tok := extractBearerToken(r); tok != "" {
 		return tok
 	}
-	if qTok := strings.TrimSpace(r.URL.Query().Get("token")); qTok != "" {
-		return qTok
+	if r.URL != nil && r.URL.Path == "/api/v1/tail" {
+		if qTok := strings.TrimSpace(r.URL.Query().Get("token")); qTok != "" {
+			return qTok
+		}
 	}
 	return ""
+}
+
+// SetTrustedProxies configures CIDR ranges or IP addresses whose X-Forwarded-For / X-Real-IP
+// headers are trusted when determining client IP addresses.
+func (s *Server) SetTrustedProxies(cidrs []string) error {
+	nets := make([]*net.IPNet, 0, len(cidrs))
+	for _, raw := range cidrs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if !strings.Contains(raw, "/") {
+			ip := net.ParseIP(raw)
+			if ip == nil {
+				return errors.New("api: invalid trusted proxy IP: " + raw)
+			}
+			maskBits := 32
+			if ip.To4() == nil {
+				maskBits = 128
+			}
+			nets = append(nets, &net.IPNet{IP: ip, Mask: net.CIDRMask(maskBits, maskBits)})
+			continue
+		}
+		_, ipNet, err := net.ParseCIDR(raw)
+		if err != nil {
+			return err
+		}
+		nets = append(nets, ipNet)
+	}
+	s.trustedProxyMu.Lock()
+	s.trustedProxies = nets
+	s.trustedProxyMu.Unlock()
+	return nil
+}
+
+func (s *Server) isTrustedProxyIP(ip net.IP) bool {
+	if s == nil || ip == nil {
+		return false
+	}
+	s.trustedProxyMu.RLock()
+	proxies := s.trustedProxies
+	s.trustedProxyMu.RUnlock()
+	for _, n := range proxies {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	peerIP := net.ParseIP(host)
+	if peerIP != nil && s.isTrustedProxyIP(peerIP) {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.TrimSpace(parts[i])
+				ip := net.ParseIP(cand)
+				if ip == nil {
+					continue
+				}
+				if !s.isTrustedProxyIP(ip) {
+					return ip.String()
+				}
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			if ip := net.ParseIP(xri); ip != nil {
+				return ip.String()
+			}
+		}
+	}
+	return host
+}
+
+const defaultCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+
+func applySecurityHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+	h.Set("Content-Security-Policy", defaultCSP)
+}
+
+func securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		applySecurityHeaders(w)
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) allowedOrigins() []string {
@@ -444,10 +555,6 @@ func requireAudit(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-func requireMutate(next http.Handler) http.Handler {
-	return requireAdmin(next)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

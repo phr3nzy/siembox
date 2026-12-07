@@ -60,7 +60,7 @@ func (h *OTLPHTTPHandler) HandleNDJSONHTTP(w http.ResponseWriter, r *http.Reques
 
 	if len(rows) > 0 && h.sink != nil {
 		if err := h.sink.IngestLogs(r.Context(), tenantID, rows); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			writeSinkIngestError(w, err)
 			return
 		}
 	}
@@ -133,7 +133,16 @@ func ParseNDJSONLine(tenantID string, rawLine []byte, now time.Time) (model.LogR
 	}, nil
 }
 
+const maxJSONFlattenDepth = 32
+
 func flattenJSONMap(prefix string, m map[string]any, dst map[string]string) {
+	flattenJSONMapDepth(prefix, m, dst, 0)
+}
+
+func flattenJSONMapDepth(prefix string, m map[string]any, dst map[string]string, depth int) {
+	if depth >= maxJSONFlattenDepth {
+		return
+	}
 	for k, v := range m {
 		if v == nil {
 			continue
@@ -150,7 +159,10 @@ func flattenJSONMap(prefix string, m map[string]any, dst map[string]string) {
 		case bool:
 			dst[key] = strconv.FormatBool(val)
 		case map[string]any:
-			flattenJSONMap(key, val, dst)
+			if depth+1 >= maxJSONFlattenDepth {
+				continue
+			}
+			flattenJSONMapDepth(key, val, dst, depth+1)
 		default:
 			b, err := json.Marshal(val)
 			if err == nil {

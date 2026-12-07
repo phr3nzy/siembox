@@ -28,8 +28,34 @@ var (
 	reDiscordHook  = regexp.MustCompile(`(https?://(?:discord\.com|discordapp\.com)/api/webhooks/[^/\s"']+/)([^/\s"'?]+)`)
 )
 
-// ComputeAuditHash deterministically computes the SHA-256 chain hash for an AuditLog record.
+// ComputeAuditHash deterministically computes the v2 SHA-256 chain hash for an AuditLog record.
+// v2 covers TenantID, ID, ActorName, Role, and IP in addition to all v1 fields.
 func ComputeAuditHash(e model.AuditLog) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(
+		h,
+		"v2\x00%s\x00%d\x00%d\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s",
+		e.PrevHash,
+		e.Seq,
+		e.Timestamp,
+		e.TenantID,
+		e.ID,
+		e.ActorType,
+		e.ActorID,
+		e.ActorName,
+		e.Role,
+		e.Action,
+		e.ResourceType,
+		e.ResourceID,
+		e.Status,
+		e.IP,
+		e.BeforeJSON,
+		e.AfterJSON,
+	)
+	return "v2:" + hex.EncodeToString(h.Sum(nil))
+}
+
+func computeAuditHashV1(e model.AuditLog) string {
 	h := sha256.New()
 	_, _ = fmt.Fprintf(
 		h,
@@ -329,7 +355,10 @@ func (s *Store) VerifyAuditChain(ctx context.Context, tenantID string) (*model.A
 				Reason:         "prev_hash link mismatch",
 			}, nil
 		}
-		wantHash := ComputeAuditHash(rec)
+		wantHash := computeAuditHashV1(rec)
+		if strings.HasPrefix(rec.EntryHash, "v2:") {
+			wantHash = ComputeAuditHash(rec)
+		}
 		if rec.EntryHash != wantHash {
 			return &model.AuditVerifyResult{
 				Valid:          false,

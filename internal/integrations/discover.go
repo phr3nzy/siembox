@@ -39,10 +39,12 @@ var blockedCIDRs = func() []netip.Prefix {
 		"240.0.0.0/4",
 		"::/128",
 		"::1/128",
+		"64:ff9b::/96",
 		"fe80::/10",
 		"fc00::/7",
 		"ff00::/8",
 		"100::/64",
+		"198.18.0.0/15",
 	}
 	out := make([]netip.Prefix, 0, len(cidrs))
 	for _, c := range cidrs {
@@ -146,12 +148,13 @@ type Discoverer struct {
 	allowPrivate bool
 }
 
-// NewDiscoverer constructs a Discoverer with DNS-pinning SSRF protection and 10s timeout.
-func NewDiscoverer(allowPrivate bool, timeout time.Duration) *Discoverer {
+// NewSafeHTTPClient constructs an *http.Client with DNS-pinning SSRF protection and redirect blocking.
+func NewSafeHTTPClient(allowPrivate bool, timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	baseDialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+	dialTimeout := min(timeout, 10*time.Second)
+	baseDialer := &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
 	resolver := net.DefaultResolver
 
 	dialCtx := func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -198,18 +201,26 @@ func NewDiscoverer(allowPrivate bool, timeout time.Duration) *Discoverer {
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          32,
 		IdleConnTimeout:       30 * time.Second,
-		TLSHandshakeTimeout:   timeout,
+		TLSHandshakeTimeout:   dialTimeout,
 		ResponseHeaderTimeout: timeout,
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return errors.New("integrations: HTTP redirects are disallowed")
+		},
+	}
+}
+
+// NewDiscoverer constructs a Discoverer with DNS-pinning SSRF protection and 10s timeout.
+func NewDiscoverer(allowPrivate bool, timeout time.Duration) *Discoverer {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
 	}
 	return &Discoverer{
 		allowPrivate: allowPrivate,
-		client: &http.Client{
-			Timeout:   timeout,
-			Transport: transport,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return errors.New("integrations: HTTP redirects are disallowed")
-			},
-		},
+		client:       NewSafeHTTPClient(allowPrivate, timeout),
 	}
 }
 

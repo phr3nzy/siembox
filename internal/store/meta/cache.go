@@ -42,6 +42,22 @@ type metaReadCache struct {
 	assets  map[string]cachedRuntimeAssets
 }
 
+const maxMetaReadCacheEntries = 4096
+
+func evictMetaCacheIfAtCap[K comparable, V any](m map[K]V) {
+	if len(m) < maxMetaReadCacheEntries {
+		return
+	}
+	toDelete := len(m) - maxMetaReadCacheEntries + 1
+	for k := range m {
+		delete(m, k)
+		toDelete--
+		if toDelete <= 0 {
+			break
+		}
+	}
+}
+
 func newMetaReadCache() *metaReadCache {
 	return &metaReadCache{
 		summaries: make(map[string]cachedScanSummary, 8),
@@ -143,6 +159,7 @@ func (s *Store) loadTenantRuntimeAssets(ctx context.Context, tenantID string) (c
 	}
 	s.cache.assetMu.Lock()
 	if s.cache.assetGen.Load() == gen {
+		evictMetaCacheIfAtCap(s.cache.assets)
 		s.cache.assets[tenantID] = ent
 	}
 	s.cache.assetMu.Unlock()
@@ -204,6 +221,7 @@ func (s *Store) loadTenantContainerScans(ctx context.Context, tenantID string) (
 
 	s.cache.scanMu.Lock()
 	if s.cache.scanGen.Load() == gen {
+		evictMetaCacheIfAtCap(s.cache.ctrScans)
 		s.cache.ctrScans[tenantID] = cachedContainerScans{
 			gen:        gen,
 			scansBySvc: scansBySvc,

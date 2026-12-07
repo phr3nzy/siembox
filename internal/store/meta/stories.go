@@ -230,7 +230,7 @@ func (s *Store) SetAttackStoryCaseID(ctx context.Context, tenantID, id, caseID s
 	res, err := s.execWrite(ctx, `
 		UPDATE attack_stories
 		SET case_id = ?
-		WHERE tenant_id = ? AND id = ?
+		WHERE tenant_id = ? AND id = ? AND (case_id = '' OR case_id IS NULL)
 	`, strings.TrimSpace(caseID), strings.TrimSpace(tenantID), strings.TrimSpace(id))
 	if err != nil {
 		return err
@@ -243,6 +243,112 @@ func (s *Store) SetAttackStoryCaseID(ctx context.Context, tenantID, id, caseID s
 		return ErrNotFound
 	}
 	return nil
+}
+
+// PromoteAttackStoryToCase atomically promotes storyID to a Case inside a single SQLite write transaction.
+// If the story is already linked to a Case, that existing Case is returned with created=false.
+func (s *Store) PromoteAttackStoryToCase(
+	ctx context.Context,
+	tenantID, storyID string,
+	newCase model.Case,
+	comment model.CaseComment,
+	signalIDs []string,
+) (*model.Case, bool, error) {
+	tenantID = strings.TrimSpace(tenantID)
+	storyID = strings.TrimSpace(storyID)
+	if tenantID == "" || storyID == "" {
+		return nil, false, ErrNotFound
+	}
+
+	sigsJSON, err := marshalSlice(newCase.SignalIDs)
+	if err != nil {
+		return nil, false, err
+	}
+	seqsJSON, err := marshalSlice(newCase.LogSeqs)
+	if err != nil {
+		return nil, false, err
+	}
+	tracesJSON, err := marshalSlice(newCase.TraceIDs)
+	if err != nil {
+		return nil, false, err
+	}
+	iocsJSON, err := marshalSlice(newCase.IOCTags)
+	if err != nil {
+		return nil, false, err
+	}
+
+	var existingCaseID string
+	created := false
+	err = s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx,
+			`SELECT case_id FROM attack_stories WHERE tenant_id = ? AND id = ?`,
+			tenantID, storyID,
+		).Scan(&existingCaseID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if existingCaseID != "" {
+			return nil
+		}
+
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO cases (id, tenant_id, title, description, severity, status, assignee, signal_ids, log_seqs, trace_ids, ioc_tags, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			newCase.ID, newCase.TenantID, newCase.Title, newCase.Description, newCase.Severity, newCase.Status,
+			newCase.Assignee, sigsJSON, seqsJSON, tracesJSON, iocsJSON, newCase.CreatedAt, newCase.UpdatedAt,
+		); err != nil {
+			return err
+		}
+		for _, sid := range signalIDs {
+			if sid == "" {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE signals SET status = ? WHERE tenant_id = ? AND id = ?`,
+				model.SignalStatusEscalated, tenantID, sid,
+			); err != nil {
+				return err
+			}
+		}
+		if comment.ID != "" {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO case_comments (id, case_id, tenant_id, author, body, kind, created_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				comment.ID, comment.CaseID, comment.TenantID, comment.Author, comment.Body, comment.Kind, comment.CreatedAt,
+			); err != nil {
+				return err
+			}
+		}
+		res, err := tx.ExecContext(ctx,
+			`UPDATE attack_stories SET case_id = ? WHERE tenant_id = ? AND id = ? AND (case_id = '' OR case_id IS NULL)`,
+			newCase.ID, tenantID, storyID,
+		)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return errors.New("meta: story promotion race conflict")
+		}
+		created = true
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if !created && existingCaseID != "" {
+		existing, cErr := s.GetCase(ctx, tenantID, existingCaseID)
+		if cErr == nil && existing != nil {
+			return existing, false, nil
+		}
+		return nil, false, cErr
+	}
+	return &newCase, true, nil
 }
 
 // IsStoryClusterSuppressed reports whether clusterKey has an active false-positive suppression window.

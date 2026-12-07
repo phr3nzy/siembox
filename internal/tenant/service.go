@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -40,21 +41,55 @@ const (
 	// DemoPublicAPIKey is the deterministic read-only showcase API key provisioned when --demo-workspace is enabled.
 	DemoPublicAPIKey = "sbx_dem_000000000000000000000000000000000000000000000000"
 
-	argonTime    uint32 = 2
-	argonMemory  uint32 = 64 * 1024 // 64 MiB
-	argonThreads uint8  = 4
-	argonKeyLen  uint32 = 32
-	sessionTTL          = 7 * 24 * time.Hour
+	argonTime           uint32 = 2
+	argonMemory         uint32 = 64 * 1024 // 64 MiB
+	argonThreads        uint8  = 4
+	argonKeyLen         uint32 = 32
+	maxPasswordBytes           = 128
+	argonAcquireTimeout        = 100 * time.Millisecond
+	sessionTTL                 = 7 * 24 * time.Hour
 )
 
 var (
-	ErrUnauthorized  = errors.New("tenant: unauthorized")
-	ErrForbidden     = errors.New("tenant: forbidden")
-	ErrQuotaExceeded = errors.New("tenant: disk storage quota exceeded")
-	ErrRateLimited   = errors.New("tenant: ingest rate limit exceeded")
+	ErrUnauthorized    = errors.New("tenant: unauthorized")
+	ErrForbidden       = errors.New("tenant: forbidden")
+	ErrQuotaExceeded   = errors.New("tenant: disk storage quota exceeded")
+	ErrRateLimited     = errors.New("tenant: ingest rate limit exceeded")
+	ErrPasswordTooLong = errors.New("tenant: password exceeds 128 bytes")
+	ErrAuthBusy        = errors.New("tenant: authentication concurrency limit reached")
 
 	dummySHA256 = make([]byte, sha256.Size)
+	argonSem    = make(chan struct{}, max(2, runtime.NumCPU()))
 )
+
+func acquireArgon2Slot(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timer := time.NewTimer(argonAcquireTimeout)
+	defer timer.Stop()
+	select {
+	case argonSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ErrAuthBusy
+	}
+}
+
+func releaseArgon2Slot() {
+	<-argonSem
+}
+
+func runDummyArgon2(ctx context.Context, password string) error {
+	if err := acquireArgon2Slot(ctx); err != nil {
+		return err
+	}
+	defer releaseArgon2Slot()
+	_ = argon2.IDKey([]byte(password), dummySHA256[:16], argonTime, argonMemory, argonThreads, argonKeyLen)
+	return nil
+}
 
 // Principal describes the authenticated caller identity and authorization scope.
 type Principal struct {
@@ -291,7 +326,21 @@ func HashPassword(password string) (string, error) {
 	if password == "" {
 		return "", errors.New("tenant: password is required")
 	}
-	return hashPasswordArgon2id(password)
+	if len(password) > maxPasswordBytes {
+		return "", ErrPasswordTooLong
+	}
+	return hashPasswordArgon2id(context.Background(), password)
+}
+
+// VerifyPassword verifies a plaintext password against an Argon2id encoded hash.
+func VerifyPassword(password, encoded string) (bool, error) {
+	if password == "" {
+		return false, errors.New("tenant: password is required")
+	}
+	if len(password) > maxPasswordBytes {
+		return false, ErrPasswordTooLong
+	}
+	return verifyPasswordArgon2id(context.Background(), password, encoded)
 }
 
 // CreateUser registers an operator account with an Argon2id password hash.
@@ -299,6 +348,9 @@ func (s *Service) CreateUser(ctx context.Context, tenantID, email, password, rol
 	email = strings.ToLower(strings.TrimSpace(email))
 	if tenantID == "" || email == "" || password == "" {
 		return nil, errors.New("tenant: tenantID, email, and password are required")
+	}
+	if len(password) > maxPasswordBytes {
+		return nil, ErrPasswordTooLong
 	}
 	role = model.NormalizeRole(role)
 	if role == "" {
@@ -308,7 +360,7 @@ func (s *Service) CreateUser(ctx context.Context, tenantID, email, password, rol
 		return nil, fmt.Errorf("tenant: invalid role %q (expected owner, admin, operator, analyst, or viewer)", role)
 	}
 
-	hash, err := hashPasswordArgon2id(password)
+	hash, err := hashPasswordArgon2id(ctx, password)
 	if err != nil {
 		return nil, err
 	}
@@ -331,14 +383,16 @@ func (s *Service) CreateUser(ctx context.Context, tenantID, email, password, rol
 // In multi-tenant deployments, prefer AuthenticateUserInTenant to disambiguate tenant-scoped emails.
 func (s *Service) AuthenticateUser(ctx context.Context, email, password string) (*User, string, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
-	if email == "" || password == "" {
+	if email == "" || password == "" || len(password) > maxPasswordBytes {
 		return nil, "", ErrUnauthorized
 	}
 
 	u, err := s.store.GetUserByEmail(ctx, email)
 	if err != nil {
 		if errors.Is(err, meta.ErrNotFound) {
-			_ = argon2.IDKey([]byte(password), dummySHA256[:16], argonTime, argonMemory, argonThreads, argonKeyLen)
+			if dErr := runDummyArgon2(ctx, password); dErr != nil {
+				return nil, "", dErr
+			}
 			return nil, "", ErrUnauthorized
 		}
 		return nil, "", err
@@ -351,7 +405,7 @@ func (s *Service) AuthenticateUser(ctx context.Context, email, password string) 
 func (s *Service) AuthenticateUserInTenant(ctx context.Context, tenantSlugOrID, email, password string) (*User, string, error) {
 	slug := strings.ToLower(strings.TrimSpace(tenantSlugOrID))
 	email = strings.ToLower(strings.TrimSpace(email))
-	if slug == "" || email == "" || password == "" {
+	if slug == "" || email == "" || password == "" || len(password) > maxPasswordBytes {
 		return nil, "", ErrUnauthorized
 	}
 
@@ -362,7 +416,9 @@ func (s *Service) AuthenticateUserInTenant(ctx context.Context, tenantSlugOrID, 
 		}
 		if err != nil {
 			if errors.Is(err, meta.ErrNotFound) {
-				_ = argon2.IDKey([]byte(password), dummySHA256[:16], argonTime, argonMemory, argonThreads, argonKeyLen)
+				if dErr := runDummyArgon2(ctx, password); dErr != nil {
+					return nil, "", dErr
+				}
 				return nil, "", ErrUnauthorized
 			}
 			return nil, "", err
@@ -372,7 +428,9 @@ func (s *Service) AuthenticateUserInTenant(ctx context.Context, tenantSlugOrID, 
 	u, err := s.store.GetUserByTenantAndEmail(ctx, ten.ID, email)
 	if err != nil {
 		if errors.Is(err, meta.ErrNotFound) {
-			_ = argon2.IDKey([]byte(password), dummySHA256[:16], argonTime, argonMemory, argonThreads, argonKeyLen)
+			if dErr := runDummyArgon2(ctx, password); dErr != nil {
+				return nil, "", dErr
+			}
 			return nil, "", ErrUnauthorized
 		}
 		return nil, "", err
@@ -382,12 +440,20 @@ func (s *Service) AuthenticateUserInTenant(ctx context.Context, tenantSlugOrID, 
 
 func (s *Service) completeUserAuth(ctx context.Context, u *User, password string) (*User, string, error) {
 	if u == nil || u.DisabledAt > 0 {
-		_ = argon2.IDKey([]byte(password), dummySHA256[:16], argonTime, argonMemory, argonThreads, argonKeyLen)
+		if dErr := runDummyArgon2(ctx, password); dErr != nil {
+			return nil, "", dErr
+		}
 		return nil, "", ErrUnauthorized
 	}
 
-	ok, err := verifyPasswordArgon2id(password, u.PasswordHash)
-	if err != nil || !ok {
+	ok, err := verifyPasswordArgon2id(ctx, password, u.PasswordHash)
+	if err != nil {
+		if errors.Is(err, ErrAuthBusy) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, "", err
+		}
+		return nil, "", ErrUnauthorized
+	}
+	if !ok {
 		return nil, "", ErrUnauthorized
 	}
 
@@ -998,11 +1064,18 @@ func sha256Hex(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func hashPasswordArgon2id(password string) (string, error) {
+func hashPasswordArgon2id(ctx context.Context, password string) (string, error) {
+	if len(password) > maxPasswordBytes {
+		return "", ErrPasswordTooLong
+	}
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("tenant: generate argon2 salt: %w", err)
 	}
+	if err := acquireArgon2Slot(ctx); err != nil {
+		return "", err
+	}
+	defer releaseArgon2Slot()
 	dk := argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
 	return fmt.Sprintf(
 		"$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
@@ -1015,7 +1088,10 @@ func hashPasswordArgon2id(password string) (string, error) {
 	), nil
 }
 
-func verifyPasswordArgon2id(password, encoded string) (bool, error) {
+func verifyPasswordArgon2id(ctx context.Context, password, encoded string) (bool, error) {
+	if len(password) > maxPasswordBytes {
+		return false, ErrPasswordTooLong
+	}
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" {
 		return false, errors.New("tenant: invalid argon2id hash encoding")
@@ -1043,6 +1119,10 @@ func verifyPasswordArgon2id(password, encoded string) (bool, error) {
 		return false, errors.New("tenant: invalid argon2id digest")
 	}
 
+	if err := acquireArgon2Slot(ctx); err != nil {
+		return false, err
+	}
+	defer releaseArgon2Slot()
 	gotHash := argon2.IDKey([]byte(password), salt, iterations, memory, parallelism, uint32(len(wantHash)))
 	return subtle.ConstantTimeCompare(gotHash, wantHash) == 1, nil
 }
