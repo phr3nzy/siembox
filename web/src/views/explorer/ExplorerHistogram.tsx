@@ -114,12 +114,12 @@ export function ExplorerHistogram({
           onMouseLeave={() => setHoverBinIdx(null)}
         >
           {isInitialLoading ? (
-            <ChartSkeleton height={86} variant="bars" />
+            <ChartSkeleton height={98} variant="bars" />
           ) : (
             <div className="sbx-hist-stage">
               <svg
-                viewBox={`0 0 ${histWidth} 86`}
-                style={{ width: '100%', height: 86, display: 'block', userSelect: 'none' }}
+                viewBox={`0 0 ${histWidth} 98`}
+                style={{ width: '100%', height: 98, display: 'block', userSelect: 'none' }}
                 role="img"
                 aria-label="Event volume histogram"
               >
@@ -127,8 +127,8 @@ export function ExplorerHistogram({
                   const slotW = histWidth / histogram.bins.length;
                   const barW = Math.max(3, slotW - 4);
                   const x = b.idx * slotW + 2;
-                  const totalH = Math.max(b.total > 0 ? 4 : 1, (b.total / histogram.maxCount) * 62);
-                  const errH = b.total > 0 ? (b.errors / histogram.maxCount) * 62 : 0;
+                  const totalH = Math.max(b.total > 0 ? 4 : 1, (b.total / histogram.maxCount) * 60);
+                  const errH = b.total > 0 ? (b.errors / histogram.maxCount) * 60 : 0;
                   const inBrush =
                     brushStartBin !== null &&
                     brushEndBin !== null &&
@@ -140,9 +140,9 @@ export function ExplorerHistogram({
                     <g key={b.idx}>
                       <rect
                         x={x}
-                        y={0}
+                        y={14}
                         width={barW}
-                        height={66}
+                        height={64}
                         fill={
                           inBrush
                             ? 'rgba(56, 189, 248, 0.16)'
@@ -153,7 +153,7 @@ export function ExplorerHistogram({
                       />
                       <rect
                         x={x}
-                        y={66 - totalH}
+                        y={78 - totalH}
                         width={barW}
                         height={totalH}
                         rx={2}
@@ -162,7 +162,7 @@ export function ExplorerHistogram({
                       {errH > 0 && (
                         <rect
                           x={x}
-                          y={66 - errH}
+                          y={78 - errH}
                           width={barW}
                           height={errH}
                           rx={2}
@@ -172,7 +172,7 @@ export function ExplorerHistogram({
                     </g>
                   );
                 })}
-                <line x1={0} y1={67} x2={histWidth} y2={67} stroke="var(--border-hairline)" />
+                <line x1={0} y1={79} x2={histWidth} y2={79} stroke="var(--border-hairline)" />
                 <text
                   x={4}
                   y={10}
@@ -184,7 +184,7 @@ export function ExplorerHistogram({
                 </text>
                 <text
                   x={4}
-                  y={81}
+                  y={93}
                   fill="var(--text-muted)"
                   fontSize={10}
                   fontFamily="var(--font-mono)"
@@ -193,7 +193,7 @@ export function ExplorerHistogram({
                 </text>
                 <text
                   x={histWidth - 4}
-                  y={81}
+                  y={93}
                   textAnchor="end"
                   fill="var(--text-muted)"
                   fontSize={10}

@@ -567,7 +567,7 @@ export function App() {
           target.getAttribute('role') === 'combobox' ||
           Boolean(target.closest('[role="listbox"]')))
       ) {
-        if (e.key === 'Escape' && target.getAttribute('role') !== 'combobox') target.blur();
+        if (e.key === 'Escape' && target.getAttribute('aria-expanded') !== 'true') target.blur();
         return;
       }
 
@@ -618,12 +618,19 @@ export function App() {
       }
 
       if (e.key === '/') {
-        const input = document.querySelector<HTMLInputElement>(
-          '[data-view-search="true"], .sbx-siql-input'
+        const inputs = Array.from(
+          document.querySelectorAll<HTMLInputElement>('[data-view-search="true"], .sbx-siql-input')
         );
+        const input = inputs.find((el) => {
+          if (el.disabled) return false;
+          if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return false;
+          const hasLayout = document.body.offsetHeight > 0 || document.documentElement.clientHeight > 0;
+          return !hasLayout || el.offsetParent !== null;
+        });
         if (input) {
           e.preventDefault();
-          input.focus();
+          e.stopPropagation();
+          window.requestAnimationFrame(() => input.focus());
         }
       }
     };

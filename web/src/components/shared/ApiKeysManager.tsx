@@ -64,8 +64,11 @@ export function ApiKeysManager({
   defaultKeyName = 'prod-otel-collector',
 }: ApiKeysManagerProps): React.JSX.Element {
   const inputId = useId();
-  const [internalKeys, setInternalKeys] = useState<APIKeyRecord[] | null>(controlledKeys ?? null);
-  const [loading, setLoading] = useState(controlledKeys === undefined);
+  const readOnly = isDemo || !canAdmin;
+  const [internalKeys, setInternalKeys] = useState<APIKeyRecord[] | null>(
+    controlledKeys ?? (readOnly ? [] : null),
+  );
+  const [loading, setLoading] = useState(controlledKeys === undefined && !readOnly);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -117,10 +120,16 @@ export function ApiKeysManager({
 
   useEffect(() => {
     if (isControlled) return undefined;
+    if (readOnly) {
+      setInternalKeys([]);
+      setLoadError(null);
+      setLoading(false);
+      return undefined;
+    }
     const ctrl = new AbortController();
     void loadKeys(ctrl.signal);
     return () => ctrl.abort();
-  }, [isControlled, loadKeys]);
+  }, [isControlled, readOnly, loadKeys]);
 
   const visibleKeys = useMemo(
     () =>
@@ -140,8 +149,6 @@ export function ApiKeysManager({
     }
     return base;
   }, [canManageOwners]);
-
-  const readOnly = isDemo || !canAdmin;
 
   const executeMint = async (name: string, scope: KeyScope) => {
     setMutationError(null);

@@ -162,6 +162,7 @@ export function ExemplarsTable({
         ) : (
           <DataGrid
             className="sbx-m2b-grid sbx-m2b-grid-exemplars"
+            style={{ minWidth: 640 }}
             aria-label="Trace exemplars"
             multiple
             value={exemplarSelection.selected}

@@ -9,7 +9,9 @@ import {
   ToastHost,
   evalCubicAt,
 } from '@siembox/ui/react';
+import { App } from '../App';
 import { ApiError, SiemboxApiClient } from '../api/client';
+import { ScansView } from '../views/ScansView';
 import {
   ApiKeysManager,
   CiSnippets,
@@ -561,5 +563,205 @@ describe('Wave 1 Shared UI Primitives, Formatters, and API Client Hardening', ()
     expect(svg.textContent).toContain('5 open findings');
     expect(svg.textContent).toContain('SAST 2 · SCA 3');
     expect(svg.textContent).not.toContain('12 req');
+  });
+
+  it('ApiKeysManager skips api.listKeys() in demo read-only mode', async () => {
+    const api = {
+      listKeys: vi.fn().mockResolvedValue({ keys: [] }),
+      createKey: vi.fn(),
+      revokeKey: vi.fn(),
+    } as unknown as SiemboxApiClient;
+
+    render(<ApiKeysManager api={api} isDemo={true} />);
+
+    expect(screen.getByRole('button', { name: /Generate Scoped API Key/i })).toBeDisabled();
+    expect(screen.getByText(/No demo API keys listed/i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(api.listKeys).not.toHaveBeenCalled();
+    });
+  });
+
+  it('ScansView omits Fix button when finding only has remediation without fixed_version and hides empty Repo row', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const raw =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const u = new URL(raw, 'http://localhost');
+        const json = (payload: unknown) =>
+          new Response(JSON.stringify(payload), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+
+        if (u.pathname === '/api/v1/scans/summary') {
+          return json({
+            tenant_id: 'default',
+            branch_scope: 'default',
+            branches: ['main'],
+            default_branches: {},
+            open_findings: 2,
+            critical_open: 0,
+            high_open: 2,
+            medium_open: 0,
+            low_open: 0,
+            secrets_open: 0,
+            fixable_open: 1,
+            resolved_total: 0,
+            repos_monitored: 0,
+            runtime_exposed_count: 0,
+            by_scanner: { trivy: 1, semgrep: 1 },
+            by_category: { iac: 1, sca: 1 },
+            recent_runs: [],
+          });
+        }
+        if (u.pathname === '/api/v1/scans/findings') {
+          return json({
+            total: 2,
+            findings: [
+              {
+                id: 'fnd-remediation-only',
+                tenant_id: 'default',
+                fingerprint: 'fp-rem-1',
+                scanner: 'trivy',
+                category: 'iac',
+                rule_id: 'DS002',
+                title: "Image user should not be 'root'",
+                severity: 'high',
+                status: 'open',
+                file_path: 'Dockerfile',
+                remediation: 'Add a non-root USER instruction.',
+                occurrences: 1,
+                first_seen_ts: 1764350000000000000,
+                last_seen_ts: 1764350000000000000,
+              },
+              {
+                id: 'fnd-fixable-no-repo',
+                tenant_id: 'default',
+                fingerprint: 'fp-fix-2',
+                scanner: 'trivy',
+                category: 'sca',
+                rule_id: 'CVE-2025-1234',
+                cve: 'CVE-2025-1234',
+                title: 'Outdated TLS dependency',
+                severity: 'high',
+                status: 'open',
+                package: 'openssl',
+                installed_version: '3.0.0',
+                fixed_version: '3.0.14',
+                file_path: 'go.mod',
+                repo: '',
+                occurrences: 1,
+                first_seen_ts: 1764350000000000000,
+                last_seen_ts: 1764350000000000000,
+              },
+            ],
+          });
+        }
+        if (u.pathname === '/api/v1/scans/ci-snippets') {
+          return json({ github_actions: '', gitlab_ci: '' });
+        }
+        return json({});
+      }),
+    );
+
+    const client = new SiemboxApiClient();
+    render(
+      <ScansView
+        api={client}
+        isDemo={true}
+        onPivotExplorer={vi.fn()}
+        onJumpToTraces={vi.fn()}
+        onJumpToSiem={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText(/Outdated TLS dependency/i)).toBeInTheDocument();
+    expect(screen.getByText(/Image user should not be 'root'/i)).toBeInTheDocument();
+
+    expect(
+      screen.queryByRole('button', { name: /Fix — Remediation details for finding fnd-remediation-only/i }),
+    ).not.toBeInTheDocument();
+
+    const fixBtn = screen.getByRole('button', {
+      name: /Fix — Remediation details for finding fnd-fixable-no-repo/i,
+    });
+    fireEvent.click(fixBtn);
+    expect(await screen.findByText(/Upgrade openssl from 3\.0\.0 to 3\.0\.14\./i)).toBeInTheDocument();
+    expect(screen.queryByText('Repo')).not.toBeInTheDocument();
+    expect(screen.queryByText(/—@head/i)).not.toBeInTheDocument();
+  });
+
+  it('App "/" shortcut defers focus via rAF without leaking "/" and Escape blurs closed combobox', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const raw =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const u = new URL(raw, 'http://localhost');
+        const json = (payload: unknown) =>
+          new Response(JSON.stringify(payload), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+
+        if (u.pathname === '/api/v1/auth/status') {
+          return json({
+            demo_enabled: true,
+            single_org: true,
+            principal: {
+              tenant_id: 'demo',
+              scope: 'readonly_demo',
+              email: 'demo@siembox.com',
+              role: 'viewer',
+              is_demo: true,
+            },
+          });
+        }
+        if (u.pathname === '/api/v1/siql') {
+          return json({ rows: [], columns: [], total: 0, took_ms: 1 });
+        }
+        if (u.pathname === '/api/v1/overview') {
+          return json({ stats: {}, services: [], entities: [], mitre: [], scans: {} });
+        }
+        return json({});
+      }),
+    );
+
+    window.history.replaceState(null, '', '/explorer');
+    render(<App />);
+
+    const siqlInput = (await screen.findByLabelText(/SiQL Query/i)) as HTMLInputElement;
+    const initialVal = siqlInput.value;
+    siqlInput.blur();
+
+    const slashEvent = new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true });
+    window.dispatchEvent(slashEvent);
+    expect(slashEvent.defaultPrevented).toBe(true);
+    // Focus is deferred via requestAnimationFrame so synchronous char/keypress cannot type '/'
+    expect(document.activeElement).not.toBe(siqlInput);
+
+    await waitFor(() => {
+      expect(document.activeElement).toBe(siqlInput);
+    });
+    expect(siqlInput.value).toBe(initialVal);
+
+    // Closed combobox (aria-expanded="false") blurs cleanly on Escape so view hotkeys work immediately
+    siqlInput.setAttribute('role', 'combobox');
+    siqlInput.setAttribute('aria-expanded', 'false');
+    expect(document.activeElement).toBe(siqlInput);
+    fireEvent.keyDown(siqlInput, { key: 'Escape' });
+    expect(document.activeElement).not.toBe(siqlInput);
+
+    fireEvent.keyDown(window, { key: '2' });
+    expect(await screen.findByTestId('view-stage-overview')).toBeInTheDocument();
   });
 });

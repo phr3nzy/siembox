@@ -617,7 +617,7 @@ export function FindingsTab({
                   if (!f) return null;
                   const isInspected = selectedFindingId === f.id;
                   const locLabel = findingLocationLabel(f);
-                  const hasFix = Boolean(f.fixed_version || f.remediation);
+                  const hasFix = Boolean(f.fixed_version?.trim());
                   const toggleInspect = () => {
                     onSelectFindingId(isInspected ? null : f.id);
                   };
@@ -727,10 +727,14 @@ export function FindingsTab({
                                         <div className="sbx-m3a-kv-grid">
                                           <span className="sbx-m3a-kv-key">Path / PURL</span>
                                           <span className="sbx-m3a-kv-val">{f.purl || locLabel}</span>
-                                          <span className="sbx-m3a-kv-key">Repo</span>
-                                          <span className="sbx-m3a-kv-val">
-                                            {f.repo ?? '—'}@{f.commit_sha ? f.commit_sha.slice(0, 7) : 'head'}
-                                          </span>
+                                          {f.repo?.trim() && (
+                                            <>
+                                              <span className="sbx-m3a-kv-key">Repo</span>
+                                              <span className="sbx-m3a-kv-val">
+                                                {f.repo.trim()}@{f.commit_sha ? f.commit_sha.slice(0, 7) : 'head'}
+                                              </span>
+                                            </>
+                                          )}
                                         </div>
                                         <div className="sbx-m3a-popup-actions">
                                           <button

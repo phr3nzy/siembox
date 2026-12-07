@@ -762,7 +762,7 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     // '/' focuses SiQL input when not inside an input
     siqlInput.blur();
     fireEvent.keyDown(window, { key: '/' });
-    expect(document.activeElement).toBe(siqlInput);
+    await waitFor(() => expect(document.activeElement).toBe(siqlInput));
 
     // Blur input, then G -> P chord jumps straight to Posture (and G -> V alias still works)
     siqlInput.blur();
@@ -917,7 +917,7 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     const scansSiqlInput = screen.getByLabelText('Filter Findings SiQL') as HTMLInputElement;
     scansSiqlInput.blur();
     fireEvent.keyDown(window, { key: '/' });
-    expect(document.activeElement).toBe(scansSiqlInput);
+    await waitFor(() => expect(document.activeElement).toBe(scansSiqlInput));
     scansSiqlInput.blur();
 
     fireEvent.click(screen.getByRole('button', { name: /Filter live services/i }));

@@ -1,7 +1,7 @@
 import { CommandSitrepSkeleton } from '@siembox/ui/react';
 import { FocalStrip } from '../../components/shared';
 import type { CommandSitrepResponse, ScansTabId } from '../../types';
-import { formatCompactCount } from '../../utils/format';
+import { formatCompactCount, pluralize } from '../../utils/format';
 import { SCAN_CATEGORIES } from './postureUtils';
 
 export interface PostureSummaryStripProps {
@@ -127,7 +127,8 @@ export function PostureSummaryStrip({
           ),
           sub: (
             <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-              {summary?.verified_services ?? 0} verified services
+              {summary?.verified_services ?? 0}{' '}
+              {pluralize(summary?.verified_services ?? 0, 'verified service')}
             </span>
           ),
         },

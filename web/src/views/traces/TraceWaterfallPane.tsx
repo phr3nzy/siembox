@@ -281,7 +281,7 @@ export function TraceWaterfallPane({
                               const [rangeStart, rangeEnd] = effectiveRange;
                               const spanMs = Math.max(0.001, rangeEnd - rangeStart);
                               return ticks
-                                .filter((tick) => ((tick.time - rangeStart) / spanMs) * 100 <= 78)
+                                .filter((tick) => ((tick.time - rangeStart) / spanMs) * 100 <= 64)
                                 .map((tick) => (
                                   <WaterfallTick key={tick.time} time={tick.time}>
                                     {tick.label}
