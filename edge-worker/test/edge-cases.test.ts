@@ -361,11 +361,6 @@ describe('edge cases: scan lifecycle, MCP 13 tools, SiQL ops, demo mode, webhook
         );
       }
       const parsedUrl = new URL(url);
-      if (parsedUrl.pathname.endsWith('/k2/streams')) {
-        return new Response(JSON.stringify({ result: [{ id: 'k2-edge', name: 'k2-edge' }] }), {
-          status: 200,
-        });
-      }
       if (parsedUrl.hostname === 'ecs.us-east-1.amazonaws.com') {
         const auth = new Headers(init?.headers).get('Authorization') ?? '';
         expect(auth.startsWith('AWS4-HMAC-SHA256 ')).toBe(true);
@@ -456,7 +451,7 @@ describe('edge cases: scan lifecycle, MCP 13 tools, SiQL ops, demo mode, webhook
       discovery: { resources: unknown[]; suggested_r2?: { bucket?: string } };
     }>(core, 'POST', `/api/v1/integrations/${cf.data.integration.id}/discover`, { token: owner });
     expect(cfDisc.status).toBe(200);
-    expect(cfDisc.data.discovery.resources).toHaveLength(3);
+    expect(cfDisc.data.discovery.resources).toHaveLength(2);
     expect(cfDisc.data.discovery.suggested_r2?.bucket).toBe('siembox-storage');
 
     // AWS SigV4 discovery

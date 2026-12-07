@@ -825,8 +825,8 @@ describe('Accessibility, Semantic Controls & Fixed-Layout Contracts', () => {
       if (url.pathname === '/api/v1/admin/keys') {
         return json({
           keys: [
-            { id: 'k1', name: 'prod-otel-collector', prefix: 'sbx_ing_1', scope: 'ingest', created_at: nowNs },
-            { id: 'k2', name: 'soc-copilot-readonly', prefix: 'sbx_qry_2', scope: 'query', created_at: nowNs },
+            { id: 'key-1', name: 'prod-otel-collector', prefix: 'sbx_ing_1', scope: 'ingest', created_at: nowNs },
+            { id: 'key-2', name: 'soc-copilot-readonly', prefix: 'sbx_qry_2', scope: 'query', created_at: nowNs },
           ],
         });
       }
@@ -1036,9 +1036,6 @@ describe('Accessibility, Semantic Controls & Fixed-Layout Contracts', () => {
             retention_metrics_days: 90,
             quota_bytes: 10 * 1024 * 1024 * 1024,
             platform_quota_bytes: 50 * 1024 * 1024 * 1024,
-            k2_consume_enabled: false,
-            k2_stream_id: '',
-            k2_start_at: 'latest',
             updated_at: nowNs,
           },
           instance_settings: {
@@ -1085,8 +1082,8 @@ describe('Accessibility, Semantic Controls & Fixed-Layout Contracts', () => {
               config: { account_id: 'cf-1' },
               selected: [],
               discovered: [
-                { id: 'k2-1', kind: 'cf_k2_stream', name: 'edge-waf-stream' },
-                { id: 'k2-2', kind: 'cf_k2_stream', name: 'edge-api-stream' },
+                { id: 'r2-1', kind: 'cf_r2_bucket', name: 'siembox-cold-prod' },
+                { id: 'zone-1', kind: 'cf_zone', name: 'acme.dev' },
               ],
               has_secret: true,
               has_r2_keys: true,
@@ -1125,11 +1122,10 @@ describe('Accessibility, Semantic Controls & Fixed-Layout Contracts', () => {
     await within(wizardDialog).findByDisplayValue('Acme Prod');
     assertLabelInNameAndUniqueButtons(wizardDialog);
 
-    // Step 2: verify Discover, Attach K2, and Link buttons all have unique accessible names starting with visible text
+    // Step 2: verify Discover and Link buttons all have unique accessible names starting with visible text
     fireEvent.click(within(wizardDialog).getByTestId('wizard-step-tab-2'));
     await within(wizardDialog).findByText('Acme GitHub');
     expect(within(wizardDialog).getAllByRole('button', { name: /^Discover /i })).toHaveLength(2);
-    expect(within(wizardDialog).getAllByRole('button', { name: /^Attach K2 /i })).toHaveLength(2);
     expect(within(wizardDialog).getAllByRole('button', { name: /^Link /i })).toHaveLength(2);
     assertLabelInNameAndUniqueButtons(wizardDialog);
 

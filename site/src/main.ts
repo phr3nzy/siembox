@@ -445,7 +445,7 @@ make build
   --demo-workspace`,
   },
   s3r2: {
-    label: 'S3 / R2 + K2',
+    label: 'S3 / R2',
     lang: 'bash',
     code: `# Cold Zstd Parquet on Cloudflare R2 ($0 egress) + 256 KiB aligned LRU Range Cache (1 GiB default cap)
 export SIEMBOX_STORAGE_BACKEND="r2"
@@ -453,12 +453,7 @@ export SIEMBOX_S3_ENDPOINT="https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
 export SIEMBOX_S3_REGION="auto"
 export SIEMBOX_S3_BUCKET="siembox-cold-prod"
 export SIEMBOX_S3_ACCESS_KEY="<R2_ACCESS_KEY_ID>"
-export SIEMBOX_S3_SECRET_KEY="<R2_SECRET_ACCESS_KEY>"
-
-# Optional Cloudflare K2 Streams durable log consumer & signal mirror
-export SIEMBOX_K2_STREAM_ID="<K2_STREAM_ID>"
-export SIEMBOX_K2_TOKEN="<CLOUDFLARE_K2_TOKEN>"
-export SIEMBOX_K2_CONSUME_ENABLED="true"`,
+export SIEMBOX_S3_SECRET_KEY="<R2_SECRET_ACCESS_KEY>"`,
   },
   docker: {
     label: 'Docker Compose',
@@ -517,7 +512,6 @@ function renderSite(): void {
   let retentionDays = 30;
   let compressionRatio = 10;
   let coldBackend: 'r2' | 's3' = 'r2';
-  let k2Enabled = false;
 
   const copyTimers = new Map<string, number>();
 
@@ -751,7 +745,7 @@ function renderSite(): void {
       <section id="cost-estimator" class="section">
         <div class="container">
           <div class="section-head">
-            <h2>Monthly S3, R2 &amp; K2 cost estimator</h2>
+            <h2>Monthly S3 &amp; R2 cost estimator</h2>
             <p class="section-sub">
               Estimate self-hosted cold Zstd Parquet storage with a 256 KiB aligned LRU Range Cache against legacy SaaS SIEM and APM list pricing.
             </p>
@@ -790,11 +784,6 @@ function renderSite(): void {
                   </div>
                   <input id="cost-compression" class="range-input" type="range" min="6" max="14" step="1" value="10" />
                 </div>
-
-                <label class="checkbox-row" for="cost-k2-toggle">
-                  <input id="cost-k2-toggle" type="checkbox" />
-                  <span>Include Cloudflare K2 Streams durable ingest buffer</span>
-                </label>
               </div>
             </div>
 
@@ -818,7 +807,7 @@ function renderSite(): void {
               <div class="cost-breakdown" id="cost-breakdown"></div>
 
               <p class="cost-footnote">
-                Rates modeled: R2 $0.015/GB-mo ($0 egress), S3 Standard $0.023/GB-mo + 15% monthly range-scan egress at $0.09/GB, K2 $0.03/GB ingested, SaaS baseline $2.50/GB ingest + $1.70/GB per 30d retention.
+                Rates modeled: R2 $0.015/GB-mo ($0 egress), S3 Standard $0.023/GB-mo + 15% monthly range-scan egress at $0.09/GB, SaaS baseline $2.50/GB ingest + $1.70/GB per 30d retention.
               </p>
             </div>
           </div>
@@ -892,15 +881,15 @@ function renderSite(): void {
               </p>
             </div>
             <div class="cap-cell">
-              <h3>Tiered S3, R2 &amp; K2 storage</h3>
+              <h3>Tiered Local, S3 &amp; R2 storage</h3>
               <p>
-                Switch live from local disk to AWS S3 or Cloudflare R2 with zero downtime, 256 KiB aligned LRU Range caching, and optional Cloudflare K2 Streams durable consumption.
+                Switch live from local disk (default) to AWS S3 or Cloudflare R2 with zero downtime and 256 KiB aligned LRU Range caching.
               </p>
             </div>
             <div class="cap-cell">
               <h3>Native GitHub, GitLab, AWS &amp; Cloudflare</h3>
               <p>
-                Auto-discover repos, ECS services, RDS instances, WAFv2 WebACLs, R2 buckets, and K2 Streams, then bind codebases directly to runtime services.
+                Auto-discover repos, ECS services, RDS instances, WAFv2 WebACLs, Zones, and R2 buckets, then bind codebases directly to runtime services.
               </p>
             </div>
             <div class="cap-cell">
@@ -942,8 +931,8 @@ function renderSite(): void {
                     <td>External integrations</td>
                   </tr>
                   <tr>
-                    <td>Cold storage &amp; durable streams</td>
-                    <td class="cmp-highlight">Local / S3 / R2 LRU + K2 Streams</td>
+                    <td>Tiered cold storage</td>
+                    <td class="cmp-highlight">Local (default) / S3 / R2 LRU</td>
                     <td>S3 object storage</td>
                     <td>Metered SaaS retention</td>
                     <td>Stateful disk + snapshots</td>
@@ -1134,11 +1123,10 @@ function renderSite(): void {
     syncHopDetail();
   });
 
-  // 2. S3 / R2 / K2 Cost Estimator bindings
+  // 2. S3 / R2 Cost Estimator bindings
   const dailyInput = root.querySelector<HTMLInputElement>('#cost-daily-gb')!;
   const retentionInput = root.querySelector<HTMLInputElement>('#cost-retention')!;
   const compressionInput = root.querySelector<HTMLInputElement>('#cost-compression')!;
-  const k2Checkbox = root.querySelector<HTMLInputElement>('#cost-k2-toggle')!;
   const backendTablistEl = root.querySelector<HTMLElement>('#backend-tablist');
   const costOutputPanelEl = root.querySelector<HTMLElement>('#cost-output-panel');
   const backendBtns = root.querySelectorAll<HTMLButtonElement>('[data-backend]');
@@ -1155,7 +1143,6 @@ function renderSite(): void {
     dailyGB = Number(dailyInput.value);
     retentionDays = Number(retentionInput.value);
     compressionRatio = Number(compressionInput.value);
-    k2Enabled = k2Checkbox.checked;
 
     dailyValEl.textContent = `${formatNumber(dailyGB)} GB/day`;
     retentionValEl.textContent = `${retentionDays} days`;
@@ -1176,9 +1163,8 @@ function renderSite(): void {
     const storageRate = coldBackend === 'r2' ? 0.015 : 0.023;
     const coldStorageMonthly = compressedColdGB * storageRate;
     const egressMonthly = coldBackend === 'r2' ? 0 : compressedColdGB * 0.15 * 0.09;
-    const k2Monthly = k2Enabled ? monthlyRawGB * 0.03 : 0;
 
-    const siemboxMonthly = computeMonthly + coldStorageMonthly + egressMonthly + k2Monthly;
+    const siemboxMonthly = computeMonthly + coldStorageMonthly + egressMonthly;
 
     // Legacy SaaS reference: $2.50/GB ingest + $1.70/GB per 30-day retention block
     const saasMonthly = monthlyRawGB * 2.5 + monthlyRawGB * 1.7 * (retentionDays / 30);
@@ -1201,17 +1187,12 @@ function renderSite(): void {
         <span>Cold query egress (${coldBackend === 'r2' ? 'R2 $0 egress' : '15% Range scan est.'})</span>
         <span class="mono">${formatUSD(egressMonthly)}</span>
       </div>
-      <div class="cost-row">
-        <span>Cloudflare K2 Streams (${k2Enabled ? `${formatNumber(monthlyRawGB)} GB/mo` : 'disabled'})</span>
-        <span class="mono">${formatUSD(k2Monthly)}</span>
-      </div>
     `;
   };
 
   dailyInput.addEventListener('input', syncCostEstimator);
   retentionInput.addEventListener('input', syncCostEstimator);
   compressionInput.addEventListener('input', syncCostEstimator);
-  k2Checkbox.addEventListener('change', syncCostEstimator);
   backendBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
       coldBackend = btn.dataset.backend === 's3' ? 's3' : 'r2';

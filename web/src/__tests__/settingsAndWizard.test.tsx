@@ -116,9 +116,6 @@ function createV2Mock(cfg: MockV2Config) {
       retention_metrics_days: 90,
       quota_bytes: 10 * 1024 * 1024 * 1024,
       platform_quota_bytes: 50 * 1024 * 1024 * 1024,
-      k2_consume_enabled: false,
-      k2_stream_id: '',
-      k2_start_at: 'latest',
       updated_at: 1764350000000000000,
     },
     instance_settings: {
@@ -288,10 +285,6 @@ function createV2Mock(cfg: MockV2Config) {
             ...(typeof b.retention_metrics_days === 'number'
               ? { retention_metrics_days: b.retention_metrics_days }
               : {}),
-            ...(typeof b.k2_consume_enabled === 'boolean'
-              ? { k2_consume_enabled: b.k2_consume_enabled }
-              : {}),
-            ...(typeof b.k2_stream_id === 'string' ? { k2_stream_id: b.k2_stream_id } : {}),
           },
           instance_settings: {
             ...settingsState.instance_settings,
@@ -406,9 +399,9 @@ function createV2Mock(cfg: MockV2Config) {
               endpoint: 'https://cf-acc-001.r2.cloudflarestorage.com',
             },
             {
-              id: 'k2-edge-waf',
-              kind: 'cf_k2_stream',
-              name: 'edge-waf-stream',
+              id: 'zone-acme',
+              kind: 'cf_zone',
+              name: 'acme.dev',
             },
           ],
           suggested_r2: {
@@ -1084,7 +1077,7 @@ describe('SettingsModal (Ctrl+,), SetupWizardModal, and Multi-Tenant AuthModal',
     expect(mock.calls.some((c) => c.path === '/api/v1/settings')).toBe(false);
   });
 
-  it('supports AWS Secret Access Key, S3 Region, and Cloudflare K2 Attach in SetupWizardModal', async () => {
+  it('supports AWS Secret Access Key, S3 Region, and Cloudflare discovery in SetupWizardModal', async () => {
     const mock = createV2Mock({ mode: 'owner', onboardingCompleted: false });
     vi.spyOn(globalThis, 'fetch').mockImplementation(mock.fetchImpl);
 
@@ -1138,12 +1131,13 @@ describe('SettingsModal (Ctrl+,), SetupWizardModal, and Multi-Tenant AuthModal',
       });
     });
 
-    // Discover Cloudflare card in Step 2 -> shows Attach K2 for cf_k2_stream instead of service link input
+    // Discover Cloudflare card in Step 2 -> shows cf_r2_bucket badge without service link input
     const cfRow = (await within(wizard).findByText('Cloudflare Edge')).closest(
       '.sbx-settings-card'
     ) as HTMLElement;
     fireEvent.click(within(cfRow).getByRole('button', { name: /Discover/i }));
-    expect(await within(cfRow).findByRole('button', { name: /Attach K2/i })).toBeInTheDocument();
+    expect(await within(cfRow).findByText('siembox-cold-prod')).toBeInTheDocument();
+    expect(within(cfRow).getByText('cf_r2_bucket')).toBeInTheDocument();
   });
 
   it('qualifies repeated Revoke and Disable action buttons with unique accessible names across multiple keys and users', async () => {

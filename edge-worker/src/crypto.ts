@@ -254,7 +254,6 @@ const SENSITIVE_AUDIT_KEYS = new Set([
   's3_secret_key',
   's3_access_key',
   's3_session_token',
-  'k2_token',
   'encryption_key',
   'webhook_secret',
 ]);

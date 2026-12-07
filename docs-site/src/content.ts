@@ -99,7 +99,7 @@ make build
             type: 'list',
             ordered: true,
             items: [
-              'Workspace and storage: name the workspace, pick Local Disk, AWS S3, or Cloudflare R2, optionally attach Cloudflare K2 Streams, and set retention days.',
+              'Workspace and storage: name the workspace, pick Local Disk (default), AWS S3, or Cloudflare R2, and set retention days.',
               'Connect stack: add GitHub, GitLab, AWS, or Cloudflare credentials, run resource discovery, and bind repositories to running services.',
               'Team and AI agents: invite users with scoped RBAC roles (`admin`, `operator`, `analyst`, `viewer`) and optionally mint an `sbx_agt_` MCP key.',
               'Verify and launch: confirm `/healthz`, ingest readiness, and land on the `Posture` view. Press `Ctrl+,` anytime to reopen global Settings.',
@@ -428,10 +428,10 @@ curl -fsS -X POST https://ingest.siembox.com/api/v1/ingest/ndjson \\
   {
     slug: 'tiered-storage',
     group: 'Data & Security',
-    title: 'Tiered storage: Local, AWS S3, Cloudflare R2 & K2 Streams',
-    shortTitle: 'Storage: S3, R2 & K2',
+    title: 'Tiered storage: Local, AWS S3 & Cloudflare R2',
+    shortTitle: 'Storage: Local, S3 & R2',
     summary:
-      'Combine sub-millisecond local WAL and HotRing ingest with Zstd Parquet + .sbidx cold storage on AWS S3 or Cloudflare R2, a 256 KiB aligned LRU Range Cache, zero-downtime backend switchover, and Cloudflare K2 Streams.',
+      'Combine sub-millisecond local WAL and HotRing ingest with Zstd Parquet + .sbidx cold storage on Local Disk (default), AWS S3, or Cloudflare R2, a 256 KiB aligned LRU Range Cache, and zero-downtime backend switchover.',
     sections: [
       {
         id: 'storage-architecture',
@@ -506,36 +506,6 @@ export SIEMBOX_S3_PATH_STYLE="false"`,
             tone: 'info',
             title: 'No double cold storage',
             text: 'Once switched to S3 or R2, remote object storage is the single source of truth for new cold segments. Local disk holds only active WAL files, SQLite metadata, and the bounded `CachedBlobStore` LRU cache.',
-          },
-        ],
-      },
-      {
-        id: 'cloudflare-k2',
-        heading: 'Cloudflare K2 Streams consumer and mirror',
-        blocks: [
-          {
-            type: 'p',
-            text: 'Siembox integrates natively with Cloudflare K2 Streams (`https://<STREAM_ID>.k2.cloudflarestorage.com`) for both durable upstream log consumption and asynchronous outbound mirroring.',
-          },
-          {
-            type: 'list',
-            items: [
-              'Consumer lifecycle: `K2Consumer` ensures an idempotent subscription (`POST /subscriptions`), polls up to `1000` records per batch (`POST /subscriptions/{id}/consume`), decodes base64 payloads through NDJSON/Syslog/OTLP parsers, extends leases (`POST /subscriptions/{id}/batches/{batch_id}/extend`) when processing exceeds `2m`, acknowledges (`POST /subscriptions/{id}/batches/{batch_id}/ack`) only after durable WAL/HotRing commit, and `nack`s (`POST /subscriptions/{id}/batches/{batch_id}/nack`) on transient failures.',
-              'Quota-aware backoff: before committing a consumed batch, Siembox checks `AllowIngest`. On `ErrQuotaExceeded`, the consumer pauses `30s` instead of tight-looping `nack` requests.',
-              'Async mirror producer and echo guard: `K2Producer` mirrors selected streams (`logs`, `signals`, `stories`) via an async bounded queue (`POST /produce`) so ingest latency never degrades during K2 outages. Every mirrored record carries `X-Siembox-Origin: k2-mirror`, which `K2Consumer` skips to prevent echo loops.',
-            ],
-          },
-          {
-            type: 'code',
-            lang: 'bash',
-            title: 'Enable Cloudflare K2 consumer and signal/story mirror',
-            code: `export SIEMBOX_K2_STREAM_ID="<K2_STREAM_ID>"
-export SIEMBOX_K2_TOKEN="<CLOUDFLARE_K2_BEARER_TOKEN>"
-export SIEMBOX_K2_TENANT_SLUG="default"
-export SIEMBOX_K2_START_AT="latest"             # earliest | latest
-export SIEMBOX_K2_CONSUME_ENABLED="true"
-export SIEMBOX_K2_PRODUCE_ENABLED="true"
-export SIEMBOX_K2_MIRROR_SIGNALS="signals,stories"`,
           },
         ],
       },
@@ -725,7 +695,7 @@ siembox scan list --status open --severity critical --format table`,
               ['GitHub', 'PAT or Fine-Grained Token (+ optional GitHub Enterprise URL)', 'Repositories, default branches, primary languages'],
               ['GitLab', 'Project or Group Access Token (+ self-hosted URL)', 'Projects (`membership=true`), branches, namespaces'],
               ['AWS', 'Access Key + Secret Key (+ optional STS Session Token, Region)', 'ECS Clusters/Services, RDS DB Instances, ElastiCache clusters, WAFv2 WebACLs'],
-              ['Cloudflare', 'Cloudflare API Token + Account ID (+ optional R2 S3 keys)', 'Zones, WAF rulesets, R2 buckets, Cloudflare K2 Streams'],
+              ['Cloudflare', 'Cloudflare API Token + Account ID (+ optional R2 S3 keys)', 'Zones, WAF rulesets, R2 buckets'],
             ],
           },
         ],
@@ -795,7 +765,7 @@ jobs:
           },
           {
             type: 'p',
-            text: 'The Cloudflare integration discovers Zones, WAF rulesets, R2 buckets, and K2 Streams via Bearer API Token. Picking a discovered R2 bucket pre-fills `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` and `region: auto` (prompting for R2 S3 Access Key/Secret Key since R2’s S3 API uses AWS4-HMAC-SHA256). Attaching a discovered K2 Stream starts a per-tenant `K2Consumer` immediately.',
+            text: 'The Cloudflare integration discovers Zones, WAF rulesets, and R2 buckets via Bearer API Token. Picking a discovered R2 bucket pre-fills `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` and `region: auto` (prompting for R2 S3 Access Key/Secret Key since R2’s S3 API uses AWS4-HMAC-SHA256).',
           },
           {
             type: 'code',
@@ -1179,7 +1149,7 @@ curl -fsS -X POST https://app.siembox.com/mcp \\
         blocks: [
           {
             type: 'p',
-            text: 'All sensitive credentials stored in SQLite (`integrations.secret_enc`, S3/R2/K2 keys in `instance_settings`/`tenant_settings`, and `alert_webhooks` secrets/URLs) are encrypted with AES-256-GCM using the versioned envelope `enc:v1:<base64(nonce||ciphertext)>`.',
+            text: 'All sensitive credentials stored in SQLite (`integrations.secret_enc`, S3/R2 keys in `instance_settings`, and `alert_webhooks` secrets/URLs) are encrypted with AES-256-GCM using the versioned envelope `enc:v1:<base64(nonce||ciphertext)>`.',
           },
           {
             type: 'code',
@@ -1203,7 +1173,7 @@ export SIEMBOX_ENCRYPTION_KEY="<64-hex-char-key>"`,
         blocks: [
           {
             type: 'p',
-            text: 'Monitor `siemboxd` ingest throughput, WAL flush latency, HotRing occupancy, `CachedBlobStore` hit ratio, K2 dropped counters (`siembox_k2_dropped_total`), and SIEM evaluation latency via Prometheus.',
+            text: 'Monitor `siemboxd` ingest throughput, WAL flush latency, HotRing occupancy, `CachedBlobStore` hit ratio, and SIEM evaluation latency via Prometheus.',
           },
           {
             type: 'code',
@@ -1228,7 +1198,7 @@ export SIEMBOX_ENCRYPTION_KEY="<64-hex-char-key>"`,
           {
             type: 'list',
             items: [
-              'Every WAL frame, HotRing bucket, Parquet segment key, SQLite query, K2 consumer, MCP tool, and `audit_logs` hash chain is strictly scoped by `tenant_id`.',
+              'Every WAL frame, HotRing bucket, Parquet segment key, SQLite query, MCP tool, and `audit_logs` hash chain is strictly scoped by `tenant_id`.',
               'Enforce hard blast-radius caps with `SIEMBOX_GLOBAL_HOT_RING_BYTES` (`256 MiB`), `SIEMBOX_TENANT_HOT_RING_BYTES` (`64 MiB`), `SIEMBOX_TENANT_INGEST_BYTES_PER_SEC` (`32 MiB/s`), `SIEMBOX_TENANT_INGEST_BURST_BYTES` (`64 MiB`), and `SIEMBOX_TENANT_DISK_QUOTA_BYTES` (`10 GiB`).',
               'Bound stateful correlation memory with `SIEMBOX_RULE_MAX_GROUP_KEYS` (`50000` LRU entries per rule).',
             ],

@@ -320,7 +320,7 @@ describe('Adversarial review regression tests', () => {
     expect(ownerPatch.data.instance_settings.has_s3_credentials).toBe(true);
   });
 
-  it('preserves integration secrets on empty patch, transitions pending->connected, attaches K2 token with SSRF checks, and keeps MCP sync metadata', async () => {
+  it('preserves integration secrets on empty patch, transitions pending->connected, enforces SSRF checks, and keeps MCP sync metadata', async () => {
     const { core, sql } = createTestWorkspace();
     const token = await loginAsOwner(core);
 
@@ -368,35 +368,19 @@ describe('Adversarial review regression tests', () => {
     const decrypted = await core.vault.decryptJSON(encRow.secrets_enc);
     expect(decrypted.api_token).toBe('cf_secret_real_token_12345');
 
-    // Seed discovered K2 stream and attach it -> persists k2_token_enc & has_k2_token
+    // Seed discovered Cloudflare R2 bucket and preserve sync metadata across MCP updates
     sql.exec(
       `UPDATE integrations SET discovered_json = ?, last_sync_ts = 123456789, last_error = 'minor-warn' WHERE id = ?`,
       JSON.stringify([
         {
-          id: 'k2-stream-1',
-          kind: 'cf_k2_stream',
-          name: 'siembox-k2',
-          endpoint: 'https://k2-stream-1.k2.cloudflarestorage.com',
+          id: 'r2-cold-1',
+          kind: 'cf_r2_bucket',
+          name: 'siembox-cold',
+          endpoint: 'https://acct123.r2.cloudflarestorage.com',
         },
       ]),
       id
     );
-    const p3 = await reqJSON<{ k2_attached: boolean }>(core, 'PATCH', `/api/v1/integrations/${id}`, {
-      token,
-      body: {
-        selected: [{ id: 'k2-stream-1', kind: 'cf_k2_stream', name: 'siembox-k2', attach_k2: true }],
-      },
-    });
-    expect(p3.status).toBe(200);
-    expect(p3.data.k2_attached).toBe(true);
-    const settings = await reqJSON<{ tenant_settings: { k2_consume_enabled: boolean; has_k2_token: boolean } }>(
-      core,
-      'GET',
-      '/api/v1/settings',
-      { token }
-    );
-    expect(settings.data.tenant_settings.k2_consume_enabled).toBe(true);
-    expect(settings.data.tenant_settings.has_k2_token).toBe(true);
 
     // MCP siembox_configure_integration must preserve last_sync_ts & last_error
     const mcpCfg = await reqJSON<{ result: { isError?: boolean; content: Array<{ text: string }> } }>(

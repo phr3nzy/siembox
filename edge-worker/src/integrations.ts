@@ -426,33 +426,6 @@ async function discoverCloudflare(
     } catch (e) {
       errs.push(`r2: ${(e as Error).message}`);
     }
-
-    try {
-      const k2Res = await safeFetch(
-        fetchImpl,
-        `${baseURL}/accounts/${encodeURIComponent(accountId)}/k2/streams`,
-        { method: 'GET', headers },
-        allowPrivate
-      );
-      if (k2Res.status >= 200 && k2Res.status < 300) {
-        succeeded++;
-        const parsed = JSON.parse(k2Res.text) as {
-          result?: Array<{ id?: string; name?: string; endpoint?: string }>;
-        };
-        for (const st of parsed.result ?? []) {
-          const streamId = firstNonEmpty(st.id, st.name);
-          if (!streamId) continue;
-          resources.push({
-            id: streamId,
-            kind: 'cf_k2_stream',
-            name: firstNonEmpty(st.name, streamId),
-            endpoint: st.endpoint || `https://${streamId}.k2.cloudflarestorage.com`,
-          });
-        }
-      }
-    } catch (e) {
-      errs.push(`k2: ${(e as Error).message}`);
-    }
   }
 
   if (succeeded === 0 && errs.length > 0) {
@@ -916,11 +889,11 @@ export async function saveIntegration(
 
 export async function applyIntegrationSelections(
   sql: SqlAdapter,
-  vault: SecretVault,
+  _vault: SecretVault,
   integ: Integration,
-  allowPrivate = false
-): Promise<{ syncedMappings: number; k2Attached: boolean }> {
-  if (!integ.selected?.length) return { syncedMappings: 0, k2Attached: false };
+  _allowPrivate = false
+): Promise<{ syncedMappings: number }> {
+  if (!integ.selected?.length) return { syncedMappings: 0 };
   const discoveredById = new Map<string, DiscoveredResource>();
   for (const d of integ.discovered ?? []) {
     discoveredById.set(d.id, d);
@@ -928,43 +901,11 @@ export async function applyIntegrationSelections(
   }
 
   let syncedMappings = 0;
-  let k2Attached = false;
   const now = nowNs();
 
   for (const sel of integ.selected) {
     const kind = (sel.kind ?? '').trim().toLowerCase();
     const disc = discoveredById.get(sel.id) ?? (sel.name ? discoveredById.get(sel.name) : undefined);
-
-    if (integ.provider === 'cloudflare' && kind === 'cf_k2_stream' && sel.attach_k2) {
-      const streamId = firstNonEmpty(sel.id, sel.name);
-      if (streamId) {
-        const endpoint = (disc?.endpoint ?? '').trim();
-        if (endpoint) validateBaseURL(endpoint, allowPrivate);
-        const k2Token = firstSecret(integ.secrets, 'api_token', 'token');
-        const k2TokenEnc = k2Token ? await vault.encrypt(k2Token) : '';
-        sql.exec(
-          `UPDATE tenant_settings SET
-              k2_consume_enabled = 1,
-              k2_stream_id = ?,
-              k2_endpoint = ?,
-              k2_start_at = ?,
-              k2_token_enc = CASE WHEN ? != '' THEN ? ELSE k2_token_enc END,
-              has_k2_token = CASE WHEN ? != '' THEN 1 ELSE has_k2_token END,
-              updated_at = ?
-           WHERE tenant_id = ?`,
-          streamId,
-          endpoint,
-          sel.k2_start_at || 'latest',
-          k2TokenEnc,
-          k2TokenEnc,
-          k2TokenEnc,
-          now,
-          integ.tenant_id
-        );
-        k2Attached = true;
-      }
-      continue;
-    }
 
     const targetId = (sel.target_asset_id ?? '').trim();
     if (!targetId) continue;
@@ -1013,5 +954,5 @@ export async function applyIntegrationSelections(
     }
   }
 
-  return { syncedMappings, k2Attached };
+  return { syncedMappings };
 }

@@ -484,15 +484,6 @@ export function initWorkspaceSchema(sql: SqlAdapter): void {
       retention_spans_days INTEGER NOT NULL DEFAULT 30,
       retention_metrics_days INTEGER NOT NULL DEFAULT 90,
       onboarding_completed INTEGER NOT NULL DEFAULT 0,
-      k2_consume_enabled INTEGER NOT NULL DEFAULT 0,
-      k2_stream_id TEXT NOT NULL DEFAULT '',
-      k2_endpoint TEXT NOT NULL DEFAULT '',
-      k2_subscription TEXT NOT NULL DEFAULT '',
-      k2_start_at TEXT NOT NULL DEFAULT 'latest',
-      k2_token_enc TEXT NOT NULL DEFAULT '',
-      has_k2_token INTEGER NOT NULL DEFAULT 0,
-      k2_produce_enabled INTEGER NOT NULL DEFAULT 0,
-      k2_mirror_signals TEXT NOT NULL DEFAULT '[]',
       updated_at INTEGER NOT NULL DEFAULT 0
     )`,
     `CREATE TABLE IF NOT EXISTS instance_settings (
@@ -1901,7 +1892,7 @@ export class WorkspaceCore {
             created_at: 0,
             updated_at: 0,
           });
-          const { syncedMappings, k2Attached } = await applyIntegrationSelections(
+          const { syncedMappings } = await applyIntegrationSelections(
             this.sql,
             this.vault,
             created,
@@ -1922,11 +1913,10 @@ export class WorkspaceCore {
               name: sanitized.name,
               has_secret: sanitized.has_secret,
               synced_mappings: syncedMappings,
-              k2_attached: k2Attached,
             }
           );
           return jsonResponse(
-            { integration: sanitized, synced_mappings: syncedMappings, k2_attached: k2Attached },
+            { integration: sanitized, synced_mappings: syncedMappings },
             201
           );
         } catch (e) {
@@ -2035,7 +2025,7 @@ export class WorkspaceCore {
             status: nextStatus,
             selected: body.selected ?? existing.selected,
           });
-          const { syncedMappings, k2Attached } = await applyIntegrationSelections(
+          const { syncedMappings } = await applyIntegrationSelections(
             this.sql,
             this.vault,
             updated,
@@ -2056,7 +2046,6 @@ export class WorkspaceCore {
           return jsonResponse({
             integration: sanitized,
             synced_mappings: syncedMappings,
-            k2_attached: k2Attached,
           });
         } catch (e) {
           return jsonError(400, (e as Error).message);
