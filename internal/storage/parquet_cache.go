@@ -1,12 +1,14 @@
 package storage
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"encoding/binary"
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"github.com/parquet-go/parquet-go"
 	"github.com/phr3nzy/siembox/internal/model"
@@ -15,6 +17,7 @@ import (
 const (
 	defaultParquetCacheBytes int64 = 64 << 20 // 64 MiB
 	maxCachedFooterBytes     int64 = 4 << 20  // 4 MiB max single footer cached
+	maxCachedOpenFiles       int   = 64       // bounded read-only *os.File handles
 )
 
 type parquetCacheEntry struct {
@@ -24,16 +27,80 @@ type parquetCacheEntry struct {
 	tailBytes  []byte // immutable [footer || 8-byte trailer]
 	localPath  string
 	modTimeNS  int64
+
+	pf      *parquet.File
+	mu      sync.RWMutex
+	f       *os.File
+	memRA   io.ReaderAt
+	refs    atomic.Int64
+	retired atomic.Bool
 }
 
-// parquetMetaLRU is a thread-safe byte-bounded LRU cache of immutable Parquet footer bytes.
-// It never holds open *os.File handles and validates local files via os.Stat.
+func (e *parquetCacheEntry) ReadAt(p []byte, off int64) (int, error) {
+	if off >= e.tailOffset {
+		rel := off - e.tailOffset
+		if rel >= 0 && rel < int64(len(e.tailBytes)) {
+			n := copy(p, e.tailBytes[rel:])
+			if n == len(p) {
+				return n, nil
+			}
+			// Partial overlap past end of file.
+			return n, io.EOF
+		}
+	}
+	if e.memRA != nil {
+		return e.memRA.ReadAt(p, off)
+	}
+	e.mu.RLock()
+	f := e.f
+	if f != nil {
+		n, err := f.ReadAt(p, off)
+		e.mu.RUnlock()
+		return n, err
+	}
+	e.mu.RUnlock()
+	if e.localPath != "" {
+		tf, err := os.Open(e.localPath)
+		if err != nil {
+			return 0, err
+		}
+		defer func() { _ = tf.Close() }()
+		return tf.ReadAt(p, off)
+	}
+	return 0, io.ErrClosedPipe
+}
+
+func (e *parquetCacheEntry) release() {
+	if e.refs.Add(-1) == 0 && e.retired.Load() {
+		e.closeFile()
+	}
+}
+
+func (e *parquetCacheEntry) retire() {
+	e.retired.Store(true)
+	if e.refs.Load() == 0 {
+		e.closeFile()
+	}
+}
+
+func (e *parquetCacheEntry) closeFile() {
+	e.mu.Lock()
+	if e.f != nil {
+		_ = e.f.Close()
+		e.f = nil
+	}
+	e.mu.Unlock()
+}
+
+// parquetMetaLRU is a thread-safe byte-bounded and FD-bounded LRU cache of immutable Parquet files
+// and footer bytes. Open *os.File handles are capped at 64 and closed safely on eviction or deletion.
 type parquetMetaLRU struct {
-	mu       sync.Mutex
-	maxBytes int64
-	curBytes int64
-	ll       *list.List
-	items    map[string]*list.Element
+	mu        sync.Mutex
+	maxBytes  int64
+	curBytes  int64
+	openFiles int
+	ll        *list.List
+	items     map[string]*list.Element
 }
 
 func newParquetMetaLRU(maxBytes int64) *parquetMetaLRU {
@@ -79,29 +146,80 @@ func (c *parquetMetaLRU) Get(key string, expectedSize int64) (*parquetCacheEntry
 	return ent, true
 }
 
-func (c *parquetMetaLRU) Put(ent *parquetCacheEntry) {
-	if c == nil || ent == nil || ent.key == "" || len(ent.tailBytes) == 0 {
-		return
+func (c *parquetMetaLRU) acquireFile(key string, expectedSize int64) (*parquetCacheEntry, bool) {
+	if c == nil || key == "" {
+		return nil, false
 	}
-	approxB := int64(len(ent.tailBytes) + len(ent.key) + 128)
+	c.mu.Lock()
+	el, ok := c.items[key]
+	if !ok {
+		c.mu.Unlock()
+		return nil, false
+	}
+	ent := el.Value.(*parquetCacheEntry)
+	if ent.pf == nil || ent.retired.Load() {
+		c.mu.Unlock()
+		return nil, false
+	}
+	if expectedSize > 0 && ent.fileSize != expectedSize {
+		c.mu.Unlock()
+		c.Delete(key)
+		return nil, false
+	}
+	ent.refs.Add(1)
+	localPath := ent.localPath
+	fileSize := ent.fileSize
+	modTimeNS := ent.modTimeNS
+	c.ll.MoveToFront(el)
+	c.mu.Unlock()
+
+	if localPath != "" {
+		fi, err := os.Stat(localPath)
+		if err != nil || fi.Size() != fileSize || fi.ModTime().UnixNano() != modTimeNS {
+			ent.release()
+			c.Delete(key)
+			return nil, false
+		}
+	}
+	return ent, true
+}
+
+func (c *parquetMetaLRU) Put(ent *parquetCacheEntry) bool {
+	if c == nil || ent == nil || ent.key == "" || len(ent.tailBytes) == 0 {
+		if ent != nil {
+			ent.retired.Store(true)
+		}
+		return false
+	}
+	approxB := int64(len(ent.tailBytes) + len(ent.key) + 256)
 	if approxB > c.maxBytes || int64(len(ent.tailBytes)) > maxCachedFooterBytes {
-		return
+		ent.retired.Store(true)
+		return false
 	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if el, ok := c.items[ent.key]; ok {
 		old := el.Value.(*parquetCacheEntry)
-		c.curBytes -= int64(len(old.tailBytes) + len(old.key) + 128)
+		c.curBytes -= int64(len(old.tailBytes) + len(old.key) + 256)
+		if old.localPath != "" {
+			c.openFiles--
+		}
+		old.retire()
 		el.Value = ent
 		c.curBytes += approxB
+		if ent.localPath != "" {
+			c.openFiles++
+		}
 		c.ll.MoveToFront(el)
 	} else {
 		el := c.ll.PushFront(ent)
 		c.items[ent.key] = el
 		c.curBytes += approxB
+		if ent.localPath != "" {
+			c.openFiles++
+		}
 	}
-	for c.curBytes > c.maxBytes && c.ll.Len() > 0 {
+	for (c.curBytes > c.maxBytes || c.openFiles > maxCachedOpenFiles) && c.ll.Len() > 0 {
 		back := c.ll.Back()
 		if back == nil {
 			break
@@ -109,8 +227,14 @@ func (c *parquetMetaLRU) Put(ent *parquetCacheEntry) {
 		ev := back.Value.(*parquetCacheEntry)
 		c.ll.Remove(back)
 		delete(c.items, ev.key)
-		c.curBytes -= int64(len(ev.tailBytes) + len(ev.key) + 128)
+		c.curBytes -= int64(len(ev.tailBytes) + len(ev.key) + 256)
+		if ev.localPath != "" {
+			c.openFiles--
+		}
+		ev.retire()
 	}
+	c.mu.Unlock()
+	return true
 }
 
 func (c *parquetMetaLRU) Delete(key string) {
@@ -122,7 +246,11 @@ func (c *parquetMetaLRU) Delete(key string) {
 		ev := el.Value.(*parquetCacheEntry)
 		c.ll.Remove(el)
 		delete(c.items, ev.key)
-		c.curBytes -= int64(len(ev.tailBytes) + len(ev.key) + 128)
+		c.curBytes -= int64(len(ev.tailBytes) + len(ev.key) + 256)
+		if ev.localPath != "" {
+			c.openFiles--
+		}
+		ev.retire()
 	}
 	c.mu.Unlock()
 }
@@ -151,6 +279,12 @@ func (r *cachedTailReaderAt) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (e *Engine) openSegmentParquet(ctx context.Context, seg model.SegmentMeta) (*parquet.File, func(), error) {
+	if e.parquetCache != nil && seg.ObjectKey != "" {
+		if ent, ok := e.parquetCache.acquireFile(seg.ObjectKey, 0); ok {
+			return ent.pf, ent.release, nil
+		}
+	}
+
 	ra, raSize, closeFn, err := e.openSegmentReaderAt(ctx, seg)
 	if err != nil {
 		return nil, nil, err
@@ -187,37 +321,63 @@ func (e *Engine) openSegmentParquet(ctx context.Context, seg model.SegmentMeta) 
 				tailBytes := make([]byte, tailLen)
 				if _, fErr := ra.ReadAt(tailBytes[:footerLen], tailOffset); fErr == nil {
 					copy(tailBytes[footerLen:], trailer[:])
-					var localPath string
-					var modTimeNS int64
-					if f, ok := ra.(*os.File); ok {
-						if fi, sErr := f.Stat(); sErr == nil {
-							localPath = f.Name()
-							modTimeNS = fi.ModTime().UnixNano()
-						}
-					}
 					ent := &parquetCacheEntry{
 						key:        seg.ObjectKey,
 						fileSize:   raSize,
 						tailOffset: tailOffset,
 						tailBytes:  tailBytes,
-						localPath:  localPath,
-						modTimeNS:  modTimeNS,
 					}
-					tailRA := &cachedTailReaderAt{
-						inner:      ra,
-						tailOffset: tailOffset,
-						tailBytes:  tailBytes,
+					var canCachePF bool
+					if f, ok := ra.(*os.File); ok {
+						if fi, sErr := f.Stat(); sErr == nil {
+							ent.localPath = f.Name()
+							ent.modTimeNS = fi.ModTime().UnixNano()
+							ent.f = f
+							canCachePF = true
+						}
+					} else if br, ok := ra.(*bytes.Reader); ok {
+						ent.memRA = br
+						canCachePF = true
 					}
-					pf, openErr := parquet.OpenFile(
-						tailRA,
-						raSize,
-						parquet.SkipPageIndex(true),
-						parquet.OptimisticRead(true),
-						parquet.ReadBufferSize(len(tailBytes)),
-					)
-					if openErr == nil {
-						e.parquetCache.Put(ent)
-						return pf, closeFn, nil
+
+					if canCachePF {
+						pf, openErr := parquet.OpenFile(
+							ent,
+							raSize,
+							parquet.SkipPageIndex(true),
+							parquet.OptimisticRead(true),
+							parquet.ReadBufferSize(len(tailBytes)),
+						)
+						if openErr == nil {
+							ent.pf = pf
+							ent.refs.Store(1)
+							if !e.parquetCache.Put(ent) {
+								// Too large for LRU; close file on release.
+								ent.retired.Store(true)
+								if ent.f == nil {
+									return pf, closeFn, nil
+								}
+							}
+							return pf, ent.release, nil
+						}
+						ent.f = nil // caller closeFn still owns ra on OpenFile failure
+					} else {
+						tailRA := &cachedTailReaderAt{
+							inner:      ra,
+							tailOffset: tailOffset,
+							tailBytes:  tailBytes,
+						}
+						pf, openErr := parquet.OpenFile(
+							tailRA,
+							raSize,
+							parquet.SkipPageIndex(true),
+							parquet.OptimisticRead(true),
+							parquet.ReadBufferSize(len(tailBytes)),
+						)
+						if openErr == nil {
+							e.parquetCache.Put(ent)
+							return pf, closeFn, nil
+						}
 					}
 				}
 			}

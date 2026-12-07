@@ -625,6 +625,92 @@ func nextTokenASCII(s string, pos int, buf *[maxIndexedTokenLen]byte) (tokLen in
 	return 0, n, -1
 }
 
+// nextTokenASCIIZeroCopy returns a substring of s directly when the token is already lowercase ASCII,
+// avoiding copying or allocating a fresh string in buf.
+func nextTokenASCIIZeroCopy(s string, pos int, buf *[maxIndexedTokenLen]byte) (tok string, tLen int, nextPos int, uniStart int) {
+	n := len(s)
+	for pos < n {
+		for pos < n {
+			c := s[pos]
+			if c >= 0x80 {
+				return "", 0, pos, pos
+			}
+			if isASCIIAlnum(c) {
+				break
+			}
+			pos++
+		}
+		if pos >= n {
+			return "", 0, n, -1
+		}
+		tokStart := pos
+		hasUpper := false
+		l := 0
+		for pos < n {
+			c := s[pos]
+			if c >= 0x80 {
+				return "", 0, pos, tokStart
+			}
+			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+				if l < maxIndexedTokenLen {
+					buf[l] = c
+				}
+				l++
+				pos++
+			} else if c >= 'A' && c <= 'Z' {
+				hasUpper = true
+				if l < maxIndexedTokenLen {
+					buf[l] = c + ('a' - 'A')
+				}
+				l++
+				pos++
+			} else {
+				break
+			}
+		}
+		if l > 0 && l <= maxIndexedTokenLen {
+			if !hasUpper {
+				return s[tokStart:pos], l, pos, -1
+			}
+			return "", l, pos, -1
+		}
+	}
+	return "", 0, n, -1
+}
+
+// forEachTokenString iterates lowercase alphanumeric tokens from s. When the token is already
+// lowercase ASCII, tok is a zero-alloc substring of s; otherwise buf[:tLen] holds the lowercased bytes.
+func forEachTokenString(s string, buf *[maxIndexedTokenLen]byte, fn func(tok string, tLen int) bool) {
+	if s == "" {
+		return
+	}
+	pos := 0
+	for pos < len(s) {
+		tok, tLen, nextPos, uniStart := nextTokenASCIIZeroCopy(s, pos, buf)
+		if uniStart >= 0 {
+			uPos := uniStart
+			for uPos < len(s) {
+				utLen, uNext := nextTokenUnicode(s, uPos, buf)
+				uPos = uNext
+				if utLen == 0 {
+					return
+				}
+				if !fn("", utLen) {
+					return
+				}
+			}
+			return
+		}
+		pos = nextPos
+		if tLen == 0 {
+			return
+		}
+		if !fn(tok, tLen) {
+			return
+		}
+	}
+}
+
 // forEachTokenBytes iterates lowercase alphanumeric tokens into caller-owned buf with zero heap escapes.
 // Callback receives the token length in buf[:tokLen] and returns false to stop early.
 func forEachTokenBytes(s string, buf *[maxIndexedTokenLen]byte, fn func(tokLen int) bool) {

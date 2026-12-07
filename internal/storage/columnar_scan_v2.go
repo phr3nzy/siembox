@@ -11,10 +11,33 @@ import (
 	"math/bits"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/parquet-go/parquet-go"
 	"github.com/phr3nzy/siembox/internal/model"
 )
+
+func hexRawBytesHasToken(b []byte, rt string) bool {
+	if len(b)*2 > maxIndexedTokenLen {
+		return true
+	}
+	var hb [maxIndexedTokenLen]byte
+	hl := len(b) * 2
+	for i, c := range b {
+		hb[i*2] = lowerHexDigits[c>>4]
+		hb[i*2+1] = lowerHexDigits[c&0x0f]
+	}
+	hexSlice := hb[:hl]
+	if string(hexSlice) == rt {
+		return true
+	}
+	if len(b) == 16 {
+		return string(hexSlice[0:8]) == rt || string(hexSlice[8:12]) == rt ||
+			string(hexSlice[12:16]) == rt || string(hexSlice[16:20]) == rt ||
+			string(hexSlice[20:32]) == rt
+	}
+	return false
+}
 
 func isParquetV2(pf *parquet.File) bool {
 	if v, ok := pf.Lookup(v2FormatKey); ok && v == v2FormatVal {
@@ -46,9 +69,11 @@ type logV2ColMap struct {
 	bvS         []int
 	bvI         []int
 	bvIP        []int
+	bvH         []int
 	bvOverflow  int
 	promoKeys   []string
 	promoCols   []int
+	promoIsIPv4 []bool
 	promoMap    map[string]int // key -> index in promoCols
 	attrsBin    int
 }
@@ -71,7 +96,7 @@ func resolveLogV2ColMap(rg parquet.RowGroup) (logV2ColMap, bool) {
 		severity: -1, severityNum: -1, service: -1, host: -1,
 		body: -1, bodyTmpl: -1, bvOverflow: -1, attrsBin: -1,
 	}
-	var maxS, maxI, maxIP int
+	var maxS, maxI, maxIP, maxH int
 	cols := rg.Schema().Columns()
 	for _, path := range cols {
 		if len(path) != 1 {
@@ -84,6 +109,8 @@ func resolveLogV2ColMap(rg parquet.RowGroup) (logV2ColMap, bool) {
 			maxI = idx + 1
 		} else if idx, ok := parseIndexedSuffix(name, "bv_ip"); ok && idx+1 > maxIP {
 			maxIP = idx + 1
+		} else if idx, ok := parseIndexedSuffix(name, "bv_h"); ok && idx+1 > maxH {
+			maxH = idx + 1
 		}
 	}
 	if maxS > 0 {
@@ -102,6 +129,12 @@ func resolveLogV2ColMap(rg parquet.RowGroup) (logV2ColMap, bool) {
 		cm.bvIP = make([]int, maxIP)
 		for i := range cm.bvIP {
 			cm.bvIP[i] = -1
+		}
+	}
+	if maxH > 0 {
+		cm.bvH = make([]int, maxH)
+		for i := range cm.bvH {
+			cm.bvH[i] = -1
 		}
 	}
 
@@ -151,6 +184,16 @@ func resolveLogV2ColMap(rg parquet.RowGroup) (logV2ColMap, bool) {
 			cm.promoMap[pk] = len(cm.promoKeys)
 			cm.promoKeys = append(cm.promoKeys, pk)
 			cm.promoCols = append(cm.promoCols, i)
+			cm.promoIsIPv4 = append(cm.promoIsIPv4, false)
+		case strings.HasPrefix(name, "attr_ip."):
+			pk := name[len("attr_ip."):]
+			if cm.promoMap == nil {
+				cm.promoMap = make(map[string]int, 16)
+			}
+			cm.promoMap[pk] = len(cm.promoKeys)
+			cm.promoKeys = append(cm.promoKeys, pk)
+			cm.promoCols = append(cm.promoCols, i)
+			cm.promoIsIPv4 = append(cm.promoIsIPv4, true)
 		default:
 			if idx, ok := parseIndexedSuffix(name, "bv_s"); ok {
 				cm.bvS[idx] = i
@@ -158,6 +201,8 @@ func resolveLogV2ColMap(rg parquet.RowGroup) (logV2ColMap, bool) {
 				cm.bvI[idx] = i
 			} else if idx, ok := parseIndexedSuffix(name, "bv_ip"); ok {
 				cm.bvIP[idx] = i
+			} else if idx, ok := parseIndexedSuffix(name, "bv_h"); ok {
+				cm.bvH[idx] = i
 			}
 		}
 	}
@@ -1302,6 +1347,351 @@ func scanOptIPv4OctetColumn(chunk parquet.ColumnChunk, numRows int, rowBits []ui
 	return nil
 }
 
+func scanOptUint32SetColumn(
+	chunk parquet.ColumnChunk,
+	numRows int,
+	rowBits []uint64,
+	want []uint32,
+	matchAllPresent bool,
+	onMatch func(rowIdx int),
+	onPresent func(rowIdx int),
+) error {
+	pages := chunk.Pages()
+	defer func() { _ = pages.Close() }()
+	rowBase := 0
+	containsIP := func(v uint32) bool {
+		for _, w := range want {
+			if v == w {
+				return true
+			}
+		}
+		return false
+	}
+	for rowBase < numRows {
+		page, err := pages.ReadPage()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		pRows := int(page.NumValues())
+		limit := min(pRows, numRows-rowBase)
+		numNulls := page.NumNulls()
+		if numNulls == int64(pRows) {
+			parquet.Release(page)
+			rowBase += pRows
+			continue
+		}
+		defLevels := page.DefinitionLevels()
+		dict := page.Dictionary()
+		if dict != nil {
+			dictVals := dict.Page().Data()
+			dVals := dictVals.Uint32()
+			var dictHit []bool
+			anyHit := matchAllPresent
+			if !matchAllPresent {
+				dictHit = make([]bool, len(dVals))
+				for di, ip := range dVals {
+					if containsIP(ip) {
+						dictHit[di] = true
+						anyHit = true
+					}
+				}
+			}
+			if anyHit || onPresent != nil {
+				pVals := page.Data()
+				idxs := pVals.Int32()
+				if numNulls == 0 {
+					for i := 0; i < limit; i++ {
+						ri := rowBase + i
+						if rowBits != nil && (rowBits[ri>>6]&(1<<(uint(ri)&63))) == 0 {
+							continue
+						}
+						if onPresent != nil {
+							onPresent(ri)
+						}
+						if matchAllPresent || dictHit[idxs[i]] {
+							onMatch(ri)
+						}
+					}
+				} else {
+					vi := 0
+					for i := 0; i < limit; i++ {
+						ri := rowBase + i
+						active := rowBits == nil || (rowBits[ri>>6]&(1<<(uint(ri)&63))) != 0
+						if defLevels[i] != 0 {
+							if active {
+								if onPresent != nil {
+									onPresent(ri)
+								}
+								if matchAllPresent || dictHit[idxs[vi]] {
+									onMatch(ri)
+								}
+							}
+							vi++
+						}
+					}
+				}
+			}
+		} else {
+			pVals := page.Data()
+			vals := pVals.Uint32()
+			if numNulls == 0 {
+				for i := 0; i < limit; i++ {
+					ri := rowBase + i
+					if rowBits != nil && (rowBits[ri>>6]&(1<<(uint(ri)&63))) == 0 {
+						continue
+					}
+					if onPresent != nil {
+						onPresent(ri)
+					}
+					if matchAllPresent || containsIP(vals[i]) {
+						onMatch(ri)
+					}
+				}
+			} else {
+				vi := 0
+				for i := 0; i < limit; i++ {
+					ri := rowBase + i
+					active := rowBits == nil || (rowBits[ri>>6]&(1<<(uint(ri)&63))) != 0
+					if defLevels[i] != 0 {
+						if active {
+							if onPresent != nil {
+								onPresent(ri)
+							}
+							if matchAllPresent || containsIP(vals[vi]) {
+								onMatch(ri)
+							}
+						}
+						vi++
+					}
+				}
+			}
+		}
+		parquet.Release(page)
+		rowBase += pRows
+	}
+	return nil
+}
+
+func readOptIPv4DictColData(chunk parquet.ColumnChunk, numRows int, synthDict bool, usePool bool) (dictColData, bool) {
+	pages := chunk.Pages()
+	defer func() { _ = pages.Close() }()
+
+	var out dictColData
+	var codes []int32
+	if usePool {
+		codes = borrowInt32Slice(numRows)
+	} else {
+		codes = make([]int32, numRows)
+	}
+	rowBase := 0
+	var ipMap map[uint32]int32
+	var dictList []string
+	if usePool {
+		dictList = borrowStrSlice(0)
+	}
+	abort := func() (dictColData, bool) {
+		if usePool {
+			returnInt32Slice(codes)
+			returnStrSlice(dictList)
+		}
+		return out, false
+	}
+
+	for rowBase < numRows {
+		page, err := pages.ReadPage()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return abort()
+		}
+		pRows := int(page.NumValues())
+		limit := min(pRows, numRows-rowBase)
+		numNulls := page.NumNulls()
+		if numNulls == int64(pRows) {
+			for i := 0; i < limit; i++ {
+				codes[rowBase+i] = -1
+			}
+			parquet.Release(page)
+			rowBase += pRows
+			continue
+		}
+		defLevels := page.DefinitionLevels()
+		if numNulls > 0 && len(defLevels) < limit {
+			parquet.Release(page)
+			return abort()
+		}
+
+		dict := page.Dictionary()
+		if dict == nil {
+			if !synthDict {
+				parquet.Release(page)
+				return abort()
+			}
+			pVals := page.Data()
+			vals := pVals.Uint32()
+			if ipMap == nil {
+				ipMap = make(map[uint32]int32, min(numRows, 4096))
+			}
+			if numNulls == 0 {
+				if len(vals) < limit {
+					parquet.Release(page)
+					return abort()
+				}
+				for i := 0; i < limit; i++ {
+					ip := vals[i]
+					gid, ok := ipMap[ip]
+					if !ok {
+						gid = int32(len(dictList))
+						dictList = append(dictList, formatIPv4(ip))
+						ipMap[ip] = gid
+					}
+					codes[rowBase+i] = gid
+				}
+			} else {
+				vi := 0
+				for i := 0; i < limit; i++ {
+					if defLevels[i] != 0 {
+						if vi >= len(vals) {
+							parquet.Release(page)
+							return abort()
+						}
+						ip := vals[vi]
+						vi++
+						gid, ok := ipMap[ip]
+						if !ok {
+							gid = int32(len(dictList))
+							dictList = append(dictList, formatIPv4(ip))
+							ipMap[ip] = gid
+						}
+						codes[rowBase+i] = gid
+					} else {
+						codes[rowBase+i] = -1
+					}
+				}
+			}
+			parquet.Release(page)
+			rowBase += pRows
+			continue
+		}
+
+		dictVals := dict.Page().Data()
+		dVals := dictVals.Uint32()
+		pVals := page.Data()
+		idxs := pVals.Int32()
+		if rowBase == 0 && pRows >= numRows {
+			if usePool {
+				dictList = borrowStrSlice(len(dVals))
+			} else {
+				dictList = make([]string, len(dVals))
+			}
+			for di, ip := range dVals {
+				dictList[di] = formatIPv4(ip)
+			}
+			if numNulls == 0 {
+				if len(idxs) < limit {
+					parquet.Release(page)
+					return abort()
+				}
+				copy(codes, idxs[:limit])
+			} else {
+				vi := 0
+				for i := 0; i < limit; i++ {
+					if defLevels[i] != 0 {
+						if vi >= len(idxs) {
+							parquet.Release(page)
+							return abort()
+						}
+						codes[i] = idxs[vi]
+						vi++
+					} else {
+						codes[i] = -1
+					}
+				}
+			}
+			parquet.Release(page)
+			return dictColData{dict: dictList, codes: codes, isDict: true, pooled: usePool}, true
+		}
+
+		if ipMap == nil {
+			ipMap = make(map[uint32]int32, len(dVals)*2)
+		}
+		var remap []int32
+		if usePool {
+			remap = borrowInt32Slice(len(dVals))
+		} else {
+			remap = make([]int32, len(dVals))
+		}
+		for di, ip := range dVals {
+			if gid, ok := ipMap[ip]; ok {
+				remap[di] = gid
+			} else {
+				gid = int32(len(dictList))
+				dictList = append(dictList, formatIPv4(ip))
+				ipMap[ip] = gid
+				remap[di] = gid
+			}
+		}
+		if numNulls == 0 {
+			for i := 0; i < limit; i++ {
+				codes[rowBase+i] = remap[idxs[i]]
+			}
+		} else {
+			vi := 0
+			for i := 0; i < limit; i++ {
+				if defLevels[i] != 0 {
+					codes[rowBase+i] = remap[idxs[vi]]
+					vi++
+				} else {
+					codes[rowBase+i] = -1
+				}
+			}
+		}
+		if usePool {
+			returnInt32Slice(remap)
+		}
+		parquet.Release(page)
+		rowBase += pRows
+	}
+	return dictColData{dict: dictList, codes: codes, isDict: true, pooled: usePool}, true
+}
+
+func readOptIPv4StrOrDictAll(chunk parquet.ColumnChunk, numRows int) (optStrCol, bool, error) {
+	if dc, ok := readOptIPv4DictColData(chunk, numRows, false, false); ok {
+		return optStrCol{isDict: true, dc: dc}, true, nil
+	}
+	u32 := make([]uint32, numRows)
+	pres := make([]bool, numRows)
+	sup, err := readOptUint32ColumnAll(chunk, numRows, u32, pres)
+	if !sup || err != nil {
+		return optStrCol{}, sup, err
+	}
+	vals := make([]string, numRows)
+	for i := 0; i < numRows; i++ {
+		if pres[i] {
+			vals[i] = formatIPv4(u32[i])
+		}
+	}
+	return optStrCol{isDict: false, vals: vals, pres: pres}, true, nil
+}
+
+func readOptIPv4StrColumnSelected(chunk parquet.ColumnChunk, numRows int, targets []int, dst []string, present []bool) (bool, error) {
+	u32 := make([]uint32, len(targets))
+	sup, err := readOptUint32ColumnSelected(chunk, numRows, targets, u32, present)
+	if !sup || err != nil {
+		return sup, err
+	}
+	for i := range targets {
+		if present[i] {
+			dst[i] = formatIPv4(u32[i])
+		}
+	}
+	return true, nil
+}
+
 func scanLogRowGroupV2Core(
 	rg parquet.RowGroup,
 	segTenantID string,
@@ -1487,6 +1877,7 @@ func scanLogRowGroupV2Full(
 		iPres        [][]bool
 		ipCols       [][]uint32
 		ipPres       [][]bool
+		hCols        []optStrCol
 		overflows    []string
 		overPres     []bool
 	)
@@ -1536,6 +1927,15 @@ func scanLogRowGroupV2Full(
 				}
 			}
 		}
+		hCols = make([]optStrCol, len(cm.bvH))
+		for k, ci := range cm.bvH {
+			if ci >= 0 {
+				hCols[k], sup, err = readOptStrOrDictAll(chunks[ci], numRows, sharePage)
+				if !sup || err != nil {
+					return 0, 0, false, sup, err
+				}
+			}
+		}
 		if cm.bvOverflow >= 0 {
 			overflows = make([]string, numRows)
 			overPres = make([]bool, numRows)
@@ -1560,7 +1960,11 @@ func scanLogRowGroupV2Full(
 			promoCols = make([]optStrCol, len(cm.promoCols))
 			for pi, ci := range cm.promoCols {
 				var sup bool
-				promoCols[pi], sup, err = readOptStrOrDictAll(chunks[ci], numRows, sharePage)
+				if cm.promoIsIPv4[pi] {
+					promoCols[pi], sup, err = readOptIPv4StrOrDictAll(chunks[ci], numRows)
+				} else {
+					promoCols[pi], sup, err = readOptStrOrDictAll(chunks[ci], numRows, sharePage)
+				}
 				if !sup || err != nil {
 					return 0, 0, false, sup, err
 				}
@@ -1578,6 +1982,7 @@ func scanLogRowGroupV2Full(
 	var sScratch []string
 	var iScratch []int64
 	var ipScratch []uint32
+	var hScratch []string
 	var bodySlab clpBodySlab
 
 	for i := 0; i < numRows; i++ {
@@ -1615,8 +2020,16 @@ func scanLogRowGroupV2Full(
 					break
 				}
 			}
+			hScratch = hScratch[:0]
+			for k := range hCols {
+				if v, ok := hCols[k].at(i); ok {
+					hScratch = append(hScratch, v)
+				} else {
+					break
+				}
+			}
 			if overPres != nil && overPres[i] && overflows[i] != "" {
-				if err := decodeCLPOverflow(stringToReadOnlyBytes(overflows[i]), &sScratch, &iScratch, &ipScratch); err != nil {
+				if err := decodeCLPOverflow(stringToReadOnlyBytes(overflows[i]), &sScratch, &iScratch, &ipScratch, &hScratch); err != nil {
 					return scanned, emitted, false, true, err
 				}
 			}
@@ -1635,7 +2048,7 @@ func scanLogRowGroupV2Full(
 					tmplCache[tmpl] = ct
 				}
 			}
-			body, err = bodySlab.allocString(ct, tmpl, sScratch, iScratch, ipScratch)
+			body, err = bodySlab.allocString(ct, tmpl, sScratch, iScratch, ipScratch, hScratch)
 			if err != nil {
 				return scanned, emitted, false, true, err
 			}
@@ -1888,14 +2301,25 @@ func scanLogRowGroupV2Selective(
 							}
 						}
 					}
+					for _, ci := range cm.bvH {
+						if ci < 0 || !hasRemBits(active, tokHit, remMask) {
+							continue
+						}
+						if err := scanOptByteArrayColumn(chunks[ci], numRows, remMask, nil, func(b []byte) bool {
+							return hexRawBytesHasToken(b, rt)
+						}, setHit, nil); err != nil {
+							return 0, 0, false, true, err
+						}
+					}
 				}
 				if cm.bvOverflow >= 0 && hasRemBits(active, tokHit, remMask) {
 					var sV []string
 					var iV []int64
 					var ipV []uint32
+					var hV []string
 					if err := scanOptByteArrayColumn(chunks[cm.bvOverflow], numRows, remMask, nil, func(b []byte) bool {
-						sV, iV, ipV = sV[:0], iV[:0], ipV[:0]
-						if decodeCLPOverflow(b, &sV, &iV, &ipV) != nil {
+						sV, iV, ipV, hV = sV[:0], iV[:0], ipV[:0], hV[:0]
+						if decodeCLPOverflow(b, &sV, &iV, &ipV, &hV) != nil {
 							return false
 						}
 						for _, s := range sV {
@@ -1911,6 +2335,13 @@ func scanLogRowGroupV2Selective(
 						for _, ip := range ipV {
 							if textHasToken(formatIPv4(ip), rt, ascii) {
 								return true
+							}
+						}
+						if isNumHexTokenString(rt) {
+							for _, hv := range hV {
+								if hexRawBytesHasToken(stringToReadOnlyBytes(hv), rt) {
+									return true
+								}
 							}
 						}
 						return false
@@ -1954,6 +2385,20 @@ func scanLogRowGroupV2Selective(
 					break
 				}
 				keyMatch := textHasToken(cm.promoKeys[pi], rt, ascii)
+				if cm.promoIsIPv4[pi] {
+					if keyMatch {
+						if err := scanOptUint32SetColumn(chunks[ci], numRows, remMask, nil, true, setHit, nil); err != nil {
+							return 0, 0, false, true, err
+						}
+					} else if isNumHexTokenString(rt) {
+						if oct, parseErr := strconv.ParseUint(rt, 10, 8); parseErr == nil && len(strconv.FormatUint(oct, 10)) == len(rt) {
+							if err := scanOptIPv4OctetColumn(chunks[ci], numRows, remMask, byte(oct), setHit); err != nil {
+								return 0, 0, false, true, err
+							}
+						}
+					}
+					continue
+				}
 				if keyMatch {
 					if err := scanOptByteArrayColumn(chunks[ci], numRows, remMask, nil, func([]byte) bool { return true }, setHit, nil); err != nil {
 						return 0, 0, false, true, err
@@ -2068,6 +2513,8 @@ func scanLogRowGroupV2Selective(
 		iPres       [][]bool
 		ipCols      [][]uint32
 		ipPres      [][]bool
+		hCols       [][]string
+		hPres       [][]bool
 		overflows   []string
 		overPres    []bool
 	)
@@ -2109,6 +2556,17 @@ func scanLogRowGroupV2Selective(
 				}
 			}
 		}
+		hCols = make([][]string, len(cm.bvH))
+		hPres = make([][]bool, len(cm.bvH))
+		for k, ci := range cm.bvH {
+			if ci >= 0 {
+				hCols[k] = make([]string, m)
+				hPres[k] = make([]bool, m)
+				if sup, err := readOptStringColumnSelected(chunks[ci], numRows, targets, hCols[k], hPres[k], false); !sup || err != nil {
+					return 0, 0, false, sup, err
+				}
+			}
+		}
 		if cm.bvOverflow >= 0 {
 			overflows = make([]string, m)
 			overPres = make([]bool, m)
@@ -2136,7 +2594,13 @@ func scanLogRowGroupV2Selective(
 			for pi, ci := range cm.promoCols {
 				promoVals[pi] = make([]string, m)
 				promoPres[pi] = make([]bool, m)
-				if sup, err := readOptStringColumnSelected(chunks[ci], numRows, targets, promoVals[pi], promoPres[pi], false); !sup || err != nil {
+				var sup bool
+				if cm.promoIsIPv4[pi] {
+					sup, err = readOptIPv4StrColumnSelected(chunks[ci], numRows, targets, promoVals[pi], promoPres[pi])
+				} else {
+					sup, err = readOptStringColumnSelected(chunks[ci], numRows, targets, promoVals[pi], promoPres[pi], false)
+				}
+				if !sup || err != nil {
 					return 0, 0, false, sup, err
 				}
 			}
@@ -2153,6 +2617,7 @@ func scanLogRowGroupV2Selective(
 	var sScratch []string
 	var iScratch []int64
 	var ipScratch []uint32
+	var hScratch []string
 	var bodyBuf []byte
 
 	for i := 0; i < m; i++ {
@@ -2186,12 +2651,20 @@ func scanLogRowGroupV2Selective(
 					break
 				}
 			}
+			hScratch = hScratch[:0]
+			for k := range hCols {
+				if hPres[k] != nil && hPres[k][i] {
+					hScratch = append(hScratch, hCols[k][i])
+				} else {
+					break
+				}
+			}
 			if overPres != nil && overPres[i] && overflows[i] != "" {
-				if err := decodeCLPOverflow(stringToReadOnlyBytes(overflows[i]), &sScratch, &iScratch, &ipScratch); err != nil {
+				if err := decodeCLPOverflow(stringToReadOnlyBytes(overflows[i]), &sScratch, &iScratch, &ipScratch, &hScratch); err != nil {
 					return int64(numRows), emitted, false, true, err
 				}
 			}
-			bodyBuf, err = appendDecodedCLP(bodyBuf[:0], bodyTmpls[i], sScratch, iScratch, ipScratch)
+			bodyBuf, err = appendDecodedCLP(bodyBuf[:0], bodyTmpls[i], sScratch, iScratch, ipScratch, hScratch)
 			if err != nil {
 				return int64(numRows), emitted, false, true, err
 			}
@@ -2366,6 +2839,30 @@ func matchAttrKeysInV2(
 	for _, k := range keys {
 		if pi, ok := cm.promoMap[k]; ok {
 			ci := cm.promoCols[pi]
+			if cm.promoIsIPv4[pi] {
+				var wantIPs []uint32
+				for _, v := range vals {
+					if ip, okIP := parseCanonicalIPv4(v); okIP {
+						wantIPs = append(wantIPs, ip)
+					}
+				}
+				var onPres func(int)
+				if allowEmpty {
+					onPres = func(ri int) { seenAnyKey[ri>>6] |= 1 << (uint(ri) & 63) }
+				}
+				if len(wantIPs) > 0 || allowEmpty {
+					if err := scanOptUint32SetColumn(chunks[ci], numRows, active, wantIPs, false,
+						func(ri int) {
+							seenAnyKey[ri>>6] |= 1 << (uint(ri) & 63)
+							setHit(ri)
+						},
+						onPres,
+					); err != nil {
+						return err
+					}
+				}
+				continue
+			}
 			if err := scanOptByteArrayColumn(chunks[ci], numRows, active, nil,
 				func(b []byte) bool {
 					for _, v := range vals {
@@ -3088,7 +3585,7 @@ func (c *optStrCol) at(i int) (string, bool) {
 }
 
 func readOptStrOrDictAll(chunk parquet.ColumnChunk, numRows int, sharePage bool) (optStrCol, bool, error) {
-	if dc, ok := readDictColData(chunk, numRows, true, false); ok {
+	if dc, ok := readDictColData(chunk, numRows, true, false, false); ok {
 		return optStrCol{isDict: true, dc: dc}, true, nil
 	}
 	vals := make([]string, numRows)
@@ -3099,24 +3596,164 @@ func readOptStrOrDictAll(chunk parquet.ColumnChunk, numRows int, sharePage bool)
 
 // --- Vectorized Dictionary-Code Log Aggregation (TryAggregateLogSegment) ---
 
+var (
+	aggInt32Pool   = sync.Pool{New: func() any { s := make([]int32, 0, 8192); return &s }}
+	aggInt64Pool   = sync.Pool{New: func() any { s := make([]int64, 0, 8192); return &s }}
+	aggUint64Pool  = sync.Pool{New: func() any { s := make([]uint64, 0, 1024); return &s }}
+	aggStrPool     = sync.Pool{New: func() any { s := make([]string, 0, 256); return &s }}
+	aggBoolPool    = sync.Pool{New: func() any { s := make([]bool, 0, 256); return &s }}
+	aggDictMapPool = sync.Pool{New: func() any { m := make(map[string]int32, 256); return m }}
+)
+
+func borrowInt32Slice(n int) []int32 {
+	sp := aggInt32Pool.Get().(*[]int32)
+	s := *sp
+	if cap(s) < n {
+		s = make([]int32, n)
+	} else {
+		s = s[:n]
+	}
+	return s
+}
+
+func returnInt32Slice(s []int32) {
+	if cap(s) > 0 && cap(s) <= 131072 {
+		s = s[:0]
+		aggInt32Pool.Put(&s)
+	}
+}
+
+func borrowInt64Slice(n int) []int64 {
+	sp := aggInt64Pool.Get().(*[]int64)
+	s := *sp
+	if cap(s) < n {
+		s = make([]int64, n)
+	} else {
+		s = s[:n]
+	}
+	return s
+}
+
+func returnInt64Slice(s []int64) {
+	if cap(s) > 0 && cap(s) <= 131072 {
+		s = s[:0]
+		aggInt64Pool.Put(&s)
+	}
+}
+
+func borrowUint64Slice(n int) []uint64 {
+	sp := aggUint64Pool.Get().(*[]uint64)
+	s := *sp
+	if cap(s) < n {
+		s = make([]uint64, n)
+	} else {
+		s = s[:n]
+	}
+	return s
+}
+
+func returnUint64Slice(s []uint64) {
+	if cap(s) > 0 && cap(s) <= 131072 {
+		s = s[:0]
+		aggUint64Pool.Put(&s)
+	}
+}
+
+func borrowStrSlice(n int) []string {
+	sp := aggStrPool.Get().(*[]string)
+	s := *sp
+	if cap(s) < n {
+		s = make([]string, n)
+	} else {
+		s = s[:n]
+	}
+	return s
+}
+
+func returnStrSlice(s []string) {
+	if cap(s) > 0 && cap(s) <= 16384 {
+		clear(s[:cap(s)])
+		s = s[:0]
+		aggStrPool.Put(&s)
+	}
+}
+
+func borrowBoolSlice(n int) []bool {
+	sp := aggBoolPool.Get().(*[]bool)
+	s := *sp
+	if cap(s) < n {
+		s = make([]bool, n)
+	} else {
+		s = s[:n]
+	}
+	return s
+}
+
+func returnBoolSlice(s []bool) {
+	if cap(s) > 0 && cap(s) <= 16384 {
+		s = s[:0]
+		aggBoolPool.Put(&s)
+	}
+}
+
+func borrowDictMap() map[string]int32 {
+	m := aggDictMapPool.Get().(map[string]int32)
+	clear(m)
+	return m
+}
+
+func returnDictMap(m map[string]int32) {
+	if m != nil && len(m) <= 16384 {
+		clear(m)
+		aggDictMapPool.Put(m)
+	}
+}
+
 type dictColData struct {
 	dict    []string
 	codes   []int32 // per-row dictionary index (-1 if absent/null)
 	isDict  bool
 	plain   []string
 	present []bool
+	pooled  bool
 }
 
-func readDictColData(chunk parquet.ColumnChunk, numRows int, optional bool, synthDict bool) (dictColData, bool) {
+func releaseDictColData(dc dictColData) {
+	if !dc.pooled {
+		return
+	}
+	returnStrSlice(dc.dict)
+	returnInt32Slice(dc.codes)
+}
+
+func readDictColData(chunk parquet.ColumnChunk, numRows int, optional bool, synthDict bool, usePool bool) (dictColData, bool) {
 	pages := chunk.Pages()
 	defer func() { _ = pages.Close() }()
 
 	// Fast path: check first page; if single-page dictionary, zero map overhead!
 	var out dictColData
-	codes := make([]int32, numRows)
+	var codes []int32
+	if usePool {
+		codes = borrowInt32Slice(numRows)
+	} else {
+		codes = make([]int32, numRows)
+	}
 	rowBase := 0
 	var dictMap map[string]int32
 	var dictList []string
+	if usePool {
+		dictList = borrowStrSlice(0)
+	}
+	abort := func() (dictColData, bool) {
+		if usePool {
+			returnInt32Slice(codes)
+			returnStrSlice(dictList)
+		}
+		if dictMap != nil && usePool {
+			returnDictMap(dictMap)
+		}
+		return out, false
+	}
 
 	for rowBase < numRows {
 		page, err := pages.ReadPage()
@@ -3124,7 +3761,7 @@ func readDictColData(chunk parquet.ColumnChunk, numRows int, optional bool, synt
 			break
 		}
 		if err != nil {
-			return out, false
+			return abort()
 		}
 		pRows := int(page.NumValues())
 		limit := min(pRows, numRows-rowBase)
@@ -3140,25 +3777,29 @@ func readDictColData(chunk parquet.ColumnChunk, numRows int, optional bool, synt
 		defLevels := page.DefinitionLevels()
 		if numNulls > 0 && len(defLevels) < limit {
 			parquet.Release(page)
-			return out, false
+			return abort()
 		}
 
 		dict := page.Dictionary()
 		if dict == nil {
 			if !synthDict {
 				parquet.Release(page)
-				return out, false
+				return abort()
 			}
 			pVals := page.Data()
 			pData, pOffs := pVals.ByteArray()
 			pBacking := string(pData)
 			if dictMap == nil {
-				dictMap = make(map[string]int32, min(numRows, 4096))
+				if usePool {
+					dictMap = borrowDictMap()
+				} else {
+					dictMap = make(map[string]int32, min(numRows, 4096))
+				}
 			}
 			if numNulls == 0 {
 				if len(pOffs) <= limit {
 					parquet.Release(page)
-					return out, false
+					return abort()
 				}
 				for i := 0; i < limit; i++ {
 					s := pBacking[pOffs[i]:pOffs[i+1]]
@@ -3176,7 +3817,7 @@ func readDictColData(chunk parquet.ColumnChunk, numRows int, optional bool, synt
 					if defLevels[i] != 0 {
 						if vi+1 >= len(pOffs) {
 							parquet.Release(page)
-							return out, false
+							return abort()
 						}
 						s := pBacking[pOffs[vi]:pOffs[vi+1]]
 						vi++
@@ -3202,7 +3843,7 @@ func readDictColData(chunk parquet.ColumnChunk, numRows int, optional bool, synt
 		dLen := len(dOffs) - 1
 		if dLen < 0 {
 			parquet.Release(page)
-			return out, false
+			return abort()
 		}
 		pVals := page.Data()
 		idxs := pVals.Int32()
@@ -3210,14 +3851,18 @@ func readDictColData(chunk parquet.ColumnChunk, numRows int, optional bool, synt
 		dictBacking := string(dData)
 		if rowBase == 0 && pRows >= numRows {
 			// Single dictionary page for the whole row group: zero remapping!
-			dictList = make([]string, dLen)
+			if usePool {
+				dictList = borrowStrSlice(dLen)
+			} else {
+				dictList = make([]string, dLen)
+			}
 			for di := 0; di < dLen; di++ {
 				dictList[di] = dictBacking[dOffs[di]:dOffs[di+1]]
 			}
 			if numNulls == 0 {
 				if len(idxs) < limit {
 					parquet.Release(page)
-					return out, false
+					return abort()
 				}
 				copy(codes, idxs[:limit])
 			} else {
@@ -3226,7 +3871,7 @@ func readDictColData(chunk parquet.ColumnChunk, numRows int, optional bool, synt
 					if defLevels[i] != 0 {
 						if vi >= len(idxs) {
 							parquet.Release(page)
-							return out, false
+							return abort()
 						}
 						codes[i] = idxs[vi]
 						vi++
@@ -3236,14 +3881,23 @@ func readDictColData(chunk parquet.ColumnChunk, numRows int, optional bool, synt
 				}
 			}
 			parquet.Release(page)
-			return dictColData{dict: dictList, codes: codes, isDict: true}, true
+			return dictColData{dict: dictList, codes: codes, isDict: true, pooled: usePool}, true
 		}
 
 		// Multi-page RG: unify dictionary entries across pages.
 		if dictMap == nil {
-			dictMap = make(map[string]int32, dLen*2)
+			if usePool {
+				dictMap = borrowDictMap()
+			} else {
+				dictMap = make(map[string]int32, dLen*2)
+			}
 		}
-		remap := make([]int32, dLen)
+		var remap []int32
+		if usePool {
+			remap = borrowInt32Slice(dLen)
+		} else {
+			remap = make([]int32, dLen)
+		}
 		for di := 0; di < dLen; di++ {
 			s := dictBacking[dOffs[di]:dOffs[di+1]]
 			if gid, ok := dictMap[s]; ok {
@@ -3257,8 +3911,11 @@ func readDictColData(chunk parquet.ColumnChunk, numRows int, optional bool, synt
 		}
 		if numNulls == 0 {
 			if len(idxs) < limit {
+				if usePool {
+					returnInt32Slice(remap)
+				}
 				parquet.Release(page)
-				return out, false
+				return abort()
 			}
 			for i := 0; i < limit; i++ {
 				codes[rowBase+i] = remap[idxs[i]]
@@ -3268,8 +3925,11 @@ func readDictColData(chunk parquet.ColumnChunk, numRows int, optional bool, synt
 			for i := 0; i < limit; i++ {
 				if defLevels[i] != 0 {
 					if vi >= len(idxs) {
+						if usePool {
+							returnInt32Slice(remap)
+						}
 						parquet.Release(page)
-						return out, false
+						return abort()
 					}
 					codes[rowBase+i] = remap[idxs[vi]]
 					vi++
@@ -3278,11 +3938,17 @@ func readDictColData(chunk parquet.ColumnChunk, numRows int, optional bool, synt
 				}
 			}
 		}
+		if usePool {
+			returnInt32Slice(remap)
+		}
 		parquet.Release(page)
 		rowBase += pRows
 	}
+	if dictMap != nil && usePool {
+		returnDictMap(dictMap)
+	}
 	_ = optional
-	return dictColData{dict: dictList, codes: codes, isDict: true}, true
+	return dictColData{dict: dictList, codes: codes, isDict: true, pooled: usePool}, true
 }
 
 // TryAggregateLogSegment aggregates a log segment directly over dictionary codes
@@ -3381,551 +4047,21 @@ func (e *Engine) TryAggregateLogSegment(
 	}
 
 	// Helper to resolve a field column in a V2 RG.
+	tenantBytes := []byte(seg.TenantID)
 	for _, rgIdx := range rgIndices {
 		if err := ctx.Err(); err != nil {
 			return scanned, false, true, err
 		}
-		rg := rgs[rgIdx]
-		numRows := int(rg.NumRows())
-		if numRows <= 0 {
-			continue
-		}
-		cm, ok := resolveLogV2ColMap(rg)
-		if !ok {
-			return 0, false, false, nil
-		}
-		// If any groupBy, extraFilter, or agg needs a field that might fall back to attrs_bin or body CLP,
-		// verify whether it can be served purely from dictionary columns without full decode.
-		if !canAggV2WithoutRowDecode(&cm, extraFilters, groupBy, aggs) {
-			return 0, false, false, nil
-		}
-
-		chunks := rg.ColumnChunks()
-		words := (numRows + 63) / 64
-		active := bitsetInitAll(numRows)
-
-		// 1. Tenant check.
-		tenantBytes := []byte(seg.TenantID)
-		tMask := make([]uint64, words)
-		if err := scanOptByteArrayColumn(chunks[cm.tenantID], numRows, nil, nil,
-			func(b []byte) bool { return bytes.Equal(b, tenantBytes) },
-			func(ri int) { tMask[ri>>6] |= 1 << (uint(ri) & 63) },
-			nil,
-		); err != nil {
+		rgScanned, ok, err := aggregateLogV2RowGroup(
+			rgs[rgIdx], seg.TenantID, tenantBytes, opts, extraFilters, groupBy, binIdx, binDurNS,
+			aggs, needAnyNumeric, needAnyDC, &segGroups, &segOrder, &keyScratch,
+		)
+		scanned += rgScanned
+		if err != nil {
 			return scanned, false, true, err
 		}
-		for w := range active {
-			active[w] &= tMask[w]
-		}
-		scanned += int64(numRows)
-		if !bitsetAny(active) {
-			continue
-		}
-
-		// 2. Timestamp range (or load timestamps if @bin or min/max(timestamp) needed).
-		needTS := opts.MinTS > 0 || opts.MaxTS > 0 || binIdx >= 0
-		if !needTS {
-			for _, ag := range aggs {
-				if ag[1] == "timestamp" || ag[1] == "ts" {
-					needTS = true
-					break
-				}
-			}
-		}
-		var tsBuf []int64
-		if needTS {
-			tsBuf = make([]int64, numRows)
-			if sup, err := readInt64ColumnAll(chunks[cm.timestamp], numRows, tsBuf); !sup || err != nil {
-				return 0, false, false, err
-			}
-			if opts.MinTS > 0 || opts.MaxTS > 0 {
-				for i := 0; i < numRows; i++ {
-					if (active[i>>6]&(1<<(uint(i)&63))) != 0 && !matchesTS(tsBuf[i], opts) {
-						active[i>>6] &^= 1 << (uint(i) & 63)
-					}
-				}
-				if !bitsetAny(active) {
-					continue
-				}
-			}
-		}
-
-		// 3. BloomEquals + SearchTokens (reuse exact same V2 pruning!).
-		if len(opts.BloomEquals) > 0 {
-			hitMask := make([]uint64, words)
-			unhit := make([]uint64, words)
-			for field, vals := range opts.BloomEquals {
-				norm := normalizeBloomField(field)
-				clear(hitMask)
-				matchAnyBytes := func(b []byte) bool {
-					for _, v := range vals {
-						if bytes.Equal(b, stringToReadOnlyBytes(v)) {
-							return true
-						}
-					}
-					return false
-				}
-				setHit := func(ri int) { hitMask[ri>>6] |= 1 << (uint(ri) & 63) }
-				switch norm {
-				case "trace_id":
-					if err := matchHexOrRawIDFilter(chunks, cm.traceBin, cm.traceRaw, numRows, 16, active, vals, setHit); err != nil {
-						return scanned, false, true, err
-					}
-				case "span_id":
-					if err := matchHexOrRawIDFilter(chunks, cm.spanBin, cm.spanRaw, numRows, 8, active, vals, setHit); err != nil {
-						return scanned, false, true, err
-					}
-				case "service", "host":
-					mainCol := cm.service
-					k1, k2 := "service.name", "service"
-					if norm == "host" {
-						mainCol = cm.host
-						k1, k2 = "host.name", "host"
-					}
-					if err := scanOptByteArrayColumn(chunks[mainCol], numRows, active, nil, matchAnyBytes, setHit, nil); err != nil {
-						return scanned, false, true, err
-					}
-					if hasRemBits(active, hitMask, unhit) {
-						if err := matchAttrKeysInV2(chunks, &cm, numRows, unhit, []string{k1, k2}, vals, false, setHit); err != nil {
-							return scanned, false, true, err
-						}
-					}
-				default:
-					allowEmpty := false
-					for _, v := range vals {
-						if v == "" {
-							allowEmpty = true
-							break
-						}
-					}
-					keys := []string{field}
-					if norm == "user" {
-						keys = userAttrKeys
-					} else if norm == "src_ip" {
-						keys = srcIPAttrKeys
-					}
-					if err := matchAttrKeysInV2(chunks, &cm, numRows, active, keys, vals, allowEmpty, setHit); err != nil {
-						return scanned, false, true, err
-					}
-				}
-				for w := range active {
-					active[w] &= hitMask[w]
-				}
-				if !bitsetAny(active) {
-					break
-				}
-			}
-			if !bitsetAny(active) {
-				continue
-			}
-		}
-		if len(opts.SearchTokens) > 0 {
-			// Let ScanLogs handle SearchTokens + stats if tokens are present, or delegate.
+		if !ok {
 			return 0, false, false, nil
-		}
-
-		// Cache loaded dictColData per column index in this RG so shared filter/groupBy/agg columns are read once.
-		colCache := make(map[int]dictColData, 8)
-		getDictCol := func(ci int, optional bool) (dictColData, bool) {
-			if ci < 0 {
-				return dictColData{}, false
-			}
-			if d, ok := colCache[ci]; ok {
-				return d, true
-			}
-			d, ok := readDictColData(chunks[ci], numRows, optional, true)
-			if ok {
-				colCache[ci] = d
-			}
-			return d, ok
-		}
-
-		// 4. Evaluate extraFilters directly over dictionary entries!
-		for _, flt := range extraFilters {
-			field, op, lit := flt[0], flt[1], flt[2]
-			ci, isMain, isOpt := resolveSimpleV2FieldCol(&cm, field)
-			if ci < 0 {
-				// Absent attr in this segment: evaluate against absent (nil).
-				// In SiQL: `absent != lit` is true! `absent == lit` is false!
-				if op == "!=" {
-					continue
-				}
-				clear(active)
-				break
-			}
-			dc, ok := getDictCol(ci, isOpt)
-			if !ok {
-				return 0, false, false, nil
-			}
-			// If main scalar column (service/host/severity) has empty string "", fall back only if attrs might override.
-			if isMain && cm.attrsBin >= 0 {
-				for _, s := range dc.dict {
-					if s == "" {
-						return 0, false, false, nil
-					}
-				}
-			}
-			dictMatch := make([]bool, len(dc.dict))
-			for di, s := range dc.dict {
-				dictMatch[di] = matchStringOp(s, op, lit)
-			}
-			nullMatches := isOpt && (op == "!=")
-			for i := 0; i < numRows; i++ {
-				if (active[i>>6] & (1 << (uint(i) & 63))) == 0 {
-					continue
-				}
-				c := dc.codes[i]
-				if c < 0 {
-					if !nullMatches {
-						active[i>>6] &^= 1 << (uint(i) & 63)
-					}
-				} else if !dictMatch[c] {
-					active[i>>6] &^= 1 << (uint(i) & 63)
-				}
-			}
-			if !bitsetAny(active) {
-				break
-			}
-		}
-		if !bitsetAny(active) {
-			continue
-		}
-
-		// 5. Load groupBy dictionary columns.
-		gbCols := make([]dictColData, len(groupBy))
-		gbAbsentCol := make([]bool, len(groupBy))
-		for gi, gb := range groupBy {
-			if gb == "@bin" {
-				continue
-			}
-			ci, isMain, isOpt := resolveSimpleV2FieldCol(&cm, gb)
-			if ci < 0 {
-				gbAbsentCol[gi] = true
-				continue
-			}
-			dc, ok := getDictCol(ci, isOpt)
-			if !ok {
-				return 0, false, false, nil
-			}
-			if isMain && cm.attrsBin >= 0 {
-				for _, s := range dc.dict {
-					if s == "" {
-						return 0, false, false, nil
-					}
-				}
-			}
-			gbCols[gi] = dc
-		}
-
-		// 6. Load aggregation columns (dc, count(field), sum/avg/min/max).
-		aggDictCols := make([]dictColData, len(aggs))
-		aggDictFloat := make([][]float64, len(aggs))
-		aggDictFloatOK := make([][]bool, len(aggs))
-		aggAbsent := make([]bool, len(aggs))
-		var sevNums []int32
-		for ai, ag := range aggs {
-			f := ag[1]
-			if f == "" {
-				continue
-			}
-			if f == "timestamp" || f == "ts" {
-				continue
-			}
-			if f == "severity_num" {
-				if sevNums == nil && cm.severityNum >= 0 {
-					sevNums = make([]int32, numRows)
-					if sup, err := readInt32ColumnAll(chunks[cm.severityNum], numRows, sevNums); !sup || err != nil {
-						return 0, false, false, err
-					}
-				}
-				continue
-			}
-			ci, _, isOpt := resolveSimpleV2FieldCol(&cm, f)
-			if ci < 0 {
-				aggAbsent[ai] = true
-				continue
-			}
-			dc, ok := getDictCol(ci, isOpt)
-			if !ok {
-				return 0, false, false, nil
-			}
-			aggDictCols[ai] = dc
-			if ag[0] == "sum" || ag[0] == "avg" {
-				fVals := make([]float64, len(dc.dict))
-				fOK := make([]bool, len(dc.dict))
-				for di, s := range dc.dict {
-					if fv, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil && !math.IsNaN(fv) {
-						fVals[di] = fv
-						fOK[di] = true
-					}
-				}
-				aggDictFloat[ai] = fVals
-				aggDictFloatOK[ai] = fOK
-			}
-		}
-
-		// 7. Ultra-fast direct-table path when len(groupBy) <= 2, no @bin, no numeric sum/min/max,
-		// and product of dict cardinalities <= 4096 (e.g. stats count(), dc(host) by service, severity)!
-		if binIdx < 0 && !needAnyNumeric && len(groupBy) <= 2 && len(aggs) <= 4 {
-			if tryDirectDictTableAgg(active, numRows, groupBy, gbCols, gbAbsentCol, aggs, aggDictCols, aggAbsent, &segGroups, &segOrder, &keyScratch) {
-				continue
-			}
-		}
-
-		// General per-RG dictionary-code aggregation path.
-		type rgGroupAcc struct {
-			codes        []int32
-			binTS        int64
-			count        int64
-			fieldCounts  []int64
-			sums         []float64
-			mins         []any
-			maxs         []any
-			dcBits       [][]uint64
-			dcExtra      []map[string]struct{}
-		}
-		rgMap := make(map[string]*rgGroupAcc, 32)
-		var rgOrder []string
-		var codeKeyBuf []byte
-		numAggs := len(aggs)
-
-		for w := 0; w < words; w++ {
-			word := active[w]
-			for word != 0 {
-				tz := bits.TrailingZeros64(word)
-				ri := w*64 + tz
-				word &= word - 1
-				if ri >= numRows {
-					break
-				}
-
-				codeKeyBuf = codeKeyBuf[:0]
-				var rowBinTS int64
-				if binIdx >= 0 {
-					ts := tsBuf[ri]
-					rowBinTS = (ts / binDurNS) * binDurNS
-					if ts < 0 && ts%binDurNS != 0 {
-						rowBinTS -= binDurNS
-					}
-					codeKeyBuf = binary.LittleEndian.AppendUint64(codeKeyBuf, uint64(rowBinTS))
-				}
-				for gi := range groupBy {
-					if gi == binIdx {
-						continue
-					}
-					c := int32(-1)
-					if !gbAbsentCol[gi] {
-						c = gbCols[gi].codes[ri]
-					}
-					codeKeyBuf = binary.LittleEndian.AppendUint32(codeKeyBuf, uint32(c))
-				}
-
-				acc, ok := rgMap[string(codeKeyBuf)]
-				if !ok {
-					acc = &rgGroupAcc{
-						codes: make([]int32, len(groupBy)),
-						binTS: rowBinTS,
-					}
-					for gi := range groupBy {
-						if gi == binIdx || gbAbsentCol[gi] {
-							acc.codes[gi] = -1
-						} else {
-							acc.codes[gi] = gbCols[gi].codes[ri]
-						}
-					}
-					if numAggs > 0 {
-						acc.fieldCounts = make([]int64, numAggs)
-						if needAnyNumeric {
-							acc.sums = make([]float64, numAggs)
-							acc.mins = make([]any, numAggs)
-							acc.maxs = make([]any, numAggs)
-						}
-						if needAnyDC {
-							acc.dcBits = make([][]uint64, numAggs)
-							for ai, ag := range aggs {
-								if ag[0] == "dc" && !aggAbsent[ai] && len(aggDictCols[ai].dict) > 0 && len(aggDictCols[ai].dict) <= 2048 {
-									acc.dcBits[ai] = make([]uint64, (len(aggDictCols[ai].dict)+63)/64)
-								}
-							}
-						}
-					}
-					k := string(codeKeyBuf)
-					rgMap[k] = acc
-					rgOrder = append(rgOrder, k)
-				}
-
-				acc.count++
-				for ai, ag := range aggs {
-					f := ag[1]
-					if f == "" {
-						continue
-					}
-					switch ag[0] {
-					case "count":
-						if !aggAbsent[ai] && (f == "timestamp" || f == "ts" || f == "severity_num" || aggDictCols[ai].codes[ri] >= 0) {
-							acc.fieldCounts[ai]++
-						}
-					case "dc":
-						if !aggAbsent[ai] {
-							if f == "timestamp" || f == "ts" || f == "severity_num" {
-								if acc.dcExtra == nil {
-									acc.dcExtra = make([]map[string]struct{}, numAggs)
-								}
-								if acc.dcExtra[ai] == nil {
-									acc.dcExtra[ai] = make(map[string]struct{}, 16)
-								}
-								if f == "severity_num" && sevNums != nil {
-									acc.dcExtra[ai][strconv.FormatInt(int64(sevNums[ri]), 10)] = struct{}{}
-								} else if tsBuf != nil {
-									acc.dcExtra[ai][strconv.FormatInt(tsBuf[ri], 10)] = struct{}{}
-								}
-							} else {
-								dcCode := aggDictCols[ai].codes[ri]
-								if dcCode >= 0 {
-									if acc.dcBits[ai] != nil {
-										acc.dcBits[ai][dcCode>>6] |= 1 << (uint(dcCode) & 63)
-									} else {
-										if acc.dcExtra == nil {
-											acc.dcExtra = make([]map[string]struct{}, numAggs)
-										}
-										if acc.dcExtra[ai] == nil {
-											acc.dcExtra[ai] = make(map[string]struct{}, 16)
-										}
-										acc.dcExtra[ai][aggDictCols[ai].dict[dcCode]] = struct{}{}
-									}
-								}
-							}
-						}
-					case "sum", "avg":
-						if f == "severity_num" && sevNums != nil {
-							acc.sums[ai] += float64(sevNums[ri])
-							acc.fieldCounts[ai]++
-						} else if (f == "timestamp" || f == "ts") && tsBuf != nil {
-							acc.sums[ai] += float64(tsBuf[ri])
-							acc.fieldCounts[ai]++
-						} else if !aggAbsent[ai] {
-							c := aggDictCols[ai].codes[ri]
-							if c >= 0 && aggDictFloatOK[ai][c] {
-								acc.sums[ai] += aggDictFloat[ai][c]
-								acc.fieldCounts[ai]++
-							}
-						}
-					case "min", "max":
-						isMax := ag[0] == "max"
-						var val any
-						if f == "severity_num" && sevNums != nil {
-							val = int64(sevNums[ri])
-						} else if (f == "timestamp" || f == "ts") && tsBuf != nil {
-							val = tsBuf[ri]
-						} else if !aggAbsent[ai] {
-							c := aggDictCols[ai].codes[ri]
-							if c >= 0 {
-								val = aggDictCols[ai].dict[c]
-							}
-						}
-						if val != nil {
-							if isMax {
-								if acc.maxs[ai] == nil || compareAggAny(val, acc.maxs[ai]) > 0 {
-									acc.maxs[ai] = val
-								}
-							} else {
-								if acc.mins[ai] == nil || compareAggAny(val, acc.mins[ai]) < 0 {
-									acc.mins[ai] = val
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-
-		// Merge RG groups into segment groups.
-		for _, rk := range rgOrder {
-			acc := rgMap[rk]
-			gKeys := make([]string, len(groupBy))
-			gPres := make([]bool, len(groupBy))
-			keyScratch = keyScratch[:0]
-			if binIdx >= 0 {
-				keyScratch = binary.LittleEndian.AppendUint64(keyScratch, uint64(acc.binTS))
-			}
-			for gi := range groupBy {
-				if gi == binIdx {
-					gPres[gi] = true
-					continue
-				}
-				c := acc.codes[gi]
-				if c >= 0 {
-					s := gbCols[gi].dict[c]
-					gKeys[gi] = s
-					gPres[gi] = true
-					keyScratch = append(keyScratch, 1)
-					keyScratch = binary.LittleEndian.AppendUint32(keyScratch, uint32(len(s)))
-					keyScratch = append(keyScratch, s...)
-				} else {
-					keyScratch = append(keyScratch, 0)
-				}
-			}
-
-			sb, exists := segGroups[string(keyScratch)]
-			if !exists {
-				sb = &segAggBucket{
-					groupKeys:    gKeys,
-					groupPresent: gPres,
-					binTS:        acc.binTS,
-					fieldCounts:  make([]int64, numAggs),
-					sums:         make([]float64, numAggs),
-					mins:         make([]any, numAggs),
-					maxs:         make([]any, numAggs),
-					distinctSets: make([]map[string]struct{}, numAggs),
-				}
-				for ai, ag := range aggs {
-					if ag[0] == "dc" {
-						sb.distinctSets[ai] = make(map[string]struct{}, 16)
-					}
-				}
-				sk := string(keyScratch)
-				segGroups[sk] = sb
-				segOrder = append(segOrder, sk)
-			}
-
-			sb.count += acc.count
-			for ai, ag := range aggs {
-				switch ag[0] {
-				case "count":
-					if ag[1] != "" {
-						sb.fieldCounts[ai] += acc.fieldCounts[ai]
-					}
-				case "sum", "avg":
-					sb.sums[ai] += acc.sums[ai]
-					sb.fieldCounts[ai] += acc.fieldCounts[ai]
-				case "min":
-					if acc.mins[ai] != nil && (sb.mins[ai] == nil || compareAggAny(acc.mins[ai], sb.mins[ai]) < 0) {
-						sb.mins[ai] = acc.mins[ai]
-					}
-				case "max":
-					if acc.maxs[ai] != nil && (sb.maxs[ai] == nil || compareAggAny(acc.maxs[ai], sb.maxs[ai]) > 0) {
-						sb.maxs[ai] = acc.maxs[ai]
-					}
-				case "dc":
-					if acc.dcBits != nil && acc.dcBits[ai] != nil {
-						for wi, bw := range acc.dcBits[ai] {
-							for bw != 0 {
-								tz := bits.TrailingZeros64(bw)
-								di := wi*64 + tz
-								if di < len(aggDictCols[ai].dict) {
-									sb.distinctSets[ai][aggDictCols[ai].dict[di]] = struct{}{}
-								}
-								bw &= bw - 1
-							}
-						}
-					}
-					if acc.dcExtra != nil && acc.dcExtra[ai] != nil {
-						for s := range acc.dcExtra[ai] {
-							sb.distinctSets[ai][s] = struct{}{}
-						}
-					}
-				}
-			}
 		}
 	}
 
@@ -3952,6 +4088,608 @@ func (e *Engine) TryAggregateLogSegment(
 	return scanned, false, true, nil
 }
 
+func aggregateLogV2RowGroup(
+	rg parquet.RowGroup,
+	tenantID string,
+	tenantBytes []byte,
+	opts ScanOptions,
+	extraFilters [][3]string,
+	groupBy []string,
+	binIdx int,
+	binDurNS int64,
+	aggs [][2]string,
+	needAnyNumeric bool,
+	needAnyDC bool,
+	segGroups *map[string]*segAggBucket,
+	segOrder *[]string,
+	keyScratch *[]byte,
+) (int64, bool, error) {
+	numRows := int(rg.NumRows())
+	if numRows <= 0 {
+		return 0, true, nil
+	}
+	cm, ok := resolveLogV2ColMap(rg)
+	if !ok {
+		return 0, false, nil
+	}
+	if !canAggV2WithoutRowDecode(&cm, extraFilters, groupBy, aggs) {
+		return 0, false, nil
+	}
+
+	chunks := rg.ColumnChunks()
+	words := (numRows + 63) / 64
+	active := borrowUint64Slice(words)
+	defer returnUint64Slice(active)
+	for w := range active {
+		active[w] = ^uint64(0)
+	}
+	if rem := numRows & 63; rem != 0 && len(active) > 0 {
+		active[len(active)-1] = (uint64(1) << rem) - 1
+	}
+
+	// 1. Tenant check.
+	_ = tenantID
+	tMask := borrowUint64Slice(words)
+	clear(tMask)
+	if err := scanOptByteArrayColumn(chunks[cm.tenantID], numRows, nil, nil,
+		func(b []byte) bool { return bytes.Equal(b, tenantBytes) },
+		func(ri int) { tMask[ri>>6] |= 1 << (uint(ri) & 63) },
+		nil,
+	); err != nil {
+		returnUint64Slice(tMask)
+		return 0, true, err
+	}
+	for w := range active {
+		active[w] &= tMask[w]
+	}
+	returnUint64Slice(tMask)
+	scanned := int64(numRows)
+	if !bitsetAny(active) {
+		return scanned, true, nil
+	}
+
+	// 2. Timestamp range (or load timestamps if @bin or min/max(timestamp) needed).
+	needTS := opts.MinTS > 0 || opts.MaxTS > 0 || binIdx >= 0
+	if !needTS {
+		for _, ag := range aggs {
+			if ag[1] == "timestamp" || ag[1] == "ts" {
+				needTS = true
+				break
+			}
+		}
+	}
+	var tsBuf []int64
+	if needTS {
+		tsBuf = borrowInt64Slice(numRows)
+		defer returnInt64Slice(tsBuf)
+		if sup, err := readInt64ColumnAll(chunks[cm.timestamp], numRows, tsBuf); !sup || err != nil {
+			return scanned, false, err
+		}
+		if opts.MinTS > 0 || opts.MaxTS > 0 {
+			for i := 0; i < numRows; i++ {
+				if (active[i>>6]&(1<<(uint(i)&63))) != 0 && !matchesTS(tsBuf[i], opts) {
+					active[i>>6] &^= 1 << (uint(i) & 63)
+				}
+			}
+			if !bitsetAny(active) {
+				return scanned, true, nil
+			}
+		}
+	}
+
+	// 3. BloomEquals + SearchTokens.
+	if len(opts.BloomEquals) > 0 {
+		hitMask := borrowUint64Slice(words)
+		unhit := borrowUint64Slice(words)
+		defer returnUint64Slice(hitMask)
+		defer returnUint64Slice(unhit)
+		for field, vals := range opts.BloomEquals {
+			norm := normalizeBloomField(field)
+			clear(hitMask)
+			matchAnyBytes := func(b []byte) bool {
+				for _, v := range vals {
+					if bytes.Equal(b, stringToReadOnlyBytes(v)) {
+						return true
+					}
+				}
+				return false
+			}
+			setHit := func(ri int) { hitMask[ri>>6] |= 1 << (uint(ri) & 63) }
+			switch norm {
+			case "trace_id":
+				if err := matchHexOrRawIDFilter(chunks, cm.traceBin, cm.traceRaw, numRows, 16, active, vals, setHit); err != nil {
+					return scanned, true, err
+				}
+			case "span_id":
+				if err := matchHexOrRawIDFilter(chunks, cm.spanBin, cm.spanRaw, numRows, 8, active, vals, setHit); err != nil {
+					return scanned, true, err
+				}
+			case "service", "host":
+				mainCol := cm.service
+				k1, k2 := "service.name", "service"
+				if norm == "host" {
+					mainCol = cm.host
+					k1, k2 = "host.name", "host"
+				}
+				if err := scanOptByteArrayColumn(chunks[mainCol], numRows, active, nil, matchAnyBytes, setHit, nil); err != nil {
+					return scanned, true, err
+				}
+				if hasRemBits(active, hitMask, unhit) {
+					if err := matchAttrKeysInV2(chunks, &cm, numRows, unhit, []string{k1, k2}, vals, false, setHit); err != nil {
+						return scanned, true, err
+					}
+				}
+			default:
+				allowEmpty := false
+				for _, v := range vals {
+					if v == "" {
+						allowEmpty = true
+						break
+					}
+				}
+				keys := []string{field}
+				if norm == "user" {
+					keys = userAttrKeys
+				} else if norm == "src_ip" {
+					keys = srcIPAttrKeys
+				}
+				if err := matchAttrKeysInV2(chunks, &cm, numRows, active, keys, vals, allowEmpty, setHit); err != nil {
+					return scanned, true, err
+				}
+			}
+			for w := range active {
+				active[w] &= hitMask[w]
+			}
+			if !bitsetAny(active) {
+				break
+			}
+		}
+		if !bitsetAny(active) {
+			return scanned, true, nil
+		}
+	}
+	if len(opts.SearchTokens) > 0 {
+		return 0, false, nil
+	}
+
+	// Cache loaded dictColData per column index in this RG so shared filter/groupBy/agg columns are read once.
+	colCache := make(map[int]dictColData, 8)
+	defer func() {
+		for _, dc := range colCache {
+			releaseDictColData(dc)
+		}
+	}()
+	getDictCol := func(ci int, optional, isIPv4 bool) (dictColData, bool) {
+		if ci < 0 {
+			return dictColData{}, false
+		}
+		if d, ok := colCache[ci]; ok {
+			return d, true
+		}
+		var d dictColData
+		var ok bool
+		if isIPv4 {
+			d, ok = readOptIPv4DictColData(chunks[ci], numRows, true, true)
+		} else {
+			d, ok = readDictColData(chunks[ci], numRows, optional, true, true)
+		}
+		if ok {
+			colCache[ci] = d
+		}
+		return d, ok
+	}
+
+	// 4. Evaluate extraFilters directly over dictionary entries!
+	for _, flt := range extraFilters {
+		field, op, lit := flt[0], flt[1], flt[2]
+		ci, isMain, isOpt, isIPv4 := resolveSimpleV2FieldCol(&cm, field)
+		if ci < 0 {
+			if op == "!=" {
+				continue
+			}
+			clear(active)
+			break
+		}
+		dc, ok := getDictCol(ci, isOpt, isIPv4)
+		if !ok {
+			return 0, false, nil
+		}
+		if isMain && cm.attrsBin >= 0 {
+			for _, s := range dc.dict {
+				if s == "" {
+					return 0, false, nil
+				}
+			}
+		}
+		dictMatch := borrowBoolSlice(len(dc.dict))
+		for di, s := range dc.dict {
+			dictMatch[di] = matchStringOp(s, op, lit)
+		}
+		nullMatches := isOpt && (op == "!=")
+		for i := 0; i < numRows; i++ {
+			if (active[i>>6] & (1 << (uint(i) & 63))) == 0 {
+				continue
+			}
+			c := dc.codes[i]
+			if c < 0 {
+				if !nullMatches {
+					active[i>>6] &^= 1 << (uint(i) & 63)
+				}
+			} else if !dictMatch[c] {
+				active[i>>6] &^= 1 << (uint(i) & 63)
+			}
+		}
+		returnBoolSlice(dictMatch)
+		if !bitsetAny(active) {
+			break
+		}
+	}
+	if !bitsetAny(active) {
+		return scanned, true, nil
+	}
+
+	// 5. Load groupBy dictionary columns.
+	gbCols := make([]dictColData, len(groupBy))
+	gbAbsentCol := make([]bool, len(groupBy))
+	for gi, gb := range groupBy {
+		if gb == "@bin" {
+			continue
+		}
+		ci, isMain, isOpt, isIPv4 := resolveSimpleV2FieldCol(&cm, gb)
+		if ci < 0 {
+			gbAbsentCol[gi] = true
+			continue
+		}
+		dc, ok := getDictCol(ci, isOpt, isIPv4)
+		if !ok {
+			return 0, false, nil
+		}
+		if isMain && cm.attrsBin >= 0 {
+			for _, s := range dc.dict {
+				if s == "" {
+					return 0, false, nil
+				}
+			}
+		}
+		gbCols[gi] = dc
+	}
+
+	// 6. Load aggregation columns (dc, count(field), sum/avg/min/max).
+	aggDictCols := make([]dictColData, len(aggs))
+	aggDictFloat := make([][]float64, len(aggs))
+	aggDictFloatOK := make([][]bool, len(aggs))
+	aggAbsent := make([]bool, len(aggs))
+	var sevNums []int32
+	defer func() {
+		if sevNums != nil {
+			returnInt32Slice(sevNums)
+		}
+		for _, okSlice := range aggDictFloatOK {
+			if okSlice != nil {
+				returnBoolSlice(okSlice)
+			}
+		}
+	}()
+	for ai, ag := range aggs {
+		f := ag[1]
+		if f == "" {
+			continue
+		}
+		if f == "timestamp" || f == "ts" {
+			continue
+		}
+		if f == "severity_num" {
+			if sevNums == nil && cm.severityNum >= 0 {
+				sevNums = borrowInt32Slice(numRows)
+				if sup, err := readInt32ColumnAll(chunks[cm.severityNum], numRows, sevNums); !sup || err != nil {
+					return scanned, false, err
+				}
+			}
+			continue
+		}
+		ci, _, isOpt, isIPv4 := resolveSimpleV2FieldCol(&cm, f)
+		if ci < 0 {
+			aggAbsent[ai] = true
+			continue
+		}
+		dc, ok := getDictCol(ci, isOpt, isIPv4)
+		if !ok {
+			return 0, false, nil
+		}
+		aggDictCols[ai] = dc
+		if ag[0] == "sum" || ag[0] == "avg" {
+			fVals := make([]float64, len(dc.dict))
+			fOK := borrowBoolSlice(len(dc.dict))
+			for di, s := range dc.dict {
+				if fv, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil && !math.IsNaN(fv) {
+					fVals[di] = fv
+					fOK[di] = true
+				} else {
+					fOK[di] = false
+				}
+			}
+			aggDictFloat[ai] = fVals
+			aggDictFloatOK[ai] = fOK
+		}
+	}
+
+	// 7. Ultra-fast direct-table path when len(groupBy) <= 2, no @bin, no numeric sum/min/max,
+	// and product of dict cardinalities <= 4096 (e.g. stats count(), dc(host) by service, severity)!
+	if binIdx < 0 && !needAnyNumeric && len(groupBy) <= 2 && len(aggs) <= 4 {
+		if tryDirectDictTableAgg(active, numRows, groupBy, gbCols, gbAbsentCol, aggs, aggDictCols, aggAbsent, segGroups, segOrder, keyScratch) {
+			return scanned, true, nil
+		}
+	}
+
+	// General per-RG dictionary-code aggregation path.
+	type rgGroupAcc struct {
+		codes       []int32
+		binTS       int64
+		count       int64
+		fieldCounts []int64
+		sums        []float64
+		mins        []any
+		maxs        []any
+		dcBits      [][]uint64
+		dcExtra     []map[string]struct{}
+	}
+	rgMap := make(map[string]*rgGroupAcc, 32)
+	var rgOrder []string
+	var codeKeyBuf []byte
+	numAggs := len(aggs)
+	defer func() {
+		for _, acc := range rgMap {
+			for _, bitsSlice := range acc.dcBits {
+				if bitsSlice != nil {
+					returnUint64Slice(bitsSlice)
+				}
+			}
+		}
+	}()
+
+	for w := 0; w < words; w++ {
+		word := active[w]
+		for word != 0 {
+			tz := bits.TrailingZeros64(word)
+			ri := w*64 + tz
+			word &= word - 1
+			if ri >= numRows {
+				break
+			}
+
+			codeKeyBuf = codeKeyBuf[:0]
+			var rowBinTS int64
+			if binIdx >= 0 {
+				ts := tsBuf[ri]
+				rowBinTS = (ts / binDurNS) * binDurNS
+				if ts < 0 && ts%binDurNS != 0 {
+					rowBinTS -= binDurNS
+				}
+				codeKeyBuf = binary.LittleEndian.AppendUint64(codeKeyBuf, uint64(rowBinTS))
+			}
+			for gi := range groupBy {
+				if gi == binIdx {
+					continue
+				}
+				c := int32(-1)
+				if !gbAbsentCol[gi] {
+					c = gbCols[gi].codes[ri]
+				}
+				codeKeyBuf = binary.LittleEndian.AppendUint32(codeKeyBuf, uint32(c))
+			}
+
+			acc, ok := rgMap[string(codeKeyBuf)]
+			if !ok {
+				acc = &rgGroupAcc{
+					codes: make([]int32, len(groupBy)),
+					binTS: rowBinTS,
+				}
+				for gi := range groupBy {
+					if gi == binIdx || gbAbsentCol[gi] {
+						acc.codes[gi] = -1
+					} else {
+						acc.codes[gi] = gbCols[gi].codes[ri]
+					}
+				}
+				if numAggs > 0 {
+					acc.fieldCounts = make([]int64, numAggs)
+					if needAnyNumeric {
+						acc.sums = make([]float64, numAggs)
+						acc.mins = make([]any, numAggs)
+						acc.maxs = make([]any, numAggs)
+					}
+					if needAnyDC {
+						acc.dcBits = make([][]uint64, numAggs)
+						for ai, ag := range aggs {
+							if ag[0] == "dc" && !aggAbsent[ai] && len(aggDictCols[ai].dict) > 0 && len(aggDictCols[ai].dict) <= 2048 {
+								bs := borrowUint64Slice((len(aggDictCols[ai].dict) + 63) / 64)
+								clear(bs)
+								acc.dcBits[ai] = bs
+							}
+						}
+					}
+				}
+				k := string(codeKeyBuf)
+				rgMap[k] = acc
+				rgOrder = append(rgOrder, k)
+			}
+
+			acc.count++
+			for ai, ag := range aggs {
+				f := ag[1]
+				if f == "" {
+					continue
+				}
+				switch ag[0] {
+				case "count":
+					if !aggAbsent[ai] && (f == "timestamp" || f == "ts" || f == "severity_num" || aggDictCols[ai].codes[ri] >= 0) {
+						acc.fieldCounts[ai]++
+					}
+				case "dc":
+					if !aggAbsent[ai] {
+						if f == "timestamp" || f == "ts" || f == "severity_num" {
+							if acc.dcExtra == nil {
+								acc.dcExtra = make([]map[string]struct{}, numAggs)
+							}
+							if acc.dcExtra[ai] == nil {
+								acc.dcExtra[ai] = make(map[string]struct{}, 16)
+							}
+							if f == "severity_num" && sevNums != nil {
+								acc.dcExtra[ai][strconv.FormatInt(int64(sevNums[ri]), 10)] = struct{}{}
+							} else if tsBuf != nil {
+								acc.dcExtra[ai][strconv.FormatInt(tsBuf[ri], 10)] = struct{}{}
+							}
+						} else {
+							dcCode := aggDictCols[ai].codes[ri]
+							if dcCode >= 0 {
+								if acc.dcBits[ai] != nil {
+									acc.dcBits[ai][dcCode>>6] |= 1 << (uint(dcCode) & 63)
+								} else {
+									if acc.dcExtra == nil {
+										acc.dcExtra = make([]map[string]struct{}, numAggs)
+									}
+									if acc.dcExtra[ai] == nil {
+										acc.dcExtra[ai] = make(map[string]struct{}, 16)
+									}
+									acc.dcExtra[ai][aggDictCols[ai].dict[dcCode]] = struct{}{}
+								}
+							}
+						}
+					}
+				case "sum", "avg":
+					if f == "severity_num" && sevNums != nil {
+						acc.sums[ai] += float64(sevNums[ri])
+						acc.fieldCounts[ai]++
+					} else if (f == "timestamp" || f == "ts") && tsBuf != nil {
+						acc.sums[ai] += float64(tsBuf[ri])
+						acc.fieldCounts[ai]++
+					} else if !aggAbsent[ai] {
+						c := aggDictCols[ai].codes[ri]
+						if c >= 0 && aggDictFloatOK[ai][c] {
+							acc.sums[ai] += aggDictFloat[ai][c]
+							acc.fieldCounts[ai]++
+						}
+					}
+				case "min", "max":
+					isMax := ag[0] == "max"
+					var val any
+					if f == "severity_num" && sevNums != nil {
+						val = int64(sevNums[ri])
+					} else if (f == "timestamp" || f == "ts") && tsBuf != nil {
+						val = tsBuf[ri]
+					} else if !aggAbsent[ai] {
+						c := aggDictCols[ai].codes[ri]
+						if c >= 0 {
+							val = aggDictCols[ai].dict[c]
+						}
+					}
+					if val != nil {
+						if isMax {
+							if acc.maxs[ai] == nil || compareAggAny(val, acc.maxs[ai]) > 0 {
+								acc.maxs[ai] = val
+							}
+						} else {
+							if acc.mins[ai] == nil || compareAggAny(val, acc.mins[ai]) < 0 {
+								acc.mins[ai] = val
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Merge RG groups into segment groups.
+	for _, rk := range rgOrder {
+		acc := rgMap[rk]
+		gKeys := make([]string, len(groupBy))
+		gPres := make([]bool, len(groupBy))
+		*keyScratch = (*keyScratch)[:0]
+		if binIdx >= 0 {
+			*keyScratch = binary.LittleEndian.AppendUint64(*keyScratch, uint64(acc.binTS))
+		}
+		for gi := range groupBy {
+			if gi == binIdx {
+				gPres[gi] = true
+				continue
+			}
+			c := acc.codes[gi]
+			if c >= 0 {
+				s := gbCols[gi].dict[c]
+				gKeys[gi] = s
+				gPres[gi] = true
+				*keyScratch = append(*keyScratch, 1)
+				*keyScratch = binary.LittleEndian.AppendUint32(*keyScratch, uint32(len(s)))
+				*keyScratch = append(*keyScratch, s...)
+			} else {
+				*keyScratch = append(*keyScratch, 0)
+			}
+		}
+
+		sb, exists := (*segGroups)[string(*keyScratch)]
+		if !exists {
+			sb = &segAggBucket{
+				groupKeys:    gKeys,
+				groupPresent: gPres,
+				binTS:        acc.binTS,
+				fieldCounts:  make([]int64, numAggs),
+				sums:         make([]float64, numAggs),
+				mins:         make([]any, numAggs),
+				maxs:         make([]any, numAggs),
+				distinctSets: make([]map[string]struct{}, numAggs),
+			}
+			for ai, ag := range aggs {
+				if ag[0] == "dc" {
+					sb.distinctSets[ai] = make(map[string]struct{}, 16)
+				}
+			}
+			sk := string(*keyScratch)
+			(*segGroups)[sk] = sb
+			*segOrder = append(*segOrder, sk)
+		}
+
+		sb.count += acc.count
+		for ai, ag := range aggs {
+			switch ag[0] {
+			case "count":
+				if ag[1] != "" {
+					sb.fieldCounts[ai] += acc.fieldCounts[ai]
+				}
+			case "sum", "avg":
+				sb.sums[ai] += acc.sums[ai]
+				sb.fieldCounts[ai] += acc.fieldCounts[ai]
+			case "min":
+				if acc.mins[ai] != nil && (sb.mins[ai] == nil || compareAggAny(acc.mins[ai], sb.mins[ai]) < 0) {
+					sb.mins[ai] = acc.mins[ai]
+				}
+			case "max":
+				if acc.maxs[ai] != nil && (sb.maxs[ai] == nil || compareAggAny(acc.maxs[ai], sb.maxs[ai]) > 0) {
+					sb.maxs[ai] = acc.maxs[ai]
+				}
+			case "dc":
+				if acc.dcBits != nil && acc.dcBits[ai] != nil {
+					for wi, bw := range acc.dcBits[ai] {
+						for bw != 0 {
+							tz := bits.TrailingZeros64(bw)
+							di := wi*64 + tz
+							if di < len(aggDictCols[ai].dict) {
+								sb.distinctSets[ai][aggDictCols[ai].dict[di]] = struct{}{}
+							}
+							bw &= bw - 1
+						}
+					}
+				}
+				if acc.dcExtra != nil && acc.dcExtra[ai] != nil {
+					for s := range acc.dcExtra[ai] {
+						sb.distinctSets[ai][s] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+	return scanned, true, nil
+}
+
 func canAggV2WithoutRowDecode(cm *logV2ColMap, extraFilters [][3]string, groupBy []string, aggs [][2]string) bool {
 	checkField := func(field string) bool {
 		if field == "" || field == "@bin" || field == "timestamp" || field == "ts" || field == "severity_num" {
@@ -3960,7 +4698,7 @@ func canAggV2WithoutRowDecode(cm *logV2ColMap, extraFilters [][3]string, groupBy
 		if field == "body" {
 			return cm.body >= 0
 		}
-		ci, _, _ := resolveSimpleV2FieldCol(cm, field)
+		ci, _, _, _ := resolveSimpleV2FieldCol(cm, field)
 		if ci >= 0 {
 			return true
 		}
@@ -3985,40 +4723,40 @@ func canAggV2WithoutRowDecode(cm *logV2ColMap, extraFilters [][3]string, groupBy
 	return true
 }
 
-func resolveSimpleV2FieldCol(cm *logV2ColMap, field string) (colIdx int, isMainScalar bool, isOpt bool) {
+func resolveSimpleV2FieldCol(cm *logV2ColMap, field string) (colIdx int, isMainScalar bool, isOpt bool, isIPv4 bool) {
 	if strings.HasPrefix(field, "attrs.") {
 		k := field[len("attrs."):]
 		if pi, ok := cm.promoMap[k]; ok {
-			return cm.promoCols[pi], false, true
+			return cm.promoCols[pi], false, true, cm.promoIsIPv4[pi]
 		}
-		return -1, false, true
+		return -1, false, true, false
 	}
 	switch field {
 	case "tenant_id":
-		return cm.tenantID, false, false
+		return cm.tenantID, false, false, false
 	case "service":
-		return cm.service, true, false
+		return cm.service, true, false, false
 	case "host":
-		return cm.host, true, false
+		return cm.host, true, false, false
 	case "severity":
-		return cm.severity, true, false
+		return cm.severity, true, false, false
 	case "body":
-		return cm.body, true, false
+		return cm.body, true, false, false
 	case "trace_id":
 		if cm.traceBin < 0 && cm.traceRaw >= 0 {
-			return cm.traceRaw, true, true
+			return cm.traceRaw, true, true, false
 		}
-		return -1, true, true
+		return -1, true, true, false
 	case "span_id":
 		if cm.spanBin < 0 && cm.spanRaw >= 0 {
-			return cm.spanRaw, true, true
+			return cm.spanRaw, true, true, false
 		}
-		return -1, true, true
+		return -1, true, true, false
 	default:
 		if pi, ok := cm.promoMap[field]; ok {
-			return cm.promoCols[pi], false, true
+			return cm.promoCols[pi], false, true, cm.promoIsIPv4[pi]
 		}
-		return -1, false, true
+		return -1, false, true, false
 	}
 }
 
@@ -4108,11 +4846,9 @@ func tryDirectDictTableAgg(
 	}
 
 	numAggs := len(aggs)
-	counts := make([]int64, totalSlots)
-	var fieldCountsFlat []int64
+	var dcWords [4]int
+	var dcFlats [4][]uint64
 	needFieldCount := false
-	dcWords := make([]int, numAggs)
-	dcFlats := make([][]uint64, numAggs)
 	for ai, ag := range aggs {
 		if ag[0] == "count" && ag[1] != "" {
 			needFieldCount = true
@@ -4122,12 +4858,33 @@ func tryDirectDictTableAgg(
 				return false
 			}
 			dcWords[ai] = w
-			dcFlats[ai] = make([]uint64, totalSlots*w)
 		}
 	}
+
+	counts := borrowInt64Slice(totalSlots)
+	clear(counts)
+	defer returnInt64Slice(counts)
+
+	var fieldCountsFlat []int64
 	if needFieldCount {
-		fieldCountsFlat = make([]int64, totalSlots*numAggs)
+		fieldCountsFlat = borrowInt64Slice(totalSlots * numAggs)
+		clear(fieldCountsFlat)
+		defer returnInt64Slice(fieldCountsFlat)
 	}
+	for ai := 0; ai < numAggs; ai++ {
+		if dcWords[ai] > 0 {
+			bs := borrowUint64Slice(totalSlots * dcWords[ai])
+			clear(bs)
+			dcFlats[ai] = bs
+		}
+	}
+	defer func() {
+		for ai := 0; ai < numAggs; ai++ {
+			if dcFlats[ai] != nil {
+				returnUint64Slice(dcFlats[ai])
+			}
+		}
+	}()
 
 	var c0Arr, c1Arr []int32
 	if len(groupBy) >= 1 && !gbAbsent[0] {

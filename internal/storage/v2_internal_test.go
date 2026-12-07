@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -572,5 +573,188 @@ func TestTryAggregateLogSegmentDeltaByteArrayAndMultiRG(t *testing.T) {
 	}
 	if !reflect.DeepEqual(gotByIP, wantByIP) {
 		t.Fatalf("groupBy DeltaByteArray mismatch: got=%v want=%v", gotByIP, wantByIP)
+	}
+}
+
+func TestAttrIPv4PromotionAndParquetCacheConcurrency(t *testing.T) {
+	ctx := context.Background()
+	eng, _, _ := newInternalTestEngine(t)
+	baseTS := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).UnixNano()
+
+	// Canonical IPv4 attr -> attr_ip.http.client_ip.
+	rows := make([]model.LogRecord, 128)
+	for i := range rows {
+		rows[i] = model.LogRecord{
+			TenantID:    "t-ip",
+			Seq:         uint64(i + 1),
+			Timestamp:   baseTS + int64(i)*1000,
+			Severity:    "INFO",
+			SeverityNum: 9,
+			Service:     "aws-waf",
+			Host:        "h1",
+			Body:        fmt.Sprintf("req %d", i),
+			Attrs: map[string]string{
+				"http.client_ip": fmt.Sprintf("18.%d.%d.%d", i%10, (i*7)%250, 1+(i%200)),
+				"waf.action":     []string{"ALLOW", "BLOCK"}[i%2],
+			},
+		}
+	}
+	seg, err := eng.WriteLogSegment(ctx, "t-ip", 0, rows)
+	if err != nil {
+		t.Fatalf("WriteLogSegment: %v", err)
+	}
+
+	pf, closeFn, err := eng.openSegmentParquet(ctx, *seg)
+	if err != nil {
+		t.Fatalf("openSegmentParquet: %v", err)
+	}
+	cm, ok := resolveLogV2ColMap(pf.RowGroups()[0])
+	closeFn()
+	if !ok {
+		t.Fatalf("resolveLogV2ColMap failed")
+	}
+	pi, ok := cm.promoMap["http.client_ip"]
+	if !ok || !cm.promoIsIPv4[pi] {
+		t.Fatalf("expected attr_ip.http.client_ip promoted as IPv4")
+	}
+
+	// Verify SearchTokens by octet + key + BloomEquals + ScanLogs full + TryAggregateLogSegment.
+	var tokRows []model.LogRecord
+	if _, _, err := eng.ScanLogs(ctx, *seg, ScanOptions{SearchTokens: []string{"18"}}, func(r model.LogRecord) bool {
+		tokRows = append(tokRows, r)
+		return true
+	}); err != nil || len(tokRows) != len(rows) {
+		t.Fatalf("SearchTokens octet mismatch: len=%d err=%v", len(tokRows), err)
+	}
+
+	targetIP := rows[5].Attrs["http.client_ip"]
+	var bloomRows []model.LogRecord
+	if _, _, err := eng.ScanLogs(ctx, *seg, ScanOptions{BloomEquals: map[string][]string{"http.client_ip": {targetIP}}}, func(r model.LogRecord) bool {
+		bloomRows = append(bloomRows, r)
+		return true
+	}); err != nil || len(bloomRows) != 1 || bloomRows[0].Seq != rows[5].Seq {
+		t.Fatalf("BloomEquals attr_ip mismatch: got=%+v err=%v", bloomRows, err)
+	}
+
+	gotDC := map[string]int{}
+	_, _, handled, err := eng.TryAggregateLogSegment(
+		ctx, *seg, ScanOptions{},
+		[][3]string{{"http.client_ip", "startswith", "18.5."}},
+		[]string{"waf.action"},
+		0,
+		[][2]string{{"dc", "http.client_ip"}},
+		func(groupKeys []string, groupPresent []bool, binTS int64, count int64, fieldCounts []int64, sums []float64, mins []any, maxs []any, distincts [][]string) error {
+			gotDC[groupKeys[0]] = len(distincts[0])
+			return nil
+		},
+	)
+	if err != nil || !handled {
+		t.Fatalf("TryAggregateLogSegment attr_ip failed: handled=%v err=%v", handled, err)
+	}
+	wantDC := map[string]map[string]struct{}{}
+	for _, r := range rows {
+		if strings.HasPrefix(r.Attrs["http.client_ip"], "18.5.") {
+			a := r.Attrs["waf.action"]
+			if wantDC[a] == nil {
+				wantDC[a] = map[string]struct{}{}
+			}
+			wantDC[a][r.Attrs["http.client_ip"]] = struct{}{}
+		}
+	}
+	for a, set := range wantDC {
+		if gotDC[a] != len(set) {
+			t.Fatalf("attr_ip dc mismatch for %s: got=%d want=%d", a, gotDC[a], len(set))
+		}
+	}
+
+	// Concurrent reads + >64 segment LRU FD eviction + concurrent DeleteSegmentBlobs under -race.
+	segs := make([]*model.SegmentMeta, 72)
+	for i := range segs {
+		segs[i], err = eng.WriteLogSegment(ctx, "t-lru", 0, rows[:16])
+		if err != nil {
+			t.Fatalf("WriteLogSegment %d: %v", i, err)
+		}
+	}
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < len(segs); i++ {
+				s := segs[(i+id*7)%len(segs)]
+				_, _, _ = eng.ScanLogs(ctx, *s, ScanOptions{}, func(model.LogRecord) bool { return true })
+			}
+		}(g)
+	}
+	// Delete half the segments concurrently while readers run.
+	for i := 0; i < len(segs); i += 2 {
+		eng.DeleteSegmentBlobs(ctx, *segs[i])
+	}
+	wg.Wait()
+	eng.parquetCache.mu.Lock()
+	openFiles := eng.parquetCache.openFiles
+	eng.parquetCache.mu.Unlock()
+	if openFiles > maxCachedOpenFiles {
+		t.Fatalf("openFiles exceeded cap: %d > %d", openFiles, maxCachedOpenFiles)
+	}
+}
+
+func BenchmarkTryAggregateLogSegmentWAF(b *testing.B) {
+	ctx := context.Background()
+	tmp := b.TempDir()
+	local, err := NewLocalFSStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	ms, err := meta.Open(filepath.Join(tmp, "meta.db"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = ms.Close() })
+	eng := NewEngine(local, ms, config.Default())
+	baseTS := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).UnixNano()
+
+	rng := rand.New(rand.NewPCG(1, 2))
+	rows := make([]model.LogRecord, 4096)
+	for i := range rows {
+		act := "ALLOW"
+		if i%5 == 0 {
+			act = "BLOCK"
+		}
+		rows[i] = model.LogRecord{
+			TenantID:    "increo",
+			Seq:         uint64(i + 1),
+			Timestamp:   baseTS + int64(i)*int64(time.Millisecond)*5,
+			Severity:    "INFO",
+			SeverityNum: 9,
+			Service:     "aws-waf",
+			Host:        "increo-siem-node",
+			Body:        "waf",
+			Attrs: map[string]string{
+				"waf.action":     act,
+				"http.client_ip": fmt.Sprintf("18.%d.%d.%d", rng.IntN(180), rng.IntN(255), 1+rng.IntN(254)),
+			},
+		}
+	}
+	seg, err := eng.WriteLogSegment(ctx, "increo", 0, rows)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _, handled, err := eng.TryAggregateLogSegment(
+			ctx, *seg, ScanOptions{},
+			nil,
+			[]string{"waf.action"},
+			0,
+			[][2]string{{"count", ""}, {"dc", "http.client_ip"}},
+			func([]string, []bool, int64, int64, []int64, []float64, []any, []any, [][]string) error {
+				return nil
+			},
+		)
+		if err != nil || !handled {
+			b.Fatalf("TryAggregateLogSegment handled=%v err=%v", handled, err)
+		}
 	}
 }

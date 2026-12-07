@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"encoding/hex"
 	"errors"
 	"net/netip"
 	"strconv"
@@ -8,11 +9,24 @@ import (
 )
 
 const (
-	clpEscByte  = byte(0x10)
-	clpIntByte  = byte(0x11)
-	clpStrByte  = byte(0x12)
-	clpIPv4Byte = byte(0x13)
+	clpEscByte     = byte(0x10)
+	clpIntByte     = byte(0x11)
+	clpStrByte     = byte(0x12)
+	clpIPv4Byte    = byte(0x13)
+	clpStrRefByte  = byte(0x14)
+	clpIntRefByte  = byte(0x15)
+	clpIPv4RefByte = byte(0x16)
+	clpHexByte     = byte(0x17)
+	clpUUIDByte    = byte(0x18)
+	clpHexRefByte  = byte(0x19)
+	clpUUIDRefByte = byte(0x1a)
+	clpMaxOpByte   = clpUUIDRefByte
+	clpMaxBackref  = 32
 )
+
+func clpOpHasRefByte(b byte) bool {
+	return b == clpStrRefByte || b == clpIntRefByte || b == clpIPv4RefByte || b == clpHexRefByte || b == clpUUIDRefByte
+}
 
 var (
 	errCLPCorruptTemplate = errors.New("storage: corrupt CLP template")
@@ -27,6 +41,7 @@ type CLPRecord struct {
 	SVars    []string
 	IVars    []int64
 	IPVars   []uint32
+	HVars    []string
 }
 
 // clpScratch provides reusable buffers to encode CLP records with minimal allocations.
@@ -35,6 +50,7 @@ type clpScratch struct {
 	sVars      []string
 	iVars      []int64
 	ipVars     []uint32
+	hVars      []string
 	tmplIntern map[string]string
 }
 
@@ -47,6 +63,8 @@ type clpArenaRow struct {
 	ILen     uint16
 	IPOff    uint32
 	IPLen    uint16
+	HOff     uint32
+	HLen     uint16
 }
 
 type clpArena struct {
@@ -54,6 +72,7 @@ type clpArena struct {
 	sVars  []string
 	iVars  []int64
 	ipVars []uint32
+	hVars  []string
 }
 
 func (a *clpArena) reset(n int) {
@@ -64,6 +83,7 @@ func (a *clpArena) reset(n int) {
 	a.sVars = a.sVars[:0]
 	a.iVars = a.iVars[:0]
 	a.ipVars = a.ipVars[:0]
+	a.hVars = a.hVars[:0]
 }
 
 func (a *clpArena) encodeRow(body string, staticHeaderNames bool, sc *clpScratch) clpArenaRow {
@@ -71,6 +91,7 @@ func (a *clpArena) encodeRow(body string, staticHeaderNames bool, sc *clpScratch
 	sc.sVars = sc.sVars[:0]
 	sc.iVars = sc.iVars[:0]
 	sc.ipVars = sc.ipVars[:0]
+	sc.hVars = sc.hVars[:0]
 
 	if len(body) > 0 && body[0] == '{' {
 		encodeCLPJSON(body, staticHeaderNames, sc)
@@ -98,6 +119,8 @@ func (a *clpArena) encodeRow(body string, staticHeaderNames bool, sc *clpScratch
 	a.iVars = append(a.iVars, sc.iVars...)
 	ipOff := uint32(len(a.ipVars))
 	a.ipVars = append(a.ipVars, sc.ipVars...)
+	hOff := uint32(len(a.hVars))
+	a.hVars = append(a.hVars, sc.hVars...)
 
 	row := clpArenaRow{
 		Template: tmpl,
@@ -107,26 +130,28 @@ func (a *clpArena) encodeRow(body string, staticHeaderNames bool, sc *clpScratch
 		ILen:     uint16(len(sc.iVars)),
 		IPOff:    ipOff,
 		IPLen:    uint16(len(sc.ipVars)),
+		HOff:     hOff,
+		HLen:     uint16(len(sc.hVars)),
 	}
 	a.rows = append(a.rows, row)
 	return row
 }
 
 func appendCLPLiteralByte(dst []byte, b byte) []byte {
-	if b >= clpEscByte && b <= clpIPv4Byte {
+	if b >= clpEscByte && b <= clpMaxOpByte {
 		return append(dst, clpEscByte, b)
 	}
 	return append(dst, b)
 }
 
 func appendCLPLiteralBytes(dst []byte, s string) []byte {
-	// Fast scan for 0x10..0x13; most strings have none.
+	// Fast scan for 0x10..0x17; most strings have none.
 	for i := 0; i < len(s); i++ {
-		if s[i] >= clpEscByte && s[i] <= clpIPv4Byte {
+		if s[i] >= clpEscByte && s[i] <= clpMaxOpByte {
 			start := 0
 			for j := 0; j < len(s); j++ {
 				b := s[j]
-				if b >= clpEscByte && b <= clpIPv4Byte {
+				if b >= clpEscByte && b <= clpMaxOpByte {
 					if j > start {
 						dst = append(dst, s[start:j]...)
 					}
@@ -141,6 +166,192 @@ func appendCLPLiteralBytes(dst []byte, s string) []byte {
 		}
 	}
 	return append(dst, s...)
+}
+
+func emitCLPStr(sc *clpScratch, s string) {
+	if len(s) >= 12 {
+		limit := min(len(sc.sVars), clpMaxBackref)
+		for k := 0; k < limit; k++ {
+			if sc.sVars[k] == s {
+				sc.tmpl = append(sc.tmpl, clpStrRefByte, byte(k))
+				return
+			}
+		}
+	}
+	sc.tmpl = append(sc.tmpl, clpStrByte)
+	sc.sVars = append(sc.sVars, s)
+}
+
+func emitCLPInt(sc *clpScratch, iv int64) {
+	if iv < 0 || iv > 10000 {
+		limit := min(len(sc.iVars), clpMaxBackref)
+		for k := 0; k < limit; k++ {
+			if sc.iVars[k] == iv {
+				sc.tmpl = append(sc.tmpl, clpIntRefByte, byte(k))
+				return
+			}
+		}
+	}
+	sc.tmpl = append(sc.tmpl, clpIntByte)
+	sc.iVars = append(sc.iVars, iv)
+}
+
+func emitCLPIPv4(sc *clpScratch, ip uint32) {
+	limit := min(len(sc.ipVars), clpMaxBackref)
+	for k := 0; k < limit; k++ {
+		if sc.ipVars[k] == ip {
+			sc.tmpl = append(sc.tmpl, clpIPv4RefByte, byte(k))
+			return
+		}
+	}
+	sc.tmpl = append(sc.tmpl, clpIPv4Byte)
+	sc.ipVars = append(sc.ipVars, ip)
+}
+
+const lowerHexDigits = "0123456789abcdef"
+
+func isLowerHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+}
+
+func decodeLowerHexPair(hi, lo byte) (byte, bool) {
+	var a, b byte
+	switch {
+	case hi >= '0' && hi <= '9':
+		a = hi - '0'
+	case hi >= 'a' && hi <= 'f':
+		a = hi - 'a' + 10
+	default:
+		return 0, false
+	}
+	switch {
+	case lo >= '0' && lo <= '9':
+		b = lo - '0'
+	case lo >= 'a' && lo <= 'f':
+		b = lo - 'a' + 10
+	default:
+		return 0, false
+	}
+	return (a << 4) | b, true
+}
+
+func appendLowerHexBytes(dst []byte, raw string) []byte {
+	for i := 0; i < len(raw); i++ {
+		b := raw[i]
+		dst = append(dst, lowerHexDigits[b>>4], lowerHexDigits[b&0x0f])
+	}
+	return dst
+}
+
+func appendCanonicalUUIDBytes(dst []byte, raw string) ([]byte, bool) {
+	if len(raw) != 16 {
+		return dst, false
+	}
+	for i := 0; i < 16; i++ {
+		if i == 4 || i == 6 || i == 8 || i == 10 {
+			dst = append(dst, '-')
+		}
+		b := raw[i]
+		dst = append(dst, lowerHexDigits[b>>4], lowerHexDigits[b&0x0f])
+	}
+	return dst, true
+}
+
+func emitCLPHexRaw(sc *clpScratch, op, refOp byte, raw []byte) {
+	limit := min(len(sc.hVars), clpMaxBackref)
+	for k := 0; k < limit; k++ {
+		if len(sc.hVars[k]) == len(raw) && string(raw) == sc.hVars[k] {
+			sc.tmpl = append(sc.tmpl, refOp, byte(k))
+			return
+		}
+	}
+	sc.tmpl = append(sc.tmpl, op)
+	sc.hVars = append(sc.hVars, string(raw))
+}
+
+func tryEmitCLPHexOrUUID(sc *clpScratch, s string) bool {
+	n := len(s)
+	if n == 36 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-' {
+		var u [16]byte
+		ui := 0
+		for i := 0; i < 36; {
+			if i == 8 || i == 13 || i == 18 || i == 23 {
+				i++
+				continue
+			}
+			b, ok := decodeLowerHexPair(s[i], s[i+1])
+			if !ok {
+				ui = -1
+				break
+			}
+			u[ui] = b
+			ui++
+			i += 2
+		}
+		if ui == 16 {
+			emitCLPHexRaw(sc, clpUUIDByte, clpUUIDRefByte, u[:])
+			return true
+		}
+	}
+	if n < 12 || n > 160 {
+		return false
+	}
+	// Find a single clean delimited lower-hex run of even length >= 12 (<= 128).
+	var hStart, hEnd int
+	for i := 0; i < n; {
+		if !isLowerHexByte(s[i]) {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < n && isLowerHexByte(s[j]) {
+			j++
+		}
+		if j-i >= 12 {
+			hStart, hEnd = i, j
+			break
+		}
+		i = j
+	}
+	hLen := hEnd - hStart
+	if hLen < 12 || hLen > 128 || hLen%2 != 0 {
+		return false
+	}
+	hasHexLetter := false
+	for k := hStart; k < hEnd; k++ {
+		if s[k] >= 'a' && s[k] <= 'f' {
+			hasHexLetter = true
+			break
+		}
+	}
+	if !hasHexLetter && hLen < 24 {
+		return false
+	}
+	if hStart > 16 || n-hEnd > 16 {
+		return false
+	}
+	if hStart > 0 && isASCIIAlnum(s[hStart-1]) {
+		return false
+	}
+	if hEnd < n && isASCIIAlnum(s[hEnd]) {
+		return false
+	}
+	prefix := s[:hStart]
+	suffix := s[hEnd:]
+	if tokenHasDigit(prefix) && prefix != "sha256:" && prefix != "sha512:" && prefix != "md5:" {
+		return false
+	}
+	if tokenHasDigit(suffix) {
+		return false
+	}
+	var rawBuf [64]byte
+	if _, err := hex.Decode(rawBuf[:hLen/2], unsafe.Slice(unsafe.StringData(s[hStart:hEnd]), hLen)); err != nil {
+		return false
+	}
+	sc.tmpl = appendCLPLiteralBytes(sc.tmpl, prefix)
+	emitCLPHexRaw(sc, clpHexByte, clpHexRefByte, rawBuf[:hLen/2])
+	sc.tmpl = appendCLPLiteralBytes(sc.tmpl, suffix)
+	return true
 }
 
 // parseCanonicalInt64 returns (v, true) iff s is a canonical base-10 int64
@@ -258,6 +469,7 @@ func encodeCLPOpts(body string, staticHeaderNames bool, sc *clpScratch) CLPRecor
 	sc.sVars = sc.sVars[:0]
 	sc.iVars = sc.iVars[:0]
 	sc.ipVars = sc.ipVars[:0]
+	sc.hVars = sc.hVars[:0]
 
 	if len(body) > 0 && body[0] == '{' {
 		encodeCLPJSON(body, staticHeaderNames, sc)
@@ -280,11 +492,17 @@ func encodeCLPOpts(body string, staticHeaderNames bool, sc *clpScratch) CLPRecor
 		ipOut = make([]uint32, len(sc.ipVars))
 		copy(ipOut, sc.ipVars)
 	}
+	var hOut []string
+	if len(sc.hVars) > 0 {
+		hOut = make([]string, len(sc.hVars))
+		copy(hOut, sc.hVars)
+	}
 	return CLPRecord{
 		Template: string(sc.tmpl),
 		SVars:    sOut,
 		IVars:    iOut,
 		IPVars:   ipOut,
+		HVars:    hOut,
 	}
 }
 
@@ -361,11 +579,9 @@ func encodeCLPJSON(s string, staticHeaderNames bool, sc *clpScratch) {
 			lastKey = ""
 			sc.tmpl = append(sc.tmpl, '"')
 			if ip, ok := parseCanonicalIPv4(inner); ok {
-				sc.tmpl = append(sc.tmpl, clpIPv4Byte)
-				sc.ipVars = append(sc.ipVars, ip)
-			} else {
-				sc.tmpl = append(sc.tmpl, clpStrByte)
-				sc.sVars = append(sc.sVars, inner)
+				emitCLPIPv4(sc, ip)
+			} else if !tryEmitCLPHexOrUUID(sc, inner) {
+				emitCLPStr(sc, inner)
 			}
 			sc.tmpl = append(sc.tmpl, '"')
 			pos = j + 1
@@ -397,11 +613,9 @@ func encodeCLPJSON(s string, staticHeaderNames bool, sc *clpScratch) {
 				}
 				tok := s[pos:j]
 				if iv, ok := parseCanonicalInt64(tok); ok {
-					sc.tmpl = append(sc.tmpl, clpIntByte)
-					sc.iVars = append(sc.iVars, iv)
+					emitCLPInt(sc, iv)
 				} else {
-					sc.tmpl = append(sc.tmpl, clpStrByte)
-					sc.sVars = append(sc.sVars, tok)
+					emitCLPStr(sc, tok)
 				}
 				lastKey = ""
 				pos = j
@@ -451,14 +665,12 @@ func encodeCLPText(s string, sc *clpScratch) {
 		}
 		tok := s[start:pos]
 		if ip, ok := parseCanonicalIPv4(tok); ok {
-			sc.tmpl = append(sc.tmpl, clpIPv4Byte)
-			sc.ipVars = append(sc.ipVars, ip)
+			emitCLPIPv4(sc, ip)
 		} else if iv, ok := parseCanonicalInt64(tok); ok {
-			sc.tmpl = append(sc.tmpl, clpIntByte)
-			sc.iVars = append(sc.iVars, iv)
+			emitCLPInt(sc, iv)
+		} else if tryEmitCLPHexOrUUID(sc, tok) {
 		} else if afterEq || tokenHasDigit(tok) {
-			sc.tmpl = append(sc.tmpl, clpStrByte)
-			sc.sVars = append(sc.sVars, tok)
+			emitCLPStr(sc, tok)
 		} else {
 			sc.tmpl = appendCLPLiteralBytes(sc.tmpl, tok)
 		}
@@ -468,27 +680,37 @@ func encodeCLPText(s string, sc *clpScratch) {
 // DecodeCLP reconstructs the exact original log body from tmpl and variable slices.
 func DecodeCLP(tmpl string, sVars []string, iVars []int64, ipVars []uint32) (string, error) {
 	var buf []byte
-	out, err := appendDecodedCLP(buf, tmpl, sVars, iVars, ipVars)
+	out, err := appendDecodedCLP(buf, tmpl, sVars, iVars, ipVars, nil)
 	if err != nil {
 		return "", err
 	}
 	return string(out), nil
 }
 
-func appendDecodedCLP(dst []byte, tmpl string, sVars []string, iVars []int64, ipVars []uint32) ([]byte, error) {
-	est := len(tmpl) + len(sVars)*12 + len(iVars)*8 + len(ipVars)*15
+// DecodeCLPRecord reconstructs the exact original log body from a CLPRecord.
+func DecodeCLPRecord(rec CLPRecord) (string, error) {
+	var buf []byte
+	out, err := appendDecodedCLP(buf, rec.Template, rec.SVars, rec.IVars, rec.IPVars, rec.HVars)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func appendDecodedCLP(dst []byte, tmpl string, sVars []string, iVars []int64, ipVars []uint32, hVars []string) ([]byte, error) {
+	est := len(tmpl) + len(sVars)*16 + len(iVars)*10 + len(ipVars)*15 + len(hVars)*36 + 32
 	if cap(dst)-len(dst) < est {
 		grown := make([]byte, len(dst), len(dst)+est)
 		copy(grown, dst)
 		dst = grown
 	}
 
-	var si, ii, ipi int
+	var si, ii, ipi, hi int
 	n := len(tmpl)
 	litStart := 0
 	for i := 0; i < n; i++ {
 		b := tmpl[i]
-		if b < clpEscByte || b > clpIPv4Byte {
+		if b < clpEscByte || b > clpMaxOpByte {
 			continue
 		}
 		if i > litStart {
@@ -519,13 +741,85 @@ func appendDecodedCLP(dst []byte, tmpl string, sVars []string, iVars []int64, ip
 			}
 			dst = appendIPv4(dst, ipVars[ipi])
 			ipi++
+		case clpHexByte:
+			if hi >= len(hVars) {
+				return nil, errCLPVarUnderflow
+			}
+			dst = appendLowerHexBytes(dst, hVars[hi])
+			hi++
+		case clpUUIDByte:
+			if hi >= len(hVars) {
+				return nil, errCLPVarUnderflow
+			}
+			var ok bool
+			dst, ok = appendCanonicalUUIDBytes(dst, hVars[hi])
+			if !ok {
+				return nil, errCLPCorruptTemplate
+			}
+			hi++
+		case clpStrRefByte:
+			i++
+			if i >= n {
+				return nil, errCLPCorruptTemplate
+			}
+			idx := int(tmpl[i])
+			if idx >= si || idx >= len(sVars) {
+				return nil, errCLPVarUnderflow
+			}
+			dst = append(dst, sVars[idx]...)
+		case clpIntRefByte:
+			i++
+			if i >= n {
+				return nil, errCLPCorruptTemplate
+			}
+			idx := int(tmpl[i])
+			if idx >= ii || idx >= len(iVars) {
+				return nil, errCLPVarUnderflow
+			}
+			dst = strconv.AppendInt(dst, iVars[idx], 10)
+		case clpIPv4RefByte:
+			i++
+			if i >= n {
+				return nil, errCLPCorruptTemplate
+			}
+			idx := int(tmpl[i])
+			if idx >= ipi || idx >= len(ipVars) {
+				return nil, errCLPVarUnderflow
+			}
+			dst = appendIPv4(dst, ipVars[idx])
+		case clpHexRefByte:
+			i++
+			if i >= n {
+				return nil, errCLPCorruptTemplate
+			}
+			idx := int(tmpl[i])
+			if idx >= hi || idx >= len(hVars) {
+				return nil, errCLPVarUnderflow
+			}
+			dst = appendLowerHexBytes(dst, hVars[idx])
+		case clpUUIDRefByte:
+			i++
+			if i >= n {
+				return nil, errCLPCorruptTemplate
+			}
+			idx := int(tmpl[i])
+			if idx >= hi || idx >= len(hVars) {
+				return nil, errCLPVarUnderflow
+			}
+			var ok bool
+			dst, ok = appendCanonicalUUIDBytes(dst, hVars[idx])
+			if !ok {
+				return nil, errCLPCorruptTemplate
+			}
+		default:
+			return nil, errCLPCorruptTemplate
 		}
 		litStart = i + 1
 	}
 	if litStart < n {
 		dst = append(dst, tmpl[litStart:]...)
 	}
-	if si != len(sVars) || ii != len(iVars) || ipi != len(ipVars) {
+	if si != len(sVars) || ii != len(iVars) || ipi != len(ipVars) || hi != len(hVars) {
 		return nil, errCLPVarUnderflow
 	}
 	return dst, nil
@@ -533,12 +827,14 @@ func appendDecodedCLP(dst []byte, tmpl string, sVars []string, iVars []int64, ip
 
 type clpTmplOp struct {
 	lit string
-	op  byte // 0 = literal string, clpIntByte, clpStrByte, clpIPv4Byte
+	op  byte // 0 = literal string, clpIntByte..clpUUIDRefByte
+	ref int
 }
 
 type compiledCLPTmpl struct {
 	ops    []clpTmplOp
 	minCap int
+	varOps int
 }
 
 func compileCLPTemplate(tmpl string) *compiledCLPTmpl {
@@ -562,9 +858,10 @@ func compileCLPTemplate(tmpl string) *compiledCLPTmpl {
 	}
 
 	minCap := 0
+	varOps := 0
 	for i := 0; i < n; i++ {
 		b := tmpl[i]
-		if b < clpEscByte || b > clpIPv4Byte {
+		if b < clpEscByte || b > clpMaxOpByte {
 			continue
 		}
 		if b == clpEscByte {
@@ -573,7 +870,6 @@ func compileCLPTemplate(tmpl string) *compiledCLPTmpl {
 			}
 			i++
 			if i >= n {
-				// Invalid trailing escape; handled at decode time as error.
 				return nil
 			}
 			litBuf = append(litBuf, tmpl[i])
@@ -585,18 +881,27 @@ func compileCLPTemplate(tmpl string) *compiledCLPTmpl {
 			minCap += i - litStart
 		}
 		flushLit(i)
-		ops = append(ops, clpTmplOp{op: b})
+		ref := 0
+		if clpOpHasRefByte(b) {
+			i++
+			if i >= n {
+				return nil
+			}
+			ref = int(tmpl[i])
+		}
+		ops = append(ops, clpTmplOp{op: b, ref: ref})
+		varOps++
 		litStart = i + 1
 	}
 	if litStart < n {
 		minCap += n - litStart
 	}
 	flushLit(n)
-	return &compiledCLPTmpl{ops: ops, minCap: minCap}
+	return &compiledCLPTmpl{ops: ops, minCap: minCap, varOps: varOps}
 }
 
-func appendDecodedCompiledCLP(dst []byte, ct *compiledCLPTmpl, sVars []string, iVars []int64, ipVars []uint32) ([]byte, error) {
-	var si, ii, ipi int
+func appendDecodedCompiledCLP(dst []byte, ct *compiledCLPTmpl, sVars []string, iVars []int64, ipVars []uint32, hVars []string) ([]byte, error) {
+	var si, ii, ipi, hi int
 	for _, op := range ct.ops {
 		switch op.op {
 		case 0:
@@ -619,9 +924,54 @@ func appendDecodedCompiledCLP(dst []byte, ct *compiledCLPTmpl, sVars []string, i
 			}
 			dst = appendIPv4(dst, ipVars[ipi])
 			ipi++
+		case clpHexByte:
+			if hi >= len(hVars) {
+				return nil, errCLPVarUnderflow
+			}
+			dst = appendLowerHexBytes(dst, hVars[hi])
+			hi++
+		case clpUUIDByte:
+			if hi >= len(hVars) {
+				return nil, errCLPVarUnderflow
+			}
+			var ok bool
+			dst, ok = appendCanonicalUUIDBytes(dst, hVars[hi])
+			if !ok {
+				return nil, errCLPCorruptTemplate
+			}
+			hi++
+		case clpStrRefByte:
+			if op.ref >= si || op.ref >= len(sVars) {
+				return nil, errCLPVarUnderflow
+			}
+			dst = append(dst, sVars[op.ref]...)
+		case clpIntRefByte:
+			if op.ref >= ii || op.ref >= len(iVars) {
+				return nil, errCLPVarUnderflow
+			}
+			dst = strconv.AppendInt(dst, iVars[op.ref], 10)
+		case clpIPv4RefByte:
+			if op.ref >= ipi || op.ref >= len(ipVars) {
+				return nil, errCLPVarUnderflow
+			}
+			dst = appendIPv4(dst, ipVars[op.ref])
+		case clpHexRefByte:
+			if op.ref >= hi || op.ref >= len(hVars) {
+				return nil, errCLPVarUnderflow
+			}
+			dst = appendLowerHexBytes(dst, hVars[op.ref])
+		case clpUUIDRefByte:
+			if op.ref >= hi || op.ref >= len(hVars) {
+				return nil, errCLPVarUnderflow
+			}
+			var ok bool
+			dst, ok = appendCanonicalUUIDBytes(dst, hVars[op.ref])
+			if !ok {
+				return nil, errCLPCorruptTemplate
+			}
 		}
 	}
-	if si != len(sVars) || ii != len(iVars) || ipi != len(ipVars) {
+	if si != len(sVars) || ii != len(iVars) || ipi != len(ipVars) || hi != len(hVars) {
 		return nil, errCLPVarUnderflow
 	}
 	return dst, nil
@@ -633,10 +983,10 @@ type clpBodySlab struct {
 	buf []byte
 }
 
-func (s *clpBodySlab) allocString(ct *compiledCLPTmpl, tmpl string, sVars []string, iVars []int64, ipVars []uint32) (string, error) {
-	est := len(tmpl) + len(sVars)*16 + len(iVars)*12 + len(ipVars)*15 + 32
+func (s *clpBodySlab) allocString(ct *compiledCLPTmpl, tmpl string, sVars []string, iVars []int64, ipVars []uint32, hVars []string) (string, error) {
+	est := len(tmpl) + len(sVars)*16 + len(iVars)*12 + len(ipVars)*15 + len(hVars)*36 + 32
 	if ct != nil {
-		est = ct.minCap + len(sVars)*16 + len(iVars)*12 + len(ipVars)*15 + 32
+		est = ct.minCap + ct.varOps*24 + 32
 	}
 	const defaultSlabCap = 256 << 10
 	if cap(s.buf)-len(s.buf) < est {
@@ -649,9 +999,9 @@ func (s *clpBodySlab) allocString(ct *compiledCLPTmpl, tmpl string, sVars []stri
 	start := len(s.buf)
 	var err error
 	if ct != nil {
-		s.buf, err = appendDecodedCompiledCLP(s.buf, ct, sVars, iVars, ipVars)
+		s.buf, err = appendDecodedCompiledCLP(s.buf, ct, sVars, iVars, ipVars, hVars)
 	} else {
-		s.buf, err = appendDecodedCLP(s.buf, tmpl, sVars, iVars, ipVars)
+		s.buf, err = appendDecodedCLP(s.buf, tmpl, sVars, iVars, ipVars, hVars)
 	}
 	if err != nil {
 		return "", err
@@ -660,7 +1010,5 @@ func (s *clpBodySlab) allocString(ct *compiledCLPTmpl, tmpl string, sVars []stri
 	if end == start {
 		return "", nil
 	}
-	// If append reallocated s.buf (e.g. a huge variable > est), start is still valid in the new s.buf!
-	// And s.buf is only ever appended to up to cap, then replaced with a brand new backing array.
 	return unsafe.String(&s.buf[start], end-start), nil
 }
