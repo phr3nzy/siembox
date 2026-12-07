@@ -2,21 +2,17 @@ package engine_test
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/phr3nzy/siembox/internal/config"
 	"github.com/phr3nzy/siembox/internal/engine"
-	"github.com/phr3nzy/siembox/internal/ingest"
 	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/storage"
 )
@@ -234,7 +230,7 @@ func TestStreamingTopologyOutOfOrderAndColdHydration(t *testing.T) {
 	}
 }
 
-func TestCoordinatorVaultAndK2SupervisorLifecycle(t *testing.T) {
+func TestCoordinatorVaultAndStorageSwitchLifecycle(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	cfg := config.Default()
@@ -278,171 +274,15 @@ func TestCoordinatorVaultAndK2SupervisorLifecycle(t *testing.T) {
 		t.Fatalf("Vault.Decrypt legacy = (%q, %v), want passthrough", legacy, err)
 	}
 
-	// 2. Verify live K2 consumer + hot-reload + producer mirroring through Coordinator supervisor.
-	ten, err := coord.Tenants().CreateTenant(ctx, "k2-org", "K2 Org")
-	if err != nil {
-		t.Fatalf("CreateTenant: %v", err)
-	}
-
-	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
-	nowMS := time.Now().UTC().UnixMilli()
-
-	var (
-		mu             sync.Mutex
-		ackedCount     int
-		producedHeader string
-		producedCount  int
-	)
-	k2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/subscriptions":
-			_, _ = w.Write([]byte(`{"result":{"id":"sub-coord-1"},"success":true,"errors":[],"messages":[]}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/subscriptions/sub-coord-1/consume":
-			mu.Lock()
-			if ackedCount > 0 {
-				mu.Unlock()
-				_, _ = w.Write([]byte(`{"result":{"batch_id":null,"leased_until_ms":null,"records":[]},"success":true,"errors":[],"messages":[]}`))
-				return
-			}
-			mu.Unlock()
-			resp := map[string]any{
-				"result": map[string]any{
-					"batch_id":        "coord-batch-1",
-					"leased_until_ms": time.Now().Add(5 * time.Minute).UnixMilli(),
-					"records": []ingest.K2Record{
-						{
-							TimestampMS: nowMS,
-							Content:     b64(`{"service":"checkout-api","severity":"ERROR","message":"k2 supervisor delivered event"}`),
-						},
-					},
-				},
-				"success":  true,
-				"errors":   []any{},
-				"messages": []any{},
-			}
-			_ = json.NewEncoder(w).Encode(resp)
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/ack"):
-			mu.Lock()
-			ackedCount++
-			mu.Unlock()
-			_, _ = w.Write([]byte(`{"result":{},"success":true,"errors":[],"messages":[]}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/produce":
-			var body struct {
-				Records []struct {
-					Headers map[string]string `json:"headers"`
-				} `json:"records"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			mu.Lock()
-			for _, rec := range body.Records {
-				producedCount++
-				if h := rec.Headers[ingest.K2OriginHeader]; h != "" {
-					producedHeader = h
-				}
-			}
-			mu.Unlock()
-			_, _ = w.Write([]byte(`{"success":true}`))
-		default:
-			http.NotFound(w, r)
-		}
+	// 2. Verify SwitchStorageBackend switches cleanly to S3/R2 and back to local.
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
 	}))
-	defer k2Srv.Close()
+	defer s3Srv.Close()
 
-	k2Cfg := ingest.K2Config{
-		Endpoint:         k2Srv.URL,
-		AllowPrivate:     true,
-		StreamID:         "siembox-events",
-		Token:            "test-token",
-		TenantID:         ten.ID,
-		SubscriptionName: "coord-sub",
-		PollMinBackoff:   10 * time.Millisecond,
-		PollMaxBackoff:   25 * time.Millisecond,
-		MirrorSignals:    []string{"logs"},
-	}
-
-	if err := coord.StartK2Consumer("k2-primary", k2Cfg); err != nil {
-		t.Fatalf("StartK2Consumer: %v", err)
-	}
-	// Hot-reload under the same key must cancel the prior consumer cleanly under -race.
-	if err := coord.StartK2Consumer("k2-primary", k2Cfg); err != nil {
-		t.Fatalf("StartK2Consumer hot-reload: %v", err)
-	}
-
-	deadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		acks := ackedCount
-		mu.Unlock()
-		if acks >= 1 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	mu.Lock()
-	if ackedCount < 1 {
-		mu.Unlock()
-		t.Fatalf("expected K2 supervisor consumer to ack batch, got %d", ackedCount)
-	}
-	mu.Unlock()
-
-	stats, ok := coord.K2ConsumerStats("k2-primary")
-	if !ok {
-		t.Fatal("expected K2ConsumerStats ok=true for active k2-primary consumer")
-	}
-	logs := coord.Ring().SnapshotLogs(ten.ID, 0, time.Now().UTC().Add(time.Hour).UnixNano(), 0)
-	found := false
-	for _, l := range logs {
-		if strings.Contains(l.Body, "k2 supervisor delivered event") {
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Fatalf("expected K2 log in HotRing (stats=%+v, logs=%d)", stats, len(logs))
-	}
-	coord.StopK2Consumer("k2-primary")
-	if _, ok := coord.K2ConsumerStats("k2-primary"); ok {
-		t.Fatal("expected K2 consumer to be removed after StopK2Consumer")
-	}
-
-	// Start async mirror producer, ingest a log, and confirm X-Siembox-Origin: k2-mirror reaches /produce.
-	if err := coord.ConfigureK2Producer(k2Cfg); err != nil {
-		t.Fatalf("ConfigureK2Producer: %v", err)
-	}
-	if err := coord.IngestLogs(ctx, ten.ID, []model.LogRecord{{
-		Timestamp: time.Now().UTC().UnixNano(),
-		Service:   "checkout-api",
-		Severity:  "WARN",
-		Body:      "mirrored to k2",
-	}}); err != nil {
-		t.Fatalf("IngestLogs mirror: %v", err)
-	}
-	deadline = time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		pc := producedCount
-		mu.Unlock()
-		if pc >= 1 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	mu.Lock()
-	if producedCount < 1 || producedHeader != ingest.K2OriginMirrorValue {
-		mu.Unlock()
-		t.Fatalf("expected K2 mirror produce with %s=%s, got count=%d header=%q",
-			ingest.K2OriginHeader, ingest.K2OriginMirrorValue, producedCount, producedHeader)
-	}
-	mu.Unlock()
-	if err := coord.ConfigureK2Producer(ingest.K2Config{}); err != nil {
-		t.Fatalf("ConfigureK2Producer disable: %v", err)
-	}
-
-	// 3. Verify SwitchStorageBackend switches cleanly to S3/R2 and back to local.
 	usePath := true
 	if err := coord.SwitchStorageBackend("r2", storage.S3Config{
-		Endpoint:     k2Srv.URL,
+		Endpoint:     s3Srv.URL,
 		Bucket:       "test-r2-bucket",
 		Region:       "auto",
 		AccessKey:    "ak",

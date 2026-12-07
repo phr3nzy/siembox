@@ -1013,7 +1013,6 @@ func (s *Server) executeTool(ctx context.Context, p *tenant.Principal, name stri
 		if sErr != nil {
 			return "tenant_settings", p.TenantID, prev, nil, sErr
 		}
-		saved.K2Token = ""
 		saved.QuotaBytes = effectiveQuota
 		saved.PlatformQuotaBytes = platformQuota
 		return "tenant_settings", p.TenantID, prev, map[string]any{

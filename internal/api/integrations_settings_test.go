@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/phr3nzy/siembox/internal/crypto"
-	"github.com/phr3nzy/siembox/internal/engine"
 	"github.com/phr3nzy/siembox/internal/integrations"
 	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/tenant"
@@ -63,12 +62,6 @@ func TestIntegrationsDiscoveryAndDemoZeroNetworkPreview(t *testing.T) {
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": []string{"application/json"}},
 					Body:       io.NopCloser(strings.NewReader(`{"success":true,"result":{"buckets":[{"name":"siembox-cold-r2","location":"weur"}]}}`)),
-				}, nil
-			case strings.Contains(u, "k2/streams"):
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"success":true,"result":[{"id":"k2-live-stream","name":"k2-live-stream"}]}`)),
 				}, nil
 			default:
 				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
@@ -167,7 +160,7 @@ func TestIntegrationsDiscoveryAndDemoZeroNetworkPreview(t *testing.T) {
 		}
 	}
 
-	// --- Part 2: Real tenant SSRF guard, AES-256-GCM encryption at rest, live discovery & K2 attachment ---
+	// --- Part 2: Real tenant SSRF guard, AES-256-GCM encryption at rest, live discovery ---
 	// SSRF blocked on custom base_url!
 	rSSRF, _ := doJSON(t, http.MethodPost, ts.URL+"/api/v1/integrations", boot.AdminAPIKey, map[string]any{
 		"provider": "github",
@@ -233,20 +226,6 @@ func TestIntegrationsDiscoveryAndDemoZeroNetworkPreview(t *testing.T) {
 	if cfDiscOut.Discovery.SuggestedR2 == nil || cfDiscOut.Discovery.SuggestedR2.Bucket != "siembox-cold-r2" {
 		t.Fatalf("expected SuggestedR2 bucket siembox-cold-r2, got %+v", cfDiscOut.Discovery.SuggestedR2)
 	}
-
-	// One-click K2 Stream attachment via PATCH /integrations/{id}.
-	rAttach, bAttach := doJSON(t, http.MethodPatch, ts.URL+"/api/v1/integrations/"+cfCreated.Integration.ID, boot.AdminAPIKey, map[string]any{
-		"selected": []model.SelectedResource{
-			{ID: "k2-live-stream", Kind: "cf_k2_stream", Name: "k2-live-stream", AttachK2: true, K2StartAt: "latest"},
-		},
-	})
-	if rAttach.StatusCode != http.StatusOK {
-		t.Fatalf("attach K2 stream failed: %d %s", rAttach.StatusCode, bAttach)
-	}
-	if _, active := coord.K2ConsumerStats("tenant:" + boot.Tenant.ID + ":k2-live-stream"); !active {
-		t.Fatalf("expected per-tenant K2Consumer started for k2-live-stream")
-	}
-	coord.StopK2Consumer("tenant:" + boot.Tenant.ID + ":k2-live-stream")
 }
 
 func TestSettingsRetentionQuotaClampAndRepoMappingSync(t *testing.T) {
@@ -459,13 +438,17 @@ func TestSettingsRetentionQuotaClampAndRepoMappingSync(t *testing.T) {
 	}
 }
 
-func TestCleanupRetentionBeforeCompactionAtomicSettingsAndK2Restart(t *testing.T) {
+func TestCleanupRetentionBeforeCompactionAtomicSettings(t *testing.T) {
 	dir := t.TempDir()
 	cfg := newTestConfig(dir)
 	cfg.SingleOrg = true
 	cfg.AllowPrivateWebhooks = true
 	cfg.TenantDiskQuotaBytes = 50_000_000
 	coord, _, ts := startTestServer(t, cfg)
+	defer func() {
+		ts.Close()
+		_ = coord.Close()
+	}()
 
 	ctx := context.Background()
 	boot := coord.BootstrapResult()
@@ -565,50 +548,5 @@ func TestCleanupRetentionBeforeCompactionAtomicSettingsAndK2Restart(t *testing.T
 	}
 	if strings.Contains(string(bDos), "CVE-2026-9999") {
 		t.Fatalf("finding explicitly owned by billing-worker leaked into checkout-api dossier via repo mapping: %s", bDos)
-	}
-
-	// 4. Persisted K2 consumer survival across Coordinator restart + clean stream switchover.
-	k2Mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if strings.HasSuffix(r.URL.Path, "/subscriptions") {
-			_, _ = w.Write([]byte(`{"id":"sub-1"}`))
-			return
-		}
-		_, _ = w.Write([]byte(`{"batch_id":null,"records":[]}`))
-	}))
-	defer k2Mock.Close()
-
-	rK2, bK2 := doJSON(t, http.MethodPatch, ts.URL+"/api/v1/settings", ownerTok, map[string]any{
-		"k2_consume_enabled": true,
-		"k2_stream_id":       "stream-persist-1",
-		"k2_endpoint":        k2Mock.URL,
-		"k2_token":           "cf-k2-secret-token",
-	})
-	if rK2.StatusCode != http.StatusOK {
-		t.Fatalf("configure K2 consumer: %d %s", rK2.StatusCode, bK2)
-	}
-	if _, active := coord.K2ConsumerStats("tenant:" + tenID + ":stream-persist-1"); !active {
-		t.Fatalf("expected stream-persist-1 K2 consumer active")
-	}
-
-	// Shut down first coordinator and restart a fresh Coordinator on the same DataDir without K2 env flags.
-	ts.Close()
-	if err := coord.Close(); err != nil {
-		t.Fatalf("close coord 1: %v", err)
-	}
-
-	cfg2 := newTestConfig(dir)
-	cfg2.SingleOrg = true
-	cfg2.AllowPrivateWebhooks = true
-	coord2, err := engine.NewCoordinator(cfg2)
-	if err != nil {
-		t.Fatalf("NewCoordinator 2: %v", err)
-	}
-	defer func() { _ = coord2.Close() }()
-	if err := coord2.Start(ctx); err != nil {
-		t.Fatalf("coord2.Start: %v", err)
-	}
-	if _, active := coord2.K2ConsumerStats("tenant:" + tenID + ":stream-persist-1"); !active {
-		t.Fatalf("expected persisted K2 consumer stream-persist-1 automatically restored on daemon restart")
 	}
 }

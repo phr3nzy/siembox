@@ -119,7 +119,7 @@ func isSensitiveAuditKey(key string) bool {
 		"secret_enc", "access_key", "access_key_id", "session_token", "token",
 		"api_key", "plain_key", "key_hash", "authorization", "confirm_token",
 		"r2_secret_key", "r2_access_key", "s3_secret_key", "s3_access_key",
-		"s3_session_token", "k2_token", "encryption_key", "webhook_secret":
+		"s3_session_token", "encryption_key", "webhook_secret":
 		return true
 	}
 	return strings.Contains(low, "password") ||

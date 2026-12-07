@@ -493,7 +493,7 @@ func TestPrometheusListenerDoesNotCollideWithMetricsSPA(t *testing.T) {
 		t.Fatalf("dedicated /metrics unexpected status=%d ct=%q", promResp.StatusCode, promResp.Header.Get("Content-Type"))
 	}
 	text := string(promBody)
-	for _, metricName := range []string{"siembox_up 1", "siembox_k2_dropped_total", "siembox_webhook_dropped_total", `siembox_tenant_storage_bytes{tenant="prom-org"}`} {
+	for _, metricName := range []string{"siembox_up 1", "siembox_webhook_dropped_total", `siembox_tenant_storage_bytes{tenant="prom-org"}`} {
 		if !strings.Contains(text, metricName) {
 			t.Fatalf("expected Prometheus metric %q in output:\n%s", metricName, text)
 		}

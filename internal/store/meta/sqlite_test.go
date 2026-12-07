@@ -2,6 +2,7 @@ package meta_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/store/meta"
+	_ "modernc.org/sqlite"
 )
 
 func openTestStore(t *testing.T) *meta.Store {
@@ -622,5 +624,115 @@ func TestNonRepoNucleiScopedReconciliation(t *testing.T) {
 	}
 	if byFP["fp-prowler-prod-1"].Status != model.FindingStatusOpen {
 		t.Fatalf("expected prowler finding to remain open, got %s", byFP["fp-prowler-prod-1"].Status)
+	}
+}
+
+func TestLegacyTenantSettingsSchemaCompat(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "meta.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	legacyDDL := `
+CREATE TABLE tenants (
+	id          TEXT PRIMARY KEY,
+	slug        TEXT NOT NULL UNIQUE,
+	name        TEXT NOT NULL,
+	quota_bytes INTEGER NOT NULL DEFAULT 10737418240,
+	is_demo     INTEGER NOT NULL DEFAULT 0,
+	created_at  INTEGER NOT NULL
+);
+CREATE TABLE tenant_settings (
+	tenant_id              TEXT PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+	retention_logs_days    INTEGER NOT NULL DEFAULT 30,
+	retention_spans_days   INTEGER NOT NULL DEFAULT 30,
+	retention_metrics_days INTEGER NOT NULL DEFAULT 90,
+	onboarding_completed   INTEGER NOT NULL DEFAULT 0,
+	k2_consume_enabled     INTEGER NOT NULL DEFAULT 0,
+	k2_stream_id           TEXT NOT NULL DEFAULT '',
+	k2_endpoint            TEXT NOT NULL DEFAULT '',
+	k2_subscription        TEXT NOT NULL DEFAULT '',
+	k2_start_at            TEXT NOT NULL DEFAULT 'latest',
+	k2_token_enc           TEXT NOT NULL DEFAULT '',
+	k2_produce_enabled     INTEGER NOT NULL DEFAULT 0,
+	k2_mirror_signals_json TEXT NOT NULL DEFAULT '["signals","stories"]',
+	updated_at             INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO tenants (id, slug, name, quota_bytes, is_demo, created_at)
+VALUES ('legacy-ten-1', 'legacy-1', 'Legacy One', 10737418240, 0, 1000),
+       ('legacy-ten-2', 'legacy-2', 'Legacy Two', 10737418240, 0, 1000);
+INSERT INTO tenant_settings (
+	tenant_id, retention_logs_days, retention_spans_days, retention_metrics_days,
+	onboarding_completed, k2_consume_enabled, k2_stream_id, k2_endpoint,
+	k2_subscription, k2_start_at, k2_token_enc, k2_produce_enabled,
+	k2_mirror_signals_json, updated_at
+) VALUES (
+	'legacy-ten-1', 14, 7, 60,
+	1, 1, 'stream-legacy-1', 'https://stream.example.invalid',
+	'sub-legacy', 'earliest', 'enc:v1:deadbeef', 1,
+	'["logs","signals"]', 2000
+);`
+	if _, err := rawDB.Exec(legacyDDL); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy schema: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("rawDB.Close: %v", err)
+	}
+
+	st, err := meta.Open(dbPath)
+	if err != nil {
+		t.Fatalf("meta.Open on legacy schema: %v", err)
+	}
+	defer func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("st.Close: %v", err)
+		}
+	}()
+
+	got1, err := st.GetTenantSettings(ctx, "legacy-ten-1")
+	if err != nil {
+		t.Fatalf("GetTenantSettings legacy-ten-1: %v", err)
+	}
+	if got1.RetentionLogsDays != 14 || got1.RetentionSpansDays != 7 || got1.RetentionMetricsDays != 60 || !got1.OnboardingCompleted {
+		t.Fatalf("unexpected legacy-ten-1 settings: %+v", got1)
+	}
+
+	// Update existing row on legacy table.
+	if _, err := st.UpsertTenantSettings(ctx, model.TenantSettings{
+		TenantID:             "legacy-ten-1",
+		RetentionLogsDays:    45,
+		RetentionSpansDays:   21,
+		RetentionMetricsDays: 120,
+		OnboardingCompleted:  false,
+	}); err != nil {
+		t.Fatalf("UpsertTenantSettings update legacy-ten-1: %v", err)
+	}
+	got1After, err := st.GetTenantSettings(ctx, "legacy-ten-1")
+	if err != nil {
+		t.Fatalf("GetTenantSettings after update: %v", err)
+	}
+	if got1After.RetentionLogsDays != 45 || got1After.RetentionSpansDays != 21 || got1After.RetentionMetricsDays != 120 || got1After.OnboardingCompleted {
+		t.Fatalf("unexpected updated legacy-ten-1 settings: %+v", got1After)
+	}
+
+	// Insert new row into legacy table containing k2_* columns with defaults.
+	if _, err := st.UpsertTenantSettings(ctx, model.TenantSettings{
+		TenantID:             "legacy-ten-2",
+		RetentionLogsDays:    30,
+		RetentionSpansDays:   15,
+		RetentionMetricsDays: 90,
+		OnboardingCompleted:  true,
+	}); err != nil {
+		t.Fatalf("UpsertTenantSettings insert legacy-ten-2: %v", err)
+	}
+	got2, err := st.GetTenantSettings(ctx, "legacy-ten-2")
+	if err != nil {
+		t.Fatalf("GetTenantSettings legacy-ten-2: %v", err)
+	}
+	if got2.RetentionLogsDays != 30 || got2.RetentionSpansDays != 15 || got2.RetentionMetricsDays != 90 || !got2.OnboardingCompleted {
+		t.Fatalf("unexpected legacy-ten-2 settings: %+v", got2)
 	}
 }
