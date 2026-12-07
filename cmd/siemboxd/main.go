@@ -22,7 +22,7 @@ import (
 	"github.com/phr3nzy/siembox/internal/tenant"
 )
 
-var version = "v3.1.1"
+var version = "v3.2.0"
 
 func main() {
 	for _, arg := range os.Args[1:] {
