@@ -690,11 +690,10 @@ export class SiemboxApiClient {
     config?: Record<string, unknown>;
     secrets?: Record<string, string>;
     selected?: SelectedResource[];
-  }): Promise<{ integration: Integration; synced_mappings: number; k2_attached: boolean }> {
+  }): Promise<{ integration: Integration; synced_mappings: number }> {
     return this.request<{
       integration: Integration;
       synced_mappings: number;
-      k2_attached: boolean;
     }>('/api/v1/integrations', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -709,11 +708,10 @@ export class SiemboxApiClient {
       secrets?: Record<string, string>;
       selected?: SelectedResource[];
     }
-  ): Promise<{ integration: Integration; synced_mappings: number; k2_attached: boolean }> {
+  ): Promise<{ integration: Integration; synced_mappings: number }> {
     return this.request<{
       integration: Integration;
       synced_mappings: number;
-      k2_attached: boolean;
     }>(`/api/v1/integrations/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),

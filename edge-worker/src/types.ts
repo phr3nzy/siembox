@@ -609,8 +609,6 @@ export interface SelectedResource {
   name: string;
   target_asset_type?: string;
   target_asset_id?: string;
-  attach_k2?: boolean;
-  k2_start_at?: string;
 }
 
 export interface Integration {
@@ -656,14 +654,6 @@ export interface TenantSettings {
   quota_bytes: number;
   platform_quota_bytes: number;
   onboarding_completed: boolean;
-  k2_consume_enabled: boolean;
-  k2_stream_id?: string;
-  k2_endpoint?: string;
-  k2_subscription?: string;
-  k2_start_at?: string;
-  has_k2_token: boolean;
-  k2_produce_enabled: boolean;
-  k2_mirror_signals?: string[];
   updated_at: number;
 }
 

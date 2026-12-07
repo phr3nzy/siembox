@@ -408,11 +408,10 @@ describe('synthetic demo workspace seeder', () => {
     expect(intRes.data.integrations.length).toBe(3);
 
     const settingsRes = await reqJSON<{
-      tenant_settings: { onboarding_completed: boolean; k2_stream_id: string };
+      tenant_settings: { onboarding_completed: boolean };
     }>(core, 'GET', '/api/v1/settings');
     expect(settingsRes.status).toBe(200);
     expect(settingsRes.data.tenant_settings.onboarding_completed).toBe(true);
-    expect(settingsRes.data.tenant_settings.k2_stream_id).toBe('k2-commerce-edge-logs');
 
     const usersRes = await reqJSON<{ users: Array<{ email: string; role: string }> }>(
       core,

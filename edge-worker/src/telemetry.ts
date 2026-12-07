@@ -2083,14 +2083,6 @@ export function loadTenantSettings(sql: SqlAdapter, tenantId: string): TenantSet
     quota_bytes: quota,
     platform_quota_bytes: PLATFORM_QUOTA_BYTES,
     onboarding_completed: asNum(row?.onboarding_completed) === 1,
-    k2_consume_enabled: asNum(row?.k2_consume_enabled) === 1,
-    k2_stream_id: asStr(row?.k2_stream_id) || undefined,
-    k2_endpoint: asStr(row?.k2_endpoint) || undefined,
-    k2_subscription: asStr(row?.k2_subscription) || undefined,
-    k2_start_at: asStr(row?.k2_start_at) || 'latest',
-    has_k2_token: asNum(row?.has_k2_token) === 1,
-    k2_produce_enabled: asNum(row?.k2_produce_enabled) === 1,
-    k2_mirror_signals: safeJsonParse<string[]>(row?.k2_mirror_signals, []),
     updated_at: asNum(row?.updated_at),
   };
 }
@@ -2180,21 +2172,6 @@ export async function patchSettings(
     if (typeof body.onboarding_completed === 'boolean') {
       ts.onboarding_completed = body.onboarding_completed;
     }
-    if (typeof body.k2_consume_enabled === 'boolean') ts.k2_consume_enabled = body.k2_consume_enabled;
-    if (typeof body.k2_stream_id === 'string') ts.k2_stream_id = body.k2_stream_id.trim();
-    if (typeof body.k2_endpoint === 'string') {
-      const ep = body.k2_endpoint.trim();
-      if (ep) validateBaseURL(ep, allowPrivateUrls);
-      ts.k2_endpoint = ep;
-    }
-    if (typeof body.k2_subscription === 'string') ts.k2_subscription = body.k2_subscription.trim();
-    if (typeof body.k2_start_at === 'string' && body.k2_start_at.trim()) {
-      ts.k2_start_at = body.k2_start_at.trim().toLowerCase();
-    }
-    if (typeof body.k2_produce_enabled === 'boolean') ts.k2_produce_enabled = body.k2_produce_enabled;
-    if (Array.isArray(body.k2_mirror_signals)) {
-      ts.k2_mirror_signals = body.k2_mirror_signals.map(String);
-    }
 
     const storageKeys = [
       'storage_backend',
@@ -2255,12 +2232,6 @@ export async function patchSettings(
       }
     }
 
-    let k2TokenEnc = '';
-    if (typeof body.k2_token === 'string' && body.k2_token.trim()) {
-      k2TokenEnc = await vault.encrypt(body.k2_token.trim());
-      ts.has_k2_token = true;
-    }
-
     // Phase 2: All validation and authorization succeeded — commit writes atomically.
     if (pendingQuotaBytes !== undefined) {
       sql.exec(`UPDATE tenants SET quota_bytes = ? WHERE id = ?`, pendingQuotaBytes, principal.tenant_id);
@@ -2301,39 +2272,19 @@ export async function patchSettings(
     sql.exec(
       `INSERT INTO tenant_settings (
         tenant_id, retention_logs_days, retention_spans_days, retention_metrics_days,
-        onboarding_completed, k2_consume_enabled, k2_stream_id, k2_endpoint,
-        k2_subscription, k2_start_at, k2_token_enc, has_k2_token,
-        k2_produce_enabled, k2_mirror_signals, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        onboarding_completed, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(tenant_id) DO UPDATE SET
         retention_logs_days = excluded.retention_logs_days,
         retention_spans_days = excluded.retention_spans_days,
         retention_metrics_days = excluded.retention_metrics_days,
         onboarding_completed = excluded.onboarding_completed,
-        k2_consume_enabled = excluded.k2_consume_enabled,
-        k2_stream_id = excluded.k2_stream_id,
-        k2_endpoint = excluded.k2_endpoint,
-        k2_subscription = excluded.k2_subscription,
-        k2_start_at = excluded.k2_start_at,
-        k2_token_enc = CASE WHEN excluded.k2_token_enc != '' THEN excluded.k2_token_enc ELSE tenant_settings.k2_token_enc END,
-        has_k2_token = CASE WHEN excluded.has_k2_token = 1 THEN 1 ELSE tenant_settings.has_k2_token END,
-        k2_produce_enabled = excluded.k2_produce_enabled,
-        k2_mirror_signals = excluded.k2_mirror_signals,
         updated_at = excluded.updated_at`,
       principal.tenant_id,
       ts.retention_logs_days,
       ts.retention_spans_days,
       ts.retention_metrics_days,
       ts.onboarding_completed ? 1 : 0,
-      ts.k2_consume_enabled ? 1 : 0,
-      ts.k2_stream_id ?? '',
-      ts.k2_endpoint ?? '',
-      ts.k2_subscription ?? '',
-      ts.k2_start_at ?? 'latest',
-      k2TokenEnc,
-      ts.has_k2_token ? 1 : 0,
-      ts.k2_produce_enabled ? 1 : 0,
-      JSON.stringify(ts.k2_mirror_signals ?? []),
       now
     );
 
