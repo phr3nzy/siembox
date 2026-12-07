@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { useState } from 'react';
+import { OverlayHost } from '@ui-sdk/react/overlays';
 import { App } from '../App';
 import { SiemboxApiClient } from '../api/client';
 import { SettingsModal } from '../components/SettingsModal';
@@ -549,7 +550,7 @@ describe('Shared @ui-sdk Primitives (components/ui/* & Upgraded Primitives)', ()
     expect(pwInput).toHaveAttribute('data-agent-secret', '');
     expect(pwInput.type).toBe('password');
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /masked field \(auth-pass\)/i }));
+      fireEvent.click(screen.getByRole('button', { name: 'Show or hide password credential' }));
     });
     expect(pwInput.type).toBe('text');
     unmountAuth();
@@ -908,22 +909,25 @@ describe('Console Shell Version Tag (App.tsx)', () => {
 
     const api = new SiemboxApiClient();
     render(
-      <SettingsModal
-        open={true}
-        initialSection="users"
-        api={api}
-        principal={{
-          tenant_id: 'acme',
-          scope: 'admin',
-          user_id: 'u-owner',
-          email: 'owner@siembox.local',
-          role: 'owner',
-          is_demo: false,
-          bootstrap_owner: true,
-        }}
-        isDemo={false}
-        onClose={vi.fn()}
-      />,
+      <>
+        <SettingsModal
+          open={true}
+          initialSection="users"
+          api={api}
+          principal={{
+            tenant_id: 'acme',
+            scope: 'admin',
+            user_id: 'u-owner',
+            email: 'owner@siembox.local',
+            role: 'owner',
+            is_demo: false,
+            bootstrap_owner: true,
+          }}
+          isDemo={false}
+          onClose={vi.fn()}
+        />
+        <OverlayHost />
+      </>,
     );
 
     const roleSelect = await screen.findByRole('combobox', {
@@ -1116,22 +1120,25 @@ describe('Console Shell Version Tag (App.tsx)', () => {
 
     const api = new SiemboxApiClient();
     render(
-      <SettingsModal
-        open={true}
-        initialSection="repos"
-        api={api}
-        principal={{
-          tenant_id: 'acme',
-          scope: 'admin',
-          user_id: 'u-owner',
-          email: 'owner@acme.dev',
-          role: 'owner',
-          is_demo: false,
-          bootstrap_owner: true,
-        }}
-        isDemo={false}
-        onClose={vi.fn()}
-      />,
+      <>
+        <SettingsModal
+          open={true}
+          initialSection="repos"
+          api={api}
+          principal={{
+            tenant_id: 'acme',
+            scope: 'admin',
+            user_id: 'u-owner',
+            email: 'owner@acme.dev',
+            role: 'owner',
+            is_demo: false,
+            bootstrap_owner: true,
+          }}
+          isDemo={false}
+          onClose={vi.fn()}
+        />
+        <OverlayHost />
+      </>,
     );
 
     const repoNameInput = await screen.findByLabelText('Repo Integration Name');
@@ -1177,7 +1184,7 @@ describe('Console Shell Version Tag (App.tsx)', () => {
     unmountAgent();
   });
 
-  it('guards SiemView Add Webhook against unconfirmed Agent Bridge act() while allowing human submit', async () => {
+  it('redirects SiemView initialTab="webhooks" to Settings -> Alerts and guards Add Webhook against unconfirmed Agent Bridge act() while allowing human submit', async () => {
     const createWebhookCalls: Array<{ name: string; url: string }> = [];
     const nowNs = 1764350000000000000;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1225,18 +1232,46 @@ describe('Console Shell Version Tag (App.tsx)', () => {
     });
 
     const api = new SiemboxApiClient();
-    render(
+    const onOpenSettings = vi.fn();
+    const { unmount: unmountSiem } = render(
       <SiemView
         api={api}
         isDemo={false}
         initialTab="webhooks"
         onJumpToTrace={vi.fn()}
         onPivotExplorer={vi.fn()}
+        onOpenSettings={onOpenSettings}
       />,
     );
+    await waitFor(() => {
+      expect(onOpenSettings).toHaveBeenCalledWith('alerts');
+    });
+    unmountSiem();
 
-    const whNameInput = await screen.findByLabelText('Webhook Name');
-    const whUrlInput = screen.getByLabelText('Destination URL');
+    render(
+      <>
+        <SettingsModal
+          open={true}
+          initialSection="alerts"
+          api={api}
+          principal={{
+            tenant_id: 'acme',
+            scope: 'admin',
+            user_id: 'u-owner',
+            email: 'owner@acme.dev',
+            role: 'owner',
+            is_demo: false,
+            bootstrap_owner: true,
+          }}
+          isDemo={false}
+          onClose={vi.fn()}
+        />
+        <OverlayHost />
+      </>,
+    );
+
+    const whNameInput = await screen.findByLabelText('Settings Webhook Name');
+    const whUrlInput = screen.getByLabelText('Settings Webhook URL');
     fireEvent.change(whNameInput, { target: { value: 'SOC Slack' } });
     fireEvent.change(whUrlInput, { target: { value: 'https://hooks.slack.com/services/T0/B0/XX' } });
 

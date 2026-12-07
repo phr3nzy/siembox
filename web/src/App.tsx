@@ -1256,6 +1256,7 @@ export function App() {
                 {activeView === 'siem' && (
                   <SiemView
                     api={api}
+                    principal={principal}
                     isDemo={isDemoMode}
                     initialTab={route.siemTab === 'webhooks' ? 'signals' : (route.siemTab ?? 'signals')}
                     initialSeverity={route.siemSeverity}

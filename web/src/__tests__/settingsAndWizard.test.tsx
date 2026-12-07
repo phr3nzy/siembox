@@ -757,7 +757,7 @@ describe('SettingsModal (Ctrl+,), SetupWizardModal, and Multi-Tenant AuthModal',
 
     // API Keys: mint ingest key
     fireEvent.click(within(dialog).getByTestId('settings-tab-keys'));
-    fireEvent.click(await within(dialog).findByRole('button', { name: /Mint API Key/i }));
+    fireEvent.click(await within(dialog).findByRole('button', { name: /Generate Scoped API Key/i }));
     expect(await within(dialog).findByText(/sbx_ing_live_secret_token_002/)).toBeInTheDocument();
 
     // Closing Settings opened from /settings/storage restores clean /posture URL
@@ -793,7 +793,8 @@ describe('SettingsModal (Ctrl+,), SetupWizardModal, and Multi-Tenant AuthModal',
 
     render(<App />);
     const wizard = await screen.findByRole('dialog', { name: /Guided Setup Wizard/i });
-    expect(within(wizard).getByText(/1\. Workspace & Storage/i)).toBeInTheDocument();
+    expect(within(wizard).getByTestId('wizard-step-1')).toBeInTheDocument();
+    expect(within(wizard).getByTestId('wizard-step-tab-1')).toHaveAttribute('aria-selected', 'true');
 
     // Step 1 -> Step 2 (saves workspace & retention)
     fireEvent.change(within(wizard).getByLabelText('Wizard Workspace Name'), {
@@ -801,14 +802,12 @@ describe('SettingsModal (Ctrl+,), SetupWizardModal, and Multi-Tenant AuthModal',
     });
     fireEvent.click(within(wizard).getByRole('button', { name: /^Next$/i }));
 
-    expect(
-      await within(wizard).findByText(/2\. Connect GitHub, GitLab, AWS & Cloudflare/i)
-    ).toBeInTheDocument();
+    expect(await within(wizard).findByTestId('wizard-step-2')).toBeInTheDocument();
+    expect(within(wizard).getByTestId('wizard-step-tab-2')).toHaveAttribute('aria-selected', 'true');
     // Step 2 -> Step 3
     fireEvent.click(within(wizard).getByRole('button', { name: /^Next$/i }));
-    expect(
-      await within(wizard).findByText(/3\. Team RBAC & AI Agent MCP Key/i)
-    ).toBeInTheDocument();
+    expect(await within(wizard).findByTestId('wizard-step-3')).toBeInTheDocument();
+    expect(within(wizard).getByTestId('wizard-step-tab-3')).toHaveAttribute('aria-selected', 'true');
 
     // Mint agent key inside Step 3
     fireEvent.click(within(wizard).getByRole('button', { name: /Mint Key/i }));
@@ -820,7 +819,8 @@ describe('SettingsModal (Ctrl+,), SetupWizardModal, and Multi-Tenant AuthModal',
 
     // Step 3 -> Step 4
     fireEvent.click(within(wizard).getByRole('button', { name: /^Next$/i }));
-    expect(await within(wizard).findByText(/4\. Verify & Launch/i)).toBeInTheDocument();
+    expect(await within(wizard).findByTestId('wizard-step-4')).toBeInTheDocument();
+    expect(within(wizard).getByTestId('wizard-step-tab-4')).toHaveAttribute('aria-selected', 'true');
     expect(await within(wizard).findByText(/Valid \(2 entries\)/i)).toBeInTheDocument();
 
     // Finish marks onboarding_completed: true
@@ -889,17 +889,13 @@ describe('SettingsModal (Ctrl+,), SetupWizardModal, and Multi-Tenant AuthModal',
     fireEvent.click(within(settingsDialog).getByRole('button', { name: /Guided Setup/i }));
 
     const wizard = await screen.findByRole('dialog', { name: /Guided Setup Wizard/i });
-    expect(within(wizard).getByText(/1\. Workspace & Storage/i)).toBeInTheDocument();
+    expect(within(wizard).getByTestId('wizard-step-1')).toBeInTheDocument();
     fireEvent.click(within(wizard).getByRole('button', { name: /^Next$/i }));
-    expect(
-      await within(wizard).findByText(/2\. Connect GitHub, GitLab, AWS & Cloudflare/i)
-    ).toBeInTheDocument();
+    expect(await within(wizard).findByTestId('wizard-step-2')).toBeInTheDocument();
     fireEvent.click(within(wizard).getByRole('button', { name: /^Next$/i }));
-    expect(
-      await within(wizard).findByText(/3\. Team RBAC & AI Agent MCP Key/i)
-    ).toBeInTheDocument();
+    expect(await within(wizard).findByTestId('wizard-step-3')).toBeInTheDocument();
     fireEvent.click(within(wizard).getByRole('button', { name: /^Next$/i }));
-    expect(await within(wizard).findByText(/4\. Verify & Launch/i)).toBeInTheDocument();
+    expect(await within(wizard).findByTestId('wizard-step-4')).toBeInTheDocument();
     fireEvent.click(within(wizard).getByRole('button', { name: /Launch Posture/i }));
 
     await waitFor(() => {
@@ -962,9 +958,10 @@ describe('SettingsModal (Ctrl+,), SetupWizardModal, and Multi-Tenant AuthModal',
     fireEvent.click(within(dialog).getByTestId('settings-tab-keys'));
     expect(window.location.pathname).toBe('/settings/keys');
 
-    // Revoke existing API key -> switch away -> switch back -> revoked key must stay filtered out
+    // Revoke existing API key via AlertDialog confirmation -> switch away -> switch back -> revoked key must stay filtered out
     expect(await within(dialog).findByText('prod-otel-collector')).toBeInTheDocument();
-    fireEvent.click(within(dialog).getByRole('button', { name: /^Revoke/i }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /Revoke API key prod-otel-collector/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm Revoke' }));
     await waitFor(() => {
       expect(within(dialog).queryByText('prod-otel-collector')).not.toBeInTheDocument();
     });
