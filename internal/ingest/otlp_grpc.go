@@ -3,6 +3,8 @@ package ingest
 import (
 	"context"
 	"errors"
+	"log"
+	"runtime/debug"
 	"time"
 
 	"github.com/phr3nzy/siembox/internal/store/meta"
@@ -13,6 +15,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	_ "google.golang.org/grpc/encoding/gzip"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -21,16 +24,39 @@ import (
 type grpcTenantCtxKey struct{}
 
 // NewOTLPGRPCServer constructs a gRPC server registering OTLP Collector Logs, Trace,
-// and Metrics services with bearer-token authentication and 16 MiB message limits.
+// and Metrics services with panic recovery, stream/keepalive bounds, bearer-token auth, and 16 MiB message limits.
 func NewOTLPGRPCServer(sink Sink, tenants *tenant.Service, metaStore *meta.Store) *grpc.Server {
 	srv := grpc.NewServer(
 		grpc.MaxRecvMsgSize(MaxIngestBodyBytes),
-		grpc.UnaryInterceptor(otlpUnaryAuthInterceptor(tenants, metaStore)),
+		grpc.MaxConcurrentStreams(256),
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			MaxConnectionIdle:     5 * time.Minute,
+			MaxConnectionAge:      30 * time.Minute,
+			MaxConnectionAgeGrace: 10 * time.Second,
+			Time:                  2 * time.Minute,
+			Timeout:               20 * time.Second,
+		}),
+		grpc.ChainUnaryInterceptor(
+			otlpUnaryRecoveryInterceptor(),
+			otlpUnaryAuthInterceptor(tenants, metaStore),
+		),
 	)
 	collogspb.RegisterLogsServiceServer(srv, &otlpLogsGRPCServer{sink: sink})
 	coltracepb.RegisterTraceServiceServer(srv, &otlpTraceGRPCServer{sink: sink})
 	colmetricspb.RegisterMetricsServiceServer(srv, &otlpMetricsGRPCServer{sink: sink})
 	return srv
+}
+
+func otlpUnaryRecoveryInterceptor() grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("ingest: grpc panic recovered in %s: %v\n%s", info.FullMethod, r, debug.Stack())
+				err = status.Error(codes.Internal, "internal server error")
+			}
+		}()
+		return handler(ctx, req)
+	}
 }
 
 func otlpUnaryAuthInterceptor(tenants *tenant.Service, metaStore *meta.Store) grpc.UnaryServerInterceptor {
@@ -93,6 +119,13 @@ func tenantIDFromContext(ctx context.Context) string {
 	return "default"
 }
 
+func mapGRPCIngestError(err error) error {
+	if isBackpressureError(err) {
+		return status.Error(codes.ResourceExhausted, err.Error())
+	}
+	return status.Error(codes.Internal, err.Error())
+}
+
 type otlpLogsGRPCServer struct {
 	collogspb.UnimplementedLogsServiceServer
 	sink Sink
@@ -103,7 +136,7 @@ func (s *otlpLogsGRPCServer) Export(ctx context.Context, req *collogspb.ExportLo
 	rows := ConvertOTLPLogs(tenantID, req, time.Now())
 	if len(rows) > 0 && s.sink != nil {
 		if err := s.sink.IngestLogs(ctx, tenantID, rows); err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, mapGRPCIngestError(err)
 		}
 	}
 	return &collogspb.ExportLogsServiceResponse{}, nil
@@ -119,7 +152,7 @@ func (s *otlpTraceGRPCServer) Export(ctx context.Context, req *coltracepb.Export
 	rows := ConvertOTLPTraces(tenantID, req, time.Now())
 	if len(rows) > 0 && s.sink != nil {
 		if err := s.sink.IngestSpans(ctx, tenantID, rows); err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, mapGRPCIngestError(err)
 		}
 	}
 	return &coltracepb.ExportTraceServiceResponse{}, nil
@@ -135,7 +168,7 @@ func (s *otlpMetricsGRPCServer) Export(ctx context.Context, req *colmetricspb.Ex
 	rows := ConvertOTLPMetrics(tenantID, req, time.Now())
 	if len(rows) > 0 && s.sink != nil {
 		if err := s.sink.IngestMetrics(ctx, tenantID, rows); err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, mapGRPCIngestError(err)
 		}
 	}
 	return &colmetricspb.ExportMetricsServiceResponse{}, nil

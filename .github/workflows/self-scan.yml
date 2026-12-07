@@ -32,7 +32,6 @@ jobs:
         run: mkdir -p scan-reports
 
       - name: Install Trivy CLI (pinned v0.76.2 with SHA-256 verification)
-        continue-on-error: true
         run: |
           set -euo pipefail
           TRIVY_VER="0.76.2"
@@ -63,12 +62,17 @@ jobs:
             --skip-dirs .git,node_modules,dist,internal/api/ui/dist \
             .
 
+      - name: Install Semgrep (pinned v1.188.0)
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/semgrep-venv
+          /tmp/semgrep-venv/bin/pip install --quiet "semgrep==1.188.0"
+          /tmp/semgrep-venv/bin/semgrep --version
+
       - name: 3. Semgrep SAST scan (Go + TypeScript + security-audit)
         continue-on-error: true
         run: |
           set -euo pipefail
-          python3 -m venv /tmp/semgrep-venv
-          /tmp/semgrep-venv/bin/pip install --quiet semgrep
           /tmp/semgrep-venv/bin/semgrep scan \
             --config p/golang \
             --config p/typescript \
@@ -81,8 +85,7 @@ jobs:
             --exclude internal/api/ui/dist \
             .
 
-      - name: 4. Gitleaks secret scan (pinned v8.24.2 with SHA-256 verification)
-        continue-on-error: true
+      - name: Install Gitleaks (pinned v8.24.2 with SHA-256 verification)
         run: |
           set -euo pipefail
           GITLEAKS_VER="8.24.2"
@@ -91,7 +94,14 @@ jobs:
             -o /tmp/gitleaks.tar.gz
           echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
-          /tmp/gitleaks detect \
+          sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: 4. Gitleaks secret scan
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          gitleaks detect \
             --config .gitleaks.toml \
             --source . \
             --no-git \
@@ -99,10 +109,15 @@ jobs:
             --report-path scan-reports/gitleaks.json \
             --exit-code 0
 
+      - name: Install govulncheck (pinned v1.1.4)
+        run: |
+          set -euo pipefail
+          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          "$(go env GOPATH)/bin/govulncheck" -version
+
       - name: 5. govulncheck Go vulnerability scan
         continue-on-error: true
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
           "$(go env GOPATH)/bin/govulncheck" -format sarif ./... > scan-reports/govulncheck.sarif
 
       - name: Build siembox CLI
@@ -121,6 +136,10 @@ jobs:
           fi
           BASE_URL="${SIEMBOX_URL:-https://app.siembox.com}"
           BRANCH="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+          SCAN_ENV="prod"
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+            SCAN_ENV="pr"
+          fi
           UPLOAD_FAILURES=0
 
           upload_report() {
@@ -138,7 +157,7 @@ jobs:
               UPLOAD_FAILURES=$((UPLOAD_FAILURES + 1))
               return 0
             fi
-            echo "Uploading $file ($scanner -> $service, target=$target)..."
+            echo "Uploading $file ($scanner -> $service, target=$target, env=$SCAN_ENV)..."
             if ! ./bin/siembox scan upload \
               --url "$BASE_URL" \
               --token "$SIEMBOX_INGEST_KEY" \
@@ -150,7 +169,7 @@ jobs:
               --pipeline-id "$GITHUB_RUN_ID" \
               --service "$service" \
               --target "$target" \
-              --env prod \
+              --env "$SCAN_ENV" \
               --attach-source \
               "$file"; then
               echo "::warning::Upload failed for $file"
@@ -168,23 +187,26 @@ jobs:
           NDJSON_PAYLOAD="$(
             jq -nc \
               --arg ts "$TS" \
+              --arg env "$SCAN_ENV" \
               --arg repo "$GITHUB_REPOSITORY" \
               --arg branch "$BRANCH" \
               --arg sha "$GITHUB_SHA" \
               --arg run_id "$GITHUB_RUN_ID" \
               --arg event "$GITHUB_EVENT_NAME" \
-              '{timestamp:$ts,service:"siembox-platform",severity:"INFO",host:"github-actions",body:("Self-scan pipeline " + $run_id + " completed for " + $repo + "@" + $branch),env:"prod","git.commit":$sha,"ci.pipeline_id":$run_id,"ci.event":$event}'
+              '{timestamp:$ts,service:"siembox-platform",severity:"INFO",host:"github-actions",body:("Self-scan pipeline " + $run_id + " completed for " + $repo + "@" + $branch),env:$env,"git.commit":$sha,"ci.pipeline_id":$run_id,"ci.event":$event}'
             jq -nc \
               --arg ts "$TS" \
+              --arg env "$SCAN_ENV" \
               --arg sha "$GITHUB_SHA" \
               --arg run_id "$GITHUB_RUN_ID" \
-              '{timestamp:$ts,service:"siemboxd",severity:"INFO",host:"github-actions",body:"Go core binary and deployment config verified by Trivy and govulncheck",env:"prod","git.commit":$sha,"ci.pipeline_id":$run_id}'
+              '{timestamp:$ts,service:"siemboxd",severity:"INFO",host:"github-actions",body:"Go core binary and deployment config verified by Trivy and govulncheck",env:$env,"git.commit":$sha,"ci.pipeline_id":$run_id}'
             jq -nc \
               --arg ts "$TS" \
+              --arg env "$SCAN_ENV" \
               --arg repo "$GITHUB_REPOSITORY" \
               --arg sha "$GITHUB_SHA" \
               --arg run_id "$GITHUB_RUN_ID" \
-              '{timestamp:$ts,service:"siembox-edge",severity:"INFO",host:"app.siembox.com",body:("Cloudflare Workers edge runtime active for " + $repo + " self-scan ingest"),env:"prod","git.commit":$sha,"ci.pipeline_id":$run_id,"http.host":"app.siembox.com"}'
+              '{timestamp:$ts,service:"siembox-edge",severity:"INFO",host:"app.siembox.com",body:("Cloudflare Workers edge runtime active for " + $repo + " self-scan ingest"),env:$env,"git.commit":$sha,"ci.pipeline_id":$run_id,"http.host":"app.siembox.com"}'
           )"
 
           if ! curl -fsS -X POST "${BASE_URL%/}/api/v1/ingest/ndjson" \

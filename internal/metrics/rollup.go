@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"cmp"
+	"container/list"
 	"slices"
 	"strings"
 	"sync"
@@ -22,6 +23,9 @@ const (
 	maxBuckets1h  = 2160 // 90 days at 1h resolution
 	maxRawSamples = 256
 	maxExemplars  = 64
+
+	tier10sWindowNS = int64(maxBuckets10s) * tier10sNS
+	tier1mWindowNS  = int64(maxBuckets1m) * tier1mNS
 )
 
 // BucketPoint represents an aggregated time-series bucket with an optional latency-spike exemplar.
@@ -166,6 +170,8 @@ type seriesState struct {
 	key        seriesKey
 	attrs      map[string]string
 	lastTouch  uint64
+	tenantElem *list.Element
+	globalElem *list.Element
 	tier10s    map[int64]*bucketAccum
 	tier1m     map[int64]*bucketAccum
 	tier1h     map[int64]*bucketAccum
@@ -181,8 +187,10 @@ type Aggregator struct {
 	mu          sync.RWMutex
 	maxSeries   int
 	clockSeq    uint64
-	series      map[seriesKey]*seriesState
-	tenantCount map[string]int
+	totalSeries int
+	byTenant    map[string]map[seriesKey]*seriesState
+	tenantLRU   map[string]*list.List
+	globalLRU   *list.List
 }
 
 // NewAggregator constructs a bounded metrics rollup aggregator.
@@ -191,9 +199,10 @@ func NewAggregator(maxSeries int) *Aggregator {
 		maxSeries = defaultMaxSeries
 	}
 	return &Aggregator{
-		maxSeries:   maxSeries,
-		series:      make(map[seriesKey]*seriesState),
-		tenantCount: make(map[string]int),
+		maxSeries: maxSeries,
+		byTenant:  make(map[string]map[seriesKey]*seriesState),
+		tenantLRU: make(map[string]*list.List),
+		globalLRU: list.New(),
 	}
 }
 
@@ -229,11 +238,25 @@ func (a *Aggregator) Record(tenantID string, pts []model.MetricPoint) {
 			attrsKey: canonicalAttrs(pt.Attrs),
 		}
 
-		st, ok := a.series[sk]
-		if !ok {
-			if a.tenantCount[tenantID] >= a.maxSeries {
+		tenantSeries := a.byTenant[tenantID]
+		var st *seriesState
+		if tenantSeries != nil {
+			st = tenantSeries[sk]
+		}
+		if st == nil {
+			if tenantSeries == nil {
+				tenantSeries = make(map[seriesKey]*seriesState)
+				a.byTenant[tenantID] = tenantSeries
+			}
+			tlru := a.tenantLRU[tenantID]
+			if tlru == nil {
+				tlru = list.New()
+				a.tenantLRU[tenantID] = tlru
+			}
+			for len(tenantSeries) >= a.maxSeries {
 				a.evictOldestForTenantLocked(tenantID)
-			} else if len(a.series) >= a.maxSeries*32 {
+			}
+			for a.totalSeries >= a.maxSeries*32 && a.globalLRU.Len() > 0 {
 				a.evictOldestForTenantLocked("")
 			}
 			st = &seriesState{
@@ -243,8 +266,17 @@ func (a *Aggregator) Record(tenantID string, pts []model.MetricPoint) {
 				tier1m:  make(map[int64]*bucketAccum),
 				tier1h:  make(map[int64]*bucketAccum),
 			}
-			a.series[sk] = st
-			a.tenantCount[tenantID]++
+			st.tenantElem = tlru.PushFront(st)
+			st.globalElem = a.globalLRU.PushFront(st)
+			tenantSeries[sk] = st
+			a.totalSeries++
+		} else {
+			if tlru := a.tenantLRU[tenantID]; tlru != nil && st.tenantElem != nil {
+				tlru.MoveToFront(st.tenantElem)
+			}
+			if st.globalElem != nil {
+				a.globalLRU.MoveToFront(st.globalElem)
+			}
 		}
 		a.clockSeq++
 		st.lastTouch = a.clockSeq
@@ -318,10 +350,8 @@ func (a *Aggregator) ListNames(tenantID string) []string {
 	}
 	a.mu.RLock()
 	nameSet := make(map[string]struct{})
-	for sk := range a.series {
-		if sk.tenantID == tenantID {
-			nameSet[sk.name] = struct{}{}
-		}
+	for sk := range a.byTenant[tenantID] {
+		nameSet[sk.name] = struct{}{}
 	}
 	a.mu.RUnlock()
 
@@ -344,10 +374,7 @@ func (a *Aggregator) TenantStats(tenantID string) TenantMetricStats {
 	}
 	nameSet := make(map[string]struct{})
 	a.mu.RLock()
-	for sk := range a.series {
-		if sk.tenantID != tenantID {
-			continue
-		}
+	for sk := range a.byTenant[tenantID] {
 		out.ActiveSeries++
 		if sk.name != "" {
 			nameSet[sk.name] = struct{}{}
@@ -387,8 +414,8 @@ func (a *Aggregator) QuerySeries(tenantID, name string, startNS, endNS int64, st
 	defer a.mu.RUnlock()
 
 	var results []SeriesResult
-	for sk, st := range a.series {
-		if sk.tenantID != tenantID || sk.name != name {
+	for sk, st := range a.byTenant[tenantID] {
+		if sk.name != name {
 			continue
 		}
 		pts := querySeriesBuckets(st, startNS, endNS, stepNS)
@@ -417,10 +444,65 @@ func (a *Aggregator) QuerySeries(tenantID, name string, startNS, endNS int64, st
 	return results
 }
 
+func selectRollupTier(st *seriesState, startNS, endNS, stepNS int64) (map[int64]*bucketAccum, int64) {
+	span := endNS - startNS
+	var srcTier map[int64]*bucketAccum
+	var tierWidth int64
+
+	switch {
+	case stepNS >= tier1hNS:
+		if stepNS%tier1hNS == 0 || span > tier1mWindowNS {
+			srcTier, tierWidth = st.tier1h, tier1hNS
+		} else if stepNS%tier1mNS == 0 || span > tier10sWindowNS {
+			srcTier, tierWidth = st.tier1m, tier1mNS
+		} else {
+			srcTier, tierWidth = st.tier10s, tier10sNS
+		}
+	case stepNS >= tier1mNS:
+		if span > tier1mWindowNS {
+			srcTier, tierWidth = st.tier1h, tier1hNS
+		} else if stepNS%tier1mNS == 0 || span > tier10sWindowNS {
+			srcTier, tierWidth = st.tier1m, tier1mNS
+		} else {
+			srcTier, tierWidth = st.tier10s, tier10sNS
+		}
+	default:
+		if span > tier1mWindowNS {
+			srcTier, tierWidth = st.tier1h, tier1hNS
+		} else if span > tier10sWindowNS {
+			srcTier, tierWidth = st.tier1m, tier1mNS
+		} else {
+			srcTier, tierWidth = st.tier10s, tier10sNS
+		}
+	}
+
+	// If a finer tier has already rolled over past startNS, promote to a coarser tier that retains older history.
+	if tierWidth == tier10sNS && len(st.tier10s) >= maxBuckets10s && startNS < oldestTierTS(st.tier10s) {
+		srcTier, tierWidth = st.tier1m, tier1mNS
+	}
+	if tierWidth == tier1mNS && len(st.tier1m) >= maxBuckets1m && startNS < oldestTierTS(st.tier1m) {
+		srcTier, tierWidth = st.tier1h, tier1hNS
+	}
+	return srcTier, tierWidth
+}
+
+func oldestTierTS(tier map[int64]*bucketAccum) int64 {
+	var oldest int64
+	first := true
+	for k := range tier {
+		if first || k < oldest {
+			oldest = k
+			first = false
+		}
+	}
+	return oldest
+}
+
 func querySeriesBuckets(st *seriesState, startNS, endNS, stepNS int64) []BucketPoint {
 	merged := make(map[int64]*bucketAccum)
+	span := endNS - startNS
 
-	if stepNS < tier10sNS && len(st.rawRing) > 0 {
+	if stepNS < tier10sNS && span <= tier10sWindowNS && len(st.rawRing) > 0 {
 		for _, pt := range st.rawRing {
 			if pt.Timestamp < startNS || pt.Timestamp > endNS {
 				continue
@@ -434,19 +516,7 @@ func querySeriesBuckets(st *seriesState, startNS, endNS, stepNS int64) []BucketP
 			dst.mergeSample(pt.Timestamp, pt.Value, pt.Sum, pt.Count, pt.ExemplarTraceID, pt.ExemplarSpanID, pt.Value)
 		}
 	} else {
-		var srcTier map[int64]*bucketAccum
-		var tierWidth int64
-		switch {
-		case stepNS >= tier1hNS && stepNS%tier1hNS == 0:
-			srcTier = st.tier1h
-			tierWidth = tier1hNS
-		case stepNS >= tier1mNS && stepNS%tier1mNS == 0:
-			srcTier = st.tier1m
-			tierWidth = tier1mNS
-		default:
-			srcTier = st.tier10s
-			tierWidth = tier10sNS
-		}
+		srcTier, tierWidth := selectRollupTier(st, startNS, endNS, stepNS)
 
 		alignedStart := (startNS / tierWidth) * tierWidth
 		for bTS, b := range srcTier {
@@ -508,26 +578,41 @@ func updateTier(
 }
 
 func (a *Aggregator) evictOldestForTenantLocked(tenantID string) {
-	var (
-		victimKey   seriesKey
-		oldestTouch uint64
-		found       bool
-	)
-	for k, st := range a.series {
-		if tenantID != "" && k.tenantID != tenantID {
-			continue
+	var victim *seriesState
+	if tenantID != "" {
+		if tlru := a.tenantLRU[tenantID]; tlru != nil {
+			if back := tlru.Back(); back != nil {
+				victim = back.Value.(*seriesState)
+			}
 		}
-		if !found || st.lastTouch < oldestTouch {
-			victimKey = k
-			oldestTouch = st.lastTouch
-			found = true
+	} else if a.globalLRU != nil {
+		if back := a.globalLRU.Back(); back != nil {
+			victim = back.Value.(*seriesState)
 		}
 	}
-	if found {
-		delete(a.series, victimKey)
-		if a.tenantCount[victimKey.tenantID] > 0 {
-			a.tenantCount[victimKey.tenantID]--
+	if victim == nil {
+		return
+	}
+	tID := victim.key.tenantID
+	if tenantSeries := a.byTenant[tID]; tenantSeries != nil {
+		delete(tenantSeries, victim.key)
+		if len(tenantSeries) == 0 {
+			delete(a.byTenant, tID)
 		}
+	}
+	if tlru := a.tenantLRU[tID]; tlru != nil && victim.tenantElem != nil {
+		tlru.Remove(victim.tenantElem)
+		if tlru.Len() == 0 {
+			delete(a.tenantLRU, tID)
+		}
+	}
+	if a.globalLRU != nil && victim.globalElem != nil {
+		a.globalLRU.Remove(victim.globalElem)
+	}
+	victim.tenantElem = nil
+	victim.globalElem = nil
+	if a.totalSeries > 0 {
+		a.totalSeries--
 	}
 }
 

@@ -56,6 +56,10 @@ import type {
 } from '../types';
 
 const TOKEN_STORAGE_KEY = 'siembox_session_token';
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const TAIL_RECONNECT_BASE_MS = 1_000;
+const TAIL_RECONNECT_MAX_MS = 15_000;
+const TAIL_RECONNECT_MAX_ATTEMPTS = 5;
 
 export class ApiError extends Error {
   readonly status: number;
@@ -71,6 +75,7 @@ export class SiemboxApiClient {
   private sessionToken: string | null;
   private demoEnabled = false;
   private demoApiKey: string | null = null;
+  private onUnauthorized: (() => void) | null = null;
 
   constructor() {
     try {
@@ -78,6 +83,10 @@ export class SiemboxApiClient {
     } catch {
       this.sessionToken = null;
     }
+  }
+
+  setOnUnauthorized(cb: (() => void) | null): void {
+    this.onUnauthorized = cb;
   }
 
   getSessionToken(): string | null {
@@ -130,23 +139,48 @@ export class SiemboxApiClient {
       ...this.buildHeaders(hasBody),
       ...(init?.headers as Record<string, string> | undefined),
     };
-    const response = await fetch(path, {
-      ...init,
-      headers: mergedHeaders,
-    });
-    if (!response.ok) {
-      let message = `HTTP ${response.status}`;
-      try {
-        const errPayload = (await response.json()) as { error?: string };
-        if (errPayload?.error) {
-          message = errPayload.error;
-        }
-      } catch {
-        // Keep HTTP status fallback
+    const controller = new AbortController();
+    const callerSignal = init?.signal;
+    const onCallerAbort = () => {
+      controller.abort(callerSignal?.reason);
+    };
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        controller.abort(callerSignal.reason);
+      } else {
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
       }
-      throw new ApiError(response.status, message);
     }
-    return (await response.json()) as T;
+    const timeoutId = setTimeout(() => {
+      controller.abort(new DOMException('Request timed out', 'TimeoutError'));
+    }, DEFAULT_REQUEST_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(path, {
+        ...init,
+        signal: controller.signal,
+        headers: mergedHeaders,
+      });
+      if (!response.ok) {
+        let message = `HTTP ${response.status}`;
+        try {
+          const errPayload = (await response.json()) as { error?: string };
+          if (errPayload?.error) {
+            message = errPayload.error;
+          }
+        } catch {
+          // Keep HTTP status fallback
+        }
+        if (response.status === 401) {
+          this.onUnauthorized?.();
+        }
+        throw new ApiError(response.status, message);
+      }
+      return (await response.json()) as T;
+    } finally {
+      clearTimeout(timeoutId);
+      callerSignal?.removeEventListener('abort', onCallerAbort);
+    }
   }
 
   async getAuthStatus(): Promise<AuthStatusResponse> {
@@ -214,22 +248,63 @@ export class SiemboxApiClient {
       params.set('token', activeToken);
     }
     const wsUrl = `${proto}//${window.location.host}/api/v1/tail?${params.toString()}`;
-    const socket = new WebSocket(wsUrl);
 
-    socket.onopen = () => opts.onStateChange?.(true);
-    socket.onclose = () => opts.onStateChange?.(false);
-    socket.onerror = () => opts.onError?.('Live tail WebSocket disconnected');
-    socket.onmessage = (ev) => {
-      try {
-        const parsed = JSON.parse(String(ev.data)) as TailFrame;
-        opts.onFrame(parsed);
-      } catch {
-        // Ignore malformed frame
-      }
+    let closed = false;
+    let reconnectAttempt = 0;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let socket: WebSocket | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      const ws = new WebSocket(wsUrl);
+      socket = ws;
+
+      ws.onopen = () => {
+        if (closed) {
+          ws.close();
+          return;
+        }
+        reconnectAttempt = 0;
+        opts.onStateChange?.(true);
+      };
+      ws.onclose = () => {
+        opts.onStateChange?.(false);
+        if (closed) return;
+        if (reconnectAttempt >= TAIL_RECONNECT_MAX_ATTEMPTS) {
+          opts.onError?.('Live tail WebSocket disconnected after max reconnect attempts');
+          return;
+        }
+        const delayMs = Math.min(
+          TAIL_RECONNECT_MAX_MS,
+          TAIL_RECONNECT_BASE_MS * Math.pow(2, reconnectAttempt)
+        );
+        reconnectAttempt += 1;
+        reconnectTimer = setTimeout(connect, delayMs);
+      };
+      ws.onerror = () => {
+        if (!closed) {
+          opts.onError?.('Live tail WebSocket disconnected');
+        }
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const parsed = JSON.parse(String(ev.data)) as TailFrame;
+          opts.onFrame(parsed);
+        } catch {
+          // Ignore malformed frame
+        }
+      };
     };
 
+    connect();
+
     return () => {
-      socket.close();
+      closed = true;
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      socket?.close();
     };
   }
 
@@ -332,12 +407,21 @@ export class SiemboxApiClient {
     );
   }
 
-  async listEntities(limit = 50): Promise<{ entities: EntityRisk[] }> {
-    return this.request<{ entities: EntityRisk[] }>(`/api/v1/siem/entities?limit=${limit}`);
+  async listEntities(
+    limit = 50,
+    opts?: { signal?: AbortSignal }
+  ): Promise<{ entities: EntityRisk[] }> {
+    return this.request<{ entities: EntityRisk[] }>(
+      `/api/v1/siem/entities?limit=${limit}`,
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
   }
 
-  async listRules(): Promise<{ rules: SiemRule[] }> {
-    return this.request<{ rules: SiemRule[] }>('/api/v1/siem/rules');
+  async listRules(opts?: { signal?: AbortSignal }): Promise<{ rules: SiemRule[] }> {
+    return this.request<{ rules: SiemRule[] }>(
+      '/api/v1/siem/rules',
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
   }
 
   async saveRule(yamlBody: string, enabled = true): Promise<{ rule: SiemRule }> {
@@ -354,8 +438,11 @@ export class SiemboxApiClient {
     });
   }
 
-  async listCases(): Promise<{ cases: CaseRecord[] }> {
-    return this.request<{ cases: CaseRecord[] }>('/api/v1/siem/cases');
+  async listCases(opts?: { signal?: AbortSignal }): Promise<{ cases: CaseRecord[] }> {
+    return this.request<{ cases: CaseRecord[] }>(
+      '/api/v1/siem/cases',
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
   }
 
   async createCase(payload: {
@@ -373,8 +460,11 @@ export class SiemboxApiClient {
     });
   }
 
-  async getCase(id: string): Promise<CaseDetailResponse> {
-    return this.request<CaseDetailResponse>(`/api/v1/siem/cases/${encodeURIComponent(id)}`);
+  async getCase(id: string, opts?: { signal?: AbortSignal }): Promise<CaseDetailResponse> {
+    return this.request<CaseDetailResponse>(
+      `/api/v1/siem/cases/${encodeURIComponent(id)}`,
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
   }
 
   async updateCaseStatus(id: string, status: CaseStatus): Promise<{ ok: boolean }> {
@@ -398,8 +488,11 @@ export class SiemboxApiClient {
     );
   }
 
-  async listKeys(): Promise<{ keys: APIKeyRecord[] }> {
-    return this.request<{ keys: APIKeyRecord[] }>('/api/v1/admin/keys');
+  async listKeys(opts?: { signal?: AbortSignal }): Promise<{ keys: APIKeyRecord[] }> {
+    return this.request<{ keys: APIKeyRecord[] }>(
+      '/api/v1/admin/keys',
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
   }
 
   async createKey(

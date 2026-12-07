@@ -540,3 +540,67 @@ func TestCachedBlobStoreSingleflightCancelDoesNotPoisonPeer(t *testing.T) {
 	}
 	_ = <-errA
 }
+
+func TestCachedBlobStoreGetSingleflightAndStatCacheBound(t *testing.T) {
+	mockS3, srv := newMockS3Server()
+	defer srv.Close()
+
+	usePath := true
+	s3Store, err := storage.NewS3StoreWithConfig(storage.S3Config{
+		Endpoint:     srv.URL,
+		Region:       "auto",
+		Bucket:       "siembox-sf",
+		AccessKey:    "AKIA",
+		SecretKey:    "SECRET",
+		UsePathStyle: &usePath,
+	})
+	if err != nil {
+		t.Fatalf("NewS3StoreWithConfig: %v", err)
+	}
+	cached, err := storage.NewCachedBlobStore(s3Store, t.TempDir(), 4<<20)
+	if err != nil {
+		t.Fatalf("NewCachedBlobStore: %v", err)
+	}
+
+	ctx := context.Background()
+	payload := []byte("singleflight-index-blob-payload")
+	if err := s3Store.Put(ctx, "segments/t1/idx.sbidx", bytes.NewReader(payload), int64(len(payload))); err != nil {
+		t.Fatalf("s3Store.Put: %v", err)
+	}
+	mockS3.fullGets.Store(0)
+
+	const workers = 12
+	startCh := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			rc, sz, err := cached.Get(ctx, "segments/t1/idx.sbidx")
+			if err != nil {
+				errs <- err
+				return
+			}
+			got, rErr := io.ReadAll(rc)
+			_ = rc.Close()
+			if rErr != nil || sz != int64(len(payload)) || !bytes.Equal(got, payload) {
+				errs <- fmt.Errorf("unexpected Get result: sz=%d err=%v", sz, rErr)
+				return
+			}
+			errs <- nil
+		}()
+	}
+	close(startCh)
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	if gets := mockS3.fullGets.Load(); gets != 1 {
+		t.Fatalf("expected singleflight Get to issue 1 upstream GET, got %d", gets)
+	}
+}

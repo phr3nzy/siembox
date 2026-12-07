@@ -102,10 +102,21 @@ function parseDurationNs(numStr: string, unit: string): number {
   }
 }
 
-// Reject nested quantifiers / catastrophic backtracking patterns to prevent ReDoS on V8 isolates.
-function isReDoSProne(pattern: string): boolean {
+const MAX_QUERY_BYTES = 16 * 1024;
+const MAX_EXPR_DEPTH = 64;
+const MAX_PARSE_CAPTURES = 12;
+
+// Reject nested quantifiers, quantified alternations, backreferences, and wildcard-explosion patterns to prevent ReDoS.
+export function isReDoSProne(pattern: string): boolean {
+  if (/\\[1-9]/.test(pattern)) return true; // Backreferences
   let depth = 0;
+  let quantCount = 0;
+  let wildcardCount = 0;
   const groupHasQuantifier: boolean[] = [false];
+  const groupHasAlternation: boolean[] = [false];
+
+  const isQuantStart = (ch: string | undefined) => ch === '+' || ch === '*' || ch === '{';
+
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i];
     if (ch === '\\') {
@@ -120,22 +131,46 @@ function isReDoSProne(pattern: string): boolean {
       }
       continue;
     }
+    if (ch === '.' && (pattern[i + 1] === '*' || pattern[i + 1] === '+')) {
+      wildcardCount++;
+      if (wildcardCount > 3) return true;
+    }
     if (ch === '(') {
       depth++;
+      if (depth > 4) return true;
       groupHasQuantifier[depth] = false;
+      groupHasAlternation[depth] = false;
+      continue;
+    }
+    if (ch === '|') {
+      if (depth > 0) groupHasAlternation[depth] = true;
       continue;
     }
     if (ch === ')') {
       const innerHadQuant = groupHasQuantifier[depth] ?? false;
+      const innerHadAlt = groupHasAlternation[depth] ?? false;
       depth = Math.max(0, depth - 1);
       const next = pattern[i + 1];
-      if (next === '+' || next === '*' || next === '{') {
-        if (innerHadQuant) return true;
+      if (isQuantStart(next)) {
+        if (innerHadQuant || innerHadAlt) return true;
         groupHasQuantifier[depth] = true;
       }
       continue;
     }
-    if (ch === '+' || ch === '*' || ch === '{') {
+    if (isQuantStart(ch)) {
+      quantCount++;
+      if (quantCount > 10) return true;
+      if (ch === '{') {
+        const closeBrace = pattern.indexOf('}', i + 1);
+        if (closeBrace > i) {
+          const after = pattern[closeBrace + 1];
+          if (after === '+' || after === '*' || after === '{') return true;
+          i = closeBrace;
+        }
+      } else {
+        const next = pattern[i + 1];
+        if (next === '+' || next === '*' || next === '{') return true;
+      }
       if (depth > 0) groupHasQuantifier[depth] = true;
     }
   }
@@ -203,8 +238,11 @@ function compileParsePattern(
         namedCount++;
       } else {
         flushLit();
-        segs.push({ isWild: true });
-        wildCount++;
+        // Collapse consecutive bare wildcards without a literal separator to prevent catastrophic backtracking.
+        if (!segs[segs.length - 1]?.isWild) {
+          segs.push({ isWild: true });
+          wildCount++;
+        }
       }
       i++;
     } else {
@@ -213,6 +251,10 @@ function compileParsePattern(
     }
   }
   flushLit();
+
+  if (namedCount + wildCount > MAX_PARSE_CAPTURES) {
+    throw new Error(`siql: parse pattern exceeds ${MAX_PARSE_CAPTURES} capture/wildcard limit`);
+  }
 
   let captureBareWildcards = false;
   if (aliases.length > 0) {
@@ -400,9 +442,21 @@ export function parseSourceType(raw: string): SignalType {
 class SiQLParser {
   private readonly tokens: Token[];
   private pos = 0;
+  private depth = 0;
 
   constructor(tokens: Token[]) {
     this.tokens = tokens;
+  }
+
+  private enterDepth(): void {
+    this.depth++;
+    if (this.depth > MAX_EXPR_DEPTH) {
+      throw new Error(`siql: expression nesting exceeds max depth of ${MAX_EXPR_DEPTH}`);
+    }
+  }
+
+  private leaveDepth(): void {
+    this.depth = Math.max(0, this.depth - 1);
   }
 
   peek(offset = 0): Token {
@@ -507,21 +561,26 @@ class SiQLParser {
   }
 
   private parseSearchNot(): SearchExpr {
-    if (this.consumeKw('not')) {
-      return { type: 'not', expr: this.parseSearchNot() };
+    this.enterDepth();
+    try {
+      if (this.consumeKw('not')) {
+        return { type: 'not', expr: this.parseSearchNot() };
+      }
+      if (this.peek().kind === 'lparen') {
+        this.next();
+        const inner = this.parseSearchOr();
+        if (this.peek().kind !== 'rparen') throw new Error('siql: expected ")" in search expression');
+        this.next();
+        return inner;
+      }
+      const tok = this.next();
+      if (tok.kind !== 'string' && tok.kind !== 'ident') {
+        throw new Error('siql: search requires a term');
+      }
+      return { type: 'term', term: tok.val };
+    } finally {
+      this.leaveDepth();
     }
-    if (this.peek().kind === 'lparen') {
-      this.next();
-      const inner = this.parseSearchOr();
-      if (this.peek().kind !== 'rparen') throw new Error('siql: expected ")" in search expression');
-      this.next();
-      return inner;
-    }
-    const tok = this.next();
-    if (tok.kind !== 'string' && tok.kind !== 'ident') {
-      throw new Error('siql: search requires a term');
-    }
-    return { type: 'term', term: tok.val };
   }
 
   private parseParseStage(): Stage {
@@ -564,10 +623,15 @@ class SiQLParser {
   }
 
   private parseNot(): Expr {
-    if (this.consumeKw('not')) {
-      return { type: 'not', expr: this.parseNot() };
+    this.enterDepth();
+    try {
+      if (this.consumeKw('not')) {
+        return { type: 'not', expr: this.parseNot() };
+      }
+      return this.parsePrimary();
+    } finally {
+      this.leaveDepth();
     }
-    return this.parsePrimary();
   }
 
   private parseInList(): unknown[] {
@@ -586,50 +650,55 @@ class SiQLParser {
   }
 
   private parsePrimary(): Expr {
-    if (this.peek().kind === 'lparen') {
-      this.next();
-      const inner = this.parseOr();
-      if (this.peek().kind !== 'rparen') throw new Error('siql: expected ")"');
-      this.next();
-      return inner;
-    }
+    this.enterDepth();
+    try {
+      if (this.peek().kind === 'lparen') {
+        this.next();
+        const inner = this.parseOr();
+        if (this.peek().kind !== 'rparen') throw new Error('siql: expected ")"');
+        this.next();
+        return inner;
+      }
 
-    const fieldTok = this.next();
-    if (fieldTok.kind !== 'ident') {
-      throw new Error(`siql: expected field name in where clause, got "${fieldTok.val}"`);
-    }
-    const field = fieldTok.val;
+      const fieldTok = this.next();
+      if (fieldTok.kind !== 'ident') {
+        throw new Error(`siql: expected field name in where clause, got "${fieldTok.val}"`);
+      }
+      const field = fieldTok.val;
 
-    // Support `field not in (...)`
-    if (this.matchKw('not') && this.peek(1).kind === 'ident' && this.peek(1).val.toLowerCase() === 'in') {
-      this.next();
-      this.next();
-      return { type: 'in', field, values: this.parseInList(), negate: true };
-    }
+      // Support `field not in (...)`
+      if (this.matchKw('not') && this.peek(1).kind === 'ident' && this.peek(1).val.toLowerCase() === 'in') {
+        this.next();
+        this.next();
+        return { type: 'in', field, values: this.parseInList(), negate: true };
+      }
 
-    if (this.consumeKw('in')) {
-      return { type: 'in', field, values: this.parseInList() };
-    }
+      if (this.consumeKw('in')) {
+        return { type: 'in', field, values: this.parseInList() };
+      }
 
-    const opTok = this.next();
-    let op = opTok.val.toLowerCase();
-    if (opTok.kind === 'op') {
-      if (op === '=') op = '==';
-    } else if (
-      opTok.kind === 'ident' &&
-      ['contains', 'startswith', 'endswith', 'matches'].includes(op)
-    ) {
-      // valid string/regex operator
-    } else {
-      throw new Error(`siql: expected comparison operator after "${field}", got "${opTok.val}"`);
-    }
+      const opTok = this.next();
+      let op = opTok.val.toLowerCase();
+      if (opTok.kind === 'op') {
+        if (op === '=') op = '==';
+      } else if (
+        opTok.kind === 'ident' &&
+        ['contains', 'startswith', 'endswith', 'matches'].includes(op)
+      ) {
+        // valid string/regex operator
+      } else {
+        throw new Error(`siql: expected comparison operator after "${field}", got "${opTok.val}"`);
+      }
 
-    const value = this.parseLiteral();
-    if (op === 'matches') {
-      const regex = compileSafeRegex(asStr(value), 'i');
-      return { type: 'cmp', field, op, value, regex };
+      const value = this.parseLiteral();
+      if (op === 'matches') {
+        const regex = compileSafeRegex(asStr(value), 'i');
+        return { type: 'cmp', field, op, value, regex };
+      }
+      return { type: 'cmp', field, op, value };
+    } finally {
+      this.leaveDepth();
     }
-    return { type: 'cmp', field, op, value };
   }
 
   private parseLiteral(): unknown {
@@ -773,6 +842,9 @@ class SiQLParser {
 export function parseSiQL(query: string): ParsedSiQL {
   const trimmed = query.trim();
   if (!trimmed) throw new Error('siql: query must not be empty');
+  if (trimmed.length > MAX_QUERY_BYTES) {
+    throw new Error(`siql: query exceeds ${MAX_QUERY_BYTES} byte limit`);
+  }
   const tokens = lexSiQL(trimmed);
   return new SiQLParser(tokens).parseQuery();
 }
@@ -780,6 +852,9 @@ export function parseSiQL(query: string): ParsedSiQL {
 export function compileWhereFilter(exprStr: string): (row: Record<string, unknown>) => boolean {
   const trimmed = exprStr.trim();
   if (!trimmed) return () => true;
+  if (trimmed.length > MAX_QUERY_BYTES) {
+    throw new Error(`siql: filter expression exceeds ${MAX_QUERY_BYTES} byte limit`);
+  }
   const tokens = lexSiQL(trimmed);
   const parser = new SiQLParser(tokens);
   const expr = parser.parseOr();
@@ -998,12 +1073,14 @@ function loadSourceRows(
     }
 
     case 'findings': {
+      const tc = timeClause('last_seen_ts');
       const raw = sql.exec(
         `SELECT id, scanner, category, rule_id, title, severity, status, cve, cwe, package,
                 file_path, start_line, endpoint_url, resource_id, repo, branch, service, environment, occurrences,
                 first_seen_ts, last_seen_ts, attrs
-         FROM scan_findings WHERE tenant_id = ? ORDER BY last_seen_ts DESC LIMIT 5000`,
-        tenantId
+         FROM scan_findings WHERE tenant_id = ?${tc.clause} ORDER BY last_seen_ts DESC LIMIT 5000`,
+        tenantId,
+        ...tc.params
       );
       const exposureIndex = buildRuntimeExposureIndex(sql, tenantId);
       return {
@@ -1046,11 +1123,13 @@ function loadSourceRows(
     }
 
     case 'stories': {
+      const tc = timeClause('last_seen_ts');
       const raw = sql.exec(
         `SELECT id, title, severity, status, primary_actor, affected_services, signal_count,
                 first_seen_ts, last_seen_ts, case_id
-         FROM attack_stories WHERE tenant_id = ? ORDER BY last_seen_ts DESC LIMIT 1000`,
-        tenantId
+         FROM attack_stories WHERE tenant_id = ?${tc.clause} ORDER BY last_seen_ts DESC LIMIT 1000`,
+        tenantId,
+        ...tc.params
       );
       return {
         defaultCols: ['severity', 'status', 'title', 'primary_actor', 'signal_count', 'last_seen_ts'],
@@ -1145,7 +1224,7 @@ export function executeSiQL(
         if (!columns.includes(f)) columns.push(f);
       }
       rows = rows.map((r) => {
-        const src = asStr(getField(r, stage.field));
+        const src = asStr(getField(r, stage.field)).slice(0, 16384);
         const m = stage.regex.exec(src);
         if (!m) return r;
         const next = { ...r };

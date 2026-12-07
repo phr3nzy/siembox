@@ -672,7 +672,7 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     fireEvent.click(screen.getByRole('tab', { name: /Correlated Logs/i }));
     expect(await screen.findByText(/pq: syntax error at UNION SELECT/i)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /Service Map/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /Service Map/i }));
     const topologySvg = await screen.findByTestId('service-topology-svg');
     expect(within(topologySvg).getByText('api-gateway')).toBeInTheDocument();
     expect(within(topologySvg).getByText('payments-db')).toBeInTheDocument();
@@ -732,7 +732,7 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     expect(replayCall?.method).toBe('POST');
   });
 
-  it('opens Cmd+K / Ctrl+K command palette and navigates to Settings & Onboarding', async () => {
+  it('opens Cmd+K / Ctrl+K command palette and navigates to Onboarding', async () => {
     render(<App />);
     await screen.findByText(/READ-ONLY DEMO/i);
 
@@ -741,12 +741,13 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     const paletteInput = await screen.findByPlaceholderText(/Search commands, views, or SiQL/i);
     fireEvent.change(paletteInput, { target: { value: 'Onboarding' } });
 
-    const option = await screen.findByRole('option', { name: /Settings & Onboarding/i });
+    const option = await screen.findByRole('option', { name: /^Onboarding\b/i });
     fireEvent.click(option);
 
-    const ingestMentions = await screen.findAllByText(/ingest\.siembox\.com/i);
+    const escapedOrigin = window.location.origin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const ingestMentions = await screen.findAllByText(new RegExp(escapedOrigin, 'i'));
     expect(ingestMentions.length).toBeGreaterThanOrEqual(1);
-    expect(await screen.findByText('prod-otel-collector')).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /Generate Scoped API Key/i })).toBeDisabled();
   });
 
   it('supports instant single-key (1-8), G+key chord navigation, and / SiQL focus', async () => {
@@ -761,7 +762,7 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     // '/' focuses SiQL input when not inside an input
     siqlInput.blur();
     fireEvent.keyDown(window, { key: '/' });
-    expect(document.activeElement).toBe(siqlInput);
+    await waitFor(() => expect(document.activeElement).toBe(siqlInput));
 
     // Blur input, then G -> P chord jumps straight to Posture (and G -> V alias still works)
     siqlInput.blur();
@@ -836,7 +837,7 @@ describe('Siembox Operator Web Console (Task 6)', () => {
       ).toBe(true);
     });
 
-    fireEvent.click(screen.getByRole('button', { name: /Service Map/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /Service Map/i }));
     const nodeBtn = await screen.findByRole('button', { name: 'Filter traces for payments-db' });
     fireEvent.keyDown(nodeBtn, { key: 'Enter' });
     expect((await screen.findAllByText('POST /checkout')).length).toBeGreaterThanOrEqual(1);
@@ -916,7 +917,7 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     const scansSiqlInput = screen.getByLabelText('Filter Findings SiQL') as HTMLInputElement;
     scansSiqlInput.blur();
     fireEvent.keyDown(window, { key: '/' });
-    expect(document.activeElement).toBe(scansSiqlInput);
+    await waitFor(() => expect(document.activeElement).toBe(scansSiqlInput));
     scansSiqlInput.blur();
 
     fireEvent.click(screen.getByRole('button', { name: /Filter live services/i }));

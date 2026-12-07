@@ -42,6 +42,14 @@ fi
 OLD_VER="${OLD_TAG#v}"
 NEW_VER="${NEW_TAG#v}"
 
+escape_sed_regex() {
+  printf '%s' "$1" | sed -e 's/[.[\*^$|\\]/\\&/g'
+}
+
+escape_sed_replacement() {
+  printf '%s' "$1" | sed -e 's/[&|\\]/\\&/g'
+}
+
 replace_exact() {
   local file="$1"
   local pattern="$2"
@@ -49,7 +57,10 @@ replace_exact() {
   if [[ ! -f "$file" ]]; then
     return 0
   fi
-  sed -e "s|${pattern}|${replacement}|g" "$file" > "${file}.tmp"
+  local escaped_pattern escaped_replacement
+  escaped_pattern="$(escape_sed_regex "$pattern")"
+  escaped_replacement="$(escape_sed_replacement "$replacement")"
+  sed -e "s|${escaped_pattern}|${escaped_replacement}|g" "$file" > "${file}.tmp"
   mv "${file}.tmp" "$file"
 }
 
@@ -87,6 +98,9 @@ replace_exact "edge-worker/test/siql-telemetry-rbac-mcp.test.ts" "siembox-edge/$
 # Docs & Marketing sites
 replace_exact "docs-site/package.json" "\"version\": \"${OLD_VER}\"" "\"version\": \"${NEW_VER}\""
 replace_exact "site/package.json" "\"version\": \"${OLD_VER}\"" "\"version\": \"${NEW_VER}\""
+
+# Rebuild embedded console UI so internal/api/ui/dist matches the bumped version
+make build-ui
 
 git add -A
 git commit -m "chore(release): ${NEW_TAG}"

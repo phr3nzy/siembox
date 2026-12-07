@@ -1,1 +1,1 @@
-export const SIEMBOX_VERSION = 'v3.1.1';
+export const SIEMBOX_VERSION = 'v3.2.0';

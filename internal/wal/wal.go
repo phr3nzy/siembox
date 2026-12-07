@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,11 +21,12 @@ import (
 )
 
 const (
-	frameMagic           = "SBWL"
-	frameHeaderSize      = 31 // [magic:4][crc32c:4][seq:8][ts:8][signal:1][tenant_len:2][payload_len:4]
-	DefaultMaxSegmentCap = 64 << 20
-	maxFramePayloadBytes = 64 << 20
-	maxPooledWALFrameCap = 1 << 20
+	frameMagic              = "SBWL"
+	frameHeaderSize         = 31 // [magic:4][crc32c:4][seq:8][ts:8][signal:1][tenant_len:2][payload_len:4]
+	DefaultMaxSegmentCap    = 64 << 20
+	maxFramePayloadBytes    = 64 << 20
+	maxPooledWALFrameCap    = 1 << 20
+	maxPooledWALCoalesceCap = 4 << 20
 )
 
 var (
@@ -119,6 +122,11 @@ type segmentInfo struct {
 	size    int64
 }
 
+type walFileGate struct {
+	mu     sync.Mutex
+	closed bool
+}
+
 // WAL implements a segmented, CRC32C-framed write-ahead log with torn-frame recovery.
 type WAL struct {
 	mu              sync.Mutex
@@ -132,6 +140,7 @@ type WAL struct {
 	maxSegmentBytes int64
 	segments        []*segmentInfo
 	active          *os.File
+	activeGate      *walFileGate
 	lastSeq         uint64
 	dirty           bool
 	closed          bool
@@ -395,6 +404,9 @@ func (w *WAL) commitBatchLocked(batch []*walAppendReq, leaderReq *walAppendReq) 
 
 		prevSize := cur.size
 		n, err := w.active.Write(writePayload)
+		if cap(w.coalesceBuf) > maxPooledWALCoalesceCap {
+			w.coalesceBuf = nil
+		}
 		if err != nil || n != len(writePayload) {
 			_ = w.active.Truncate(prevSize)
 			if err == nil {
@@ -404,22 +416,21 @@ func (w *WAL) commitBatchLocked(batch []*walAppendReq, leaderReq *walAppendReq) 
 			return
 		}
 
+		if needSync {
+			if err := w.active.Sync(); err != nil {
+				_ = w.active.Truncate(prevSize)
+				failRest(subStart, fmt.Errorf("wal: fsync: %w", err))
+				return
+			}
+		}
+
 		cur.size += int64(n)
 		if cur.minSeq == 0 {
 			cur.minSeq = w.lastSeq + 1
 		}
 		cur.maxSeq = seq
 		w.lastSeq = seq
-		w.dirty = true
-
-		if needSync {
-			if err := w.active.Sync(); err != nil {
-				// Frames are already written to the fd, but fsync failed; surface error to callers in this sub-batch.
-				failRest(subStart, fmt.Errorf("wal: fsync: %w", err))
-				return
-			}
-			w.dirty = false
-		}
+		w.dirty = !needSync
 
 		for i := subStart; i < subEnd; i++ {
 			r := batch[i]
@@ -452,8 +463,7 @@ func (w *WAL) Replay(fn func(seq uint64, tenantID string, signal model.SignalTyp
 	for i, seg := range w.segments {
 		isLast := i == len(w.segments)-1
 		if isLast && w.active != nil {
-			_ = w.active.Close()
-			w.active = nil
+			_ = w.closeActiveLocked()
 		}
 
 		minSeq, maxSeq, validSize, _, err := scanSegment(seg.path, true, func(_ []byte, seq uint64, tenantID string, sig model.SignalType, payload []byte) error {
@@ -509,8 +519,7 @@ func (w *WAL) TruncateBefore(seq uint64) error {
 			_ = w.active.Sync()
 			w.dirty = false
 		}
-		_ = w.active.Close()
-		w.active = nil
+		_ = w.closeActiveLocked()
 	}
 
 	var kept []*segmentInfo
@@ -579,10 +588,9 @@ func (w *WAL) Close() error {
 		if err := w.active.Sync(); err != nil && firstErr == nil {
 			firstErr = err
 		}
-		if err := w.active.Close(); err != nil && firstErr == nil {
+		if err := w.closeActiveLocked(); err != nil && firstErr == nil {
 			firstErr = err
 		}
-		w.active = nil
 		w.dirty = false
 	}
 	return firstErr
@@ -590,6 +598,12 @@ func (w *WAL) Close() error {
 
 func (w *WAL) syncLoop() {
 	defer close(w.doneCh)
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("wal: syncLoop panic recovered: %v\n%s", r, debug.Stack())
+		}
+	}()
+
 	ticker := time.NewTicker(w.syncInterval)
 	defer ticker.Stop()
 
@@ -599,10 +613,36 @@ func (w *WAL) syncLoop() {
 			return
 		case <-ticker.C:
 			w.mu.Lock()
-			if !w.closed && w.dirty && w.active != nil {
-				if err := w.active.Sync(); err == nil {
-					w.dirty = false
+			if w.closed || !w.dirty || w.active == nil {
+				w.mu.Unlock()
+				continue
+			}
+			f := w.active
+			gate := w.activeGate
+			seq := w.lastSeq
+			w.mu.Unlock()
+
+			var syncErr error
+			if gate != nil {
+				gate.mu.Lock()
+				if !gate.closed {
+					syncErr = f.Sync()
 				}
+				gate.mu.Unlock()
+			} else {
+				syncErr = f.Sync()
+			}
+
+			if syncErr != nil {
+				if !errors.Is(syncErr, os.ErrClosed) {
+					log.Printf("wal: background fsync error: %v", syncErr)
+				}
+				continue
+			}
+
+			w.mu.Lock()
+			if !w.closed && w.active == f && w.lastSeq == seq {
+				w.dirty = false
 			}
 			w.mu.Unlock()
 		}
@@ -663,15 +703,42 @@ func (w *WAL) loadAndRepairSegments() error {
 	return w.reopenActiveLocked(w.segments[len(w.segments)-1])
 }
 
+func (w *WAL) closeActiveLocked() error {
+	if w.active == nil {
+		return nil
+	}
+	if w.activeGate != nil {
+		w.activeGate.mu.Lock()
+		w.activeGate.closed = true
+		w.activeGate.mu.Unlock()
+	}
+	err := w.active.Close()
+	w.active = nil
+	w.activeGate = nil
+	return err
+}
+
+func fsyncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
 func (w *WAL) rotateLocked(nextSeq uint64) error {
 	if w.active != nil {
 		if err := w.active.Sync(); err != nil {
 			return fmt.Errorf("wal: sync before rotate: %w", err)
 		}
-		if err := w.active.Close(); err != nil {
+		if err := w.closeActiveLocked(); err != nil {
 			return fmt.Errorf("wal: close before rotate: %w", err)
 		}
-		w.active = nil
 		w.dirty = false
 	}
 	return w.openNewSegmentLocked(nextSeq)
@@ -687,6 +754,10 @@ func (w *WAL) openNewSegmentLocked(baseSeq uint64) error {
 	if err != nil {
 		return fmt.Errorf("wal: create segment %s: %w", fullPath, err)
 	}
+	if err := fsyncDir(w.dir); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("wal: sync dir %s: %w", w.dir, err)
+	}
 	st, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
@@ -700,6 +771,7 @@ func (w *WAL) openNewSegmentLocked(baseSeq uint64) error {
 	}
 	w.segments = append(w.segments, seg)
 	w.active = f
+	w.activeGate = &walFileGate{}
 	return nil
 }
 
@@ -709,6 +781,7 @@ func (w *WAL) reopenActiveLocked(seg *segmentInfo) error {
 		return fmt.Errorf("wal: open active segment %s: %w", seg.path, err)
 	}
 	w.active = f
+	w.activeGate = &walFileGate{}
 	return nil
 }
 
@@ -768,6 +841,9 @@ func (w *WAL) rewriteSegmentFromLocked(seg *segmentInfo, minKeepSeq uint64) (*se
 	}
 	if newPath != seg.path {
 		_ = os.Remove(seg.path)
+	}
+	if err := fsyncDir(w.dir); err != nil {
+		return nil, fmt.Errorf("wal: sync dir after rewrite: %w", err)
 	}
 
 	return &segmentInfo{

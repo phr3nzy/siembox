@@ -19,7 +19,7 @@ import {
   type HoverCardTriggerProps,
   type HoverCardTriggerState,
 } from '@ui-sdk/react/hover-card';
-import { mergeSlotClass, stopPopupEvent } from './slotUtils';
+import { mergeSlotClass, stopPopupEvent, wrapPopupChildren } from './slotUtils';
 
 export type {
   HoverCardApi,
@@ -79,40 +79,6 @@ export type SiemboxHoverCardContentProps<Payload = unknown> = PartProps<
     stopPropagation?: boolean;
   };
 
-function splitHoverArrow(
-  node: React.ReactNode,
-  arrows: React.ReactNode[],
-  rest: React.ReactNode[],
-): void {
-  React.Children.forEach(node, (child) => {
-    if (child === null || child === undefined || typeof child === 'boolean') return;
-    if (React.isValidElement(child)) {
-      if (child.type === React.Fragment) {
-        const fragProps = child.props as { children?: React.ReactNode };
-        splitHoverArrow(fragProps.children, arrows, rest);
-        return;
-      }
-      if (child.type === HoverCardArrow) {
-        arrows.push(child);
-        return;
-      }
-    }
-    rest.push(child);
-  });
-}
-
-function wrapHoverChildren(node: React.ReactNode): React.ReactNode {
-  const arrows: React.ReactNode[] = [];
-  const rest: React.ReactNode[] = [];
-  splitHoverArrow(node, arrows, rest);
-  return (
-    <>
-      {arrows}
-      <div className="sbx-popover-inner">{rest}</div>
-    </>
-  );
-}
-
 export function HoverCardContent<Payload = unknown>({
   className,
   sideOffset = 8,
@@ -125,8 +91,8 @@ export function HoverCardContent<Payload = unknown>({
 }: SiemboxHoverCardContentProps<Payload>): React.JSX.Element | null {
   const wrappedChildren: SiemboxHoverCardContentProps<Payload>['children'] =
     typeof children === 'function'
-      ? (payload) => wrapHoverChildren(children(payload))
-      : wrapHoverChildren(children);
+      ? (payload) => wrapPopupChildren(children(payload), HoverCardArrow)
+      : wrapPopupChildren(children, HoverCardArrow);
 
   return (
     <UiHoverCardContent<Payload>

@@ -1,9 +1,11 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/phr3nzy/siembox/internal/model"
@@ -172,6 +174,8 @@ func (s *Server) handleSaveRule(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"rule": toRuleDTO(*info)})
 }
 
+const maxReplayEvents = 1000
+
 func (s *Server) handleReplayRule(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		YAMLBody string             `json:"yaml_body"`
@@ -182,8 +186,18 @@ func (s *Server) handleReplayRule(w http.ResponseWriter, r *http.Request) {
 		writeDecodeJSONError(w, "", err)
 		return
 	}
-	res, err := s.coord.SIEM().Replay(r.Context(), []byte(body.YAMLBody), body.Logs, body.Spans)
+	if len(body.Logs)+len(body.Spans) > maxReplayEvents {
+		writeJSONError(w, http.StatusBadRequest, "replay batch exceeds 1000 event limit")
+		return
+	}
+	replayCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	res, err := s.coord.SIEM().Replay(replayCtx, []byte(body.YAMLBody), body.Logs, body.Spans)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeJSONError(w, http.StatusGatewayTimeout, "rule replay timed out")
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -330,9 +344,9 @@ func (s *Server) handleAddCaseComment(w http.ResponseWriter, r *http.Request) {
 		writeDecodeJSONError(w, "", err)
 		return
 	}
-	author := strings.TrimSpace(body.Author)
+	author := strings.TrimSpace(p.Email)
 	if author == "" {
-		author = p.Email
+		author = "operator"
 	}
 	cmt, err := s.coord.SIEM().AddCaseComment(r.Context(), p.TenantID, id, author, body.Body)
 	if err != nil {
@@ -343,6 +357,10 @@ func (s *Server) handleAddCaseComment(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.recordAudit(r, p, "case.comment", "case", id, "ok", nil, map[string]any{
+		"comment_id": cmt.ID,
+		"author":     author,
+	})
 	writeJSON(w, http.StatusCreated, map[string]any{"comment": cmt})
 }
 

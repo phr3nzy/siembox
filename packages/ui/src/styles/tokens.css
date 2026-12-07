@@ -146,4 +146,9 @@
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+
+  button:not(:disabled):active,
+  .sbx-tactile:not(:disabled):active {
+    transform: none !important;
+  }
 }

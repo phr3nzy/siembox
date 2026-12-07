@@ -1,5 +1,6 @@
 import { ensureDemoWorkspaceSeeded, refreshDemoTimestamps } from './demo-seed';
 import {
+  dummyVerifyPBKDF2,
   hashPasswordPBKDF2,
   randomId,
   randomToken,
@@ -25,6 +26,7 @@ import {
   getCommandGraph,
   getCommandSitrep,
   getCommandStory,
+  invalidateFleetCache,
   listCommandMappings,
   listCommandStories,
   promoteCommandStory,
@@ -47,12 +49,14 @@ import { compileWhereFilter, executeSiQL, parseSiQL, parseSourceType } from './s
 import { BlobStorage, MAX_INGEST_BYTES, readRequestBodyBytes } from './storage';
 import {
   addCaseComment,
+  assertTenantQuota,
   createAPIKey,
   createCase,
   createUserAccount,
   createWebhook,
   deleteUserAccount,
   deleteWebhook,
+  dispatchMatchingWebhooks,
   getCaseDetail,
   getMetricSeries,
   getMITREMatrix,
@@ -76,6 +80,7 @@ import {
   listUsers,
   listWebhooks,
   patchSettings,
+  QuotaExceededError,
   recordPrincipalAudit,
   replaySiemRule,
   revokeAPIKey,
@@ -86,6 +91,7 @@ import {
   updateSignalStatus,
   updateUserAccount,
   verifyAuditChain,
+  type SiemEvalContext,
 } from './telemetry';
 import {
   asNum,
@@ -530,6 +536,15 @@ export function initWorkspaceSchema(sql: SqlAdapter): void {
       seed_version TEXT NOT NULL,
       seeded_at INTEGER NOT NULL
     )`,
+    `CREATE INDEX IF NOT EXISTS idx_spans_tenant_ts ON spans(tenant_id, timestamp DESC)`,
+    `CREATE INDEX IF NOT EXISTS idx_spans_tenant_svc_ts ON spans(tenant_id, service, timestamp DESC)`,
+    `CREATE INDEX IF NOT EXISTS idx_logs_tenant_ingest ON logs(tenant_id, ingest_ts)`,
+    `CREATE INDEX IF NOT EXISTS idx_logs_tenant_trace ON logs(tenant_id, trace_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_signals_tenant_ts ON security_signals(tenant_id, timestamp DESC)`,
+    `CREATE INDEX IF NOT EXISTS idx_signals_tenant_dedup ON security_signals(tenant_id, dedup_key, status)`,
+    `CREATE INDEX IF NOT EXISTS idx_sessions_tenant_user ON sessions(tenant_id, user_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_blob_store_tenant_created ON blob_store(tenant_id, created_at)`,
   ];
 
   for (const stmt of statements) {
@@ -584,6 +599,12 @@ interface TailSubscriber {
   filterFn: (row: Record<string, unknown>) => boolean;
 }
 
+const LOGIN_RATE_WINDOW_MS = 60_000;
+const LOGIN_IP_LIMIT = 20;
+const LOGIN_ACCOUNT_LIMIT = 10;
+const MAX_LOGIN_RATE_BUCKETS = 4096;
+const API_KEY_LAST_USED_THROTTLE_NS = 60 * 1e9;
+
 export class WorkspaceCore {
   readonly sql: SqlAdapter;
   readonly env: Partial<Env>;
@@ -591,9 +612,11 @@ export class WorkspaceCore {
   readonly vault: SecretVault;
   private readonly fetchImpl: typeof fetch;
   private readonly wsHost?: TailWebSocketHost;
+  private readonly waitUntil?: (p: Promise<unknown>) => void;
   private readonly mcp: MCPHandler;
   private readonly tailSubs = new Set<TailSubscriber>();
   private readonly filterCache = new Map<string, (row: Record<string, unknown>) => boolean>();
+  private readonly loginBuckets = new Map<string, { count: number; resetAtMs: number }>();
   private bootstrapPromise: Promise<void> | null = null;
   private lastDemoFreshCheckMs = 0;
 
@@ -603,15 +626,19 @@ export class WorkspaceCore {
     doId: string;
     fetchImpl?: typeof fetch;
     wsHost?: TailWebSocketHost;
+    waitUntil?: (p: Promise<unknown>) => void;
   }) {
     this.sql = opts.sql;
     this.env = opts.env;
     this.blobs = new BlobStorage(opts.sql, opts.env.R2_BUCKET);
+    const configuredKey = (opts.env.SIEMBOX_ENCRYPTION_KEY ?? '').trim();
     this.vault = new SecretVault(
-      opts.env.SIEMBOX_ENCRYPTION_KEY || `siembox-do-fallback:${opts.doId}`
+      configuredKey || `siembox-do-fallback:${opts.doId}`,
+      { isFallback: !configuredKey }
     );
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.wsHost = opts.wsHost;
+    this.waitUntil = opts.waitUntil;
     this.mcp = new MCPHandler({
       sql: this.sql,
       blobs: this.blobs,
@@ -619,6 +646,15 @@ export class WorkspaceCore {
       allowedOrigins: this.allowedOrigins(),
       allowPrivateUrls: this.allowPrivateUrls,
     });
+  }
+
+  private get siemEvalCtx(): SiemEvalContext {
+    return {
+      vault: this.vault,
+      fetchImpl: this.fetchImpl,
+      allowPrivate: this.allowPrivateUrls,
+      scheduleBackground: this.waitUntil,
+    };
   }
 
   private get demoEnabled(): boolean {
@@ -632,13 +668,7 @@ export class WorkspaceCore {
   private allowedOrigins(): string[] {
     const raw = (this.env.SIEMBOX_ALLOWED_ORIGINS ?? '').trim();
     if (raw) return raw.split(',').map((s) => s.trim()).filter(Boolean);
-    return [
-      'https://app.siembox.com',
-      'http://localhost:5173',
-      'http://127.0.0.1:5173',
-      'http://localhost:18787',
-      'http://127.0.0.1:18787',
-    ];
+    return ['https://app.siembox.com'];
   }
 
   async ensureBootstrapped(requestHostname?: string): Promise<void> {
@@ -828,7 +858,33 @@ export class WorkspaceCore {
     const b = this.extractBearer(request);
     if (b) return b;
     const u = new URL(request.url);
-    return (u.searchParams.get('token') ?? '').trim();
+    if (u.pathname === '/api/v1/tail') {
+      return (u.searchParams.get('token') ?? '').trim();
+    }
+    return '';
+  }
+
+  private checkLoginRateLimit(key: string, maxRequests: number): number {
+    const now = Date.now();
+    let bucket = this.loginBuckets.get(key);
+    if (!bucket || now >= bucket.resetAtMs) {
+      if (!bucket && this.loginBuckets.size >= MAX_LOGIN_RATE_BUCKETS) {
+        for (const [k, v] of this.loginBuckets) {
+          if (now >= v.resetAtMs) this.loginBuckets.delete(k);
+        }
+        if (this.loginBuckets.size >= MAX_LOGIN_RATE_BUCKETS) {
+          const oldest = this.loginBuckets.keys().next().value;
+          if (oldest !== undefined) this.loginBuckets.delete(oldest);
+        }
+      }
+      bucket = { count: 0, resetAtMs: now + LOGIN_RATE_WINDOW_MS };
+      this.loginBuckets.set(key, bucket);
+    }
+    if (bucket.count >= maxRequests) {
+      return Math.max(1, Math.ceil((bucket.resetAtMs - now) / 1000));
+    }
+    bucket.count += 1;
+    return 0;
   }
 
   async verifyToken(rawToken: string): Promise<Principal | null> {
@@ -883,10 +939,11 @@ export class WorkspaceCore {
       rate_limit_rpm: number;
       bootstrap_owner: number;
       revoked_at: number;
+      last_used_at: number;
       is_demo: number;
     }>(
       `SELECT k.id, k.tenant_id, k.scope, k.agent_name, k.agent_permissions,
-              k.expires_at, k.rate_limit_rpm, k.bootstrap_owner, k.revoked_at, t.is_demo
+              k.expires_at, k.rate_limit_rpm, k.bootstrap_owner, k.revoked_at, k.last_used_at, t.is_demo
        FROM api_keys k
        JOIN tenants t ON t.id = k.tenant_id
        WHERE k.key_hash = ?`,
@@ -897,7 +954,9 @@ export class WorkspaceCore {
     if (asNum(krow.revoked_at) > 0) return null;
     if (asNum(krow.expires_at) > 0 && asNum(krow.expires_at) < now) return null;
 
-    this.sql.exec(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`, now, krow.id);
+    if (now - asNum(krow.last_used_at) > API_KEY_LAST_USED_THROTTLE_NS) {
+      this.sql.exec(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`, now, krow.id);
+    }
 
     const scope = krow.scope as KeyScope;
     const isDemo = asNum(krow.is_demo) === 1 || scope === 'readonly_demo';
@@ -956,10 +1015,6 @@ export class WorkspaceCore {
   async handleRequest(request: Request): Promise<Response> {
     const url = new URL(request.url);
     await this.ensureBootstrapped(url.hostname);
-    if (this.demoEnabled && Date.now() - this.lastDemoFreshCheckMs >= 5 * 60_000) {
-      this.lastDemoFreshCheckMs = Date.now();
-      refreshDemoTimestamps(this.sql);
-    }
 
     const path = url.pathname;
     const method = request.method.toUpperCase();
@@ -1012,6 +1067,14 @@ export class WorkspaceCore {
     if (principal.scope === 'agent') {
       return jsonError(403, 'agent keys are restricted to /mcp');
     }
+    if (
+      this.demoEnabled &&
+      principal.tenant_id === DEMO_TENANT_ID &&
+      Date.now() - this.lastDemoFreshCheckMs >= 5 * 60_000
+    ) {
+      this.lastDemoFreshCheckMs = Date.now();
+      refreshDemoTimestamps(this.sql);
+    }
 
     try {
       return await this.routeAuthedAPI(request, url, path, method, principal);
@@ -1043,6 +1106,17 @@ export class WorkspaceCore {
   }
 
   private async handleLogin(request: Request): Promise<Response> {
+    const clientIp =
+      request.headers.get('CF-Connecting-IP')?.trim() ||
+      request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
+      'unknown';
+    const ipRetry = this.checkLoginRateLimit(`ip:${clientIp}`, LOGIN_IP_LIMIT);
+    if (ipRetry > 0) {
+      return jsonError(429, 'too many login attempts; try again later', {
+        'Retry-After': String(ipRetry),
+      });
+    }
+
     const hdrTok = this.extractBearer(request);
     if (hdrTok.startsWith('sbx_agt_')) {
       const p = await this.verifyToken(hdrTok);
@@ -1108,6 +1182,13 @@ export class WorkspaceCore {
       return jsonError(401, 'invalid credentials');
     }
 
+    const acctRetry = this.checkLoginRateLimit(`acct:${slug}:${email}`, LOGIN_ACCOUNT_LIMIT);
+    if (acctRetry > 0) {
+      return jsonError(429, 'too many login attempts for account; try again later', {
+        'Retry-After': String(acctRetry),
+      });
+    }
+
     const row = this.sql.exec<{
       id: string;
       tenant_id: string;
@@ -1127,6 +1208,7 @@ export class WorkspaceCore {
     )[0];
 
     if (!row || asNum(row.disabled_at) > 0) {
+      await dummyVerifyPBKDF2(password);
       return jsonError(401, 'invalid credentials');
     }
     const valid = await verifyPasswordPBKDF2(password, row.password_hash);
@@ -1218,7 +1300,17 @@ export class WorkspaceCore {
       return jsonError(status, msg);
     }
 
+    try {
+      assertTenantQuota(this.sql, p.tenant_id, bodyBytes.byteLength, this.blobs);
+    } catch (e) {
+      if (e instanceof QuotaExceededError) {
+        return jsonError(507, e.message);
+      }
+      throw e;
+    }
+
     const broadcast = this.broadcastTail(p.tenant_id);
+    const siemCtx = this.siemEvalCtx;
 
     if (path === '/api/v1/ingest/scan') {
       const ct = (request.headers.get('Content-Type') ?? '').toLowerCase();
@@ -1252,8 +1344,32 @@ export class WorkspaceCore {
       try {
         const res = await ingestScanReport(this.sql, this.blobs, p.tenant_id, meta, payloadText);
         syncAutoDerivedStories(this.sql, p.tenant_id);
+        invalidateFleetCache(this.sql, p.tenant_id);
+        if (res.gate_failed) {
+          const pDispatch = dispatchMatchingWebhooks(
+            this.sql,
+            this.vault,
+            p.tenant_id,
+            'scan_gate',
+            'critical',
+            {
+              event: 'scan_gate',
+              title: `Scan Gate Failed: ${res.run.scanner} (${res.run.repo || res.run.target || 'repo'})`,
+              severity: 'critical',
+              tenant: p.tenant_id,
+              run: res.run,
+              sent_at: new Date().toISOString(),
+            },
+            this.fetchImpl,
+            this.allowPrivateUrls
+          ).catch(() => {});
+          if (this.waitUntil) this.waitUntil(pDispatch);
+        }
         return jsonResponse(res, 200);
       } catch (e) {
+        if (e instanceof QuotaExceededError) {
+          return jsonError(507, e.message);
+        }
         return jsonError(400, (e as Error).message);
       }
     }
@@ -1262,8 +1378,9 @@ export class WorkspaceCore {
 
     if (path === '/api/v1/ingest/ndjson') {
       try {
-        const ingested = ingestNDJSONText(this.sql, p.tenant_id, text, broadcast);
+        const ingested = ingestNDJSONText(this.sql, p.tenant_id, text, broadcast, siemCtx);
         syncAutoDerivedStories(this.sql, p.tenant_id);
+        invalidateFleetCache(this.sql, p.tenant_id);
         return jsonResponse({ ingested });
       } catch (e) {
         return jsonError(400, (e as Error).message);
@@ -1271,8 +1388,9 @@ export class WorkspaceCore {
     }
 
     if (path === '/api/v1/ingest/syslog') {
-      const ingested = ingestSyslogText(this.sql, p.tenant_id, text, broadcast);
+      const ingested = ingestSyslogText(this.sql, p.tenant_id, text, broadcast, siemCtx);
       syncAutoDerivedStories(this.sql, p.tenant_id);
+      invalidateFleetCache(this.sql, p.tenant_id);
       return jsonResponse({ ingested });
     }
 
@@ -1296,13 +1414,15 @@ export class WorkspaceCore {
     }
 
     if (path === '/v1/logs') {
-      ingestOTLPLogsJSON(this.sql, p.tenant_id, payload, broadcast);
+      ingestOTLPLogsJSON(this.sql, p.tenant_id, payload, broadcast, siemCtx);
       syncAutoDerivedStories(this.sql, p.tenant_id);
+      invalidateFleetCache(this.sql, p.tenant_id);
       return jsonResponse({});
     }
     if (path === '/v1/traces') {
       ingestOTLPTracesJSON(this.sql, p.tenant_id, payload, broadcast);
       syncAutoDerivedStories(this.sql, p.tenant_id);
+      invalidateFleetCache(this.sql, p.tenant_id);
       return jsonResponse({});
     }
     if (path === '/v1/metrics') {
@@ -1518,6 +1638,7 @@ export class WorkspaceCore {
       try {
         const ok = updateScanFindingStatus(this.sql, p.tenant_id, id, body.status ?? '');
         if (!ok) return jsonError(404, 'finding not found');
+        invalidateFleetCache(this.sql, p.tenant_id);
         await recordPrincipalAudit(this.sql, p, request, 'finding.triage', 'scan_finding', id, 'ok', null, {
           status: body.status,
         });
@@ -1715,6 +1836,7 @@ export class WorkspaceCore {
       try {
         const ok = updateSignalStatus(this.sql, p.tenant_id, id, body.status ?? '');
         if (!ok) return jsonError(404, 'signal not found');
+        invalidateFleetCache(this.sql, p.tenant_id);
         await recordPrincipalAudit(this.sql, p, request, 'signal.triage', 'signal', id, 'ok', null, {
           status: body.status,
         });
@@ -1939,7 +2061,12 @@ export class WorkspaceCore {
       const id = safeDecodeParam(
         path.slice('/api/v1/integrations/'.length, -'/discover'.length)
       );
-      const integ = await getIntegration(this.sql, this.vault, p.tenant_id, id);
+      let integ;
+      try {
+        integ = await getIntegration(this.sql, this.vault, p.tenant_id, id);
+      } catch (e) {
+        return jsonError(500, (e as Error).message);
+      }
       if (!integ) return jsonError(404, 'integration not found');
       if (p.is_demo) {
         return jsonResponse({
@@ -2003,7 +2130,12 @@ export class WorkspaceCore {
         if (!canAdmin(p)) {
           return jsonError(403, p.is_demo ? 'demo workspace is read-only' : 'admin scope required');
         }
-        const existing = await getIntegration(this.sql, this.vault, p.tenant_id, id);
+        let existing;
+        try {
+          existing = await getIntegration(this.sql, this.vault, p.tenant_id, id);
+        } catch (e) {
+          return jsonError(500, (e as Error).message);
+        }
         if (!existing) return jsonError(404, 'integration not found');
         const body = await this.decodeJSON<{
           name?: string;
@@ -2039,6 +2171,7 @@ export class WorkspaceCore {
             updated,
             this.allowPrivateUrls
           );
+          if (syncedMappings > 0) invalidateFleetCache(this.sql, p.tenant_id);
           const sanitized = sanitizeIntegrationForAPI(updated);
           await recordPrincipalAudit(
             this.sql,
@@ -2145,6 +2278,7 @@ export class WorkspaceCore {
           dryRun,
           body.confirm_token
         );
+        if (!dryRun) invalidateFleetCache(this.sql, p.tenant_id);
         await recordPrincipalAudit(
           this.sql,
           p,
@@ -2381,7 +2515,7 @@ export class WorkspaceCore {
         return jsonError(403, p.is_demo ? 'demo workspace is read-only' : 'admin scope required');
       }
       if (method === 'GET') {
-        return jsonResponse({ webhooks: listWebhooks(this.sql, p.tenant_id) });
+        return jsonResponse({ webhooks: await listWebhooks(this.sql, this.vault, p.tenant_id) });
       }
       if (method === 'POST') {
         const body = await this.decodeJSON<{
@@ -2433,7 +2567,14 @@ export class WorkspaceCore {
       const id = safeDecodeParam(
         path.slice('/api/v1/admin/webhooks/'.length, -'/test'.length)
       );
-      const res = await testWebhook(this.sql, p.tenant_id, id, this.fetchImpl, this.allowPrivateUrls);
+      const res = await testWebhook(
+        this.sql,
+        this.vault,
+        p.tenant_id,
+        id,
+        this.fetchImpl,
+        this.allowPrivateUrls
+      );
       if (!res.found) return jsonError(404, 'webhook not found');
       await recordPrincipalAudit(
         this.sql,

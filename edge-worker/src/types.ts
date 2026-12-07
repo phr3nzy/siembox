@@ -512,8 +512,8 @@ export interface CommandGraphNode {
   calls: number;
   errors: number;
   error_rate: number;
-  p95_ms: number;
-  p99_ms: number;
+  p95_ms?: number;
+  p99_ms?: number;
   posture_counts?: Record<string, number>;
   active_stories: number;
   anomaly_count: number;
@@ -573,8 +573,10 @@ export interface CommandAssetDossier {
     calls: number;
     errors: number;
     error_rate: number;
-    p95_ms: number;
-    p99_ms: number;
+    has_spans?: boolean;
+    p50_ms?: number;
+    p95_ms?: number;
+    p99_ms?: number;
   };
   waf: {
     blocked_count: number;

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"os"
 	"regexp"
 	"runtime"
 	"sort"
@@ -28,6 +29,77 @@ type auditActorScopeKey struct{}
 
 type auditActorScope struct {
 	actorID string
+}
+
+const (
+	maxDistinctPerGroup = 10_000
+	maxSamplesPerGroup  = 4_096
+)
+
+func isTransientBlobNotFound(err error) bool {
+	return err != nil && (errors.Is(err, storage.ErrBlobNotFound) || errors.Is(err, os.ErrNotExist))
+}
+
+func (e *Engine) scanLogsWithRetry(ctx context.Context, seg model.SegmentMeta, opts storage.ScanOptions, fn func(model.LogRecord) bool) (int64, bool, error) {
+	emitted := false
+	wrapped := func(rec model.LogRecord) bool {
+		emitted = true
+		return fn(rec)
+	}
+	scanned, pruned, err := e.storage.ScanLogs(ctx, seg, opts, wrapped)
+	if !emitted && isTransientBlobNotFound(err) && ctx.Err() == nil {
+		return e.storage.ScanLogs(ctx, seg, opts, fn)
+	}
+	return scanned, pruned, err
+}
+
+func (e *Engine) scanSpansWithRetry(ctx context.Context, seg model.SegmentMeta, opts storage.ScanOptions, fn func(model.SpanRecord) bool) (int64, bool, error) {
+	emitted := false
+	wrapped := func(rec model.SpanRecord) bool {
+		emitted = true
+		return fn(rec)
+	}
+	scanned, pruned, err := e.storage.ScanSpans(ctx, seg, opts, wrapped)
+	if !emitted && isTransientBlobNotFound(err) && ctx.Err() == nil {
+		return e.storage.ScanSpans(ctx, seg, opts, fn)
+	}
+	return scanned, pruned, err
+}
+
+func (e *Engine) scanMetricsWithRetry(ctx context.Context, seg model.SegmentMeta, opts storage.ScanOptions, fn func(model.MetricPoint) bool) (int64, bool, error) {
+	emitted := false
+	wrapped := func(rec model.MetricPoint) bool {
+		emitted = true
+		return fn(rec)
+	}
+	scanned, pruned, err := e.storage.ScanMetrics(ctx, seg, opts, wrapped)
+	if !emitted && isTransientBlobNotFound(err) && ctx.Err() == nil {
+		return e.storage.ScanMetrics(ctx, seg, opts, fn)
+	}
+	return scanned, pruned, err
+}
+
+func tryVecAggWithRetry(
+	ctx context.Context,
+	vecAgg logSegmentAggregator,
+	seg model.SegmentMeta,
+	opts storage.ScanOptions,
+	extraFilters [][3]string,
+	groupBy []string,
+	binDurNS int64,
+	aggs [][2]string,
+	onGroup func([]string, []bool, int64, int64, []int64, []float64, []any, []any, [][]string) error,
+) (int64, bool, bool, error) {
+	emitted := false
+	wrapped := func(gk []string, gp []bool, bts, cnt int64, fc []int64, sums []float64, mins, maxs []any, dist [][]string) error {
+		emitted = true
+		return onGroup(gk, gp, bts, cnt, fc, sums, mins, maxs, dist)
+	}
+	scanned, pruned, handled, err := vecAgg.TryAggregateLogSegment(ctx, seg, opts, extraFilters, groupBy, binDurNS, aggs, wrapped)
+	if !emitted && isTransientBlobNotFound(err) && ctx.Err() == nil {
+		return vecAgg.TryAggregateLogSegment(ctx, seg, opts, extraFilters, groupBy, binDurNS, aggs, onGroup)
+	}
+	return scanned, pruned, handled, err
 }
 
 // WithAuditActorScope restricts SiQL `audit` source scans on ctx strictly to rows
@@ -295,7 +367,7 @@ func (e *Engine) scanSource(
 		)
 		switch source {
 		case model.SignalLogs:
-			scanned, pruned, err = e.storage.ScanLogs(ctx, seg, plan.ScanOpts, func(rec model.LogRecord) bool {
+			scanned, pruned, err = e.scanLogsWithRetry(ctx, seg, plan.ScanOpts, func(rec model.LogRecord) bool {
 				if rec.TenantID != tenantID {
 					return true
 				}
@@ -309,7 +381,7 @@ func (e *Engine) scanSource(
 				return emit(&scratch)
 			})
 		case model.SignalSpans:
-			scanned, pruned, err = e.storage.ScanSpans(ctx, seg, plan.ScanOpts, func(rec model.SpanRecord) bool {
+			scanned, pruned, err = e.scanSpansWithRetry(ctx, seg, plan.ScanOpts, func(rec model.SpanRecord) bool {
 				if rec.TenantID != tenantID {
 					return true
 				}
@@ -323,7 +395,7 @@ func (e *Engine) scanSource(
 				return emit(&scratch)
 			})
 		case model.SignalMetrics:
-			scanned, pruned, err = e.storage.ScanMetrics(ctx, seg, plan.ScanOpts, func(rec model.MetricPoint) bool {
+			scanned, pruned, err = e.scanMetricsWithRetry(ctx, seg, plan.ScanOpts, func(rec model.MetricPoint) bool {
 				if rec.TenantID != tenantID {
 					return true
 				}
@@ -657,10 +729,10 @@ func (e *Engine) scanColumnarRaw(
 		})
 	}
 
-	scanOneSeg := func(scanCtx context.Context, seg model.SegmentMeta, localScratch *evalRow, targetHeap *rowTopKHeap, cutoff *atomic.Int64, localErr *error) (int64, bool, error) {
+	scanOneSeg := func(scanCtx context.Context, seg model.SegmentMeta, localScratch *evalRow, targetHeap *rowTopKHeap, cutoff *atomic.Int64, localExtra map[string]struct{}, localErr *error) (int64, bool, error) {
 		switch source {
 		case model.SignalLogs:
-			return e.storage.ScanLogs(scanCtx, seg, plan.ScanOpts, func(rec model.LogRecord) bool {
+			return e.scanLogsWithRetry(scanCtx, seg, plan.ScanOpts, func(rec model.LogRecord) bool {
 				if rec.TenantID != tenantID {
 					return true
 				}
@@ -689,9 +761,9 @@ func (e *Engine) scanColumnarRaw(
 				if !ok {
 					return true
 				}
-				if hasMutatingStage && len(localScratch.extracted) > 0 {
+				if hasMutatingStage && len(localScratch.extracted) > 0 && localExtra != nil {
 					for k := range localScratch.extracted {
-						extraCol[k] = struct{}{}
+						localExtra[k] = struct{}{}
 					}
 				}
 				targetHeap.pushCopy(localScratch, false)
@@ -703,7 +775,7 @@ func (e *Engine) scanColumnarRaw(
 				return true
 			})
 		case model.SignalSpans:
-			return e.storage.ScanSpans(scanCtx, seg, plan.ScanOpts, func(rec model.SpanRecord) bool {
+			return e.scanSpansWithRetry(scanCtx, seg, plan.ScanOpts, func(rec model.SpanRecord) bool {
 				if rec.TenantID != tenantID {
 					return true
 				}
@@ -732,9 +804,9 @@ func (e *Engine) scanColumnarRaw(
 				if !ok {
 					return true
 				}
-				if hasMutatingStage && len(localScratch.extracted) > 0 {
+				if hasMutatingStage && len(localScratch.extracted) > 0 && localExtra != nil {
 					for k := range localScratch.extracted {
-						extraCol[k] = struct{}{}
+						localExtra[k] = struct{}{}
 					}
 				}
 				targetHeap.pushCopy(localScratch, false)
@@ -746,7 +818,7 @@ func (e *Engine) scanColumnarRaw(
 				return true
 			})
 		case model.SignalMetrics:
-			return e.storage.ScanMetrics(scanCtx, seg, plan.ScanOpts, func(rec model.MetricPoint) bool {
+			return e.scanMetricsWithRetry(scanCtx, seg, plan.ScanOpts, func(rec model.MetricPoint) bool {
 				if rec.TenantID != tenantID {
 					return true
 				}
@@ -775,9 +847,9 @@ func (e *Engine) scanColumnarRaw(
 				if !ok {
 					return true
 				}
-				if hasMutatingStage && len(localScratch.extracted) > 0 {
+				if hasMutatingStage && len(localScratch.extracted) > 0 && localExtra != nil {
 					for k := range localScratch.extracted {
-						extraCol[k] = struct{}{}
+						localExtra[k] = struct{}{}
 					}
 				}
 				targetHeap.pushCopy(localScratch, false)
@@ -815,6 +887,7 @@ func (e *Engine) scanColumnarRaw(
 
 			type workerRawRes struct {
 				heap      *rowTopKHeap
+				extraCol  map[string]struct{}
 				evaluated int
 				pruned    int
 				scanned   int64
@@ -834,9 +907,21 @@ func (e *Engine) scanColumnarRaw(
 				go func(workerID int) {
 					defer wg.Done()
 					localHeap := newRowTopKHeap(rawHeap.limit, rawHeap.keys)
+					var localExtra map[string]struct{}
+					if hasMutatingStage {
+						localExtra = make(map[string]struct{})
+					}
 					var localScratch evalRow
 					var wr workerRawRes
 					wr.heap = localHeap
+					wr.extraCol = localExtra
+					defer func() {
+						if rec := recover(); rec != nil {
+							wr.err = fmt.Errorf("siql: scan worker panic: %v", rec)
+							results[workerID] = wr
+							cancel()
+						}
+					}()
 					for idx := range segCh {
 						if err := scanCtx.Err(); err != nil {
 							wr.err = err
@@ -849,7 +934,7 @@ func (e *Engine) scanColumnarRaw(
 							continue
 						}
 						var localErr error
-						scanned, pruned, err := scanOneSeg(scanCtx, s, &localScratch, localHeap, &cutoffTS, &localErr)
+						scanned, pruned, err := scanOneSeg(scanCtx, s, &localScratch, localHeap, &cutoffTS, localExtra, &localErr)
 						if err != nil {
 							wr.err = err
 							cancel()
@@ -878,6 +963,9 @@ func (e *Engine) scanColumnarRaw(
 				if wr.err != nil {
 					return wr.err
 				}
+				for k := range wr.extraCol {
+					extraCol[k] = struct{}{}
+				}
 				for _, item := range wr.heap.items {
 					rawHeap.push(item)
 				}
@@ -887,7 +975,7 @@ func (e *Engine) scanColumnarRaw(
 
 		stats.SegmentsEvaluated++
 		var localErr error
-		scanned, pruned, err := scanOneSeg(ctx, seg, &scratch, rawHeap, nil, &localErr)
+		scanned, pruned, err := scanOneSeg(ctx, seg, &scratch, rawHeap, nil, extraCol, &localErr)
 		if err != nil {
 			return err
 		}
@@ -1038,8 +1126,8 @@ func (e *Engine) scanStatsParallel(
 			}
 			stats.SegmentsEvaluated++
 			if canVecAgg {
-				vecScanned, vecPruned, handled, vecErr := vecAgg.TryAggregateLogSegment(
-					ctx, seg, plan.ScanOpts, vecPlan.extraFilters, vecPlan.groupBy, vecPlan.binDurNS, vecPlan.aggs,
+				vecScanned, vecPruned, handled, vecErr := tryVecAggWithRetry(
+					ctx, vecAgg, seg, plan.ScanOpts, vecPlan.extraFilters, vecPlan.groupBy, vecPlan.binDurNS, vecPlan.aggs,
 					agg.mergeVectorizedGroup,
 				)
 				if vecErr != nil {
@@ -1060,7 +1148,7 @@ func (e *Engine) scanStatsParallel(
 			)
 			switch source {
 			case model.SignalLogs:
-				scanned, pruned, err = e.storage.ScanLogs(ctx, seg, plan.ScanOpts, func(rec model.LogRecord) bool {
+				scanned, pruned, err = e.scanLogsWithRetry(ctx, seg, plan.ScanOpts, func(rec model.LogRecord) bool {
 					if rec.TenantID != tenantID {
 						return true
 					}
@@ -1074,7 +1162,7 @@ func (e *Engine) scanStatsParallel(
 					return evalAndAdd(&row)
 				})
 			case model.SignalSpans:
-				scanned, pruned, err = e.storage.ScanSpans(ctx, seg, plan.ScanOpts, func(rec model.SpanRecord) bool {
+				scanned, pruned, err = e.scanSpansWithRetry(ctx, seg, plan.ScanOpts, func(rec model.SpanRecord) bool {
 					if rec.TenantID != tenantID {
 						return true
 					}
@@ -1088,7 +1176,7 @@ func (e *Engine) scanStatsParallel(
 					return evalAndAdd(&row)
 				})
 			case model.SignalMetrics:
-				scanned, pruned, err = e.storage.ScanMetrics(ctx, seg, plan.ScanOpts, func(rec model.MetricPoint) bool {
+				scanned, pruned, err = e.scanMetricsWithRetry(ctx, seg, plan.ScanOpts, func(rec model.MetricPoint) bool {
 					if rec.TenantID != tenantID {
 						return true
 					}
@@ -1143,6 +1231,13 @@ func (e *Engine) scanStatsParallel(
 			var row evalRow
 			var wr workerResult
 			wr.agg = localAgg
+			defer func() {
+				if rec := recover(); rec != nil {
+					wr.err = fmt.Errorf("siql: stats worker panic: %v", rec)
+					results[workerID] = wr
+					cancel()
+				}
+			}()
 
 			for idx := range segIdxCh {
 				if err := scanCtx.Err(); err != nil {
@@ -1152,8 +1247,8 @@ func (e *Engine) scanStatsParallel(
 				seg := candidateSegs[idx]
 				wr.evaluated++
 				if canVecAgg {
-					vecScanned, vecPruned, handled, vecErr := vecAgg.TryAggregateLogSegment(
-						scanCtx, seg, plan.ScanOpts, vecPlan.extraFilters, vecPlan.groupBy, vecPlan.binDurNS, vecPlan.aggs,
+					vecScanned, vecPruned, handled, vecErr := tryVecAggWithRetry(
+						scanCtx, vecAgg, seg, plan.ScanOpts, vecPlan.extraFilters, vecPlan.groupBy, vecPlan.binDurNS, vecPlan.aggs,
 						localAgg.mergeVectorizedGroup,
 					)
 					if vecErr != nil {
@@ -1192,7 +1287,7 @@ func (e *Engine) scanStatsParallel(
 				)
 				switch source {
 				case model.SignalLogs:
-					scanned, pruned, err = e.storage.ScanLogs(scanCtx, seg, plan.ScanOpts, func(rec model.LogRecord) bool {
+					scanned, pruned, err = e.scanLogsWithRetry(scanCtx, seg, plan.ScanOpts, func(rec model.LogRecord) bool {
 						if rec.TenantID != tenantID {
 							return true
 						}
@@ -1200,7 +1295,7 @@ func (e *Engine) scanStatsParallel(
 						return evalAndAdd(&row)
 					})
 				case model.SignalSpans:
-					scanned, pruned, err = e.storage.ScanSpans(scanCtx, seg, plan.ScanOpts, func(rec model.SpanRecord) bool {
+					scanned, pruned, err = e.scanSpansWithRetry(scanCtx, seg, plan.ScanOpts, func(rec model.SpanRecord) bool {
 						if rec.TenantID != tenantID {
 							return true
 						}
@@ -1208,7 +1303,7 @@ func (e *Engine) scanStatsParallel(
 						return evalAndAdd(&row)
 					})
 				case model.SignalMetrics:
-					scanned, pruned, err = e.storage.ScanMetrics(scanCtx, seg, plan.ScanOpts, func(rec model.MetricPoint) bool {
+					scanned, pruned, err = e.scanMetricsWithRetry(scanCtx, seg, plan.ScanOpts, func(rec model.MetricPoint) bool {
 						if rec.TenantID != tenantID {
 							return true
 						}
@@ -3128,9 +3223,40 @@ type aggGroup struct {
 	maxs        []any
 	distincts   []map[string]struct{}
 	samples     [][]float64
+	sampleSeen  []int64
+	rng         uint64
 	minTS       int64
 	maxTS       int64
 	hasTS       bool
+}
+
+func (g *aggGroup) nextRand(n uint64) uint64 {
+	if g.rng == 0 {
+		g.rng = 0x9e3779b97f4a7c15
+	}
+	x := g.rng
+	x ^= x << 13
+	x ^= x >> 7
+	x ^= x << 17
+	g.rng = x
+	if n == 0 {
+		return 0
+	}
+	return x % n
+}
+
+func (g *aggGroup) addReservoirSample(idx int, val float64) {
+	seen := g.sampleSeen[idx]
+	if seen < maxSamplesPerGroup {
+		g.samples[idx] = append(g.samples[idx], val)
+		g.sampleSeen[idx] = seen + 1
+		return
+	}
+	seen++
+	g.sampleSeen[idx] = seen
+	if j := g.nextRand(uint64(seen)); j < maxSamplesPerGroup {
+		g.samples[idx][j] = val
+	}
 }
 
 func newStatsAggregator(spec StatsStage, plan *Plan) *statsAggregator {
@@ -3218,6 +3344,8 @@ func (sa *statsAggregator) newGroup(vals []any) *aggGroup {
 	}
 	if sa.needSamples {
 		g.samples = make([][]float64, n)
+		g.sampleSeen = make([]int64, n)
+		g.rng = 0x9e3779b97f4a7c15
 	}
 	return g
 }
@@ -3355,12 +3483,17 @@ func (sa *statsAggregator) add(row *evalRow) error {
 		switch agg.Func {
 		case "dc":
 			if s, ok := row.lookupString(agg.Field); ok {
-				grp.distincts[i][s] = struct{}{}
+				if _, exists := grp.distincts[i][s]; !exists && len(grp.distincts[i]) < maxDistinctPerGroup {
+					grp.distincts[i][s] = struct{}{}
+				}
 				continue
 			}
 			v, ok := row.lookup(agg.Field)
 			if ok && v != nil {
-				grp.distincts[i][fmt.Sprint(v)] = struct{}{}
+				sv := fmt.Sprint(v)
+				if _, exists := grp.distincts[i][sv]; !exists && len(grp.distincts[i]) < maxDistinctPerGroup {
+					grp.distincts[i][sv] = struct{}{}
+				}
 			}
 		case "count":
 			if row.hasNonNilField(agg.Field) {
@@ -3391,7 +3524,7 @@ func (sa *statsAggregator) add(row *evalRow) error {
 			}
 		case "p50", "p95", "p99":
 			if fv, ok := row.lookupFloat64(agg.Field, true); ok {
-				grp.samples[i] = append(grp.samples[i], fv)
+				grp.addReservoirSample(i, fv)
 			}
 		}
 	}
@@ -3443,11 +3576,40 @@ func (sa *statsAggregator) mergeGroup(grp, og *aggGroup) {
 			}
 		case "dc":
 			for k := range og.distincts[i] {
+				if len(grp.distincts[i]) >= maxDistinctPerGroup {
+					break
+				}
 				grp.distincts[i][k] = struct{}{}
 			}
 		case "p50", "p95", "p99":
 			if len(og.samples[i]) > 0 {
-				grp.samples[i] = append(grp.samples[i], og.samples[i]...)
+				n1 := grp.sampleSeen[i]
+				n2 := og.sampleSeen[i]
+				switch {
+				case n1+n2 <= maxSamplesPerGroup:
+					grp.samples[i] = append(grp.samples[i], og.samples[i]...)
+					grp.sampleSeen[i] = n1 + n2
+				case n2 <= maxSamplesPerGroup:
+					for _, fv := range og.samples[i] {
+						grp.addReservoirSample(i, fv)
+					}
+				case n1 <= maxSamplesPerGroup:
+					prev := grp.samples[i]
+					grp.samples[i] = append([]float64(nil), og.samples[i]...)
+					grp.sampleSeen[i] = n2
+					for _, fv := range prev {
+						grp.addReservoirSample(i, fv)
+					}
+				default:
+					total := uint64(n1 + n2)
+					limit := min(len(grp.samples[i]), len(og.samples[i]))
+					for k := 0; k < limit; k++ {
+						if grp.nextRand(total) < uint64(n2) {
+							grp.samples[i][k] = og.samples[i][k]
+						}
+					}
+					grp.sampleSeen[i] = n1 + n2
+				}
 			}
 		}
 	}

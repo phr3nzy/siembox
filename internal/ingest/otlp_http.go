@@ -92,7 +92,7 @@ func (h *OTLPHTTPHandler) HandleLogs(w http.ResponseWriter, r *http.Request) {
 
 	if len(rows) > 0 && h.sink != nil {
 		if err := h.sink.IngestLogs(r.Context(), tenantID, rows); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			writeSinkIngestError(w, err)
 			return
 		}
 	}
@@ -127,7 +127,7 @@ func (h *OTLPHTTPHandler) HandleTraces(w http.ResponseWriter, r *http.Request) {
 
 	if len(rows) > 0 && h.sink != nil {
 		if err := h.sink.IngestSpans(r.Context(), tenantID, rows); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			writeSinkIngestError(w, err)
 			return
 		}
 	}
@@ -162,7 +162,7 @@ func (h *OTLPHTTPHandler) HandleMetrics(w http.ResponseWriter, r *http.Request) 
 
 	if len(rows) > 0 && h.sink != nil {
 		if err := h.sink.IngestMetrics(r.Context(), tenantID, rows); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			writeSinkIngestError(w, err)
 			return
 		}
 	}
@@ -627,6 +627,26 @@ func writeOTLPResponse(w http.ResponseWriter, isJSON bool, msg proto.Message) {
 	w.Header().Set("Content-Type", "application/x-protobuf")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(b)
+}
+
+func isBackpressureError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "backpressure") {
+		return true
+	}
+	var bp interface{ Backpressure() bool }
+	return errors.As(err, &bp) && bp.Backpressure()
+}
+
+func writeSinkIngestError(w http.ResponseWriter, err error) {
+	if isBackpressureError(err) {
+		w.Header().Set("Retry-After", "1")
+		writeJSONError(w, http.StatusTooManyRequests, err.Error())
+		return
+	}
+	writeJSONError(w, http.StatusInternalServerError, err.Error())
 }
 
 func writeJSONError(w http.ResponseWriter, code int, msg string) {

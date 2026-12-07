@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
-import type { Env, SqlAdapter } from './types';
+import { jsonError, type Env, type SqlAdapter } from './types';
 import {
   initWorkspaceSchema,
   WorkspaceCore,
@@ -48,11 +48,34 @@ export class SiemboxWorkspace extends DurableObject<Env> {
       env: this.env,
       doId: this.ctx.id.toString(),
       wsHost,
+      waitUntil: (p: Promise<unknown>) => this.ctx.waitUntil(p),
     });
   }
 
   override async fetch(request: Request): Promise<Response> {
-    return this.core.handleRequest(request);
+    try {
+      return await this.core.handleRequest(request);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const stack = err instanceof Error ? err.stack : undefined;
+      let path = '';
+      try {
+        path = new URL(request.url).pathname;
+      } catch {
+        path = request.url;
+      }
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          component: 'SiemboxWorkspace',
+          method: request.method,
+          path,
+          error: msg,
+          stack,
+        })
+      );
+      return jsonError(500, 'internal workspace error');
+    }
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {

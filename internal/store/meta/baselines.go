@@ -132,6 +132,7 @@ func (s *Store) UpsertBaseline(ctx context.Context, b model.TenantBaseline) (*mo
 	if err != nil {
 		return nil, err
 	}
+	s.baselineEpoch.Add(1)
 	return &stored, nil
 }
 
@@ -159,7 +160,104 @@ func (s *Store) TrustBaseline(ctx context.Context, tenantID, scopeKey, kind, val
 	if err != nil {
 		return nil, err
 	}
+	s.baselineEpoch.Add(1)
 	return s.GetBaseline(ctx, tenantID, scopeKey, kind, value)
+}
+
+// UpsertBaselinesBatch flushes multiple baseline updates in a single SQLite write transaction.
+func (s *Store) UpsertBaselinesBatch(ctx context.Context, items []model.TenantBaseline) error {
+	if len(items) == 0 {
+		return nil
+	}
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		nowNS := time.Now().UTC().UnixNano()
+		for _, b := range items {
+			b.TenantID = strings.TrimSpace(b.TenantID)
+			b.ScopeKey = strings.TrimSpace(b.ScopeKey)
+			b.Kind = strings.TrimSpace(b.Kind)
+			b.Value = strings.TrimSpace(b.Value)
+			if b.TenantID == "" || b.ScopeKey == "" || b.Kind == "" || b.Value == "" {
+				continue
+			}
+			if b.LastSeenTS <= 0 {
+				b.LastSeenTS = nowNS
+			}
+			if b.FirstSeenTS <= 0 {
+				b.FirstSeenTS = b.LastSeenTS
+			}
+			if b.State == "" {
+				b.State = model.BaselineStateBaseline
+			}
+			if b.HitCount <= 0 {
+				b.HitCount = 1
+			}
+
+			var (
+				exState     string
+				exFirst     int64
+				exLast      int64
+				exLastAlert int64
+				exHits      int64
+			)
+			rowErr := tx.QueryRowContext(ctx, `
+				SELECT state, first_seen_ts, last_seen_ts, last_alert_ts, hit_count
+				FROM tenant_baselines
+				WHERE tenant_id = ? AND scope_key = ? AND kind = ? AND value = ?
+			`, b.TenantID, b.ScopeKey, b.Kind, b.Value).Scan(&exState, &exFirst, &exLast, &exLastAlert, &exHits)
+
+			if errors.Is(rowErr, sql.ErrNoRows) {
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO tenant_baselines (
+						tenant_id, scope_key, kind, value, state, first_seen_ts, last_seen_ts, last_alert_ts, hit_count
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				`, b.TenantID, b.ScopeKey, b.Kind, b.Value, b.State, b.FirstSeenTS, b.LastSeenTS, b.LastAlertTS, b.HitCount); err != nil {
+					return err
+				}
+				continue
+			}
+			if rowErr != nil {
+				return rowErr
+			}
+
+			nextState := exState
+			if exState != model.BaselineStateTrusted {
+				if b.State == model.BaselineStateTrusted {
+					nextState = model.BaselineStateTrusted
+				} else if b.State == model.BaselineStateAnomalous {
+					nextState = model.BaselineStateAnomalous
+				} else if exState == "" {
+					nextState = b.State
+				}
+			}
+			nextFirst := exFirst
+			if nextFirst == 0 || (b.FirstSeenTS > 0 && b.FirstSeenTS < nextFirst) {
+				nextFirst = b.FirstSeenTS
+			}
+			nextLast := exLast
+			if b.LastSeenTS > nextLast {
+				nextLast = b.LastSeenTS
+			}
+			nextAlert := exLastAlert
+			if b.LastAlertTS > nextAlert {
+				nextAlert = b.LastAlertTS
+			}
+			nextHits := exHits + b.HitCount
+
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tenant_baselines
+				SET state = ?, first_seen_ts = ?, last_seen_ts = ?, last_alert_ts = ?, hit_count = ?
+				WHERE tenant_id = ? AND scope_key = ? AND kind = ? AND value = ?
+			`, nextState, nextFirst, nextLast, nextAlert, nextHits, b.TenantID, b.ScopeKey, b.Kind, b.Value); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.baselineEpoch.Add(1)
+	return nil
 }
 
 // ListBaselinesForScope lists persisted baseline rows filtered by optional scopeKey and kind.

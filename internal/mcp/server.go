@@ -333,7 +333,7 @@ func (s *Server) dispatchRPC(r *http.Request, p *tenant.Principal, req jsonRPCRe
 				},
 				"serverInfo": map[string]any{
 					"name":    "siembox-mcp",
-					"version": "3.1.1",
+					"version": "3.2.0",
 				},
 			},
 		}
@@ -416,6 +416,14 @@ func (s *Server) handleResourceRead(r *http.Request, p *tenant.Principal, id jso
 			"rates":       rates,
 		}
 	case "siembox://integrations":
+		if !p.CanOperate() {
+			s.recordAudit(r, p, "mcp.resource_read", "mcp_resource", uri, "denied", nil, map[string]any{"reason": "operator_required"})
+			return jsonRPCResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Error:   &jsonRPCError{Code: -32003, Message: "permission denied: siembox://integrations requires operator role"},
+			}
+		}
 		list, lErr := s.coord.Meta().ListIntegrations(ctx, p.TenantID)
 		err = lErr
 		if err == nil {
@@ -425,10 +433,15 @@ func (s *Server) handleResourceRead(r *http.Request, p *tenant.Principal, id jso
 			data = map[string]any{"integrations": list}
 		}
 	case "siembox://audit/recent":
-		filter := model.AuditFilter{Limit: 50}
-		if isReadOnlyAgent(p) {
-			filter.ActorID = p.KeyID
+		if !p.CanOperate() {
+			s.recordAudit(r, p, "mcp.resource_read", "mcp_resource", uri, "denied", nil, map[string]any{"reason": "operator_required"})
+			return jsonRPCResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Error:   &jsonRPCError{Code: -32003, Message: "permission denied: siembox://audit/recent requires operator role"},
+			}
 		}
+		filter := model.AuditFilter{Limit: 50}
 		entries, lErr := s.coord.Meta().ListAuditLogs(ctx, p.TenantID, filter)
 		err = lErr
 		data = map[string]any{"entries": entries}

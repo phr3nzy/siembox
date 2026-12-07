@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
@@ -1749,7 +1750,10 @@ func (s *Server) handlePromoteCommandStory(w http.ResponseWriter, r *http.Reques
 		Assignee string `json:"assignee"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
-		_ = decodeJSON(w, r, &body)
+		if err := decodeJSON(w, r, &body); err != nil && !errors.Is(err, io.EOF) {
+			writeDecodeJSONError(w, "", err)
+			return
+		}
 	}
 	assignee := strings.TrimSpace(body.Assignee)
 	if assignee == "" && p.Email != "" {
@@ -1953,30 +1957,6 @@ func resolveDatastoreHintName(h engine.SpanDatastoreHint, mappings []model.Asset
 		return h.DBHost
 	}
 	return h.DBSystem
-}
-
-func resolveSpanDatastoreName(sp model.SpanRecord, mappings []model.AssetMapping) string {
-	if len(sp.Attrs) == 0 {
-		return ""
-	}
-	for _, hk := range []string{"db.host", "server.address", "net.peer.name"} {
-		if rawHost := strings.TrimSpace(sp.Attrs[hk]); rawHost != "" {
-			host := extractHostFromEndpoint(rawHost)
-			if host == "" {
-				host = strings.ToLower(rawHost)
-			}
-			if mt, mid, ok := meta.MatchAssetMapping(mappings, model.MappingKindDBHost, host); ok && mt == model.AssetTypeDatastore && mid != "" {
-				return mid
-			}
-		}
-	}
-	if ds := strings.TrimSpace(sp.Attrs["db.name"]); ds != "" {
-		return ds
-	}
-	if ds := strings.TrimSpace(sp.Attrs["db.host"]); ds != "" {
-		return ds
-	}
-	return strings.TrimSpace(sp.Attrs["db.system"])
 }
 
 func extractPathFromEndpoint(raw string) string {

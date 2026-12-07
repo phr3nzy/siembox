@@ -269,6 +269,9 @@ func (sa *statsAggregator) mergeVectorizedGroup(
 			if i < len(distincts) {
 				d := grp.distincts[i]
 				for _, dv := range distincts[i] {
+					if len(d) >= maxDistinctPerGroup {
+						break
+					}
 					d[dv] = struct{}{}
 				}
 			}

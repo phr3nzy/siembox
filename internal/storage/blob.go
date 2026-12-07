@@ -145,7 +145,23 @@ func (s *LocalFSStore) Put(ctx context.Context, key string, r io.Reader, size in
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("storage: rename temp blob to %s: %w", dst, err)
 	}
+	if err := fsyncDir(parent); err != nil {
+		return fmt.Errorf("storage: sync parent dir %s: %w", parent, err)
+	}
 	return nil
+}
+
+func fsyncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 func (s *LocalFSStore) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
@@ -357,6 +373,18 @@ func NewS3Store(endpoint, region, bucket, accessKey, secretKey string) (*S3Store
 		Bucket:    bucket,
 		AccessKey: accessKey,
 		SecretKey: secretKey,
+	})
+}
+
+// NewS3StoreWithClient constructs an S3/R2/MinIO client using a caller-supplied HTTP client.
+func NewS3StoreWithClient(endpoint, region, bucket, accessKey, secretKey string, client *http.Client) (*S3Store, error) {
+	return NewS3StoreWithConfig(S3Config{
+		Endpoint:   endpoint,
+		Region:     region,
+		Bucket:     bucket,
+		AccessKey:  accessKey,
+		SecretKey:  secretKey,
+		HTTPClient: client,
 	})
 }
 

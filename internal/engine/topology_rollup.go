@@ -18,6 +18,11 @@ const (
 	topoMaxBucketsPerTenant = 2048 // >7 days at 5-minute resolution
 	topoMaxSpanCache        = 32768
 	topoMaxOrphans          = 4096
+	topoMaxOrphansPerParent = 256
+	topoMaxNodesPerBucket   = 2048
+	topoMaxEdgesPerBucket   = 8192
+	topoMaxDBHintsPerBucket = 1024
+	topoMaxTenants          = 4096
 	topoExactSampleCap      = 64
 )
 
@@ -197,6 +202,9 @@ func newTopoBucket() *topoBucket {
 func (b *topoBucket) ensureNode(svc string) *topoStat {
 	st := b.nodes[svc]
 	if st == nil {
+		if len(b.nodes) >= topoMaxNodesPerBucket {
+			return nil
+		}
 		st = &topoStat{}
 		b.nodes[svc] = st
 	}
@@ -207,6 +215,9 @@ func (b *topoBucket) recordEdge(src, dst string, durNS int64, isErr bool) {
 	k := topoEdgeKey{src: src, dst: dst}
 	st := b.edges[k]
 	if st == nil {
+		if len(b.edges) >= topoMaxEdgesPerBucket {
+			return
+		}
 		st = &topoStat{}
 		b.edges[k] = st
 	}
@@ -305,7 +316,9 @@ func (ts *tenantTopoState) observeSpans(spans []model.SpanRecord, isLive bool) {
 		bTS := topoBucketStart(sp.Timestamp)
 		b := ts.getOrCreateBucketLocked(bTS)
 
-		b.ensureNode(sp.Service).add(durNS, isErr)
+		if nodeSt := b.ensureNode(sp.Service); nodeSt != nil {
+			nodeSt.add(durNS, isErr)
+		}
 
 		// Capture lightweight datastore hints for Command Center graph/toxic BFS.
 		if len(sp.Attrs) > 0 {
@@ -318,14 +331,17 @@ func (ts *tenantTopoState) observeSpans(spans []model.SpanRecord, isLive bool) {
 				if b.dbHints == nil {
 					b.dbHints = make(map[SpanDatastoreHint]struct{}, 4)
 				}
-				b.dbHints[SpanDatastoreHint{
+				hint := SpanDatastoreHint{
 					Service:     sp.Service,
 					DBHost:      dbHost,
 					ServerAddr:  srvAddr,
 					NetPeerName: netPeer,
 					DBName:      dbName,
 					DBSystem:    dbSys,
-				}] = struct{}{}
+				}
+				if _, exists := b.dbHints[hint]; exists || len(b.dbHints) < topoMaxDBHintsPerBucket {
+					b.dbHints[hint] = struct{}{}
+				}
 			}
 		}
 
@@ -358,12 +374,14 @@ func (ts *tenantTopoState) observeSpans(spans []model.SpanRecord, isLive bool) {
 				if len(ts.orphans) >= topoMaxOrphans {
 					clear(ts.orphans)
 				}
-				ts.orphans[pk] = append(ts.orphans[pk], topoOrphanChild{
-					service:  sp.Service,
-					durNS:    durNS,
-					isErr:    isErr,
-					bucketTS: bTS,
-				})
+				if len(ts.orphans[pk]) < topoMaxOrphansPerParent {
+					ts.orphans[pk] = append(ts.orphans[pk], topoOrphanChild{
+						service:  sp.Service,
+						durNS:    durNS,
+						isErr:    isErr,
+						bucketTS: bTS,
+					})
+				}
 			}
 		}
 
@@ -509,6 +527,12 @@ func (r *topologyRollup) tenantState(tenantID string) *tenantTopoState {
 	defer r.mu.Unlock()
 	if ts = r.tenants[tenantID]; ts != nil {
 		return ts
+	}
+	if len(r.tenants) >= topoMaxTenants {
+		for k := range r.tenants {
+			delete(r.tenants, k)
+			break
+		}
 	}
 	ts = newTenantTopoState()
 	r.tenants[tenantID] = ts

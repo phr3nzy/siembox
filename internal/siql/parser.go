@@ -11,9 +11,28 @@ import (
 	"github.com/phr3nzy/siembox/internal/model"
 )
 
+const (
+	maxQueryBytes = 16 << 10 // 16 KiB
+	maxExprDepth  = 64
+)
+
 type parser struct {
 	tokens []token
 	pos    int
+	depth  int
+}
+
+func (p *parser) enterExpr(tok token) error {
+	p.depth++
+	if p.depth > maxExprDepth {
+		p.depth--
+		return p.syntaxErr(tok, "expression nesting depth exceeds limit (%d)", maxExprDepth)
+	}
+	return nil
+}
+
+func (p *parser) leaveExpr() {
+	p.depth--
 }
 
 func newParser(tokens []token) *parser {
@@ -68,6 +87,9 @@ func (p *parser) consumeIdentFold(kw string) bool {
 
 // Parse lexes and parses a SiQL query into a validated QueryAST.
 func Parse(query string) (*QueryAST, error) {
+	if len(query) > maxQueryBytes {
+		return nil, fmt.Errorf("siql: 1:1: query exceeds max length (%d > %d bytes)", len(query), maxQueryBytes)
+	}
 	if strings.TrimSpace(query) == "" {
 		return nil, fmt.Errorf("siql: 1:1: query must not be empty")
 	}
@@ -84,6 +106,9 @@ func Parse(query string) (*QueryAST, error) {
 func CompileFilter(signal model.SignalType, expr string) (func(any) bool, error) {
 	if !signal.Valid() {
 		return nil, fmt.Errorf("siql: invalid signal type %q", signal)
+	}
+	if len(expr) > maxQueryBytes {
+		return nil, fmt.Errorf("siql: 1:1: filter exceeds max length (%d > %d bytes)", len(expr), maxQueryBytes)
 	}
 	if strings.TrimSpace(expr) == "" {
 		return func(any) bool { return true }, nil
@@ -235,7 +260,12 @@ func (p *parser) parseSearchAnd() (SearchExpr, error) {
 }
 
 func (p *parser) parseSearchNot() (SearchExpr, error) {
-	if p.consumeIdentFold("not") {
+	if p.matchIdentFold("not") {
+		tok := p.next()
+		if err := p.enterExpr(tok); err != nil {
+			return nil, err
+		}
+		defer p.leaveExpr()
 		inner, err := p.parseSearchNot()
 		if err != nil {
 			return nil, err
@@ -250,6 +280,10 @@ func (p *parser) parseSearchPrimary() (SearchExpr, error) {
 	switch tok.kind {
 	case tokLParen:
 		p.next()
+		if err := p.enterExpr(tok); err != nil {
+			return nil, err
+		}
+		defer p.leaveExpr()
 		inner, err := p.parseSearchOr()
 		if err != nil {
 			return nil, err
@@ -765,7 +799,12 @@ func (p *parser) parseAnd() (Expr, error) {
 }
 
 func (p *parser) parseNot() (Expr, error) {
-	if p.consumeIdentFold("not") {
+	if p.matchIdentFold("not") {
+		tok := p.next()
+		if err := p.enterExpr(tok); err != nil {
+			return nil, err
+		}
+		defer p.leaveExpr()
 		inner, err := p.parseNot()
 		if err != nil {
 			return nil, err
@@ -886,7 +925,11 @@ func (p *parser) parseAdditive() (Expr, error) {
 
 func (p *parser) parseUnary() (Expr, error) {
 	if p.peek().kind == tokMinus {
-		p.next()
+		tok := p.next()
+		if err := p.enterExpr(tok); err != nil {
+			return nil, err
+		}
+		defer p.leaveExpr()
 		inner, err := p.parseUnary()
 		if err != nil {
 			return nil, err
@@ -901,6 +944,10 @@ func (p *parser) parsePrimary() (Expr, error) {
 	switch tok.kind {
 	case tokLParen:
 		p.next()
+		if err := p.enterExpr(tok); err != nil {
+			return nil, err
+		}
+		defer p.leaveExpr()
 		expr, err := p.parseExpr()
 		if err != nil {
 			return nil, err
@@ -948,6 +995,10 @@ func (p *parser) parsePrimary() (Expr, error) {
 		if lower == "cidr" && p.peekN(1).kind == tokLParen {
 			p.next()
 			p.next()
+			if err := p.enterExpr(tok); err != nil {
+				return nil, err
+			}
+			defer p.leaveExpr()
 			fieldExpr, err := p.parseAdditive()
 			if err != nil {
 				return nil, err

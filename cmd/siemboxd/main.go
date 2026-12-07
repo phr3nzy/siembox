@@ -22,7 +22,7 @@ import (
 	"github.com/phr3nzy/siembox/internal/tenant"
 )
 
-var version = "v3.1.1"
+var version = "v3.2.0"
 
 func main() {
 	for _, arg := range os.Args[1:] {
@@ -91,6 +91,7 @@ func main() {
 		Addr:              cfg.ListenAddr,
 		Handler:           apiSrv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	var metricsSrv *http.Server
@@ -100,6 +101,9 @@ func main() {
 			Addr:              metricsAddr,
 			Handler:           apiSrv.PrometheusHandler(),
 			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			WriteTimeout:      60 * time.Second,
+			IdleTimeout:       120 * time.Second,
 		}
 	}
 
@@ -145,7 +149,20 @@ func main() {
 	if metricsSrv != nil {
 		_ = metricsSrv.Shutdown(shutdownCtx)
 	}
-	grpcSrv.GracefulStop()
+	grpcDone := make(chan struct{})
+	go func() {
+		grpcSrv.GracefulStop()
+		close(grpcDone)
+	}()
+	grpcTimer := time.NewTimer(10 * time.Second)
+	select {
+	case <-grpcDone:
+		grpcTimer.Stop()
+	case <-grpcTimer.C:
+		log.Println("siemboxd: grpc graceful stop timed out, forcing stop")
+		grpcSrv.Stop()
+		<-grpcDone
+	}
 	if err := coord.Close(); err != nil {
 		log.Printf("siemboxd: close error: %v", err)
 	}

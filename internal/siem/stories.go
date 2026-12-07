@@ -296,14 +296,7 @@ func (c *StoryCorrelator) PromoteToCase(ctx context.Context, tenantID, storyID, 
 		CreatedAt:   nowNS,
 		UpdatedAt:   nowNS,
 	}
-	if err := c.meta.CreateCase(ctx, newCase); err != nil {
-		return nil, err
-	}
-
-	for _, sid := range story.SignalIDs {
-		_ = c.meta.UpdateSignalStatus(ctx, tenantID, sid, model.SignalStatusEscalated)
-	}
-	_ = c.meta.AddCaseComment(ctx, model.CaseComment{
+	comment := model.CaseComment{
 		ID:        uuid.NewString(),
 		CaseID:    newCase.ID,
 		TenantID:  tenantID,
@@ -311,11 +304,12 @@ func (c *StoryCorrelator) PromoteToCase(ctx context.Context, tenantID, storyID, 
 		Body:      fmt.Sprintf("Promoted from Attack Story %s (%d signals, %d traces, %d findings)", story.ID, len(story.SignalIDs), len(story.TraceIDs), len(story.FindingIDs)),
 		Kind:      "audit",
 		CreatedAt: nowNS,
-	})
-	if err := c.meta.SetAttackStoryCaseID(ctx, tenantID, story.ID, newCase.ID); err != nil {
+	}
+	promoted, _, err := c.meta.PromoteAttackStoryToCase(ctx, tenantID, story.ID, newCase, comment, story.SignalIDs)
+	if err != nil {
 		return nil, err
 	}
-	return &newCase, nil
+	return promoted, nil
 }
 
 // --- Internal helpers ---

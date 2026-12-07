@@ -6,6 +6,7 @@ import {
   scrubAuditString,
   sha256Hex,
 } from './crypto';
+import { invalidateFleetCache } from './posture';
 import { ingestScanReport } from './scans';
 import type { BlobStorage } from './storage';
 import {
@@ -204,6 +205,7 @@ export function refreshDemoTimestamps(sql: SqlAdapter, now = nowNs(), prevSeeded
     now,
     DEMO_TENANT_ID
   );
+  invalidateFleetCache(sql, DEMO_TENANT_ID);
   return true;
 }
 

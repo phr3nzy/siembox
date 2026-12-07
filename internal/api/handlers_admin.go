@@ -3,7 +3,9 @@ package api
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -42,7 +44,78 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"principal": p})
 }
 
+const (
+	loginIPRateLimit      = 20
+	loginAccountRateLimit = 10
+	loginRateWindow       = time.Minute
+	maxRateLimiterKeys    = 4096
+)
+
+type slidingWindowLimiter struct {
+	mu     sync.Mutex
+	window time.Duration
+	limit  int
+	hits   map[string][]time.Time
+}
+
+func newSlidingWindowLimiter(limit int, window time.Duration) *slidingWindowLimiter {
+	return &slidingWindowLimiter{
+		window: window,
+		limit:  limit,
+		hits:   make(map[string][]time.Time, 64),
+	}
+}
+
+func (l *slidingWindowLimiter) allow(key string, now time.Time) (bool, int) {
+	if l == nil || l.limit <= 0 || l.window <= 0 {
+		return true, 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	cutoff := now.Add(-l.window)
+	prev := l.hits[key]
+	keep := prev[:0]
+	for _, ts := range prev {
+		if ts.After(cutoff) {
+			keep = append(keep, ts)
+		}
+	}
+	if len(keep) >= l.limit {
+		l.hits[key] = keep
+		wait := keep[0].Add(l.window).Sub(now)
+		sec := int((wait + time.Second - 1) / time.Second)
+		if sec < 1 {
+			sec = 1
+		}
+		return false, sec
+	}
+	keep = append(keep, now)
+	l.hits[key] = keep
+
+	if len(l.hits) > maxRateLimiterKeys {
+		for k, times := range l.hits {
+			if len(times) == 0 || !times[len(times)-1].After(cutoff) {
+				delete(l.hits, k)
+			}
+		}
+	}
+	return true, 0
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if s.loginIPLimiter != nil {
+		ip := s.clientIP(r)
+		if ip == "" {
+			ip = "unknown"
+		}
+		if ok, retryAfter := s.loginIPLimiter.allow(ip, time.Now()); !ok {
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+			writeJSONError(w, http.StatusTooManyRequests, "too many login attempts; please retry later")
+			return
+		}
+	}
+
 	// Reject ScopeAgent keys even if supplied via Authorization header on /api/v1/auth/login.
 	if hdrTok := extractBearerToken(r); strings.HasPrefix(hdrTok, "sbx_agt_") {
 		if p, err := s.coord.Tenants().VerifyAPIKey(r.Context(), hdrTok); err == nil && p != nil && p.Scope == model.ScopeAgent {
@@ -97,10 +170,24 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		tenantSlug = "default"
 	}
 
+	normEmail := strings.ToLower(strings.TrimSpace(body.Email))
+	if normEmail != "" && s.loginAccountLimiter != nil {
+		if ok, retryAfter := s.loginAccountLimiter.allow(tenantSlug+"\x00"+normEmail, time.Now()); !ok {
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+			writeJSONError(w, http.StatusTooManyRequests, "too many login attempts for account; please retry later")
+			return
+		}
+	}
+
 	u, tok, err := s.coord.Tenants().AuthenticateUserInTenant(r.Context(), tenantSlug, body.Email, body.Password)
 	if err != nil {
 		if errors.Is(err, tenant.ErrUnauthorized) {
 			writeJSONError(w, http.StatusUnauthorized, "invalid credentials")
+			return
+		}
+		if errors.Is(err, tenant.ErrAuthBusy) {
+			w.Header().Set("Retry-After", "1")
+			writeJSONError(w, http.StatusServiceUnavailable, "authentication service busy, please retry")
 			return
 		}
 		writeJSONError(w, http.StatusInternalServerError, err.Error())

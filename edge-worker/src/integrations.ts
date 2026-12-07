@@ -1,4 +1,5 @@
 import { randomId, sha256Hex, toHex, type SecretVault } from './crypto';
+import { readStreamBounded } from './storage';
 import {
   asNum,
   asStr,
@@ -152,6 +153,9 @@ function firstSecret(secrets: Record<string, string> | undefined, ...keys: strin
   return '';
 }
 
+const MAX_INTEGRATION_RESPONSE_BYTES = 5 * 1024 * 1024; // 5 MiB cap
+const decoder = new TextDecoder();
+
 async function safeFetch(
   fetchImpl: typeof fetch,
   url: string,
@@ -171,9 +175,19 @@ async function safeFetch(
     redirect: 'manual',
   });
   if (resp.status >= 300 && resp.status < 400) {
+    await resp.body?.cancel().catch(() => {});
     throw new Error('integrations: HTTP redirects are disallowed');
   }
-  const text = await resp.text();
+  let text: string;
+  if (resp.body) {
+    const bytes = await readStreamBounded(resp.body, MAX_INTEGRATION_RESPONSE_BYTES);
+    text = decoder.decode(bytes);
+  } else {
+    text = await resp.text();
+    if (new TextEncoder().encode(text).byteLength > MAX_INTEGRATION_RESPONSE_BYTES) {
+      throw new Error('payload exceeds 5 MiB limit');
+    }
+  }
   return { status: resp.status, text };
 }
 
@@ -222,7 +236,7 @@ async function discoverGitHub(
   const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
-    'User-Agent': 'siembox-edge/3.1.1',
+    'User-Agent': 'siembox-edge/3.2.0',
   };
   if (token) {
     headers.Authorization = `Bearer ${token}`;
@@ -314,7 +328,7 @@ async function discoverGitLab(
 
   const headers: Record<string, string> = {
     Accept: 'application/json',
-    'User-Agent': 'siembox-edge/3.1.1',
+    'User-Agent': 'siembox-edge/3.2.0',
   };
   if (token) headers['PRIVATE-TOKEN'] = token;
 
@@ -364,7 +378,7 @@ async function discoverCloudflare(
   const headers = {
     Authorization: `Bearer ${token}`,
     Accept: 'application/json',
-    'User-Agent': 'siembox-edge/3.1.1',
+    'User-Agent': 'siembox-edge/3.2.0',
   };
 
   const resources: DiscoveredResource[] = [];

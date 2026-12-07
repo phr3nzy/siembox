@@ -10,6 +10,11 @@ import (
 	"github.com/phr3nzy/siembox/internal/model"
 )
 
+const (
+	maxPendingAssets = 50_000
+	maxPendingWAF    = 50_000
+)
+
 type runtimeAssetKey struct {
 	tenantID  string
 	assetType string
@@ -477,6 +482,9 @@ func (c *Coordinator) flushLocalAssetsAndWAFLocked(tenantID string, assets *loca
 
 	mergeAsset := func(src *model.RuntimeAsset) {
 		dst := c.getOrInitPendingAssetLocked(tenantID, src.AssetType, src.AssetID, src.FirstSeenTS)
+		if dst == nil {
+			return
+		}
 		if src.LastSeenTS > dst.LastSeenTS {
 			dst.LastSeenTS = src.LastSeenTS
 		}
@@ -547,6 +555,9 @@ func (c *Coordinator) flushLocalAssetsAndWAFLocked(tenantID string, assets *loca
 	for wk, delta := range wafs {
 		cnt := c.pendingWAF[wk]
 		if cnt == nil {
+			if len(c.pendingWAF) >= maxPendingWAF {
+				continue
+			}
 			cnt = &pendingWAFCounts{}
 			c.pendingWAF[wk] = cnt
 		}
@@ -1116,6 +1127,9 @@ func (c *Coordinator) getOrInitPendingAssetLocked(tenantID, assetType, assetID s
 	k := runtimeAssetKey{tenantID: tenantID, assetType: assetType, assetID: assetID}
 	a := c.pendingAssets[k]
 	if a == nil {
+		if len(c.pendingAssets) >= maxPendingAssets {
+			return nil
+		}
 		a = &model.RuntimeAsset{
 			TenantID:    tenantID,
 			AssetType:   assetType,

@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"path"
 	"regexp"
+	"regexp/syntax"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,7 +27,11 @@ const (
 	CorrelationAnomaly   CorrelationType = "anomaly"
 )
 
-const maxRegexPatternLen = 4096
+const (
+	maxRegexPatternLen = 4096
+	maxSigmaRegexDepth = 16
+	maxSigmaRegexOps   = 256
+)
 
 // LogSourceSpec describes the Sigma logsource routing metadata.
 type LogSourceSpec struct {
@@ -917,12 +922,9 @@ func compileSingleValuePredicateWithLits(mode matchMode, caseSensitive bool, raw
 		return func(actual string) bool { return hasSuffixFold(actual, suffix, suffixASCII) }, lits, nil
 
 	case modeRegex:
-		if len(strVal) > maxRegexPatternLen {
-			return nil, nil, fmt.Errorf("regex pattern length %d exceeds limit %d", len(strVal), maxRegexPatternLen)
-		}
-		re, err := regexp.Compile(strVal)
+		re, err := validateAndCompileSigmaRegex(strVal)
 		if err != nil {
-			return nil, nil, fmt.Errorf("invalid regex %q: %w", strVal, err)
+			return nil, nil, err
 		}
 		lits, ok := extractRegexLiterals(strVal)
 		if ok && len(lits) > 0 && len(lits) <= 12 {
@@ -2024,4 +2026,42 @@ func hasSuffixFold(s, lowerSuffix string, suffixASCII bool) bool {
 		}
 	}
 	return true
+}
+
+func validateAndCompileSigmaRegex(pattern string) (*regexp.Regexp, error) {
+	if len(pattern) > maxRegexPatternLen {
+		return nil, fmt.Errorf("regex pattern length %d exceeds limit %d", len(pattern), maxRegexPatternLen)
+	}
+	ast, err := syntax.Parse(pattern, syntax.Perl)
+	if err != nil {
+		return nil, fmt.Errorf("invalid regex %q: %w", pattern, err)
+	}
+	ops, depth := inspectSigmaRegexAST(ast, 1)
+	if depth > maxSigmaRegexDepth {
+		return nil, fmt.Errorf("regex nesting depth %d exceeds limit (%d)", depth, maxSigmaRegexDepth)
+	}
+	if ops > maxSigmaRegexOps {
+		return nil, fmt.Errorf("regex complexity %d ops exceeds limit (%d)", ops, maxSigmaRegexOps)
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, fmt.Errorf("invalid regex %q: %w", pattern, err)
+	}
+	return re, nil
+}
+
+func inspectSigmaRegexAST(re *syntax.Regexp, depth int) (ops int, maxDepth int) {
+	if re == nil {
+		return 0, depth
+	}
+	ops = 1
+	maxDepth = depth
+	for _, sub := range re.Sub {
+		subOps, subDepth := inspectSigmaRegexAST(sub, depth+1)
+		ops += subOps
+		if subDepth > maxDepth {
+			maxDepth = subDepth
+		}
+	}
+	return ops, maxDepth
 }

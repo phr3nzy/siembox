@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -580,10 +581,22 @@ func TestCompactionL0ToL1AndEnforceRetention(t *testing.T) {
 		t.Fatalf("expected 1 L1 segment with RowCount=45, got %+v", segs)
 	}
 
-	// Verify old L0 blobs were deleted from disk / BlobStore.
+	// Old L0 blobs must remain present during the >=2m grace period until drained or closed.
+	for _, k := range oldKeys {
+		rc, _, err := spy.Get(ctx, k)
+		if err != nil {
+			t.Fatalf("expected old L0 blob %q to remain during compaction grace period: %v", k, err)
+		}
+		_ = rc.Close()
+	}
+
+	// Clean Close drains pending compaction tombstones immediately.
+	if err := eng.Close(); err != nil {
+		t.Fatalf("eng.Close: %v", err)
+	}
 	for _, k := range oldKeys {
 		if _, _, err := spy.Get(ctx, k); err == nil {
-			t.Fatalf("expected old L0 blob %q to be deleted after compaction", k)
+			t.Fatalf("expected old L0 blob %q to be deleted after eng.Close", k)
 		}
 	}
 
@@ -873,5 +886,78 @@ func TestScanSpansSkipAttrsPreservesStatusMsgAndEventsUnlessNarrowlyProjected(t 
 	}
 	if len(got) != 1 || got[0].StatusMsg != "upstream connection refused" {
 		t.Fatalf("ScanSpans(ProjectedFields=[service,status_msg]) dropped StatusMsg: %+v", got)
+	}
+}
+
+func TestCompactionGracePeriodAndStrictMissingBlobAbort(t *testing.T) {
+	ctx := context.Background()
+	eng, spy, ms, _ := newTestEngine(t)
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	// 1. Grace period deferred deletion: DrainTombstones(false) must keep blobs until grace elapses.
+	eng.SetCompactionTombstoneGraceForTest(50 * time.Millisecond)
+	var oldKeys []string
+	for s := 0; s < 2; s++ {
+		seg, err := eng.WriteLogSegment(ctx, "tenant-grace", 0, []model.LogRecord{{
+			Seq:       uint64(s + 1),
+			Timestamp: now.UnixNano() + int64(s),
+			Severity:  "INFO",
+			Service:   "api",
+			Body:      fmt.Sprintf("grace-%d", s),
+		}})
+		if err != nil {
+			t.Fatalf("WriteLogSegment(%d): %v", s, err)
+		}
+		oldKeys = append(oldKeys, seg.ObjectKey, seg.IndexKey)
+	}
+	if n, err := eng.CompactOnce(ctx, "tenant-grace"); err != nil || n != 2 {
+		t.Fatalf("CompactOnce grace: n=%d err=%v", n, err)
+	}
+	if drained := eng.DrainTombstones(ctx, false); drained != 0 {
+		t.Fatalf("expected 0 tombstones drained before grace elapsed, got %d", drained)
+	}
+	for _, k := range oldKeys {
+		rc, _, err := spy.Get(ctx, k)
+		if err != nil {
+			t.Fatalf("expected blob %q preserved before grace period expires: %v", k, err)
+		}
+		_ = rc.Close()
+	}
+	time.Sleep(70 * time.Millisecond)
+	if drained := eng.DrainTombstones(ctx, false); drained != 2 {
+		t.Fatalf("expected 2 tombstones drained after grace elapsed, got %d", drained)
+	}
+	for _, k := range oldKeys {
+		if _, _, err := spy.Get(ctx, k); !errors.Is(err, storage.ErrBlobNotFound) {
+			t.Fatalf("expected ErrBlobNotFound for %q after grace drain, got %v", k, err)
+		}
+	}
+
+	// 2. Strict missing-blob abort: missing source blob aborts compaction and preserves metadata.
+	segA, err := eng.WriteLogSegment(ctx, "tenant-strict", 0, []model.LogRecord{{
+		Seq: 1, Timestamp: now.UnixNano(), Severity: "INFO", Service: "api", Body: "keep-a",
+	}})
+	if err != nil {
+		t.Fatalf("WriteLogSegment A: %v", err)
+	}
+	segB, err := eng.WriteLogSegment(ctx, "tenant-strict", 0, []model.LogRecord{{
+		Seq: 2, Timestamp: now.UnixNano() + 1, Severity: "INFO", Service: "api", Body: "missing-b",
+	}})
+	if err != nil {
+		t.Fatalf("WriteLogSegment B: %v", err)
+	}
+	if err := spy.Delete(ctx, segB.ObjectKey); err != nil {
+		t.Fatalf("Delete segB: %v", err)
+	}
+
+	if _, err := eng.CompactOnce(ctx, "tenant-strict"); !errors.Is(err, storage.ErrBlobNotFound) {
+		t.Fatalf("expected compaction error wrapping ErrBlobNotFound when source blob is missing, got %v", err)
+	}
+	segsAfter, err := ms.ListSegments(ctx, "tenant-strict", model.SignalLogs, 0, math.MaxInt64)
+	if err != nil {
+		t.Fatalf("ListSegments after aborted compaction: %v", err)
+	}
+	if len(segsAfter) != 2 || segsAfter[0].ID != segA.ID || segsAfter[1].ID != segB.ID {
+		t.Fatalf("expected original L0 metadata preserved on aborted compaction, got %+v", segsAfter)
 	}
 }

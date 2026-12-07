@@ -1,6 +1,8 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -385,8 +387,14 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	res, err := s.coord.SIQL().Execute(r.Context(), p.TenantID, req)
+	qCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	res, err := s.coord.SIQL().Execute(qCtx, p.TenantID, req)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeJSONError(w, http.StatusGatewayTimeout, "query timed out")
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -562,9 +570,12 @@ func (s *Server) handleListMetricNames(w http.ResponseWriter, r *http.Request) {
 type metricPointDTO struct {
 	Timestamp       int64   `json:"timestamp"`
 	Value           float64 `json:"value"`
-	P50             float64 `json:"p50"`
-	P95             float64 `json:"p95"`
-	P99             float64 `json:"p99"`
+	Min             float64 `json:"min,omitempty"`
+	Max             float64 `json:"max,omitempty"`
+	Count           uint64  `json:"count,omitempty"`
+	P50             float64 `json:"p50,omitempty"`
+	P95             float64 `json:"p95,omitempty"`
+	P99             float64 `json:"p99,omitempty"`
 	ExemplarTraceID string  `json:"exemplar_trace_id,omitempty"`
 	ExemplarSpanID  string  `json:"exemplar_span_id,omitempty"`
 }
@@ -611,9 +622,9 @@ func (s *Server) handleMetricSeries(w http.ResponseWriter, r *http.Request) {
 			pts = append(pts, metricPointDTO{
 				Timestamp:       pt.Timestamp,
 				Value:           pt.Value,
-				P50:             pt.Min + 0.5*(pt.Value-pt.Min),
-				P95:             pt.Max,
-				P99:             pt.Max,
+				Min:             pt.Min,
+				Max:             pt.Max,
+				Count:           pt.Count,
 				ExemplarTraceID: pt.ExemplarTraceID,
 				ExemplarSpanID:  pt.ExemplarSpanID,
 			})

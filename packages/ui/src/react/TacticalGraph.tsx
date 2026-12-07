@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { IconMaximize, IconMinimize, IconMinus, IconPlus } from './Icons';
+import { formatCompactCount } from '../dom/format';
+import { IconClose, IconMaximize, IconMinimize, IconMinus, IconPlus } from './Icons';
 import { Tooltip } from './Tooltip';
 import {
   HoverCard,
@@ -73,35 +74,6 @@ export interface TacticalGraphContextUpdate {
   [key: string]: unknown;
 }
 
-function formatCompactCount(n: number | undefined | null): string {
-  if (n === undefined || n === null || Number.isNaN(n)) return '0';
-  const sign = n < 0 ? '-' : '';
-  const abs = Math.abs(Math.trunc(n));
-  if (abs < 1_000) return `${sign}${abs}`;
-
-  const formatScaled = (scaled: number, maxDecimals: number, suffix: string): string => {
-    if (maxDecimals === 0) {
-      return `${sign}${Math.floor(scaled + 1e-9)}${suffix}`;
-    }
-    const factor = Math.pow(10, maxDecimals);
-    const truncated = Math.floor(scaled * factor + 1e-9) / factor;
-    const text = truncated
-      .toFixed(maxDecimals)
-      .replace(/\.0+$|(\.\d*[1-9])0+$/, '$1');
-    return `${sign}${text}${suffix}`;
-  };
-
-  if (abs < 1_000_000) {
-    return formatScaled(abs / 1_000, abs < 100_000 ? 1 : 0, 'k');
-  }
-  if (abs < 1_000_000_000) {
-    const decimals = abs < 10_000_000 ? 2 : abs < 100_000_000 ? 1 : 0;
-    return formatScaled(abs / 1_000_000, decimals, 'm');
-  }
-  const decimals = abs < 10_000_000_000 ? 2 : abs < 100_000_000_000 ? 1 : 0;
-  return formatScaled(abs / 1_000_000_000, decimals, 'b');
-}
-
 export interface TacticalGraphProps {
   nodes: CommandGraphNode[];
   edges: CommandGraphEdge[];
@@ -138,7 +110,7 @@ function clampZoom(z: number): number {
   return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(z * 1000) / 1000));
 }
 
-interface CubicCurve {
+export interface CubicCurve {
   x1: number;
   y1: number;
   cx1: number;
@@ -149,7 +121,7 @@ interface CubicCurve {
   y2: number;
 }
 
-function evalCubicAt(c: CubicCurve, t: number): { x: number; y: number } {
+export function evalCubicAt(c: CubicCurve, t: number): { x: number; y: number } {
   const mt = 1 - t;
   const mt2 = mt * mt;
   const t2 = t * t;
@@ -319,6 +291,16 @@ function statusBadgeClass(status: string): string {
 }
 
 function nodeSubline(node: CommandGraphNode): string {
+  if (node.asset_type === 'repo') {
+    const totalFindings = Object.values(node.posture_counts ?? {}).reduce(
+      (sum, count) => sum + (Number.isFinite(count) ? count : 0),
+      0
+    );
+    if (totalFindings > 0) {
+      return `${formatCompactCount(totalFindings)} open ${totalFindings === 1 ? 'finding' : 'findings'}`;
+    }
+    return node.environment ? `repository · ${node.environment}` : '0 open findings';
+  }
   if (node.asset_type === 'actor') {
     const n = Math.max(1, node.active_stories);
     return `${n} active ${n === 1 ? 'story' : 'stories'}`;
@@ -607,18 +589,20 @@ export function TacticalGraph({
     };
 
     for (const n of visibleNodes) {
-      if (n.layer <= 0) {
-        pushCol(0, 'Actors', n);
+      if (n.asset_type === 'repo') {
+        pushCol(0, 'Repositories', n);
+      } else if (n.layer <= 0) {
+        pushCol(1, 'Actors', n);
       } else if (n.layer === 1) {
-        pushCol(1, 'WAF / Edge', n);
+        pushCol(2, 'WAF / Edge', n);
       } else if (n.layer === 2) {
         if (hasServiceChain && (svcInbound.get(n.id) ?? 0) > 0) {
-          pushCol(3, 'Core Services', n);
+          pushCol(4, 'Core Services', n);
         } else {
-          pushCol(2, hasServiceChain ? 'Edge Services' : 'Services', n);
+          pushCol(3, hasServiceChain ? 'Edge Services' : 'Services', n);
         }
       } else {
-        pushCol(hasServiceChain ? 4 : 3, 'Datastores & Egress', n);
+        pushCol(hasServiceChain ? 5 : 4, 'Datastores & Egress', n);
       }
     }
 
@@ -1396,7 +1380,7 @@ export function TacticalGraph({
         aria-label="Service & Threat Map controls"
         data-testid="map-toolbar"
       >
-        <Tooltip content="Zoom out" shortcut="Ctrl+Scroll">
+        <Tooltip content="Zoom out">
           <button
             type="button"
             className="sbx-btn sbx-btn-xs sbx-map-tool-btn"
@@ -1441,7 +1425,7 @@ export function TacticalGraph({
           </button>
         </Tooltip>
 
-        <Tooltip content="Zoom in" shortcut="Ctrl+Scroll">
+        <Tooltip content="Zoom in">
           <button
             type="button"
             className="sbx-btn sbx-btn-xs sbx-map-tool-btn"
@@ -1537,7 +1521,9 @@ export function TacticalGraph({
             <PopoverArrow />
             <div className="sbx-m2a-card-head">
               <PopoverTitle>Map Asset Filter</PopoverTitle>
-              <PopoverClose aria-label="Close map filter">Done</PopoverClose>
+              <PopoverClose aria-label="Close map filter">
+                <IconClose size={11} />
+              </PopoverClose>
             </div>
             <PopoverDescription>
               Slice the tactical topology by risk posture, runtime drift, or perimeter exposure.
@@ -1553,7 +1539,7 @@ export function TacticalGraph({
                 >
                   <div>
                     <div style={{ fontWeight: 600 }}>{opt.label}</div>
-                    <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                    <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                       {opt.description}
                     </div>
                   </div>
@@ -1586,7 +1572,7 @@ export function TacticalGraph({
               },
             })}
             render={(triggerProps) => (
-              <Tooltip content="Keyboard-navigable asset directory (typeahead enabled)">
+              <Tooltip content="Browse map assets">
                 <button
                   type="button"
                   {...triggerProps}
@@ -1607,11 +1593,10 @@ export function TacticalGraph({
             <PopoverArrow />
             <div className="sbx-m2a-card-head">
               <PopoverTitle>Map Asset Directory</PopoverTitle>
-              <PopoverClose aria-label="Close asset directory">Close</PopoverClose>
+              <PopoverClose aria-label="Close asset directory">
+                <IconClose size={11} />
+              </PopoverClose>
             </div>
-            <PopoverDescription>
-              Use Arrow keys or type a service name to jump directly to an asset.
-            </PopoverDescription>
             <div
               className="sbx-m2a-asset-index-list"
               role="listbox"
@@ -1861,7 +1846,7 @@ export function TacticalGraph({
             <div className="sbx-m2a-card-head">
               <div style={{ minWidth: 0 }}>
                 <div className="sbx-m2a-card-title">{hoverCardNode.label}</div>
-                <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                   {hoverCardNode.asset_type}
                   {hoverCardNode.environment ? ` · ${hoverCardNode.environment}` : ''}
                   {hoverCardNode.internet_facing ? ' · internet-facing' : ''}
@@ -1887,18 +1872,42 @@ export function TacticalGraph({
                   {hoverCardNode.active_stories} stories · {hoverCardNode.anomaly_count} anom
                 </span>
               </div>
-              <div className="sbx-m2a-kv">
-                <span className="sbx-m2a-kv-k">Throughput / Errors</span>
-                <span className="sbx-m2a-kv-v tabular">
-                  {formatCompactCount(hoverCardNode.calls)} req ({hoverCardNode.error_rate.toFixed(1)}% err)
-                </span>
-              </div>
-              <div className="sbx-m2a-kv">
-                <span className="sbx-m2a-kv-k">Latency / Integrity</span>
-                <span className="sbx-m2a-kv-v tabular">
-                  p95 {formatCompactMs(hoverCardNode.p95_ms)} · {hoverCardNode.drift_status ?? 'ok'}
-                </span>
-              </div>
+              {hoverCardNode.asset_type === 'repo' ? (
+                <>
+                  <div className="sbx-m2a-kv">
+                    <span className="sbx-m2a-kv-k">Open Findings</span>
+                    <span className="sbx-m2a-kv-v tabular">
+                      {formatCompactCount(
+                        Object.values(hoverCardNode.posture_counts ?? {}).reduce(
+                          (sum, c) => sum + (Number.isFinite(c) ? c : 0),
+                          0
+                        )
+                      )}
+                    </span>
+                  </div>
+                  <div className="sbx-m2a-kv">
+                    <span className="sbx-m2a-kv-k">Scan Pillars</span>
+                    <span className="sbx-m2a-kv-v tabular">
+                      {postureSummary(hoverCardNode.posture_counts) || 'clean'}
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="sbx-m2a-kv">
+                    <span className="sbx-m2a-kv-k">Throughput / Errors</span>
+                    <span className="sbx-m2a-kv-v tabular">
+                      {formatCompactCount(hoverCardNode.calls)} req ({hoverCardNode.error_rate.toFixed(1)}% err)
+                    </span>
+                  </div>
+                  <div className="sbx-m2a-kv">
+                    <span className="sbx-m2a-kv-k">Latency / Integrity</span>
+                    <span className="sbx-m2a-kv-v tabular">
+                      p95 {formatCompactMs(hoverCardNode.p95_ms)} · {hoverCardNode.drift_status ?? 'ok'}
+                    </span>
+                  </div>
+                </>
+              )}
             </div>
 
             {postureEntries(hoverCardNode.posture_counts).length > 0 && (
@@ -1940,12 +1949,14 @@ export function TacticalGraph({
                   {nodeById.get(selectedEdge.source)?.label ?? selectedEdge.source} →{' '}
                   {nodeById.get(selectedEdge.target)?.label ?? selectedEdge.target}
                 </PopoverTitle>
-                <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                   Edge kind: {selectedEdge.kind}
                   {selectedEdge.anomalous ? ' · ANOMALOUS' : ''}
                 </div>
               </div>
-              <PopoverClose aria-label="Close edge details">Close</PopoverClose>
+              <PopoverClose aria-label="Close edge details">
+                <IconClose size={11} />
+              </PopoverClose>
             </div>
             <div className="sbx-m2a-kv-grid">
               <div className="sbx-m2a-kv">
@@ -2112,7 +2123,7 @@ export function TacticalGraph({
                     key={`${col.x}-${col.label}`}
                     x={col.x + 2}
                     y={22}
-                    fontSize={10.5}
+                    fontSize={11}
                     fontWeight={600}
                     letterSpacing="0.04em"
                     fill="var(--text-muted)"
@@ -2277,7 +2288,7 @@ export function TacticalGraph({
                         className="sbx-topo-card"
                         width={NODE_W}
                         height={NODE_H}
-                        rx={7}
+                        rx={6}
                         fill={isSelected ? 'var(--bg-hover)' : 'var(--bg-elevated)'}
                         stroke={statusStroke(node, isSelected)}
                         strokeWidth={isSelected ? 2 : 1.3}
@@ -2315,7 +2326,7 @@ export function TacticalGraph({
                             x={Math.max(46, rightTag.text.length * 6.2 + 12) / 2}
                             y={11.5}
                             textAnchor="middle"
-                            fontSize={9.5}
+                            fontSize={10}
                             fontWeight={600}
                             fontFamily="var(--font-mono)"
                             fill={rightTag.color}
@@ -2330,7 +2341,7 @@ export function TacticalGraph({
                         aria-hidden="true"
                         x={14}
                         y={46}
-                        fontSize={10.5}
+                        fontSize={11}
                         fontFamily="var(--font-mono)"
                         fill="var(--text-secondary)"
                       >
@@ -2435,7 +2446,7 @@ export function TacticalGraph({
                         x={0}
                         y={3.5}
                         textAnchor="middle"
-                        fontSize={9.5}
+                        fontSize={10}
                         fontWeight={600}
                         fontFamily="var(--font-mono)"
                         fill={

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -119,6 +118,14 @@ func NewEngine(metaStore *meta.Store, cfg *config.Config, webhook *WebhookDispat
 		runtimes:      make(map[string]*tenantRuntime),
 		webhooks:      make(map[string][]WebhookTarget),
 	}, nil
+}
+
+// Close drains any background webhook worker pool cleanly.
+func (e *Engine) Close() error {
+	if e != nil && e.webhook != nil {
+		e.webhook.Close()
+	}
+	return nil
 }
 
 // SetClock overrides the wall-clock source (used for deterministic EntityRisk decay tests).
@@ -606,24 +613,29 @@ func (e *Engine) finalizeBatch(
 	for _, item := range pending {
 		sig := item.sig
 		suppNS := int64(item.rule.Suppression)
+		var sinceTS int64
 		if suppNS > 0 {
 			if prevTS, dup := seenBatchDedup[sig.DedupKey]; dup && sig.Timestamp-prevTS <= suppNS {
 				continue
 			}
-			dupSig, err := e.meta.FindOpenDuplicateSignal(ctx, tenantID, sig.DedupKey, sig.Timestamp-suppNS)
-			if err != nil {
-				return emitted, err
+			sinceTS = sig.Timestamp - suppNS
+			if sinceTS <= 0 {
+				sinceTS = 1
 			}
+		}
+
+		inserted, dupSig, err := e.meta.InsertSignalWithDedup(ctx, sig, sinceTS)
+		if err != nil {
+			return emitted, err
+		}
+		if !inserted {
 			if dupSig != nil {
 				seenBatchDedup[sig.DedupKey] = dupSig.Timestamp
-				continue
 			}
+			continue
 		}
 		seenBatchDedup[sig.DedupKey] = sig.Timestamp
 
-		if err := e.meta.InsertSignal(ctx, sig); err != nil {
-			return emitted, err
-		}
 		if err := e.applySignalEntityRisk(ctx, sig, nowNS); err != nil {
 			return emitted, err
 		}
@@ -1091,51 +1103,8 @@ func (e *Engine) applySignalEntityRisk(ctx context.Context, sig model.SecuritySi
 	if nowNS > evalTS {
 		evalTS = nowNS
 	}
-
-	existing, err := e.meta.GetEntityRisk(ctx, sig.TenantID, sig.EntityType, sig.EntityID)
-	if err != nil && !errors.Is(err, meta.ErrNotFound) {
-		return err
-	}
-
 	delta := SeverityWeight(sig.Severity)
-	if existing == nil {
-		score := math.Min(maxEntityRiskScore, delta)
-		return e.meta.UpsertEntityRisk(ctx, model.EntityRisk{
-			TenantID:    sig.TenantID,
-			EntityType:  sig.EntityType,
-			EntityID:    sig.EntityID,
-			Score:       score,
-			SignalCount: 1,
-			LastSeenTS:  sig.Timestamp,
-			RecentRules: []string{sig.RuleID},
-			UpdatedAt:   evalTS,
-		})
-	}
-
-	baseTS := existing.UpdatedAt
-	if baseTS == 0 {
-		baseTS = existing.LastSeenTS
-	}
-	if evalTS < baseTS {
-		evalTS = baseTS
-	}
-	decayed := DecayScore(existing.Score, baseTS, evalTS)
-	newScore := math.Min(maxEntityRiskScore, decayed+delta)
-	lastSeen := existing.LastSeenTS
-	if sig.Timestamp > lastSeen {
-		lastSeen = sig.Timestamp
-	}
-
-	return e.meta.UpsertEntityRisk(ctx, model.EntityRisk{
-		TenantID:    sig.TenantID,
-		EntityType:  sig.EntityType,
-		EntityID:    sig.EntityID,
-		Score:       newScore,
-		SignalCount: existing.SignalCount + 1,
-		LastSeenTS:  lastSeen,
-		RecentRules: prependRecentRule(existing.RecentRules, sig.RuleID),
-		UpdatedAt:   evalTS,
-	})
+	return e.meta.ApplySignalEntityRisk(ctx, sig, delta, evalTS, maxEntityRiskScore)
 }
 
 func buildSecuritySignal(tenantID string, rule *CompiledRule, hit *rawSignalMatch) model.SecuritySignal {

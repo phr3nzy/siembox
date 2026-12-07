@@ -1033,30 +1033,32 @@ describe('Virtual Commander Command Center UI & SIEM Webhooks (Task 9)', () => {
     });
   });
 
-  it('renders admin Webhooks tab at /siem/webhooks with masked URLs, test delivery, and read-only lock for demo sessions', async () => {
-    // 1. Demo session -> clean read-only admin lock
+  it('redirects /siem/webhooks to Settings -> Alerts with masked URLs, test delivery, and read-only lock for demo sessions', async () => {
+    // 1. Demo session -> clean read-only admin lock in Settings -> Alerts
     const demoMock = createCommandMock({ isAdmin: false });
     vi.stubGlobal('fetch', demoMock.fetchImpl);
 
     window.history.replaceState(null, '', '/siem/webhooks');
     const { unmount } = render(<App />);
 
-    expect(await screen.findByTestId('siem-webhooks-readonly-lock')).toBeInTheDocument();
-    expect(screen.getByText(/Admin access required/i)).toBeInTheDocument();
+    const demoDialog = await screen.findByRole('dialog', { name: /Workspace Settings/i });
+    expect(await within(demoDialog).findByTestId('settings-alerts-readonly')).toBeInTheDocument();
+    expect(within(demoDialog).getByText(/Read-only demo\./i)).toBeInTheDocument();
     unmount();
 
-    // 2. Admin session -> masked URLs, create webhook, send test sitrep, delete webhook
+    // 2. Admin session -> masked URLs, create webhook, send test sitrep
     const adminMock = createCommandMock({ isAdmin: true });
     vi.stubGlobal('fetch', adminMock.fetchImpl);
 
     window.history.replaceState(null, '', '/siem/webhooks');
     render(<App />);
 
+    const adminDialog = await screen.findByRole('dialog', { name: /Workspace Settings/i });
     expect(
-      await screen.findByText('https://hooks.slack.com/services/T12345/B67890/***')
+      await within(adminDialog).findByText('https://hooks.slack.com/services/T12345/B67890/***')
     ).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /Send Test Sitrep/i }));
+    fireEvent.click(within(adminDialog).getByRole('button', { name: /Test webhook SOC Slack/i }));
     await waitFor(() => {
       expect(
         adminMock.calls.some(
@@ -1065,20 +1067,20 @@ describe('Virtual Commander Command Center UI & SIEM Webhooks (Task 9)', () => {
       ).toBe(true);
     });
 
-    fireEvent.change(screen.getByLabelText(/Webhook Name/i), {
+    fireEvent.change(within(adminDialog).getByLabelText('Settings Webhook Name'), {
       target: { value: 'SecOps Discord' },
     });
-    fireEvent.change(screen.getByLabelText(/Destination URL/i), {
+    fireEvent.change(within(adminDialog).getByLabelText('Settings Webhook URL'), {
       target: { value: 'https://discord.com/api/webhooks/999/test-token-placeholder' },
     });
-    fireEvent.click(screen.getByRole('button', { name: /Add Webhook/i }));
+    fireEvent.click(within(adminDialog).getByRole('button', { name: /Add Webhook/i }));
 
     await waitFor(() => {
       expect(
         adminMock.calls.some((c) => c.method === 'POST' && c.path === '/api/v1/admin/webhooks')
       ).toBe(true);
     });
-    expect(await screen.findByText('SecOps Discord')).toBeInTheDocument();
+    expect(await within(adminDialog).findByText('SecOps Discord')).toBeInTheDocument();
   });
 
   it('redirects /command -> /posture seamlessly, renders Siembox SVG logo, supports Ctrl+wheel cursor-focal zoom, pan, pinch, toolbar controls, fullscreen, zoom-compensated drag, and equal-height expandable Asset Inspector cards', async () => {

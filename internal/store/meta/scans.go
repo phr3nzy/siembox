@@ -1098,6 +1098,7 @@ func (s *Store) GetScanSummaryForBranch(ctx context.Context, tenantID, branchSco
 
 	s.cache.scanMu.Lock()
 	if s.cache.scanGen.Load() == gen {
+		evictMetaCacheIfAtCap(s.cache.summaries)
 		s.cache.summaries[cacheKey] = cachedScanSummary{
 			gen: gen,
 			val: cloneScanSummary(sum),

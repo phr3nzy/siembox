@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/phr3nzy/siembox/internal/model"
@@ -22,6 +23,19 @@ import (
 
 // ErrBlockedWebhookIP is returned when an outbound webhook resolves to a forbidden private, loopback, or metadata IP.
 var ErrBlockedWebhookIP = errors.New("siem: webhook target resolves to blocked private/loopback/link-local IP")
+
+// ErrWebhookCircuitOpen is returned when a webhook target has tripped its per-target circuit breaker.
+var ErrWebhookCircuitOpen = errors.New("siem: webhook circuit breaker open")
+
+const (
+	webhookWorkerCount        = 4
+	webhookQueueSize          = 256
+	webhookMaxRetries         = 2
+	webhookRetryBaseDelay     = 50 * time.Millisecond
+	webhookCBFailureThreshold = 5
+	webhookCBCooldown         = 60 * time.Second
+	maxWebhookCBEntries       = 4096
+)
 
 var blockedWebhookPrefixes = func() []netip.Prefix {
 	cidrs := []string{
@@ -36,10 +50,12 @@ var blockedWebhookPrefixes = func() []netip.Prefix {
 		"240.0.0.0/4",        // Reserved / Broadcast
 		"::/128",             // IPv6 Unspecified
 		"::1/128",            // IPv6 Loopback
+		"64:ff9b::/96",       // NAT64 Well-Known Prefix (RFC6052)
 		"fe80::/10",          // IPv6 Link-local
 		"fc00::/7",           // IPv6 Unique Local Address (ULA)
 		"ff00::/8",           // IPv6 Multicast
 		"100::/64",           // Discard-Only (RFC6666)
+		"198.18.0.0/15",      // Benchmarking (RFC2544)
 	}
 	out := make([]netip.Prefix, 0, len(cidrs))
 	for _, raw := range cidrs {
@@ -60,10 +76,36 @@ type WebhookTarget struct {
 	MinSeverity string `json:"min_severity,omitempty"`
 }
 
-// WebhookDispatcher delivers HMAC-SHA256 signed webhook payloads over a DNS-pinning SSRF-safe HTTP transport.
+type circuitState struct {
+	failures  int
+	openUntil time.Time
+}
+
+type webhookJob struct {
+	ctx       context.Context
+	isEvent   bool
+	targetURL string
+	secret    string
+	payload   any
+	eventType string
+	hook      model.AlertWebhook
+}
+
+// WebhookDispatcher delivers HMAC-SHA256 signed webhook payloads over a DNS-pinning SSRF-safe HTTP transport
+// with a bounded 4-worker pool, exponential retries, per-webhook circuit breaker, and clean shutdown drain.
 type WebhookDispatcher struct {
 	allowPrivate bool
 	client       *http.Client
+
+	cbMu     sync.Mutex
+	cbStates map[string]*circuitState
+	nowFn    func() time.Time
+
+	workersOnce sync.Once
+	jobCh       chan webhookJob
+	wg          sync.WaitGroup
+	closeMu     sync.RWMutex
+	closed      bool
 }
 
 // NewSafeWebhookClient constructs a WebhookDispatcher with DNS-pinning DialContext and SSRF IP range enforcement.
@@ -155,6 +197,9 @@ func NewSafeWebhookClientWithResolver(
 
 	return &WebhookDispatcher{
 		allowPrivate: allowPrivate,
+		cbStates:     make(map[string]*circuitState),
+		nowFn:        time.Now,
+		jobCh:        make(chan webhookJob, webhookQueueSize),
 		client: &http.Client{
 			Timeout:   timeout,
 			Transport: transport,
@@ -163,6 +208,201 @@ func NewSafeWebhookClientWithResolver(
 			},
 		},
 	}
+}
+
+func (w *WebhookDispatcher) startWorkers() {
+	for i := 0; i < webhookWorkerCount; i++ {
+		w.wg.Add(1)
+		go func() {
+			defer w.wg.Done()
+			for job := range w.jobCh {
+				ctx := job.ctx
+				if ctx == nil {
+					ctx = context.Background()
+				}
+				if job.isEvent {
+					_, _ = w.DispatchEvent(ctx, job.hook, job.eventType, job.payload)
+				} else {
+					_ = w.Send(ctx, job.targetURL, job.secret, job.payload)
+				}
+			}
+		}()
+	}
+}
+
+// EnqueueSignal submits a SecuritySignal delivery job to the bounded 4-worker pool, returning false if full or closed.
+func (w *WebhookDispatcher) EnqueueSignal(ctx context.Context, targetURL, secret string, sig model.SecuritySignal) bool {
+	if w == nil || w.client == nil {
+		return false
+	}
+	w.closeMu.RLock()
+	defer w.closeMu.RUnlock()
+	if w.closed {
+		return false
+	}
+	w.workersOnce.Do(w.startWorkers)
+	jobCtx := context.Background()
+	if ctx != nil {
+		jobCtx = context.WithoutCancel(ctx)
+	}
+	select {
+	case w.jobCh <- webhookJob{ctx: jobCtx, targetURL: targetURL, secret: secret, payload: sig}:
+		return true
+	default:
+		return false
+	}
+}
+
+// EnqueueEvent submits an AlertWebhook event delivery job to the bounded 4-worker pool, returning false if full or closed.
+func (w *WebhookDispatcher) EnqueueEvent(ctx context.Context, target model.AlertWebhook, eventType string, payload any) bool {
+	if w == nil || w.client == nil {
+		return false
+	}
+	w.closeMu.RLock()
+	defer w.closeMu.RUnlock()
+	if w.closed {
+		return false
+	}
+	w.workersOnce.Do(w.startWorkers)
+	jobCtx := context.Background()
+	if ctx != nil {
+		jobCtx = context.WithoutCancel(ctx)
+	}
+	select {
+	case w.jobCh <- webhookJob{ctx: jobCtx, isEvent: true, hook: target, eventType: eventType, payload: payload}:
+		return true
+	default:
+		return false
+	}
+}
+
+// Close closes the worker queue and drains all queued and in-flight webhook deliveries cleanly.
+func (w *WebhookDispatcher) Close() {
+	if w == nil {
+		return
+	}
+	w.closeMu.Lock()
+	if w.closed {
+		w.closeMu.Unlock()
+		return
+	}
+	w.closed = true
+	close(w.jobCh)
+	w.closeMu.Unlock()
+	w.wg.Wait()
+}
+
+func (w *WebhookDispatcher) allowCircuit(targetURL string) error {
+	key := strings.TrimSpace(targetURL)
+	if key == "" {
+		return nil
+	}
+	now := w.nowFn()
+	w.cbMu.Lock()
+	defer w.cbMu.Unlock()
+	if st, ok := w.cbStates[key]; ok && !st.openUntil.IsZero() && now.Before(st.openUntil) {
+		return fmt.Errorf("%w: %s", ErrWebhookCircuitOpen, key)
+	}
+	return nil
+}
+
+func (w *WebhookDispatcher) recordCircuitSuccess(targetURL string) {
+	key := strings.TrimSpace(targetURL)
+	if key == "" {
+		return
+	}
+	w.cbMu.Lock()
+	if st, ok := w.cbStates[key]; ok {
+		st.failures = 0
+		st.openUntil = time.Time{}
+	}
+	w.cbMu.Unlock()
+}
+
+func (w *WebhookDispatcher) recordCircuitFailure(targetURL string) {
+	key := strings.TrimSpace(targetURL)
+	if key == "" {
+		return
+	}
+	now := w.nowFn()
+	w.cbMu.Lock()
+	defer w.cbMu.Unlock()
+	if len(w.cbStates) >= maxWebhookCBEntries {
+		for k, st := range w.cbStates {
+			if st.failures == 0 || (!st.openUntil.IsZero() && !now.Before(st.openUntil)) {
+				delete(w.cbStates, k)
+			}
+		}
+	}
+	st, ok := w.cbStates[key]
+	if !ok {
+		st = &circuitState{}
+		w.cbStates[key] = st
+	}
+	st.failures++
+	if st.failures >= webhookCBFailureThreshold {
+		st.openUntil = now.Add(webhookCBCooldown)
+	}
+}
+
+func shouldRetryWebhook(statusCode int, err error) bool {
+	if err != nil {
+		if errors.Is(err, ErrBlockedWebhookIP) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return false
+		}
+		return true
+	}
+	return statusCode == http.StatusTooManyRequests || statusCode >= 500
+}
+
+func (w *WebhookDispatcher) doRequestWithRetry(ctx context.Context, targetURL string, buildReq func() (*http.Request, error)) (int, error) {
+	if err := w.allowCircuit(targetURL); err != nil {
+		return 0, err
+	}
+	var (
+		lastCode int
+		lastErr  error
+	)
+	for attempt := 0; attempt <= webhookMaxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		req, err := buildReq()
+		if err != nil {
+			return 0, err
+		}
+		resp, doErr := w.client.Do(req)
+		if doErr == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			lastCode = resp.StatusCode
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				w.recordCircuitSuccess(targetURL)
+				return resp.StatusCode, nil
+			}
+			lastErr = fmt.Errorf("siem: webhook returned HTTP %d", resp.StatusCode)
+		} else {
+			lastCode = 0
+			lastErr = doErr
+		}
+
+		if attempt < webhookMaxRetries && shouldRetryWebhook(lastCode, doErr) {
+			delay := webhookRetryBaseDelay << attempt
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return lastCode, ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
+		break
+	}
+	if !errors.Is(lastErr, ErrBlockedWebhookIP) {
+		w.recordCircuitFailure(targetURL)
+	}
+	return lastCode, lastErr
 }
 
 func isBlockedWebhookIP(ip netip.Addr) bool {
@@ -232,29 +472,19 @@ func (w *WebhookDispatcher) Send(ctx context.Context, targetURL string, secret s
 		}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "Siembox-Webhook/1.0")
-	if secret != "" {
-		req.Header.Set("X-Siembox-Signature", ComputeWebhookSignature(secret, body))
-	}
-
-	resp, err := w.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("siem: webhook returned HTTP %d", resp.StatusCode)
-	}
-	return nil
+	_, err = w.doRequestWithRetry(ctx, u.String(), func() (*http.Request, error) {
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
+		if rErr != nil {
+			return nil, rErr
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "Siembox-Webhook/1.0")
+		if secret != "" {
+			req.Header.Set("X-Siembox-Signature", ComputeWebhookSignature(secret, body))
+		}
+		return req, nil
+	})
+	return err
 }
 
 // SendSignal delivers a SecuritySignal to targetURL signed with secret.
@@ -271,21 +501,58 @@ func ValidateWebhookURL(rawURL string, allowPrivate bool) error {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return fmt.Errorf("siem: unsupported webhook scheme %q (expected http or https)", u.Scheme)
 	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
 	if host == "" {
 		return errors.New("siem: webhook url missing hostname")
 	}
 	if !allowPrivate {
-		if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || host == "metadata.google.internal" || host == "metadata" {
+		if host == "localhost" ||
+			strings.HasSuffix(host, ".localhost") ||
+			strings.HasSuffix(host, ".local") ||
+			strings.HasSuffix(host, ".internal") ||
+			host == "metadata.google.internal" ||
+			host == "metadata" {
 			return fmt.Errorf("%w: %s", ErrBlockedWebhookIP, host)
 		}
 		if ip, err := netip.ParseAddr(host); err == nil {
 			if isBlockedWebhookIP(ip) {
 				return fmt.Errorf("%w: %s", ErrBlockedWebhookIP, host)
 			}
+		} else if isObfuscatedNumericIP(host) {
+			return fmt.Errorf("%w: %s", ErrBlockedWebhookIP, host)
 		}
 	}
 	return nil
+}
+
+func isObfuscatedNumericIP(host string) bool {
+	parts := strings.Split(host, ".")
+	if len(parts) == 0 || len(parts) > 4 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		if strings.HasPrefix(part, "0x") {
+			if len(part) == 2 {
+				return false
+			}
+			for i := 2; i < len(part); i++ {
+				c := part[i]
+				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+					return false
+				}
+			}
+			continue
+		}
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // MaskWebhookURL redacts bearer path tokens (Slack/Discord), userinfo, and query values for safe API display.
@@ -519,28 +786,18 @@ func (w *WebhookDispatcher) DispatchEvent(ctx context.Context, target model.Aler
 		return 0, fmt.Errorf("siem: marshal %s webhook payload: %w", target.Provider, err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSpace(target.URL), bytes.NewReader(body))
-	if err != nil {
-		return 0, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "Siembox-Webhook/1.6")
-	req.Header.Set("X-Siembox-Event", eventType)
-	if signHMAC {
-		req.Header.Set("X-Siembox-Signature", ComputeWebhookSignature(target.Secret, body))
-	}
-
-	resp, err := w.client.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.StatusCode, fmt.Errorf("siem: webhook returned HTTP %d", resp.StatusCode)
-	}
-	return resp.StatusCode, nil
+	targetURL := strings.TrimSpace(target.URL)
+	return w.doRequestWithRetry(ctx, targetURL, func() (*http.Request, error) {
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
+		if rErr != nil {
+			return nil, rErr
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "Siembox-Webhook/1.6")
+		req.Header.Set("X-Siembox-Event", eventType)
+		if signHMAC {
+			req.Header.Set("X-Siembox-Signature", ComputeWebhookSignature(target.Secret, body))
+		}
+		return req, nil
+	})
 }

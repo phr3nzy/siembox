@@ -1,5 +1,6 @@
 import {
   computeAuditHash,
+  computeWebhookSignature,
   GENESIS_AUDIT_HASH,
   hashPasswordPBKDF2,
   randomId,
@@ -11,6 +12,7 @@ import {
   type SecretVault,
 } from './crypto';
 import { validateBaseURL } from './integrations';
+import { isReDoSProne } from './siql';
 import type { BlobStorage } from './storage';
 import {
   asNum,
@@ -109,6 +111,32 @@ export const BUILTIN_SIEM_RULES: SiemRule[] = [
 
 // --- Forever-Immutable SHA-256 Hash-Chained Audit Log ---
 
+const auditMutexBySql = new WeakMap<SqlAdapter, Map<string, Promise<unknown>>>();
+
+function withTenantAuditMutex<T>(
+  sql: SqlAdapter,
+  tenantId: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  let byTenant = auditMutexBySql.get(sql);
+  if (!byTenant) {
+    byTenant = new Map();
+    auditMutexBySql.set(sql, byTenant);
+  }
+  const prev = byTenant.get(tenantId) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  const tail = next.then(
+    () => {
+      if (byTenant!.get(tenantId) === tail) byTenant!.delete(tenantId);
+    },
+    () => {
+      if (byTenant!.get(tenantId) === tail) byTenant!.delete(tenantId);
+    }
+  );
+  byTenant.set(tenantId, tail);
+  return next;
+}
+
 export async function appendAuditLog(
   sql: SqlAdapter,
   input: {
@@ -127,91 +155,93 @@ export async function appendAuditLog(
   }
 ): Promise<AuditLogEntry> {
   const tenantId = input.tenant_id.trim();
-  const timestamp = nowNs();
-  const id = randomId();
-  const actorType = (input.actor_type || 'system').trim().toLowerCase();
-  const actorId = scrubAuditString(input.actor_id || '');
-  const actorName = scrubAuditString(input.actor_name || '');
-  const role = input.role || '';
-  const action = input.action.trim();
-  const resourceType = input.resource_type || '';
-  const resourceId = scrubAuditString(input.resource_id || '');
-  const status = (input.status || 'ok').trim().toLowerCase();
-  const ip = input.ip || '';
-  const beforeStr =
-    input.before === undefined || input.before === null
-      ? ''
-      : scrubAuditJSON(typeof input.before === 'string' ? input.before : JSON.stringify(input.before));
-  const afterStr =
-    input.after === undefined || input.after === null
-      ? ''
-      : scrubAuditJSON(typeof input.after === 'string' ? input.after : JSON.stringify(input.after));
+  return withTenantAuditMutex(sql, tenantId, async () => {
+    const timestamp = nowNs();
+    const id = randomId();
+    const actorType = (input.actor_type || 'system').trim().toLowerCase();
+    const actorId = scrubAuditString(input.actor_id || '');
+    const actorName = scrubAuditString(input.actor_name || '');
+    const role = input.role || '';
+    const action = input.action.trim();
+    const resourceType = input.resource_type || '';
+    const resourceId = scrubAuditString(input.resource_id || '');
+    const status = (input.status || 'ok').trim().toLowerCase();
+    const ip = input.ip || '';
+    const beforeStr =
+      input.before === undefined || input.before === null
+        ? ''
+        : scrubAuditJSON(typeof input.before === 'string' ? input.before : JSON.stringify(input.before));
+    const afterStr =
+      input.after === undefined || input.after === null
+        ? ''
+        : scrubAuditJSON(typeof input.after === 'string' ? input.after : JSON.stringify(input.after));
 
-  const last = sql.exec<{ seq: number; entry_hash: string }>(
-    `SELECT seq, entry_hash FROM audit_logs WHERE tenant_id = ? ORDER BY seq DESC LIMIT 1`,
-    tenantId
-  )[0];
+    const last = sql.exec<{ seq: number; entry_hash: string }>(
+      `SELECT seq, entry_hash FROM audit_logs WHERE tenant_id = ? ORDER BY seq DESC LIMIT 1`,
+      tenantId
+    )[0];
 
-  const seq = last ? asNum(last.seq) + 1 : 1;
-  const prevHash = last ? asStr(last.entry_hash) : GENESIS_AUDIT_HASH;
-  const entryHash = await computeAuditHash({
-    prev_hash: prevHash,
-    seq,
-    timestamp,
-    actor_type: actorType,
-    actor_id: actorId,
-    action,
-    resource_type: resourceType,
-    resource_id: resourceId,
-    status,
-    before_json: beforeStr,
-    after_json: afterStr,
+    const seq = last ? asNum(last.seq) + 1 : 1;
+    const prevHash = last ? asStr(last.entry_hash) : GENESIS_AUDIT_HASH;
+    const entryHash = await computeAuditHash({
+      prev_hash: prevHash,
+      seq,
+      timestamp,
+      actor_type: actorType,
+      actor_id: actorId,
+      action,
+      resource_type: resourceType,
+      resource_id: resourceId,
+      status,
+      before_json: beforeStr,
+      after_json: afterStr,
+    });
+
+    sql.exec(
+      `INSERT INTO audit_logs (
+        id, tenant_id, seq, timestamp, actor_type, actor_id, actor_name, role,
+        action, resource_type, resource_id, status, ip, before_json, after_json,
+        prev_hash, entry_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      tenantId,
+      seq,
+      timestamp,
+      actorType,
+      actorId,
+      actorName,
+      role,
+      action,
+      resourceType,
+      resourceId,
+      status,
+      ip,
+      beforeStr,
+      afterStr,
+      prevHash,
+      entryHash
+    );
+
+    return {
+      id,
+      tenant_id: tenantId,
+      seq,
+      timestamp,
+      actor_type: actorType,
+      actor_id: actorId,
+      actor_name: actorName,
+      role,
+      action,
+      resource_type: resourceType,
+      resource_id: resourceId,
+      status,
+      ip: ip || undefined,
+      before_json: beforeStr || undefined,
+      after_json: afterStr || undefined,
+      prev_hash: prevHash,
+      entry_hash: entryHash,
+    };
   });
-
-  sql.exec(
-    `INSERT INTO audit_logs (
-      id, tenant_id, seq, timestamp, actor_type, actor_id, actor_name, role,
-      action, resource_type, resource_id, status, ip, before_json, after_json,
-      prev_hash, entry_hash
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    id,
-    tenantId,
-    seq,
-    timestamp,
-    actorType,
-    actorId,
-    actorName,
-    role,
-    action,
-    resourceType,
-    resourceId,
-    status,
-    ip,
-    beforeStr,
-    afterStr,
-    prevHash,
-    entryHash
-  );
-
-  return {
-    id,
-    tenant_id: tenantId,
-    seq,
-    timestamp,
-    actor_type: actorType,
-    actor_id: actorId,
-    actor_name: actorName,
-    role,
-    action,
-    resource_type: resourceType,
-    resource_id: resourceId,
-    status,
-    ip: ip || undefined,
-    before_json: beforeStr || undefined,
-    after_json: afterStr || undefined,
-    prev_hash: prevHash,
-    entry_hash: entryHash,
-  };
 }
 
 export async function recordPrincipalAudit(
@@ -405,12 +435,190 @@ function flattenObj(
 
 export type TailBroadcastFn = (signal: string, record: Record<string, unknown>) => void;
 
+export interface SiemEvalContext {
+  vault?: SecretVault;
+  fetchImpl?: typeof fetch;
+  allowPrivate?: boolean;
+  scheduleBackground?: (p: Promise<unknown>) => void;
+}
+
+const SIGNAL_DEDUP_WINDOW_NS = 15 * 60 * 1e9;
+
+function siemSeverityRank(sev: string): number {
+  switch (sev.trim().toLowerCase()) {
+    case 'critical':
+      return 4;
+    case 'high':
+      return 3;
+    case 'medium':
+      return 2;
+    default:
+      return 1;
+  }
+}
+
+export class QuotaExceededError extends Error {
+  constructor(used: number, quota: number) {
+    super(`tenant storage quota exceeded (${used} / ${quota} bytes)`);
+    this.name = 'QuotaExceededError';
+  }
+}
+
+export function computeTenantStorageUsage(
+  sql: SqlAdapter,
+  tenantId: string,
+  blobs?: BlobStorage
+): {
+  storageBytes: number;
+  rawBytes: number;
+  tenantTableBytes: number;
+  telemetryHotBytes: number;
+  blobByKind: ReturnType<BlobStorage['statsByKind']>;
+  logCount: number;
+  spanCount: number;
+  metricCount: number;
+  logsRawBytes: number;
+  spansRawBytes: number;
+  metricsRawBytes: number;
+} {
+  const blobByKind = blobs
+    ? blobs.statsByKind(tenantId)
+    : (() => {
+        const rows = sql.exec<{ kind: string; cnt: number; raw_sum: number; stored_sum: number }>(
+          `SELECT kind, COUNT(*) AS cnt, COALESCE(SUM(raw_bytes), 0) AS raw_sum, COALESCE(SUM(stored_bytes), 0) AS stored_sum
+           FROM blob_store WHERE tenant_id = ? GROUP BY kind`,
+          tenantId
+        );
+        const mk = () => ({
+          backend: 'local' as const,
+          r2_bound: false,
+          blob_count: 0,
+          raw_bytes: 0,
+          stored_bytes: 0,
+        });
+        const all = mk();
+        const telemetry = mk();
+        const scans = mk();
+        for (const r of rows) {
+          const cnt = asNum(r.cnt);
+          const raw = asNum(r.raw_sum);
+          const stored = asNum(r.stored_sum);
+          all.blob_count += cnt;
+          all.raw_bytes += raw;
+          all.stored_bytes += stored;
+          const dst = asStr(r.kind).toLowerCase() === 'scans' ? scans : telemetry;
+          dst.blob_count += cnt;
+          dst.raw_bytes += raw;
+          dst.stored_bytes += stored;
+        }
+        return { all, telemetry, scans };
+      })();
+
+  const logAgg = sql.exec<{ cnt: number; raw_b: number }>(
+    `SELECT COUNT(*) AS cnt,
+            COALESCE(SUM(LENGTH(body) + LENGTH(attrs) + LENGTH(service) + LENGTH(host) + 48), 0) AS raw_b
+     FROM logs WHERE tenant_id = ?`,
+    tenantId
+  )[0];
+  const spanAgg = sql.exec<{ cnt: number; raw_b: number }>(
+    `SELECT COUNT(*) AS cnt,
+            COALESCE(SUM(LENGTH(operation) + LENGTH(status_msg) + LENGTH(attrs) + LENGTH(events) + LENGTH(service) + LENGTH(host) + 64), 0) AS raw_b
+     FROM spans WHERE tenant_id = ?`,
+    tenantId
+  )[0];
+  const metricAgg = sql.exec<{ cnt: number; raw_b: number }>(
+    `SELECT COUNT(*) AS cnt,
+            COALESCE(SUM(LENGTH(name) + LENGTH(service) + LENGTH(host) + LENGTH(attrs) + 48), 0) AS raw_b
+     FROM metrics WHERE tenant_id = ?`,
+    tenantId
+  )[0];
+  const findingAgg = sql.exec<{ raw_b: number }>(
+    `SELECT COALESCE(SUM(LENGTH(title) + LENGTH(description) + LENGTH(code_snippet) + LENGTH(attrs) + 96), 0) AS raw_b
+     FROM scan_findings WHERE tenant_id = ?`,
+    tenantId
+  )[0];
+  const signalAgg = sql.exec<{ raw_b: number }>(
+    `SELECT COALESCE(SUM(LENGTH(summary) + LENGTH(attrs) + 64), 0) AS raw_b
+     FROM security_signals WHERE tenant_id = ?`,
+    tenantId
+  )[0];
+  const auditAgg = sql.exec<{ raw_b: number }>(
+    `SELECT COALESCE(SUM(LENGTH(action) + LENGTH(before_json) + LENGTH(after_json) + 64), 0) AS raw_b
+     FROM audit_logs WHERE tenant_id = ?`,
+    tenantId
+  )[0];
+  const storyAgg = sql.exec<{ raw_b: number }>(
+    `SELECT COALESCE(SUM(LENGTH(title) + LENGTH(timeline) + 64), 0) AS raw_b
+     FROM attack_stories WHERE tenant_id = ?`,
+    tenantId
+  )[0];
+
+  const logCount = asNum(logAgg?.cnt);
+  const spanCount = asNum(spanAgg?.cnt);
+  const metricCount = asNum(metricAgg?.cnt);
+  const logsRawBytes = logCount > 0 ? Math.max(logCount * 64, asNum(logAgg?.raw_b)) : 0;
+  const spansRawBytes = spanCount > 0 ? Math.max(spanCount * 96, asNum(spanAgg?.raw_b)) : 0;
+  const metricsRawBytes = metricCount > 0 ? Math.max(metricCount * 48, asNum(metricAgg?.raw_b)) : 0;
+  const telemetryHotBytes = logsRawBytes + spansRawBytes + metricsRawBytes;
+  const otherTableBytes =
+    asNum(findingAgg?.raw_b) +
+    asNum(signalAgg?.raw_b) +
+    asNum(auditAgg?.raw_b) +
+    asNum(storyAgg?.raw_b);
+  const tenantTableBytes = telemetryHotBytes + otherTableBytes;
+
+  const storageBytes = blobByKind.all.stored_bytes + tenantTableBytes;
+  const rawBytes = Math.max(blobByKind.all.raw_bytes + tenantTableBytes, storageBytes);
+
+  return {
+    storageBytes,
+    rawBytes,
+    tenantTableBytes,
+    telemetryHotBytes,
+    blobByKind,
+    logCount,
+    spanCount,
+    metricCount,
+    logsRawBytes,
+    spansRawBytes,
+    metricsRawBytes,
+  };
+}
+
+export function assertTenantQuota(
+  sql: SqlAdapter,
+  tenantId: string,
+  incomingBytes: number,
+  blobs?: BlobStorage
+): void {
+  const settings = loadTenantSettings(sql, tenantId);
+  const { storageBytes } = computeTenantStorageUsage(sql, tenantId, blobs);
+  const bytes = Math.max(0, Math.trunc(incomingBytes));
+  if (storageBytes >= settings.quota_bytes || bytes > settings.quota_bytes - storageBytes) {
+    throw new QuotaExceededError(storageBytes, settings.quota_bytes);
+  }
+}
+
 function emitSignalAndRisk(
   sql: SqlAdapter,
   tenantId: string,
   sig: Omit<SecuritySignal, 'id' | 'tenant_id'>,
-  broadcast?: TailBroadcastFn
-): void {
+  broadcast?: TailBroadcastFn,
+  siemCtx?: SiemEvalContext
+): boolean {
+  if (sig.dedup_key) {
+    const dup = sql.exec<{ id: string; timestamp: number }>(
+      `SELECT id, timestamp FROM security_signals
+       WHERE tenant_id = ? AND dedup_key = ? AND status != 'benign'
+       ORDER BY timestamp DESC LIMIT 1`,
+      tenantId,
+      sig.dedup_key
+    )[0];
+    if (dup && Math.abs(sig.timestamp - asNum(dup.timestamp)) <= SIGNAL_DEDUP_WINDOW_NS) {
+      return false;
+    }
+  }
+
   const id = randomId();
   sql.exec(
     `INSERT INTO security_signals (
@@ -470,20 +678,229 @@ function emitSignalAndRisk(
     );
   }
 
-  broadcast?.('signals', { id, tenant_id: tenantId, ...sig });
+  const emittedSignal = { id, tenant_id: tenantId, ...sig };
+  broadcast?.('signals', emittedSignal);
+
+  if (siemCtx?.vault) {
+    const p = dispatchMatchingWebhooks(
+      sql,
+      siemCtx.vault,
+      tenantId,
+      'signal',
+      sig.severity,
+      {
+        event: 'signal',
+        title: sig.rule_title,
+        severity: sig.severity,
+        tenant: tenantId,
+        signal: emittedSignal,
+        sent_at: new Date().toISOString(),
+      },
+      siemCtx.fetchImpl ?? fetch,
+      siemCtx.allowPrivate ?? false
+    ).catch((err) => {
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          component: 'webhook-dispatch',
+          tenant_id: tenantId,
+          error: (err as Error).message,
+        })
+      );
+    });
+    if (siemCtx.scheduleBackground) siemCtx.scheduleBackground(p);
+  }
+  return true;
+}
+
+const RE_SECRET_TELEMETRY = /\b(?:AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|sk_live_[A-Za-z0-9]{16,})\b/;
+
+function parseYamlInlineValue(raw: string): string[] {
+  const s = raw.trim();
+  if (s.startsWith('[') && s.endsWith(']')) {
+    return s
+      .slice(1, -1)
+      .split(',')
+      .map((x) => x.trim().replace(/^["']|["']$/g, ''))
+      .filter(Boolean);
+  }
+  const clean = s.replace(/^["']|["']$/g, '');
+  return clean ? [clean] : [];
+}
+
+function getLogFieldForRule(rec: LogRecord, field: string): string {
+  const f = field.trim();
+  const attrs = rec.attrs ?? {};
+  switch (f.toLowerCase()) {
+    case 'body':
+    case 'message':
+      return rec.body;
+    case 'service':
+      return rec.service;
+    case 'severity':
+    case 'level':
+      return rec.severity;
+    case 'host':
+      return rec.host ?? '';
+    case 'trace_id':
+      return rec.trace_id ?? '';
+    case 'waf_action':
+      return attrs['waf.action'] ?? attrs['cf.waf_action'] ?? '';
+    default:
+      if (f.startsWith('attrs.')) return attrs[f.slice(6)] ?? '';
+      return attrs[f] ?? '';
+  }
+}
+
+function matchFieldCondition(rec: LogRecord, keyExpr: string, values: string[]): boolean {
+  const parts = keyExpr.split('|');
+  const field = parts[0].trim();
+  const mod = (parts[1] ?? '').trim().toLowerCase();
+  const fl = field.toLowerCase();
+
+  if (fl === 'secret_pattern') {
+    return values.some((v) => v.toLowerCase() === 'true') && RE_SECRET_TELEMETRY.test(rec.body);
+  }
+  if (fl === 'behavioral_anomaly') {
+    return false;
+  }
+  if (fl === 'body_contains' || fl === 'contains') {
+    const bodyLow = rec.body.toLowerCase();
+    return values.some((v) => bodyLow.includes(v.toLowerCase()));
+  }
+
+  const actual = getLogFieldForRule(rec, field);
+  const actLow = actual.toLowerCase();
+  if (mod === 'contains') {
+    return values.some((v) => actLow.includes(v.toLowerCase()));
+  }
+  if (mod === 'startswith') {
+    return values.some((v) => actLow.startsWith(v.toLowerCase()));
+  }
+  if (mod === 'endswith') {
+    return values.some((v) => actLow.endsWith(v.toLowerCase()));
+  }
+  if (mod === 're' || mod === 'regex') {
+    return values.some((v) => {
+      if (!v || v.length > 256 || isReDoSProne(v)) return false;
+      try {
+        return new RegExp(v, 'i').test(actual);
+      } catch {
+        return false;
+      }
+    });
+  }
+  return values.some((v) => actLow === v.toLowerCase());
+}
+
+export function matchesSiemYamlDetection(yamlBody: string, rec: LogRecord): boolean {
+  const lines = yamlBody.replace(/\r\n/g, '\n').split('\n');
+  let inDetection = false;
+  let detectionIndent = -1;
+  let conditionExpr = '';
+  const selections = new Map<string, Array<{ key: string; values: string[] }>>();
+  let currentSel = 'selection';
+  let activeKey: { sel: string; idx: number } | null = null;
+  let activeSelIndent = -1;
+
+  for (const rawLine of lines) {
+    const stripped = rawLine.replace(/#.*$/, '');
+    if (!stripped.trim()) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+    const trimmed = stripped.trim();
+
+    if (!inDetection) {
+      if (/^detection:\s*$/i.test(trimmed)) {
+        inDetection = true;
+        detectionIndent = indent;
+      }
+      continue;
+    }
+
+    if (indent <= detectionIndent) {
+      break;
+    }
+
+    if (trimmed.startsWith('- ') && activeKey) {
+      const item = trimmed.slice(2).trim().replace(/^["']|["']$/g, '');
+      const list = selections.get(activeKey.sel);
+      if (list && list[activeKey.idx] && item) {
+        list[activeKey.idx].values.push(item);
+      }
+      continue;
+    }
+
+    const colonIdx = trimmed.indexOf(':');
+    if (colonIdx <= 0) continue;
+    const key = trimmed.slice(0, colonIdx).trim();
+    const rest = trimmed.slice(colonIdx + 1).trim();
+
+    if (key.toLowerCase() === 'condition') {
+      conditionExpr = rest;
+      activeKey = null;
+      continue;
+    }
+
+    if (!rest) {
+      currentSel = key;
+      activeSelIndent = indent;
+      if (!selections.has(currentSel)) selections.set(currentSel, []);
+      activeKey = null;
+      continue;
+    }
+
+    if (activeSelIndent >= 0 && indent <= activeSelIndent) {
+      currentSel = 'selection';
+      activeSelIndent = -1;
+    }
+    if (!selections.has(currentSel)) selections.set(currentSel, []);
+    const arr = selections.get(currentSel)!;
+    const vals = parseYamlInlineValue(rest);
+    arr.push({ key, values: vals });
+    activeKey = { sel: currentSel, idx: arr.length - 1 };
+  }
+
+  if (selections.size === 0) return false;
+
+  const evalSelection = (selName: string): boolean => {
+    const conds = selections.get(selName);
+    if (!conds || conds.length === 0) return false;
+    return conds.every((c) => c.values.length > 0 && matchFieldCondition(rec, c.key, c.values));
+  };
+
+  if (conditionExpr) {
+    const orParts = conditionExpr.split(/\s+or\s+/i);
+    return orParts.some((orPart) =>
+      orPart
+        .split(/\s+and\s+/i)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .every((tok) => {
+          if (tok.toLowerCase().startsWith('not ')) {
+            return !evalSelection(tok.slice(4).trim());
+          }
+          return evalSelection(tok);
+        })
+    );
+  }
+
+  for (const selName of selections.keys()) {
+    if (evalSelection(selName)) return true;
+  }
+  return false;
 }
 
 function evaluateLogForSIEM(
   sql: SqlAdapter,
   tenantId: string,
   rec: LogRecord,
-  broadcast?: TailBroadcastFn
+  broadcast?: TailBroadcastFn,
+  siemCtx?: SiemEvalContext
 ): void {
   const attrs = rec.attrs ?? {};
   const bodyLow = rec.body.toLowerCase();
   const wafAction = (attrs['waf.action'] ?? attrs['cf.waf_action'] ?? '').toLowerCase();
 
-  // Track WAF hourly stats
   if (wafAction) {
     const wafId = attrs['waf.webacl'] || 'cloudflare-edge';
     const hourTs = Math.floor(rec.timestamp / (3600 * 1e9)) * (3600 * 1e9);
@@ -504,99 +921,70 @@ function evaluateLogForSIEM(
     );
   }
 
-  if (wafAction === 'block' || bodyLow.includes('sqli') || bodyLow.includes('sql injection')) {
-    emitSignalAndRisk(
-      sql,
-      tenantId,
-      {
-        timestamp: rec.timestamp,
-        rule_id: 'sbx-waf-sqli-probe',
-        rule_title: 'Edge WAF SQLi / Injection Block',
-        severity: 'high',
-        dedup_key: `waf:${rec.service}:${attrs.src_ip ?? 'edge'}`,
-        status: 'open',
-        mitre_tactics: ['Initial Access'],
-        mitre_techniques: ['T1190'],
-        entity_type: attrs.src_ip ? 'ip' : 'service',
-        entity_id: attrs.src_ip || rec.service,
-        summary: rec.body.slice(0, 280),
-        matched_trace_ids: rec.trace_id ? [rec.trace_id] : [],
-        attrs: { service: rec.service, ...(attrs.src_ip ? { src_ip: attrs.src_ip } : {}) },
-      },
-      broadcast
-    );
-  }
+  const rules = listSiemRules(sql, tenantId);
+  for (const rule of rules) {
+    if (!rule.enabled) continue;
+    if (rule.type === 'anomaly' || rule.id === 'sbx-anomalous-egress') continue;
 
-  if (
-    bodyLow.includes('invalid credentials') ||
-    bodyLow.includes('authentication failed') ||
-    bodyLow.includes('brute force')
-  ) {
-    emitSignalAndRisk(
-      sql,
-      tenantId,
-      {
-        timestamp: rec.timestamp,
-        rule_id: 'sbx-auth-bruteforce',
-        rule_title: 'Repeated Authentication Failure Burst',
-        severity: 'high',
-        dedup_key: `auth:${rec.service}:${attrs.src_ip ?? rec.host ?? 'unknown'}`,
-        status: 'open',
-        mitre_tactics: ['Credential Access'],
-        mitre_techniques: ['T1110'],
-        entity_type: attrs.src_ip ? 'ip' : 'service',
-        entity_id: attrs.src_ip || rec.service,
-        summary: rec.body.slice(0, 280),
-        matched_trace_ids: rec.trace_id ? [rec.trace_id] : [],
-        attrs: { service: rec.service, ...(attrs.src_ip ? { src_ip: attrs.src_ip } : {}) },
-      },
-      broadcast
-    );
-  }
+    let matched = false;
+    let dedupKey = `rule:${rule.id}:${rec.service}:${attrs.src_ip ?? rec.host ?? 'global'}`;
+    let entityType: string = attrs.src_ip ? 'ip' : 'service';
+    let entityId: string = attrs.src_ip || rec.service;
+    let summary = rec.body.slice(0, 280);
+    const sigAttrs: Record<string, string> = {
+      service: rec.service,
+      ...(attrs.src_ip ? { src_ip: attrs.src_ip } : {}),
+    };
 
-  if (/\b(?:AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|sk_live_[A-Za-z0-9]{16,})\b/.test(rec.body)) {
-    emitSignalAndRisk(
-      sql,
-      tenantId,
-      {
-        timestamp: rec.timestamp,
-        rule_id: 'sbx-secret-exposure',
-        rule_title: 'Credential or Secret Pattern in Telemetry',
-        severity: 'critical',
-        dedup_key: `secret:${rec.service}`,
-        status: 'open',
-        mitre_tactics: ['Credential Access'],
-        mitre_techniques: ['T1552'],
-        entity_type: 'service',
-        entity_id: rec.service,
-        summary: `Sensitive credential pattern observed in ${rec.service} log stream (redacted)`,
-        matched_trace_ids: rec.trace_id ? [rec.trace_id] : [],
-        attrs: { service: rec.service },
-      },
-      broadcast
-    );
-  }
+    if (rule.id === 'sbx-waf-sqli-probe' && rule.builtin) {
+      matched = wafAction === 'block' || bodyLow.includes('sqli') || bodyLow.includes('sql injection');
+      dedupKey = `waf:${rec.service}:${attrs.src_ip ?? 'edge'}`;
+    } else if (rule.id === 'sbx-auth-bruteforce' && rule.builtin) {
+      matched =
+        bodyLow.includes('invalid credentials') ||
+        bodyLow.includes('authentication failed') ||
+        bodyLow.includes('brute force');
+      dedupKey = `auth:${rec.service}:${attrs.src_ip ?? rec.host ?? 'unknown'}`;
+    } else if (rule.id === 'sbx-secret-exposure' && rule.builtin) {
+      matched = RE_SECRET_TELEMETRY.test(rec.body);
+      dedupKey = `secret:${rec.service}`;
+      entityType = 'service';
+      entityId = rec.service;
+      summary = `Sensitive credential pattern observed in ${rec.service} log stream (redacted)`;
+    } else if (rule.id === 'sbx-runtime-critical-error' && rule.builtin) {
+      matched = rec.severity === 'FATAL' || rec.severity === 'CRITICAL';
+      dedupKey = `fatal:${rec.service}`;
+      entityType = 'service';
+      entityId = rec.service;
+    } else {
+      matched = matchesSiemYamlDetection(rule.yaml_body, rec);
+      if (matched && RE_SECRET_TELEMETRY.test(summary)) {
+        summary = scrubAuditString(summary);
+      }
+    }
 
-  if (rec.severity === 'FATAL' || rec.severity === 'CRITICAL') {
+    if (!matched) continue;
+
     emitSignalAndRisk(
       sql,
       tenantId,
       {
         timestamp: rec.timestamp,
-        rule_id: 'sbx-runtime-critical-error',
-        rule_title: 'Critical Service Fault / Crash Telemetry',
-        severity: 'medium',
-        dedup_key: `fatal:${rec.service}`,
+        rule_id: rule.id,
+        rule_title: rule.title,
+        severity: (rule.level || 'medium').toLowerCase(),
+        dedup_key: dedupKey,
         status: 'open',
-        mitre_tactics: ['Impact'],
-        mitre_techniques: ['T1499'],
-        entity_type: 'service',
-        entity_id: rec.service,
-        summary: rec.body.slice(0, 280),
+        mitre_tactics: rule.mitre_tactics ?? [],
+        mitre_techniques: rule.mitre_techniques ?? [],
+        entity_type: entityType,
+        entity_id: entityId,
+        summary,
         matched_trace_ids: rec.trace_id ? [rec.trace_id] : [],
-        attrs: { service: rec.service },
+        attrs: sigAttrs,
       },
-      broadcast
+      broadcast,
+      siemCtx
     );
   }
 }
@@ -605,7 +993,8 @@ export function ingestLogs(
   sql: SqlAdapter,
   tenantId: string,
   records: LogRecord[],
-  broadcast?: TailBroadcastFn
+  broadcast?: TailBroadcastFn,
+  siemCtx?: SiemEvalContext
 ): number {
   const now = nowNs();
   for (const rec of records) {
@@ -644,12 +1033,13 @@ export function ingestLogs(
         `INSERT INTO runtime_assets (
           tenant_id, asset_type, asset_id, service, environment, host, internet_facing,
           first_seen_ts, last_seen_ts, attrs
-        ) VALUES (?, 'service', ?, ?, ?, ?, ?, ?, ?, '{}')
+        ) VALUES (?, 'service', ?, ?, ?, ?, ?, ?, ?, '{"origin":"runtime"}')
         ON CONFLICT(tenant_id, asset_type, asset_id) DO UPDATE SET
           environment = CASE WHEN excluded.environment != '' THEN excluded.environment ELSE runtime_assets.environment END,
           host = CASE WHEN excluded.host != '' THEN excluded.host ELSE runtime_assets.host END,
           internet_facing = MAX(runtime_assets.internet_facing, excluded.internet_facing),
-          last_seen_ts = MAX(runtime_assets.last_seen_ts, excluded.last_seen_ts)`,
+          last_seen_ts = MAX(runtime_assets.last_seen_ts, excluded.last_seen_ts),
+          attrs = CASE WHEN runtime_assets.attrs = '{}' OR runtime_assets.attrs = '{"origin":"scan"}' THEN '{"origin":"runtime"}' ELSE runtime_assets.attrs END`,
         tenantId,
         service,
         service,
@@ -672,7 +1062,7 @@ export function ingestLogs(
       host,
       attrs,
     };
-    evaluateLogForSIEM(sql, tenantId, normalized, broadcast);
+    evaluateLogForSIEM(sql, tenantId, normalized, broadcast, siemCtx);
     broadcast?.('logs', normalized as unknown as Record<string, unknown>);
   }
   return records.length;
@@ -682,7 +1072,8 @@ export function ingestNDJSONText(
   sql: SqlAdapter,
   tenantId: string,
   text: string,
-  broadcast?: TailBroadcastFn
+  broadcast?: TailBroadcastFn,
+  siemCtx?: SiemEvalContext
 ): number {
   const now = nowNs();
   const lines = text.split('\n');
@@ -801,14 +1192,15 @@ export function ingestNDJSONText(
     });
   }
 
-  return ingestLogs(sql, tenantId, records, broadcast);
+  return ingestLogs(sql, tenantId, records, broadcast, siemCtx);
 }
 
 export function ingestSyslogText(
   sql: SqlAdapter,
   tenantId: string,
   text: string,
-  broadcast?: TailBroadcastFn
+  broadcast?: TailBroadcastFn,
+  siemCtx?: SiemEvalContext
 ): number {
   const now = nowNs();
   const records: LogRecord[] = [];
@@ -860,7 +1252,7 @@ export function ingestSyslogText(
       attrs,
     });
   }
-  return ingestLogs(sql, tenantId, records, broadcast);
+  return ingestLogs(sql, tenantId, records, broadcast, siemCtx);
 }
 
 function otlpAttrsToMap(raw: unknown): Record<string, string> {
@@ -896,7 +1288,8 @@ export function ingestOTLPLogsJSON(
   sql: SqlAdapter,
   tenantId: string,
   payload: Record<string, unknown>,
-  broadcast?: TailBroadcastFn
+  broadcast?: TailBroadcastFn,
+  siemCtx?: SiemEvalContext
 ): number {
   const now = nowNs();
   const records: LogRecord[] = [];
@@ -933,7 +1326,7 @@ export function ingestOTLPLogsJSON(
       }
     }
   }
-  return ingestLogs(sql, tenantId, records, broadcast);
+  return ingestLogs(sql, tenantId, records, broadcast, siemCtx);
 }
 
 export function ingestOTLPTracesJSON(
@@ -1021,9 +1414,10 @@ export function ingestOTLPTracesJSON(
           `INSERT INTO runtime_assets (
             tenant_id, asset_type, asset_id, service, environment, host, internet_facing,
             first_seen_ts, last_seen_ts, attrs
-          ) VALUES (?, 'service', ?, ?, ?, ?, ?, ?, ?, '{}')
+          ) VALUES (?, 'service', ?, ?, ?, ?, ?, ?, ?, '{"origin":"runtime"}')
           ON CONFLICT(tenant_id, asset_type, asset_id) DO UPDATE SET
-            last_seen_ts = MAX(runtime_assets.last_seen_ts, excluded.last_seen_ts)`,
+            last_seen_ts = MAX(runtime_assets.last_seen_ts, excluded.last_seen_ts),
+            attrs = CASE WHEN runtime_assets.attrs = '{}' OR runtime_assets.attrs = '{"origin":"scan"}' THEN '{"origin":"runtime"}' ELSE runtime_assets.attrs END`,
           tenantId,
           service,
           service,
@@ -1132,27 +1526,20 @@ export function getOverview(
   liveSubscribers = 0
 ): Record<string, unknown> {
   const settings = loadTenantSettings(sql, tenantId);
-  const blobByKind = blobs.statsByKind(tenantId);
   const cutoff60 = nowNs() - 60 * 1e9;
-
-  const logAgg = sql.exec<{ cnt: number; raw_b: number }>(
-    `SELECT COUNT(*) AS cnt,
-            COALESCE(SUM(LENGTH(body) + LENGTH(attrs) + LENGTH(service) + LENGTH(host) + 48), 0) AS raw_b
-     FROM logs WHERE tenant_id = ?`,
-    tenantId
-  )[0];
-  const spanAgg = sql.exec<{ cnt: number; raw_b: number }>(
-    `SELECT COUNT(*) AS cnt,
-            COALESCE(SUM(LENGTH(operation) + LENGTH(status_msg) + LENGTH(attrs) + LENGTH(events) + LENGTH(service) + LENGTH(host) + 64), 0) AS raw_b
-     FROM spans WHERE tenant_id = ?`,
-    tenantId
-  )[0];
-  const metricAgg = sql.exec<{ cnt: number; raw_b: number }>(
-    `SELECT COUNT(*) AS cnt,
-            COALESCE(SUM(LENGTH(name) + LENGTH(service) + LENGTH(host) + LENGTH(attrs) + 48), 0) AS raw_b
-     FROM metrics WHERE tenant_id = ?`,
-    tenantId
-  )[0];
+  const usage = computeTenantStorageUsage(sql, tenantId, blobs);
+  const {
+    storageBytes,
+    rawBytes,
+    telemetryHotBytes,
+    blobByKind,
+    logCount,
+    spanCount,
+    metricCount,
+    logsRawBytes,
+    spansRawBytes,
+    metricsRawBytes,
+  } = usage;
 
   const logRecent = sql.exec<{ cnt: number; raw_b: number }>(
     `SELECT COUNT(*) AS cnt,
@@ -1176,14 +1563,6 @@ export function getOverview(
     cutoff60
   )[0];
 
-  const logCount = asNum(logAgg?.cnt);
-  const spanCount = asNum(spanAgg?.cnt);
-  const metricCount = asNum(metricAgg?.cnt);
-  const logsRawBytes = logCount > 0 ? Math.max(logCount * 64, asNum(logAgg?.raw_b)) : 0;
-  const spansRawBytes = spanCount > 0 ? Math.max(spanCount * 96, asNum(spanAgg?.raw_b)) : 0;
-  const metricsRawBytes = metricCount > 0 ? Math.max(metricCount * 48, asNum(metricAgg?.raw_b)) : 0;
-  const telemetryHotBytes = logsRawBytes + spansRawBytes + metricsRawBytes;
-
   const logsRecentCnt = asNum(logRecent?.cnt);
   const spansRecentCnt = asNum(spanRecent?.cnt);
   const metricsRecentCnt = asNum(metricRecent?.cnt);
@@ -1191,13 +1570,6 @@ export function getOverview(
     asNum(logRecent?.raw_b) + asNum(spanRecent?.raw_b) + asNum(metricRecent?.raw_b);
   const ingestBPS = Math.round(recentRawBytes / 60);
 
-  const dbBytes = sql.databaseSize ? sql.databaseSize() : 0;
-  const rawBytes = Math.max(
-    blobByKind.all.raw_bytes + telemetryHotBytes,
-    blobByKind.all.stored_bytes,
-    dbBytes
-  );
-  const storageBytes = Math.max(blobByKind.all.stored_bytes, dbBytes);
   const savedBytes = Math.max(0, rawBytes - storageBytes);
   const ratio =
     storageBytes > 0 && rawBytes > 0 ? Math.round((rawBytes / storageBytes) * 100) / 100 : 0;
@@ -1319,11 +1691,23 @@ export function getOverview(
      ORDER BY total DESC LIMIT 50`,
     tenantId
   );
-  const serviceStats = topo.nodes.map((n) => ({
+  const serviceStats: Array<{
+    service: string;
+    requests: number;
+    errors: number;
+    error_rate: number;
+    has_spans: boolean;
+    telemetry_source: 'spans' | 'logs';
+    p50_ms?: number;
+    p95_ms?: number;
+    p99_ms?: number;
+  }> = topo.nodes.map((n) => ({
     service: n.service,
     requests: n.calls,
     errors: n.errors,
     error_rate: n.calls > 0 ? n.errors / n.calls : 0,
+    has_spans: true,
+    telemetry_source: 'spans',
     p50_ms: n.p50_ms,
     p95_ms: n.p95_ms,
     p99_ms: n.p99_ms,
@@ -1339,9 +1723,8 @@ export function getOverview(
       requests: reqs,
       errors: errs,
       error_rate: reqs > 0 ? errs / reqs : 0,
-      p50_ms: 0,
-      p95_ms: 0,
-      p99_ms: 0,
+      has_spans: false,
+      telemetry_source: 'logs',
     });
   }
   const rules = listSiemRules(sql, tenantId);
@@ -1510,7 +1893,8 @@ export function listTraces(
     summaries = summaries.filter((s) => s.error_count === 0);
   }
   summaries.sort((a, b) => b.start_ts - a.start_ts);
-  return summaries.slice(0, opts.limit ?? 50);
+  const limit = Math.min(Math.max(Math.trunc(opts.limit ?? 50) || 50, 1), 500);
+  return summaries.slice(0, limit);
 }
 
 export function getTraceWaterfall(
@@ -1593,8 +1977,8 @@ export function getTopology(
   startNs: number,
   endNs: number
 ): {
-  nodes: Array<{ service: string; calls: number; errors: number; p50_ms: number; p95_ms: number; p99_ms: number }>;
-  edges: Array<{ source: string; target: string; calls: number; errors: number; p50_ms: number; p95_ms: number; p99_ms: number }>;
+  nodes: Array<{ service: string; calls: number; errors: number; p50_ms?: number; p95_ms?: number; p99_ms?: number }>;
+  edges: Array<{ source: string; target: string; calls: number; errors: number; p50_ms?: number; p95_ms?: number; p99_ms?: number }>;
 } {
   const clauses = ['tenant_id = ?'];
   const params: unknown[] = [tenantId];
@@ -1615,7 +1999,7 @@ export function getTopology(
     duration_ns: number;
   }>(
     `SELECT trace_id, span_id, parent_span_id, service, status_code, duration_ns
-     FROM spans WHERE ${clauses.join(' AND ')} LIMIT 5000`,
+     FROM spans WHERE ${clauses.join(' AND ')} ORDER BY timestamp DESC LIMIT 5000`,
     ...params
   );
 
@@ -1649,8 +2033,8 @@ export function getTopology(
     e.durs.push(asNum(s.duration_ns) / 1e6);
   }
 
-  const pct = (arr: number[], p: number) => {
-    if (!arr.length) return 0;
+  const pct = (arr: number[], p: number): number | undefined => {
+    if (!arr.length) return undefined;
     const s = [...arr].sort((a, b) => a - b);
     const idx = Math.min(s.length - 1, Math.max(0, Math.ceil((p / 100) * s.length) - 1));
     return Math.round(s[idx] * 100) / 100;
@@ -1791,6 +2175,25 @@ export function updateSignalStatus(
     tenantId,
     id
   );
+  if (status === 'benign') {
+    const stories = sql.exec<{ id: string; signal_ids: string }>(
+      `SELECT id, signal_ids FROM attack_stories WHERE tenant_id = ?`,
+      tenantId
+    );
+    for (const st of stories) {
+      const ids = safeJsonParse<string[]>(st.signal_ids, []);
+      if (ids.includes(id)) {
+        const nextIds = ids.filter((x) => x !== id);
+        sql.exec(
+          `UPDATE attack_stories SET signal_ids = ?, signal_count = ? WHERE tenant_id = ? AND id = ?`,
+          JSON.stringify(nextIds),
+          nextIds.length,
+          tenantId,
+          st.id
+        );
+      }
+    }
+  }
   return true;
 }
 
@@ -1951,13 +2354,16 @@ export function replaySiemRule(
   const titleMatch = /^title:\s*(.+)$/mi.exec(trimmed);
   const idMatch = /^id:\s*(.+)$/mi.exec(trimmed);
   const levelMatch = /^level:\s*(.+)$/mi.exec(trimmed);
+  const hasDetection = /^detection:/mi.test(trimmed);
   const matchTerm = /contains:\s*(.+)$/mi.exec(trimmed)?.[1]?.trim().replace(/^["']|["']$/g, '');
   const signals: SecuritySignal[] = [];
 
   for (const log of logs) {
-    const hit = matchTerm
-      ? log.body.toLowerCase().includes(matchTerm.toLowerCase())
-      : ['ERROR', 'FATAL', 'WARN'].includes((log.severity || '').toUpperCase());
+    const hit = hasDetection
+      ? matchesSiemYamlDetection(trimmed, log)
+      : matchTerm
+        ? log.body.toLowerCase().includes(matchTerm.toLowerCase())
+        : ['ERROR', 'FATAL', 'WARN'].includes((log.severity || '').toUpperCase());
     if (hit) {
       signals.push({
         id: randomId(),
@@ -2453,6 +2859,7 @@ export async function runTenantCleanup(
   };
 
   if (dryRun) {
+    sql.exec(`DELETE FROM cleanup_tokens WHERE expires_at < ?`, now);
     const plainTok = randomToken('sbx_cfm_', 20);
     const tokHash = await sha256Hex(plainTok);
     const expiresAt = now + 5 * 60 * 1e9; // 5 minutes
@@ -2481,24 +2888,32 @@ export async function runTenantCleanup(
     };
   }
 
-  // Validate single-use 5m confirm_token bound to tenant + actor
+  // Validate single-use 5m confirm_token bound to tenant + actor + plan_hash
+  sql.exec(`DELETE FROM cleanup_tokens WHERE expires_at < ?`, now);
   const cleanTok = (confirmToken ?? '').trim();
   if (!cleanTok) {
     throw new Error('confirm_token from a recent dry_run is required to execute cleanup');
   }
   const tokHash = await sha256Hex(cleanTok);
-  const tokRow = sql.exec<{ tenant_id: string; actor_id: string; expires_at: number; used_at: number }>(
-    `SELECT tenant_id, actor_id, expires_at, used_at FROM cleanup_tokens WHERE token_hash = ?`,
+  const tokRow = sql.exec<{
+    tenant_id: string;
+    actor_id: string;
+    plan_hash: string;
+    expires_at: number;
+    used_at: number;
+  }>(
+    `SELECT tenant_id, actor_id, plan_hash, expires_at, used_at FROM cleanup_tokens WHERE token_hash = ?`,
     tokHash
   )[0];
   if (
     !tokRow ||
     tokRow.tenant_id !== tenantId ||
     tokRow.actor_id !== actorId ||
+    tokRow.plan_hash !== planHash ||
     asNum(tokRow.used_at) > 0 ||
     asNum(tokRow.expires_at) < now
   ) {
-    throw new Error('invalid, expired, or already-used cleanup confirm_token');
+    throw new Error('invalid, expired, stale, or already-used cleanup confirm_token');
   }
 
   // Mark token used immediately (single-use!)
@@ -2681,7 +3096,7 @@ export async function updateUserAccount(
       userId
     );
   }
-  if (newDisabledAt > 0) {
+  if (newHash || newDisabledAt > 0) {
     sql.exec(`DELETE FROM sessions WHERE tenant_id = ? AND user_id = ?`, principal.tenant_id, userId);
   }
 
@@ -2877,15 +3292,30 @@ function maskWebhookURL(provider: string, raw: string): string {
   }
 }
 
-export function listWebhooks(sql: SqlAdapter, tenantId: string): AlertWebhook[] {
-  return sql
-    .exec(`SELECT * FROM alert_webhooks WHERE tenant_id = ? ORDER BY created_at DESC`, tenantId)
-    .map((r) => ({
+export async function listWebhooks(
+  sql: SqlAdapter,
+  vault: SecretVault,
+  tenantId: string
+): Promise<AlertWebhook[]> {
+  const rows = sql.exec(
+    `SELECT * FROM alert_webhooks WHERE tenant_id = ? ORDER BY created_at DESC`,
+    tenantId
+  );
+  const out: AlertWebhook[] = [];
+  for (const r of rows) {
+    const provider = asStr(r.provider);
+    let decryptedUrl = '';
+    try {
+      decryptedUrl = await vault.decrypt(asStr(r.url));
+    } catch {
+      decryptedUrl = '';
+    }
+    out.push({
       id: asStr(r.id),
       tenant_id: asStr(r.tenant_id),
       name: asStr(r.name),
-      provider: asStr(r.provider),
-      url: maskWebhookURL(asStr(r.provider), asStr(r.url)),
+      provider,
+      url: decryptedUrl ? maskWebhookURL(provider, decryptedUrl) : '[encrypted]',
       has_secret: asNum(r.has_secret) === 1,
       min_severity: asStr(r.min_severity),
       events: safeJsonParse<string[]>(r.events_json, []),
@@ -2894,7 +3324,9 @@ export function listWebhooks(sql: SqlAdapter, tenantId: string): AlertWebhook[] 
       last_error: asStr(r.last_error) || undefined,
       last_sent_ts: asNum(r.last_sent_ts) || undefined,
       created_at: asNum(r.created_at),
-    }));
+    });
+  }
+  return out;
 }
 
 export async function createWebhook(
@@ -2913,10 +3345,12 @@ export async function createWebhook(
   allowPrivate = false
 ): Promise<AlertWebhook> {
   const url = input.url.trim();
+  if (!url) throw new Error('webhook url is required');
   validateBaseURL(url, allowPrivate);
   const provider = (input.provider || 'generic').trim().toLowerCase();
   const id = randomId();
   const now = nowNs();
+  const urlEnc = await vault.encrypt(url);
   const secretEnc = input.secret?.trim() ? await vault.encrypt(input.secret.trim()) : '';
   const hasSecret = Boolean(secretEnc);
   const events = input.events?.length ? input.events : ['story', 'signal', 'scan_gate'];
@@ -2932,7 +3366,7 @@ export async function createWebhook(
     tenantId,
     input.name.trim() || `${provider}-webhook`,
     provider,
-    url,
+    urlEnc,
     secretEnc,
     hasSecret ? 1 : 0,
     minSev,
@@ -2962,34 +3396,49 @@ export function deleteWebhook(sql: SqlAdapter, tenantId: string, id: string): bo
   return true;
 }
 
-export async function testWebhook(
+async function deliverWebhookRequest(
   sql: SqlAdapter,
+  vault: SecretVault,
   tenantId: string,
-  id: string,
-  fetchImpl: typeof fetch = fetch,
-  allowPrivate = false
-): Promise<{ found: boolean; ok: boolean; status_code: number; error?: string }> {
-  const row = sql.exec(
-    `SELECT * FROM alert_webhooks WHERE tenant_id = ? AND id = ?`,
-    tenantId,
-    id
-  )[0];
-  if (!row) return { found: false, ok: false, status_code: 404 };
-  const targetUrl = asStr(row.url);
+  row: Record<string, unknown>,
+  payload: Record<string, unknown>,
+  fetchImpl: typeof fetch,
+  allowPrivate: boolean
+): Promise<{ ok: boolean; status_code: number; error?: string }> {
+  const id = asStr(row.id);
+  const provider = asStr(row.provider);
   try {
+    const targetUrl = await vault.decrypt(asStr(row.url));
+    if (!targetUrl) throw new Error('webhook url is empty');
     validateBaseURL(targetUrl, allowPrivate);
+    const secret = asStr(row.secret_enc) ? await vault.decrypt(asStr(row.secret_enc)) : '';
+    const outgoing =
+      provider === 'slack' || provider === 'discord'
+        ? {
+            ...payload,
+            text: `[${asStr(payload.severity).toUpperCase() || 'ALERT'}] ${asStr(payload.title)}`,
+          }
+        : payload;
+    const bodyStr = JSON.stringify(outgoing);
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'User-Agent': 'siembox-edge/3.2.0',
+    };
+    if (secret) {
+      headers['X-Siembox-Signature'] = await computeWebhookSignature(secret, bodyStr);
+    }
+    const signal =
+      typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(8000)
+        : undefined;
     const resp = await fetchImpl(targetUrl, {
       method: 'POST',
       redirect: 'manual',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'siembox-edge/3.1.1' },
-      body: JSON.stringify({
-        event: 'test',
-        title: 'Siembox Edge Test Sitrep',
-        severity: 'high',
-        tenant: tenantId,
-        sent_at: new Date().toISOString(),
-      }),
+      signal,
+      headers,
+      body: bodyStr,
     });
+    await resp.body?.cancel().catch(() => {});
     const ok = resp.status >= 200 && resp.status < 300;
     const errText = ok ? '' : `HTTP ${resp.status}`;
     sql.exec(
@@ -3001,7 +3450,7 @@ export async function testWebhook(
       tenantId,
       id
     );
-    return { found: true, ok, status_code: resp.status, error: errText || undefined };
+    return { ok, status_code: resp.status, error: errText || undefined };
   } catch (e) {
     const errText = (e as Error).message;
     sql.exec(
@@ -3012,6 +3461,65 @@ export async function testWebhook(
       tenantId,
       id
     );
-    return { found: true, ok: false, status_code: 0, error: errText };
+    return { ok: false, status_code: 0, error: errText };
   }
+}
+
+export async function dispatchMatchingWebhooks(
+  sql: SqlAdapter,
+  vault: SecretVault,
+  tenantId: string,
+  eventType: string,
+  severity: string,
+  payload: Record<string, unknown>,
+  fetchImpl: typeof fetch = fetch,
+  allowPrivate = false
+): Promise<number> {
+  const rows = sql.exec(
+    `SELECT * FROM alert_webhooks WHERE tenant_id = ? AND enabled = 1`,
+    tenantId
+  );
+  if (rows.length === 0) return 0;
+  let sent = 0;
+  for (const row of rows) {
+    const events = safeJsonParse<string[]>(row.events_json, []);
+    if (events.length > 0 && !events.includes(eventType)) continue;
+    const minSev = asStr(row.min_severity || 'high');
+    if (siemSeverityRank(severity) < siemSeverityRank(minSev)) continue;
+    await deliverWebhookRequest(sql, vault, tenantId, row, payload, fetchImpl, allowPrivate);
+    sent++;
+  }
+  return sent;
+}
+
+export async function testWebhook(
+  sql: SqlAdapter,
+  vault: SecretVault,
+  tenantId: string,
+  id: string,
+  fetchImpl: typeof fetch = fetch,
+  allowPrivate = false
+): Promise<{ found: boolean; ok: boolean; status_code: number; error?: string }> {
+  const row = sql.exec(
+    `SELECT * FROM alert_webhooks WHERE tenant_id = ? AND id = ?`,
+    tenantId,
+    id
+  )[0];
+  if (!row) return { found: false, ok: false, status_code: 404 };
+  const res = await deliverWebhookRequest(
+    sql,
+    vault,
+    tenantId,
+    row,
+    {
+      event: 'test',
+      title: 'Siembox Edge Test Sitrep',
+      severity: 'high',
+      tenant: tenantId,
+      sent_at: new Date().toISOString(),
+    },
+    fetchImpl,
+    allowPrivate
+  );
+  return { found: true, ...res };
 }

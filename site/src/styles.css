@@ -698,7 +698,7 @@ input {
   color: var(--text-secondary);
 }
 
-/* 2. Verified v2.0.0 Benchmark Strip */
+/* 2. Verified v3.0.0 Benchmark Strip */
 .bench-layout {
   display: grid;
   grid-template-columns: minmax(240px, 0.34fr) minmax(0, 1fr);

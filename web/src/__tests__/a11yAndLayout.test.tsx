@@ -913,10 +913,10 @@ describe('Accessibility, Semantic Controls & Fixed-Layout Contracts', () => {
     assertLabelInNameAndUniqueButtons(postureView.container);
     postureView.unmount();
 
-    // 2. OnboardingView (Actions ▾)
+    // 2. OnboardingView (<ApiKeysManager>)
     window.history.replaceState(null, '', '/onboarding');
     const onboardingView = render(<App />);
-    await screen.findByRole('button', { name: 'Actions for API key prod-otel-collector' });
+    await screen.findByRole('button', { name: 'Revoke API key prod-otel-collector' });
     assertLabelInNameAndUniqueButtons(onboardingView.container);
     onboardingView.unmount();
 
@@ -1131,7 +1131,8 @@ describe('Accessibility, Semantic Controls & Fixed-Layout Contracts', () => {
 
     // Step 3
     fireEvent.click(within(wizardDialog).getByTestId('wizard-step-tab-3'));
-    await within(wizardDialog).findByText(/Team RBAC & AI Agent MCP Key/i);
+    await within(wizardDialog).findByTestId('wizard-step-3');
+    expect(within(wizardDialog).getByText(/Optional AI Agent MCP Key/i)).toBeInTheDocument();
     assertLabelInNameAndUniqueButtons(wizardDialog);
 
     // Step 4

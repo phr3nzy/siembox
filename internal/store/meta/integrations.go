@@ -455,6 +455,12 @@ func (s *Store) UpsertInstanceSettings(ctx context.Context, is model.InstanceSet
 	return &is, nil
 }
 
+// DeleteInstanceSettings removes the persisted instance_settings row (used for rollback on failed switchover).
+func (s *Store) DeleteInstanceSettings(ctx context.Context) error {
+	_, err := s.execWrite(ctx, `DELETE FROM instance_settings WHERE id = 1`)
+	return err
+}
+
 // --- Per-Tenant Cleanup Preview & Prune (NEVER prunes audit_logs) ---
 
 // PreviewTenantSQLiteCleanup counts expired ephemeral SQLite rows for tenantID without modifying data.

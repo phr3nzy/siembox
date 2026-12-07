@@ -24,7 +24,8 @@ const (
 	// DefaultObjectCacheBytes is the default 1 GiB local disk LRU cache cap for S3/R2 blobs.
 	DefaultObjectCacheBytes int64 = 1 << 30
 	// rangeBlockSize aligns S3/R2 byte-range reads and Parquet footer tail prefetches to 256 KiB.
-	rangeBlockSize int64 = 256 << 10
+	rangeBlockSize      int64 = 256 << 10
+	maxStatCacheEntries int   = 16384
 )
 
 // CacheStats reports current disk LRU utilization and hit/miss counters for CachedBlobStore.
@@ -327,6 +328,22 @@ func (c *CachedBlobStore) Stats() CacheStats {
 	}
 }
 
+func (c *CachedBlobStore) putStatCache(key string, size int64) {
+	c.statMu.Lock()
+	if len(c.statCache) >= maxStatCacheEntries {
+		if _, exists := c.statCache[key]; !exists {
+			for k := range c.statCache {
+				delete(c.statCache, k)
+				if len(c.statCache) <= maxStatCacheEntries*3/4 {
+					break
+				}
+			}
+		}
+	}
+	c.statCache[key] = size
+	c.statMu.Unlock()
+}
+
 // Put writes directly to the underlying remote BlobStore and invalidates any stale cache entries.
 func (c *CachedBlobStore) Put(ctx context.Context, key string, r io.Reader, size int64) error {
 	if err := c.inner.Put(ctx, key, r, size); err != nil {
@@ -334,14 +351,33 @@ func (c *CachedBlobStore) Put(ctx context.Context, key string, r io.Reader, size
 	}
 	c.invalidateKey(key)
 	if size >= 0 {
-		c.statMu.Lock()
-		c.statCache[key] = size
-		c.statMu.Unlock()
+		c.putStatCache(key, size)
 	}
 	return nil
 }
 
-// Get retrieves the full object from local LRU cache when present, or fetches and caches it on miss.
+type getSFResult struct {
+	raw     []byte
+	rc      io.ReadCloser
+	size    int64
+	claimed atomic.Bool
+}
+
+type cancelOnCloseRC struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (r *cancelOnCloseRC) Close() error {
+	err := r.ReadCloser.Close()
+	if r.cancel != nil {
+		r.cancel()
+	}
+	return err
+}
+
+// Get retrieves the full object from local LRU cache when present, or fetches and caches it on miss
+// using singleflight deduplication so concurrent cold misses issue a single upstream request.
 func (c *CachedBlobStore) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
 	if err := validateObjectKey(key); err != nil {
 		return nil, 0, err
@@ -351,26 +387,55 @@ func (c *CachedBlobStore) Get(ctx context.Context, key string) (io.ReadCloser, i
 		return f, size, nil
 	}
 
-	c.misses.Add(1)
-	rc, size, err := c.inner.Get(ctx, key)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	// Only cache full blobs that fit cleanly inside maxBytes (always true for .sbidx & small segments).
-	if size >= 0 && size <= c.maxBytes {
-		raw, rErr := io.ReadAll(rc)
-		_ = rc.Close()
-		if rErr != nil {
-			return nil, 0, rErr
+	resCh := c.sf.DoChan("get:"+key, func() (any, error) {
+		if raw, ok := c.tryReadCacheFile(fileName); ok {
+			return &getSFResult{raw: raw, size: int64(len(raw))}, nil
 		}
-		_ = c.writeCacheFile(fileName, objHash, raw)
-		c.statMu.Lock()
-		c.statCache[key] = int64(len(raw))
-		c.statMu.Unlock()
-		return io.NopCloser(bytes.NewReader(raw)), int64(len(raw)), nil
+		c.misses.Add(1)
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
+		rc, size, err := c.inner.Get(fetchCtx, key)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		// Only cache full blobs that fit cleanly inside maxBytes (always true for .sbidx & small segments).
+		if size >= 0 && size <= c.maxBytes {
+			raw, rErr := io.ReadAll(rc)
+			_ = rc.Close()
+			cancel()
+			if rErr != nil {
+				return nil, rErr
+			}
+			_ = c.writeCacheFile(fileName, objHash, raw)
+			c.putStatCache(key, int64(len(raw)))
+			return &getSFResult{raw: raw, size: int64(len(raw))}, nil
+		}
+		return &getSFResult{rc: &cancelOnCloseRC{ReadCloser: rc, cancel: cancel}, size: size}, nil
+	})
+
+	select {
+	case <-ctx.Done():
+		go func() {
+			if r := <-resCh; r.Val != nil {
+				if gr, ok := r.Val.(*getSFResult); ok && gr.rc != nil && gr.claimed.CompareAndSwap(false, true) {
+					_ = gr.rc.Close()
+				}
+			}
+		}()
+		return nil, 0, ctx.Err()
+	case res := <-resCh:
+		if res.Err != nil {
+			return nil, 0, res.Err
+		}
+		gr := res.Val.(*getSFResult)
+		if gr.rc != nil {
+			if gr.claimed.CompareAndSwap(false, true) {
+				return gr.rc, gr.size, nil
+			}
+			return c.inner.Get(ctx, key)
+		}
+		return io.NopCloser(bytes.NewReader(gr.raw)), gr.size, nil
 	}
-	return rc, size, nil
 }
 
 // GetRange delegates range reads to inner (used directly by callers requesting arbitrary sub-ranges).
@@ -419,9 +484,7 @@ func (c *CachedBlobStore) Stat(ctx context.Context, key string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	c.statMu.Lock()
-	c.statCache[key] = sz
-	c.statMu.Unlock()
+	c.putStatCache(key, sz)
 	return sz, nil
 }
 
@@ -477,9 +540,7 @@ func (c *CachedBlobStore) OpenReaderAt(ctx context.Context, key string, knownSiz
 				return nil, rErr
 			}
 			_ = c.writeCacheFile(fullName, objHash, raw)
-			c.statMu.Lock()
-			c.statCache[key] = int64(len(raw))
-			c.statMu.Unlock()
+			c.putStatCache(key, int64(len(raw)))
 			return raw, nil
 		})
 		select {

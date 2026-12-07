@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -43,7 +44,16 @@ type Store struct {
 	storageBytes   map[string]int64
 	apiKeyEpoch    atomic.Uint64
 	sessionEpoch   atomic.Uint64
+	baselineEpoch  atomic.Uint64
 	writeEpoch     atomic.Uint64
+}
+
+// BaselineEpoch returns the monotonic mutation counter for tenant_baselines.
+func (s *Store) BaselineEpoch() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.baselineEpoch.Load()
 }
 
 // Open opens or initializes the SQLite metadata database at dbPath with WAL,
@@ -136,6 +146,22 @@ func (s *Store) SetVault(v *crypto.Vault) {
 	if s != nil {
 		s.vault.Store(v)
 	}
+}
+
+// PingContext verifies connectivity to the SQLite metadata write and read pools.
+func (s *Store) PingContext(ctx context.Context) error {
+	if s == nil || s.db == nil {
+		return errors.New("meta: store not initialized")
+	}
+	if err := s.db.PingContext(ctx); err != nil {
+		return err
+	}
+	if s.readDB != nil && s.readDB != s.db {
+		if err := s.readDB.PingContext(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Vault returns the configured secret vault, or nil if encryption at rest is not wired.
@@ -292,6 +318,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 	created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_tenant ON sessions(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_tenant_user ON sessions(tenant_id, user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 
 CREATE TABLE IF NOT EXISTS api_keys (
 	id           TEXT PRIMARY KEY,
@@ -357,6 +385,9 @@ CREATE TABLE IF NOT EXISTS signals (
 );
 CREATE INDEX IF NOT EXISTS idx_signals_tenant_ts ON signals(tenant_id, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_signals_dedup ON signals(tenant_id, dedup_key, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_signals_tenant_status ON signals(tenant_id, status);
+CREATE INDEX IF NOT EXISTS idx_signals_tenant_rule ON signals(tenant_id, rule_id);
+CREATE INDEX IF NOT EXISTS idx_signals_tenant_entity ON signals(tenant_id, entity_id);
 
 CREATE TABLE IF NOT EXISTS cases (
 	id          TEXT NOT NULL,
@@ -694,6 +725,11 @@ CREATE TABLE IF NOT EXISTS instance_settings (
 		`CREATE INDEX IF NOT EXISTS idx_scan_runs_container_nc ON scan_runs(tenant_id, service COLLATE NOCASE, environment COLLATE NOCASE, timestamp DESC) WHERE image_digest != '' OR artifact_type = 'container';`,
 		`CREATE INDEX IF NOT EXISTS idx_scan_runs_digest_nc ON scan_runs(tenant_id, service COLLATE NOCASE, image_digest COLLATE NOCASE, timestamp DESC) WHERE image_digest != '' OR artifact_type = 'container';`,
 		`CREATE INDEX IF NOT EXISTS idx_scan_findings_summary ON scan_findings(tenant_id, status, severity, category, scanner, service);`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_tenant_user ON sessions(tenant_id, user_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);`,
+		`CREATE INDEX IF NOT EXISTS idx_signals_tenant_status ON signals(tenant_id, status);`,
+		`CREATE INDEX IF NOT EXISTS idx_signals_tenant_rule ON signals(tenant_id, rule_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_signals_tenant_entity ON signals(tenant_id, entity_id);`,
 	} {
 		if _, err := db.Exec(idxSQL); err != nil {
 			return fmt.Errorf("meta: create index: %w", err)
@@ -2138,6 +2174,82 @@ func (s *Store) InsertSignal(ctx context.Context, sig model.SecuritySignal) erro
 	return err
 }
 
+// InsertSignalWithDedup atomically checks for an open/triaging duplicate signal since sinceTS
+// and inserts sig inside a single SQLite write transaction.
+func (s *Store) InsertSignalWithDedup(ctx context.Context, sig model.SecuritySignal, sinceTS int64) (bool, *model.SecuritySignal, error) {
+	if sig.ID == "" || sig.TenantID == "" {
+		return false, nil, errors.New("meta: signal id and tenant_id are required")
+	}
+	if sig.Status == "" {
+		sig.Status = model.SignalStatusOpen
+	}
+	tacticsJSON, err := marshalSlice(sig.MITRETactics)
+	if err != nil {
+		return false, nil, err
+	}
+	techsJSON, err := marshalSlice(sig.MITRETechniques)
+	if err != nil {
+		return false, nil, err
+	}
+	seqsJSON, err := marshalSlice(sig.MatchedLogSeqs)
+	if err != nil {
+		return false, nil, err
+	}
+	tracesJSON, err := marshalSlice(sig.MatchedTraceIDs)
+	if err != nil {
+		return false, nil, err
+	}
+	attrsJSON, err := marshalMap(sig.Attrs)
+	if err != nil {
+		return false, nil, err
+	}
+
+	var (
+		inserted bool
+		existing *model.SecuritySignal
+	)
+	err = s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		if sinceTS > 0 && sig.DedupKey != "" {
+			row := tx.QueryRowContext(ctx,
+				`SELECT id, tenant_id, timestamp, rule_id, rule_title, severity, dedup_key, status,
+				        mitre_tactics, mitre_techniques, entity_type, entity_id, summary,
+				        matched_log_seqs, matched_trace_ids, attrs
+				 FROM signals
+				 WHERE tenant_id = ? AND dedup_key = ? AND timestamp >= ? AND status IN (?, ?)
+				 ORDER BY timestamp DESC LIMIT 1`,
+				sig.TenantID, sig.DedupKey, sinceTS, model.SignalStatusOpen, model.SignalStatusTriaging,
+			)
+			dup, sErr := scanSignalRow(row)
+			if sErr == nil && dup != nil {
+				existing = dup
+				return nil
+			}
+			if sErr != nil && !errors.Is(sErr, ErrNotFound) {
+				return sErr
+			}
+		}
+
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO signals (
+				id, tenant_id, timestamp, rule_id, rule_title, severity, dedup_key, status,
+				mitre_tactics, mitre_techniques, entity_type, entity_id, summary,
+				matched_log_seqs, matched_trace_ids, attrs
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			sig.ID, sig.TenantID, sig.Timestamp, sig.RuleID, sig.RuleTitle, sig.Severity, sig.DedupKey, sig.Status,
+			tacticsJSON, techsJSON, sig.EntityType, sig.EntityID, sig.Summary,
+			seqsJSON, tracesJSON, attrsJSON,
+		); err != nil {
+			return err
+		}
+		inserted = true
+		return nil
+	})
+	if err != nil {
+		return false, nil, err
+	}
+	return inserted, existing, nil
+}
+
 // FindOpenDuplicateSignal returns the newest open or triaging signal matching dedupKey
 // with timestamp >= sinceTS for tenantID, or (nil, nil) if none exists.
 func (s *Store) FindOpenDuplicateSignal(ctx context.Context, tenantID, dedupKey string, sinceTS int64) (*model.SecuritySignal, error) {
@@ -2665,6 +2777,107 @@ func (s *Store) UpsertEntityRisk(ctx context.Context, er model.EntityRisk) error
 		er.TenantID, er.EntityType, er.EntityID, er.Score, er.SignalCount, er.LastSeenTS, rulesJSON, er.UpdatedAt,
 	)
 	return err
+}
+
+// ApplySignalEntityRisk atomically applies time-decayed risk delta for sig's entity inside a single SQLite write transaction.
+func (s *Store) ApplySignalEntityRisk(ctx context.Context, sig model.SecuritySignal, delta float64, evalTS int64, maxScore float64) error {
+	if sig.TenantID == "" || sig.EntityType == "" || sig.EntityID == "" {
+		return nil
+	}
+	if maxScore <= 0 {
+		maxScore = 100.0
+	}
+	if sig.Timestamp > evalTS {
+		evalTS = sig.Timestamp
+	}
+
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var (
+			exScore    float64
+			exCount    int64
+			exLastSeen int64
+			rulesRaw   string
+			exUpdated  int64
+		)
+		rowErr := tx.QueryRowContext(ctx,
+			`SELECT score, signal_count, last_seen_ts, recent_rules, updated_at
+			 FROM entity_risk
+			 WHERE tenant_id = ? AND entity_type = ? AND entity_id = ?`,
+			sig.TenantID, sig.EntityType, sig.EntityID,
+		).Scan(&exScore, &exCount, &exLastSeen, &rulesRaw, &exUpdated)
+
+		if errors.Is(rowErr, sql.ErrNoRows) {
+			score := math.Min(maxScore, delta)
+			rulesJSON, err := marshalSlice([]string{sig.RuleID})
+			if err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx,
+				`INSERT INTO entity_risk (tenant_id, entity_type, entity_id, score, signal_count, last_seen_ts, recent_rules, updated_at)
+				 VALUES (?, ?, ?, ?, 1, ?, ?, ?)`,
+				sig.TenantID, sig.EntityType, sig.EntityID, score, sig.Timestamp, rulesJSON, evalTS,
+			)
+			return err
+		}
+		if rowErr != nil {
+			return rowErr
+		}
+
+		baseTS := exUpdated
+		if baseTS == 0 {
+			baseTS = exLastSeen
+		}
+		nextEvalTS := evalTS
+		if nextEvalTS < baseTS {
+			nextEvalTS = baseTS
+		}
+
+		decayed := exScore
+		if exScore <= 0 || math.IsNaN(exScore) {
+			decayed = 0
+		} else if nextEvalTS > baseTS && baseTS > 0 {
+			elapsedHours := float64(nextEvalTS-baseTS) / float64(time.Hour)
+			decayed = exScore * math.Pow(0.5, elapsedHours/24.0)
+			if decayed < 0.001 {
+				decayed = 0
+			} else if decayed > maxScore {
+				decayed = maxScore
+			}
+		}
+		newScore := math.Min(maxScore, decayed+delta)
+		lastSeen := exLastSeen
+		if sig.Timestamp > lastSeen {
+			lastSeen = sig.Timestamp
+		}
+
+		var existingRules []string
+		_ = json.Unmarshal([]byte(rulesRaw), &existingRules)
+		nextRules := make([]string, 0, len(existingRules)+1)
+		if sig.RuleID != "" {
+			nextRules = append(nextRules, sig.RuleID)
+		}
+		for _, r := range existingRules {
+			if r != sig.RuleID && r != "" {
+				nextRules = append(nextRules, r)
+			}
+			if len(nextRules) >= 10 {
+				break
+			}
+		}
+		rulesJSON, err := marshalSlice(nextRules)
+		if err != nil {
+			return err
+		}
+
+		_, err = tx.ExecContext(ctx,
+			`UPDATE entity_risk
+			 SET score = ?, signal_count = ?, last_seen_ts = ?, recent_rules = ?, updated_at = ?
+			 WHERE tenant_id = ? AND entity_type = ? AND entity_id = ?`,
+			newScore, exCount+1, lastSeen, rulesJSON, nextEvalTS,
+			sig.TenantID, sig.EntityType, sig.EntityID,
+		)
+		return err
+	})
 }
 
 func (s *Store) GetEntityRisk(ctx context.Context, tenantID, entityType, entityID string) (*model.EntityRisk, error) {

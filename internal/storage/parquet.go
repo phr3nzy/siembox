@@ -28,10 +28,6 @@ var (
 
 	logWriterPoolL0    = newGenericWriterPool[parquetLogRow](0)
 	logWriterPoolL1    = newGenericWriterPool[parquetLogRow](1)
-	spanWriterPoolL0   = newGenericWriterPool[parquetSpanRow](0)
-	spanWriterPoolL1   = newGenericWriterPool[parquetSpanRow](1)
-	metricWriterPoolL0 = newGenericWriterPool[parquetMetricRow](0)
-	metricWriterPoolL1 = newGenericWriterPool[parquetMetricRow](1)
 
 	logReadBatchPool     = sync.Pool{New: func() any { s := make([]parquetLogRow, 256); return &s }}
 	logCoreReadBatchPool = sync.Pool{New: func() any { s := make([]parquetLogCoreRow, 512); return &s }}
@@ -414,50 +410,6 @@ func acquireLogWriter(dst io.Writer, rowsPerRG, level int) (*parquet.GenericWrit
 	return pw, func() {}
 }
 
-func acquireSpanWriter(dst io.Writer, rowsPerRG, level int) (*parquet.GenericWriter[parquetSpanRow], func()) {
-	if rowsPerRG == DefaultRowsPerRowGroup {
-		pool := spanWriterPoolL1
-		if level == 0 {
-			pool = spanWriterPoolL0
-		}
-		pw := pool.Get().(*parquet.GenericWriter[parquetSpanRow])
-		pw.Reset(dst)
-		return pw, func() {
-			pw.Reset(io.Discard)
-			pool.Put(pw)
-		}
-	}
-	pw := parquet.NewGenericWriter[parquetSpanRow](
-		dst,
-		parquet.Compression(parquetCodecForLevel(level)),
-		parquet.MaxRowsPerRowGroup(int64(rowsPerRG)),
-		parquet.PageBufferSize(parquetPageBufBytes),
-	)
-	return pw, func() {}
-}
-
-func acquireMetricWriter(dst io.Writer, rowsPerRG, level int) (*parquet.GenericWriter[parquetMetricRow], func()) {
-	if rowsPerRG == DefaultRowsPerRowGroup {
-		pool := metricWriterPoolL1
-		if level == 0 {
-			pool = metricWriterPoolL0
-		}
-		pw := pool.Get().(*parquet.GenericWriter[parquetMetricRow])
-		pw.Reset(dst)
-		return pw, func() {
-			pw.Reset(io.Discard)
-			pool.Put(pw)
-		}
-	}
-	pw := parquet.NewGenericWriter[parquetMetricRow](
-		dst,
-		parquet.Compression(parquetCodecForLevel(level)),
-		parquet.MaxRowsPerRowGroup(int64(rowsPerRG)),
-		parquet.PageBufferSize(parquetPageBufBytes),
-	)
-	return pw, func() {}
-}
-
 func encodeLogSegmentData(rows []model.LogRecord, rowsPerRG, level int) ([]byte, []byte, error) {
 	if rowsPerRG <= 0 {
 		rowsPerRG = DefaultRowsPerRowGroup
@@ -543,81 +495,6 @@ func fromParquetLogRow(pr *parquetLogRow) (model.LogRecord, error) {
 	}, nil
 }
 
-func encodeSpanSegmentData(rows []model.SpanRecord, rowsPerRG, level int) ([]byte, []byte, error) {
-	if rowsPerRG <= 0 {
-		rowsPerRG = DefaultRowsPerRowGroup
-	}
-	numRG := (len(rows) + rowsPerRG - 1) / rowsPerRG
-	ib := newIndexBuilder(numRG)
-
-	var buf bytes.Buffer
-	buf.Grow(max(4096, len(rows)*48))
-	pw, release := acquireSpanWriter(&buf, rowsPerRG, level)
-	defer release()
-
-	chunkCap := min(len(rows), rowsPerRG)
-	chunk := make([]parquetSpanRow, 0, chunkCap)
-	var keysScratch []string
-	var attrsScratch []byte
-	for start := 0; start < len(rows); start += rowsPerRG {
-		end := start + rowsPerRG
-		if end > len(rows) {
-			end = len(rows)
-		}
-		rgIdx := start / rowsPerRG
-		chunk = chunk[:0]
-		for i := start; i < end; i++ {
-			r := &rows[i]
-			ib.addSpan(rgIdx, r)
-			attrsStr := encodeAttrsBinary(r.Attrs, &keysScratch, &attrsScratch)
-			var eventsStr string
-			if len(r.Events) > 0 {
-				eb, err := json.Marshal(r.Events)
-				if err != nil {
-					_ = pw.Close()
-					return nil, nil, err
-				}
-				eventsStr = string(eb)
-			}
-			chunk = append(chunk, parquetSpanRow{
-				TenantID:     r.TenantID,
-				Seq:          r.Seq,
-				Timestamp:    r.Timestamp,
-				EndTimestamp: r.EndTimestamp,
-				DurationNS:   r.DurationNS,
-				TraceID:      r.TraceID,
-				SpanID:       r.SpanID,
-				ParentSpanID: r.ParentSpanID,
-				Service:      r.Service,
-				Operation:    r.Operation,
-				Kind:         r.Kind,
-				StatusCode:   r.StatusCode,
-				StatusMsg:    r.StatusMsg,
-				Host:         r.Host,
-				AttrsJSON:    attrsStr,
-				EventsJSON:   eventsStr,
-			})
-		}
-		if _, err := pw.Write(chunk); err != nil {
-			_ = pw.Close()
-			return nil, nil, fmt.Errorf("storage: write span parquet chunk: %w", err)
-		}
-		if err := pw.Flush(); err != nil {
-			_ = pw.Close()
-			return nil, nil, fmt.Errorf("storage: flush span parquet rowgroup: %w", err)
-		}
-	}
-
-	if err := pw.Close(); err != nil {
-		return nil, nil, fmt.Errorf("storage: close span parquet writer: %w", err)
-	}
-	idxBytes, err := ib.build().MarshalBinary()
-	if err != nil {
-		return nil, nil, err
-	}
-	return buf.Bytes(), idxBytes, nil
-}
-
 func fromParquetSpanRow(pr *parquetSpanRow) (model.SpanRecord, error) {
 	attrs, err := decodeAttrs(pr.AttrsJSON)
 	if err != nil {
@@ -647,88 +524,6 @@ func fromParquetSpanRow(pr *parquetSpanRow) (model.SpanRecord, error) {
 		Attrs:        attrs,
 		Events:       events,
 	}, nil
-}
-
-func encodeMetricSegmentData(rows []model.MetricPoint, rowsPerRG, level int) ([]byte, []byte, error) {
-	if rowsPerRG <= 0 {
-		rowsPerRG = DefaultRowsPerRowGroup
-	}
-	numRG := (len(rows) + rowsPerRG - 1) / rowsPerRG
-	ib := newIndexBuilder(numRG)
-
-	var buf bytes.Buffer
-	buf.Grow(max(4096, len(rows)*48))
-	pw, release := acquireMetricWriter(&buf, rowsPerRG, level)
-	defer release()
-
-	chunkCap := min(len(rows), rowsPerRG)
-	chunk := make([]parquetMetricRow, 0, chunkCap)
-	var keysScratch []string
-	var attrsScratch []byte
-	for start := 0; start < len(rows); start += rowsPerRG {
-		end := start + rowsPerRG
-		if end > len(rows) {
-			end = len(rows)
-		}
-		rgIdx := start / rowsPerRG
-		chunk = chunk[:0]
-		for i := start; i < end; i++ {
-			r := &rows[i]
-			ib.addMetric(rgIdx, r)
-			attrsStr := encodeAttrsBinary(r.Attrs, &keysScratch, &attrsScratch)
-			var bucketsStr, countsStr string
-			if len(r.Buckets) > 0 {
-				bb, err := json.Marshal(r.Buckets)
-				if err != nil {
-					_ = pw.Close()
-					return nil, nil, err
-				}
-				bucketsStr = string(bb)
-			}
-			if len(r.BucketCounts) > 0 {
-				cb, err := json.Marshal(r.BucketCounts)
-				if err != nil {
-					_ = pw.Close()
-					return nil, nil, err
-				}
-				countsStr = string(cb)
-			}
-			chunk = append(chunk, parquetMetricRow{
-				TenantID:         r.TenantID,
-				Seq:              r.Seq,
-				Timestamp:        r.Timestamp,
-				Name:             r.Name,
-				Kind:             r.Kind,
-				Value:            r.Value,
-				Count:            r.Count,
-				Sum:              r.Sum,
-				BucketsJSON:      bucketsStr,
-				BucketCountsJSON: countsStr,
-				Service:          r.Service,
-				Host:             r.Host,
-				AttrsJSON:        attrsStr,
-				ExemplarTraceID:  r.ExemplarTraceID,
-				ExemplarSpanID:   r.ExemplarSpanID,
-			})
-		}
-		if _, err := pw.Write(chunk); err != nil {
-			_ = pw.Close()
-			return nil, nil, fmt.Errorf("storage: write metric parquet chunk: %w", err)
-		}
-		if err := pw.Flush(); err != nil {
-			_ = pw.Close()
-			return nil, nil, fmt.Errorf("storage: flush metric parquet rowgroup: %w", err)
-		}
-	}
-
-	if err := pw.Close(); err != nil {
-		return nil, nil, fmt.Errorf("storage: close metric parquet writer: %w", err)
-	}
-	idxBytes, err := ib.build().MarshalBinary()
-	if err != nil {
-		return nil, nil, err
-	}
-	return buf.Bytes(), idxBytes, nil
 }
 
 func fromParquetMetricRow(pr *parquetMetricRow) (model.MetricPoint, error) {

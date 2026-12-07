@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -810,5 +812,204 @@ func TestStructuredNormalizationMultiCloudAndGenericJSON(t *testing.T) {
 		pl.Attrs["error.type"] != "UnauthorizedException" ||
 		!strings.Contains(pl.Body, "JsonWebTokenError: invalid signature") {
 		t.Fatalf("structured HTTP req/res/err normalization mismatch: %+v", pl)
+	}
+}
+
+type panicOnceSink struct {
+	memSink
+	panicNext atomic.Bool
+}
+
+func (p *panicOnceSink) IngestLogs(ctx context.Context, tenantID string, rows []model.LogRecord) error {
+	if p.panicNext.CompareAndSwap(true, false) {
+		panic("injected sink panic")
+	}
+	return p.memSink.IngestLogs(ctx, tenantID, rows)
+}
+
+func TestOTLPGRPCPanicRecoveryInterceptor(t *testing.T) {
+	fix := setupIngestAuth(t, nil)
+	sink := &panicOnceSink{}
+	sink.panicNext.Store(true)
+
+	srv := ingest.NewOTLPGRPCServer(sink, fix.tenants, fix.meta)
+	t.Cleanup(srv.Stop)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	go func() { _ = srv.Serve(lis) }()
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	logsClient := collogspb.NewLogsServiceClient(conn)
+	ingCtx := metadata.AppendToOutgoingContext(context.Background(), "authorization", "Bearer "+fix.ingestKey)
+	req := &collogspb.ExportLogsServiceRequest{
+		ResourceLogs: []*logspb.ResourceLogs{{
+			Resource: &resourcepb.Resource{Attributes: []*commonpb.KeyValue{kvStr("service.name", "grpc-panic-svc")}},
+			ScopeLogs: []*logspb.ScopeLogs{{
+				LogRecords: []*logspb.LogRecord{{
+					TimeUnixNano: uint64(time.Now().UnixNano()),
+					Body:         &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "test log"}},
+				}},
+			}},
+		}},
+	}
+
+	_, err = logsClient.Export(ingCtx, req)
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("expected codes.Internal after recovered panic, got %v", err)
+	}
+
+	// Subsequent RPC on the same server/connection must succeed cleanly.
+	if _, err := logsClient.Export(ingCtx, req); err != nil {
+		t.Fatalf("expected Export to succeed after panic recovery, got %v", err)
+	}
+	logs, _, _ := sink.snapshot()
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 log ingested after recovery, got %d", len(logs))
+	}
+}
+
+type failingGRPCSink struct {
+	memSink
+	errMu   sync.Mutex
+	failErr error
+}
+
+func (f *failingGRPCSink) setErr(err error) {
+	f.errMu.Lock()
+	f.failErr = err
+	f.errMu.Unlock()
+}
+
+func (f *failingGRPCSink) currentErr() error {
+	f.errMu.Lock()
+	defer f.errMu.Unlock()
+	return f.failErr
+}
+
+func (f *failingGRPCSink) IngestLogs(ctx context.Context, tenantID string, rows []model.LogRecord) error {
+	if err := f.currentErr(); err != nil {
+		return err
+	}
+	return f.memSink.IngestLogs(ctx, tenantID, rows)
+}
+
+func (f *failingGRPCSink) IngestSpans(ctx context.Context, tenantID string, rows []model.SpanRecord) error {
+	if err := f.currentErr(); err != nil {
+		return err
+	}
+	return f.memSink.IngestSpans(ctx, tenantID, rows)
+}
+
+func (f *failingGRPCSink) IngestMetrics(ctx context.Context, tenantID string, rows []model.MetricPoint) error {
+	if err := f.currentErr(); err != nil {
+		return err
+	}
+	return f.memSink.IngestMetrics(ctx, tenantID, rows)
+}
+
+type grpcBackpressureErr string
+
+func (e grpcBackpressureErr) Error() string      { return string(e) }
+func (e grpcBackpressureErr) Backpressure() bool { return true }
+
+func TestOTLPGRPCBackpressureReturnsResourceExhausted(t *testing.T) {
+	fix := setupIngestAuth(t, nil)
+	sink := &failingGRPCSink{}
+
+	srv := ingest.NewOTLPGRPCServer(sink, fix.tenants, fix.meta)
+	t.Cleanup(srv.Stop)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	go func() { _ = srv.Serve(lis) }()
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	logsClient := collogspb.NewLogsServiceClient(conn)
+	traceClient := coltracepb.NewTraceServiceClient(conn)
+	metricsClient := colmetricspb.NewMetricsServiceClient(conn)
+	ingCtx := metadata.AppendToOutgoingContext(context.Background(), "authorization", "Bearer "+fix.ingestKey)
+	nowNS := uint64(time.Now().UnixNano())
+
+	logsReq := &collogspb.ExportLogsServiceRequest{
+		ResourceLogs: []*logspb.ResourceLogs{{
+			Resource: &resourcepb.Resource{Attributes: []*commonpb.KeyValue{kvStr("service.name", "grpc-bp-svc")}},
+			ScopeLogs: []*logspb.ScopeLogs{{
+				LogRecords: []*logspb.LogRecord{{
+					TimeUnixNano: nowNS,
+					Body:         &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "bp log"}},
+				}},
+			}},
+		}},
+	}
+	traceReq := &coltracepb.ExportTraceServiceRequest{
+		ResourceSpans: []*tracepb.ResourceSpans{{
+			Resource: &resourcepb.Resource{Attributes: []*commonpb.KeyValue{kvStr("service.name", "grpc-bp-svc")}},
+			ScopeSpans: []*tracepb.ScopeSpans{{
+				Spans: []*tracepb.Span{{
+					TraceId:           mustHexBytes(t, "4bf92f3577b34da6a3ce929d0e0e4736"),
+					SpanId:            mustHexBytes(t, "00f067aa0ba902b7"),
+					Name:              "GET /bp",
+					StartTimeUnixNano: nowNS,
+					EndTimeUnixNano:   nowNS + 1_000_000,
+				}},
+			}},
+		}},
+	}
+	metricsReq := &colmetricspb.ExportMetricsServiceRequest{
+		ResourceMetrics: []*metricspb.ResourceMetrics{{
+			Resource: &resourcepb.Resource{Attributes: []*commonpb.KeyValue{kvStr("service.name", "grpc-bp-svc")}},
+			ScopeMetrics: []*metricspb.ScopeMetrics{{
+				Metrics: []*metricspb.Metric{{
+					Name: "bp_counter",
+					Data: &metricspb.Metric_Gauge{
+						Gauge: &metricspb.Gauge{
+							DataPoints: []*metricspb.NumberDataPoint{{
+								TimeUnixNano: nowNS,
+								Value:        &metricspb.NumberDataPoint_AsDouble{AsDouble: 1},
+							}},
+						},
+					},
+				}},
+			}},
+		}},
+	}
+
+	// 1. Interface-based Backpressure() bool (without "backpressure" in message) -> ResourceExhausted
+	sink.setErr(fmt.Errorf("wrapped: %w", grpcBackpressureErr("l0 queue saturated")))
+	if _, err := logsClient.Export(ingCtx, logsReq); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("logs Export expected ResourceExhausted, got %v (%v)", status.Code(err), err)
+	}
+	if _, err := traceClient.Export(ingCtx, traceReq); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("trace Export expected ResourceExhausted, got %v (%v)", status.Code(err), err)
+	}
+	if _, err := metricsClient.Export(ingCtx, metricsReq); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("metrics Export expected ResourceExhausted, got %v (%v)", status.Code(err), err)
+	}
+
+	// 2. Substring "backpressure" -> ResourceExhausted
+	sink.setErr(errors.New("engine: l0 buffer backpressure limit exceeded"))
+	if _, err := logsClient.Export(ingCtx, logsReq); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("logs Export substring expected ResourceExhausted, got %v (%v)", status.Code(err), err)
+	}
+
+	// 3. Non-backpressure error -> Internal
+	sink.setErr(errors.New("disk i/o failure"))
+	if _, err := logsClient.Export(ingCtx, logsReq); status.Code(err) != codes.Internal {
+		t.Fatalf("logs Export generic error expected Internal, got %v (%v)", status.Code(err), err)
 	}
 }

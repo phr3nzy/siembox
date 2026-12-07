@@ -922,14 +922,14 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     });
     fireEvent.click(screen.getByRole('option', { name: 'system.cpu.utilization' }));
 
-    // Fresh metric renders immediately
-    expect(await screen.findByRole('button', { name: /^fresh-cpu-node/i })).toBeInTheDocument();
+    // Fresh metric renders immediately via direct end-of-line SVG label (U16)
+    expect(await screen.findByText(/fresh-cpu-node 42\.0/)).toBeInTheDocument();
 
     // Now resolve the earlier slow request — it MUST be ignored!
     slowMetricGate.resolve();
     await new Promise((r) => setTimeout(r, 30));
-    expect(screen.queryByRole('button', { name: /^stale-gateway/i })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /^fresh-cpu-node/i })).toBeInTheDocument();
+    expect(screen.queryByText(/stale-gateway/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/fresh-cpu-node 42\.0/)).toBeInTheDocument();
 
     // Switch to Traces (waterfall mode): shows waterfall skeleton immediately without empty-state flash, and skips /topology scan
     const topoCallsBefore = mock.calls.filter((c) => c.includes('/api/v1/topology')).length;
@@ -1478,7 +1478,8 @@ describe('Stateful URL Routing, Progressive Loading, Chart Bounds & Service Topo
     unmount();
 
     render(<TracesView api={api} initialMode="topology" onPivotExplorer={vi.fn()} />);
-    expect(await screen.findByText('No service spans ingested yet.')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Service Map (0)' })).toBeInTheDocument();
+    expect(await screen.findByText('No traces ingested yet')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Configure OTLP' })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Service Map (0)' })).toBeInTheDocument();
   });
 });

@@ -16,6 +16,7 @@ import type {
   SettingsResponse,
   UserRecord,
 } from '../types';
+import { pluralize } from '../utils/format';
 import { highlightCode } from '@siembox/ui/dom';
 import {
   guardAgentChange,
@@ -23,7 +24,6 @@ import {
   updateConsoleAgentContext,
   type GuardAgentChangeDetails,
 } from '../agent/consoleAgent';
-import { IconCheck, IconClose, IconCopy, IconRefresh, SiemboxLogo } from '@siembox/ui/react';
 import {
   AlertDialog,
   AlertDialogBackdrop,
@@ -31,16 +31,15 @@ import {
   AlertDialogContent,
   AlertDialogDescription,
   AlertDialogTitle,
-  Modal,
-} from '@siembox/ui/react';
-import { Select } from '@siembox/ui/react';
-import { Tooltip } from '@siembox/ui/react';
-import { toast } from '@siembox/ui/react';
-import {
   HoverCard,
   HoverCardArrow,
   HoverCardContent,
   HoverCardTrigger,
+  IconCheck,
+  IconClose,
+  IconCopy,
+  IconRefresh,
+  Modal,
   Popover,
   PopoverArrow,
   PopoverClose,
@@ -48,8 +47,16 @@ import {
   PopoverDescription,
   PopoverTitle,
   PopoverTrigger,
-  useRovingFocus,
+  Select,
+  SiemboxLogo,
+  Tabs,
+  TabsList,
+  TabsPanel,
+  TabsTab,
+  Tooltip,
+  toast,
 } from '@siembox/ui/react';
+import { useCopyFeedback } from './shared';
 import '../styles/views-m3b.css';
 
 export interface SetupWizardModalProps {
@@ -85,24 +92,30 @@ export function SetupWizardModal({
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const { isCopied, copy } = useCopyFeedback({ successMessage: 'Copied MCP config' });
   const [pendingAction, setPendingAction] = useState<PendingWizardAction | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const addIntegrationSourceRef = useRef<string | undefined>(undefined);
   const addUserSourceRef = useRef<string | undefined>(undefined);
   const stepRefs = useRef<Partial<Record<1 | 2 | 3 | 4, HTMLButtonElement | null>>>({});
 
-  const stepRoving = useRovingFocus({
-    orientation: 'horizontal',
-    loop: true,
-    defaultStop: '1',
-  });
-
   useEffect(() => {
     if (!open) return;
     stepRefs.current[step]?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
-    stepRoving.remember(String(step));
-  }, [open, step, stepRoving.remember]);
+  }, [open, step]);
+
+  // Fallback Escape listener after document popup layers so Escape always closes Guided Setup
+  useEffect(() => {
+    if (!open || pendingAction) return undefined;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, pendingAction, onClose]);
 
   const isOwner =
     !isDemo &&
@@ -183,58 +196,80 @@ export function SetupWizardModal({
     });
   }, [open, step, principal?.tenant_id, isDemo]);
 
-  const loadWizardData = useCallback(async () => {
-    setError(null);
-    const [setRes, intRes, usrRes] = await Promise.allSettled([
-      api.getSettings(),
-      isDemo || canOperate ? api.listIntegrations() : Promise.resolve({ integrations: [] }),
-      isDemo || canAdmin ? api.listUsers() : Promise.resolve({ users: [] }),
-    ]);
-    if (setRes.status === 'fulfilled') {
-      const s = setRes.value;
-      setSettingsResp(s);
-      setWorkspaceName(s.tenant_settings?.workspace_name ?? principal?.tenant_id ?? '');
-      const b = (s.instance_settings?.storage_backend || s.active_backend || 'local').toLowerCase();
-      setStorageBackend(b === 's3' || b === 'r2' ? b : 'local');
-      setS3Endpoint(s.instance_settings?.s3_endpoint ?? '');
-      setS3Bucket(s.instance_settings?.s3_bucket ?? '');
-      setS3Region(s.instance_settings?.s3_region || 'auto');
-      setLogsDays(String(s.tenant_settings?.retention_logs_days ?? 30));
-      setSpansDays(String(s.tenant_settings?.retention_spans_days ?? 30));
-      setMetricsDays(String(s.tenant_settings?.retention_metrics_days ?? 90));
-    }
-    if (intRes.status === 'fulfilled') {
-      const list = intRes.value.integrations ?? [];
-      setIntegrations(list);
-      const nextLinks: Record<string, string> = {};
-      for (const it of list) {
-        for (const sel of it.selected ?? []) {
-          if (sel.target_asset_id) {
-            nextLinks[`${it.id}:${sel.id}`] = sel.target_asset_id;
+  const loadWizardData = useCallback(
+    async (signal: AbortSignal) => {
+      setError(null);
+      const [setRes, intRes, usrRes] = await Promise.allSettled([
+        api.getSettings({ signal }),
+        isDemo || canOperate
+          ? api.listIntegrations({ signal })
+          : Promise.resolve({ integrations: [] }),
+        isDemo || canAdmin ? api.listUsers({ signal }) : Promise.resolve({ users: [] }),
+      ]);
+      if (signal.aborted) return;
+      if (setRes.status === 'fulfilled') {
+        const s = setRes.value;
+        setSettingsResp(s);
+        setWorkspaceName(
+          s.tenant_settings?.workspace_name ??
+            s.tenant_settings?.tenant_id ??
+            principal?.tenant_id ??
+            ''
+        );
+        const b = (s.instance_settings?.storage_backend || s.active_backend || 'local').toLowerCase();
+        setStorageBackend(b === 's3' || b === 'r2' ? b : 'local');
+        setS3Endpoint(s.instance_settings?.s3_endpoint ?? '');
+        setS3Bucket(s.instance_settings?.s3_bucket ?? '');
+        setS3Region(s.instance_settings?.s3_region || 'auto');
+        setLogsDays(String(s.tenant_settings?.retention_logs_days ?? 30));
+        setSpansDays(String(s.tenant_settings?.retention_spans_days ?? 30));
+        setMetricsDays(String(s.tenant_settings?.retention_metrics_days ?? 90));
+      }
+      if (intRes.status === 'fulfilled') {
+        const list = intRes.value.integrations ?? [];
+        setIntegrations(list);
+        const nextLinks: Record<string, string> = {};
+        for (const it of list) {
+          for (const sel of it.selected ?? []) {
+            if (sel.target_asset_id) {
+              nextLinks[`${it.id}:${sel.id}`] = sel.target_asset_id;
+            }
           }
         }
+        setLinkTargets((prev) => ({ ...nextLinks, ...prev }));
       }
-      setLinkTargets((prev) => ({ ...nextLinks, ...prev }));
-    }
-    if (usrRes.status === 'fulfilled') {
-      setUsers(usrRes.value.users ?? []);
-    }
-  }, [api, principal?.tenant_id, isDemo, canOperate, canAdmin]);
+      if (usrRes.status === 'fulfilled') {
+        setUsers(usrRes.value.users ?? []);
+      }
+    },
+    [api, principal?.tenant_id, isDemo, canOperate, canAdmin]
+  );
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) return undefined;
     setStep(1);
     setVerifyAudit(null);
-    void loadWizardData();
+    const ctrl = new AbortController();
+    void loadWizardData(ctrl.signal);
+    return () => ctrl.abort();
   }, [open, loadWizardData]);
 
   useEffect(() => {
-    if (!open || step !== 4 || !canQueryAudit) return;
+    if (!open || step !== 4 || !canQueryAudit) return undefined;
+    const ctrl = new AbortController();
     api
-      .verifyAuditChain()
-      .then((res) => setVerifyAudit(res))
-      .catch(() => setVerifyAudit(null));
+      .verifyAuditChain({ signal: ctrl.signal })
+      .then((res) => {
+        if (!ctrl.signal.aborted) setVerifyAudit(res);
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) setVerifyAudit(null);
+      });
+    return () => ctrl.abort();
   }, [open, step, api, canQueryAudit]);
+
+  const workspaceSlug =
+    settingsResp?.tenant_settings?.tenant_id || principal?.tenant_id || 'demo';
 
   const handleSaveStep1 = async (details?: GuardAgentChangeDetails, confirmed = false) => {
     if (isDemo || !canAdmin) {
@@ -527,7 +562,10 @@ export function SetupWizardModal({
   };
 
   const mcpSnippet = useMemo(() => {
-    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://app.siembox.com';
+    const origin =
+      typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+        ? window.location.origin
+        : 'http://localhost:8080';
     const tok = mintedAgentKey ?? 'sbx_agt_YOUR_AGENT_KEY';
     return JSON.stringify(
       {
@@ -564,11 +602,13 @@ export function SetupWizardModal({
       ariaLabel="Guided Setup Wizard"
       width="min(780px, 94vw)"
       className="sbx-modal-fixed-md"
+      initialFocus={() => stepRefs.current[step] ?? null}
     >
       <div className="sbx-panel-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
           <SiemboxLogo size={22} alt="" />
           <span className="sbx-panel-title">Guided Setup</span>
+          <span className="sbx-badge sbx-badge-low mono">{workspaceSlug}</span>
           {isDemo && <span className="sbx-demo-banner">READ-ONLY DEMO</span>}
         </div>
         <button
@@ -581,25 +621,34 @@ export function SetupWizardModal({
         </button>
       </div>
 
-      {/* 4-Step Sequential Progress Bar with Roving Focus */}
-      <div className="sbx-wizard-steps" role="tablist" aria-label="Setup steps">
-        {WIZARD_STEPS.map((st) => {
-          const rovingProps = stepRoving.getItemProps<HTMLButtonElement>(String(st.id), {
-            preferred: step === st.id,
-            props: {
-              ref: (el: HTMLButtonElement | null) => {
-                stepRefs.current[st.id] = el;
-              },
-              onClick: () => setStep(st.id),
-            },
-          });
-          return (
-            <button
+      <Tabs<'1' | '2' | '3' | '4'>
+        value={String(step) as '1' | '2' | '3' | '4'}
+        onValueChange={(next) => {
+          if (!next) return;
+          setStep(Number(next) as 1 | 2 | 3 | 4);
+        }}
+        style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
+      >
+        <TabsList
+          className="sbx-wizard-steps"
+          aria-label="Setup steps"
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+            borderRadius: 0,
+            borderLeft: 'none',
+            borderRight: 'none',
+            borderTop: 'none',
+            padding: '10px 14px',
+          }}
+        >
+          {WIZARD_STEPS.map((st) => (
+            <TabsTab
               key={st.id}
-              {...rovingProps}
-              type="button"
-              role="tab"
-              aria-selected={step === st.id}
+              value={String(st.id) as '1' | '2' | '3' | '4'}
+              ref={(el) => {
+                stepRefs.current[st.id] = el;
+              }}
               data-testid={`wizard-step-tab-${st.id}`}
               className={`sbx-wizard-step-pill ${step === st.id ? 'active' : step > st.id ? 'done' : ''}`}
             >
@@ -607,848 +656,806 @@ export function SetupWizardModal({
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {st.title}
               </span>
-            </button>
-          );
-        })}
-      </div>
+            </TabsTab>
+          ))}
+        </TabsList>
 
-      <div className="sbx-wizard-body" data-testid={`wizard-step-${step}`}>
-        {error && <div className="sbx-toast" role="alert">{error}</div>}
+        <TabsPanel
+          value="1"
+          style={{
+            flex: 1,
+            minHeight: 0,
+            display: step === 1 ? 'flex' : 'none',
+            flexDirection: 'column',
+          }}
+        >
+          {step === 1 && (
+            <div className="sbx-wizard-body" data-testid="wizard-step-1">
+              {error && <div className="sbx-toast" role="alert">{error}</div>}
 
-        {/* STEP 1: Workspace & Storage */}
-        {step === 1 && (
-          <>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-              <div className="sbx-panel-title">1. Workspace &amp; Storage</div>
-              <Popover>
-                <PopoverTrigger
-                  render={
-                    <button
-                      type="button"
-                      className="sbx-m3b-info-btn"
-                      aria-label="Storage trade-offs: Compare Local, AWS S3, and Cloudflare R2 storage engines"
-                    >
-                      Storage trade-offs
-                    </button>
-                  }
-                />
-                <PopoverContent side="bottom" align="end">
-                  <PopoverArrow />
-                  <div className="sbx-m3b-popover-meta">
-                    <div className="sbx-topbar-popover-head">
-                      <PopoverTitle>Cold Storage Engine Trade-offs</PopoverTitle>
-                      <PopoverClose aria-label="Close storage trade-offs">
-                        <IconClose size={11} />
-                      </PopoverClose>
-                    </div>
-                    <PopoverDescription>
-                      All engines store compressed columnar segments (estimated ~7.5:1 ratio).
-                    </PopoverDescription>
-                    <div className="sbx-m3b-kv-list mono">
-                      <div className="sbx-m3b-kv-row">
-                        <span>Local Disk</span>
-                        <span>Zero config · single-node NVMe</span>
-                      </div>
-                      <div className="sbx-m3b-kv-row">
-                        <span>AWS S3</span>
-                        <span>$0.023/GB · cross-AZ + local cache</span>
-                      </div>
-                      <div className="sbx-m3b-kv-row">
-                        <span>Cloudflare R2</span>
-                        <span>$0.015/GB · $0 egress + path-style</span>
-                      </div>
-                    </div>
-                  </div>
-                </PopoverContent>
-              </Popover>
-            </div>
-            <div className="sbx-settings-grid-2">
-              <div className="sbx-m3b-field">
-                <label htmlFor="wizard-workspace-name" className="sbx-kpi-label">
-                  Workspace name
-                </label>
-                <input
-                  id="wizard-workspace-name"
-                  aria-label="Wizard Workspace Name"
-                  className="sbx-input"
-                  disabled={isDemo || !canAdmin}
-                  value={workspaceName}
-                  onChange={(e) => setWorkspaceName(e.target.value)}
-                />
+              <div className="sbx-settings-grid-2">
+                <div className="sbx-m3b-field">
+                  <label htmlFor="wizard-workspace-name" className="sbx-field-label">
+                    Workspace name
+                  </label>
+                  <input
+                    id="wizard-workspace-name"
+                    aria-label="Wizard Workspace Name"
+                    className="sbx-input"
+                    disabled={isDemo || !canAdmin}
+                    value={workspaceName}
+                    onChange={(e) => setWorkspaceName(e.target.value)}
+                  />
+                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    Slug: {workspaceSlug}
+                  </span>
+                </div>
+                <div className="sbx-m3b-field">
+                  <span className="sbx-field-label">Cold storage engine</span>
+                  <Select
+                    ariaLabel="Wizard Storage Engine"
+                    value={storageBackend}
+                    disabled={isDemo || !settingsResp?.can_manage_storage}
+                    options={[
+                      { value: 'local', label: 'Local Disk (default)' },
+                      { value: 's3', label: 'AWS S3' },
+                      { value: 'r2', label: 'Cloudflare R2' },
+                    ]}
+                    onChange={(v) => {
+                      const next = v as 'local' | 's3' | 'r2';
+                      setStorageBackend(next);
+                      if (next === 's3' && (!s3Region || s3Region.toLowerCase() === 'auto')) {
+                        setS3Region('us-east-1');
+                      } else if (next === 'r2') {
+                        setS3Region('auto');
+                      }
+                    }}
+                  />
+                  <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                    Compressed columnar segments (~7.5:1): Local NVMe, AWS S3 ($0.023/GB), or
+                    Cloudflare R2 ($0.015/GB, $0 egress).
+                  </span>
+                </div>
               </div>
-              <div className="sbx-m3b-field">
-                <div className="sbx-m3b-field-head">
-                  <span className="sbx-kpi-label">Cold storage engine</span>
+
+              {storageBackend !== 'local' && (
+                <div className="sbx-settings-grid-2">
+                  <div className="sbx-m3b-field">
+                    <label htmlFor="wizard-s3-endpoint" className="sbx-field-label">
+                      Endpoint
+                    </label>
+                    <input
+                      id="wizard-s3-endpoint"
+                      aria-label="Wizard Storage Endpoint"
+                      className="sbx-input mono"
+                      disabled={isDemo || !settingsResp?.can_manage_storage}
+                      placeholder={
+                        storageBackend === 'r2'
+                          ? 'https://<account>.r2.cloudflarestorage.com'
+                          : 'https://s3.eu-west-1.amazonaws.com (optional)'
+                      }
+                      value={s3Endpoint}
+                      onChange={(e) => setS3Endpoint(e.target.value)}
+                    />
+                  </div>
+                  <div className="sbx-m3b-field">
+                    <label htmlFor="wizard-s3-region" className="sbx-field-label">
+                      Region
+                    </label>
+                    <input
+                      id="wizard-s3-region"
+                      aria-label="Wizard Storage Region"
+                      className="sbx-input mono"
+                      disabled={isDemo || !settingsResp?.can_manage_storage}
+                      placeholder={storageBackend === 'r2' ? 'auto' : 'eu-west-1'}
+                      value={s3Region}
+                      onChange={(e) => setS3Region(e.target.value)}
+                    />
+                  </div>
+                  <div className="sbx-m3b-field">
+                    <label htmlFor="wizard-s3-bucket" className="sbx-field-label">
+                      Bucket
+                    </label>
+                    <input
+                      id="wizard-s3-bucket"
+                      aria-label="Wizard Storage Bucket"
+                      className="sbx-input mono"
+                      disabled={isDemo || !settingsResp?.can_manage_storage}
+                      placeholder="siembox-cold"
+                      value={s3Bucket}
+                      onChange={(e) => setS3Bucket(e.target.value)}
+                    />
+                  </div>
+                  <div className="sbx-m3b-field">
+                    <label htmlFor="wizard-s3-access-key" className="sbx-field-label">
+                      Access Key ID
+                    </label>
+                    <input
+                      id="wizard-s3-access-key"
+                      aria-label="Wizard Storage Access Key"
+                      className="sbx-input mono"
+                      disabled={isDemo || !settingsResp?.can_manage_storage}
+                      value={s3AccessKey}
+                      onChange={(e) => setS3AccessKey(e.target.value)}
+                    />
+                  </div>
+                  <div className="sbx-m3b-field">
+                    <label htmlFor="wizard-s3-secret" className="sbx-field-label">
+                      Secret Access Key
+                    </label>
+                    <PasswordInput
+                      value={s3SecretKey}
+                      onValueChange={setS3SecretKey}
+                      disabled={isDemo || !settingsResp?.can_manage_storage}
+                      autoComplete="off"
+                    >
+                      <PasswordInputControl
+                        id="wizard-s3-secret"
+                        className="sbx-input mono"
+                        data-agent-secret=""
+                        onChange={(e) => setS3SecretKey(e.target.value)}
+                      />
+                      <PasswordInputToggle aria-label="Show or hide storage credential">
+                        {(st) => (st.visible ? 'Hide' : 'Show')}
+                      </PasswordInputToggle>
+                    </PasswordInput>
+                  </div>
+                </div>
+              )}
+
+              <div className="sbx-settings-grid-3">
+                <div className="sbx-m3b-field">
+                  <label htmlFor="wizard-logs-days" className="sbx-field-label">
+                    Logs retention (days)
+                  </label>
+                  <input
+                    id="wizard-logs-days"
+                    aria-label="Wizard Logs Retention"
+                    type="number"
+                    min={1}
+                    className="sbx-input mono"
+                    disabled={isDemo || !canAdmin}
+                    value={logsDays}
+                    onChange={(e) => setLogsDays(e.target.value)}
+                  />
+                </div>
+                <div className="sbx-m3b-field">
+                  <label htmlFor="wizard-spans-days" className="sbx-field-label">
+                    Spans retention (days)
+                  </label>
+                  <input
+                    id="wizard-spans-days"
+                    aria-label="Wizard Spans Retention"
+                    type="number"
+                    min={1}
+                    className="sbx-input mono"
+                    disabled={isDemo || !canAdmin}
+                    value={spansDays}
+                    onChange={(e) => setSpansDays(e.target.value)}
+                  />
+                </div>
+                <div className="sbx-m3b-field">
+                  <label htmlFor="wizard-metrics-days" className="sbx-field-label">
+                    Metrics retention (days)
+                  </label>
+                  <input
+                    id="wizard-metrics-days"
+                    aria-label="Wizard Metrics Retention"
+                    type="number"
+                    min={1}
+                    className="sbx-input mono"
+                    disabled={isDemo || !canAdmin}
+                    value={metricsDays}
+                    onChange={(e) => setMetricsDays(e.target.value)}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+        </TabsPanel>
+
+        <TabsPanel
+          value="2"
+          style={{
+            flex: 1,
+            minHeight: 0,
+            display: step === 2 ? 'flex' : 'none',
+            flexDirection: 'column',
+          }}
+        >
+          {step === 2 && (
+            <div className="sbx-wizard-body" data-testid="wizard-step-2">
+              {error && <div className="sbx-toast" role="alert">{error}</div>}
+
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                  Connect GitHub, GitLab, AWS, or Cloudflare to map repositories and cloud assets.
+                </span>
+                <Popover>
+                  <PopoverTrigger
+                    render={
+                      <button
+                        type="button"
+                        className="sbx-m3b-info-btn"
+                        aria-label="IAM & token guidance — Least-privilege scopes"
+                      >
+                        IAM &amp; token guidance
+                      </button>
+                    }
+                  />
+                  <PopoverContent side="bottom" align="end">
+                    <PopoverArrow />
+                    <div className="sbx-m3b-popover-meta">
+                      <div className="sbx-topbar-popover-head">
+                        <PopoverTitle>Least-Privilege Integration Scopes</PopoverTitle>
+                        <PopoverClose aria-label="Close IAM and token guidance">
+                          <IconClose size={11} />
+                        </PopoverClose>
+                      </div>
+                      <PopoverDescription>
+                        SIEMbox only requires read/discovery permissions to map cloud services, R2
+                        buckets, and CI repos.
+                      </PopoverDescription>
+                      <div className="sbx-m3b-kv-list mono">
+                        <div className="sbx-m3b-kv-row">
+                          <span>AWS IAM</span>
+                          <span>ecs:Describe*, rds:Describe*, wafv2:List*</span>
+                        </div>
+                        <div className="sbx-m3b-kv-row">
+                          <span>Cloudflare</span>
+                          <span>Zone:Read, R2:Read</span>
+                        </div>
+                        <div className="sbx-m3b-kv-row">
+                          <span>GitHub / GitLab</span>
+                          <span>repo / read_api (metadata only)</span>
+                        </div>
+                      </div>
+                    </div>
+                  </PopoverContent>
+                </Popover>
+              </div>
+
+              <form className="sbx-settings-card" onSubmit={(e) => void handleAddIntegration(e)}>
+                <div className="sbx-settings-grid-2">
+                  <div className="sbx-m3b-field">
+                    <span className="sbx-field-label">Provider</span>
+                    <Select
+                      ariaLabel="Wizard Integration Provider"
+                      value={newProv}
+                      disabled={isDemo || !canAdmin}
+                      options={[
+                        { value: 'github', label: 'GitHub' },
+                        { value: 'gitlab', label: 'GitLab' },
+                        { value: 'aws', label: 'AWS' },
+                        { value: 'cloudflare', label: 'Cloudflare' },
+                      ]}
+                      onChange={(v) => setNewProv(v as IntegrationProvider)}
+                    />
+                  </div>
+                  <div className="sbx-m3b-field">
+                    <label htmlFor="wizard-int-name" className="sbx-field-label">
+                      Connection name
+                    </label>
+                    <input
+                      id="wizard-int-name"
+                      aria-label="Wizard Integration Name"
+                      className="sbx-input"
+                      required
+                      disabled={isDemo || !canAdmin}
+                      placeholder="Production GitHub"
+                      value={newIntName}
+                      onChange={(e) => setNewIntName(e.target.value)}
+                    />
+                  </div>
+                  <div className="sbx-m3b-field">
+                    <label htmlFor="wizard-int-scope" className="sbx-field-label">
+                      {newProv === 'aws'
+                        ? 'AWS Region'
+                        : newProv === 'cloudflare'
+                        ? 'Cloudflare Account ID'
+                        : newProv === 'gitlab'
+                        ? 'GitLab URL (optional)'
+                        : 'GitHub Org or Enterprise URL (optional)'}
+                    </label>
+                    <input
+                      id="wizard-int-scope"
+                      aria-label="Wizard Integration Scope"
+                      className="sbx-input mono"
+                      disabled={isDemo || !canAdmin}
+                      placeholder={
+                        newProv === 'aws'
+                          ? 'eu-west-1'
+                          : newProv === 'cloudflare'
+                          ? 'cf-account-id'
+                          : newProv === 'gitlab'
+                          ? 'https://gitlab.com'
+                          : 'acme'
+                      }
+                      value={newIntRegionOrOrg}
+                      onChange={(e) => setNewIntRegionOrOrg(e.target.value)}
+                    />
+                  </div>
+                  <div className="sbx-m3b-field">
+                    <label htmlFor="wizard-int-token" className="sbx-field-label">
+                      {newProv === 'aws'
+                        ? 'AWS Access Key ID'
+                        : newProv === 'cloudflare'
+                        ? 'Cloudflare API Token'
+                        : 'Personal / Project Access Token'}
+                    </label>
+                    {newProv === 'aws' ? (
+                      <input
+                        id="wizard-int-token"
+                        aria-label="Wizard Integration Token"
+                        type="text"
+                        className="sbx-input mono"
+                        disabled={isDemo || !canAdmin}
+                        value={newIntToken}
+                        onChange={(e) => setNewIntToken(e.target.value)}
+                      />
+                    ) : (
+                      <PasswordInput
+                        value={newIntToken}
+                        onValueChange={setNewIntToken}
+                        disabled={isDemo || !canAdmin}
+                        autoComplete="off"
+                      >
+                        <PasswordInputControl
+                          id="wizard-int-token"
+                          aria-label="Wizard Integration Token"
+                          className="sbx-input mono"
+                          data-agent-secret=""
+                          onChange={(e) => setNewIntToken(e.target.value)}
+                        />
+                        <PasswordInputToggle aria-label="Show or hide integration credential">
+                          {(st) => (st.visible ? 'Hide' : 'Show')}
+                        </PasswordInputToggle>
+                      </PasswordInput>
+                    )}
+                  </div>
+                  {newProv === 'aws' && (
+                    <div className="sbx-m3b-field" style={{ gridColumn: '1 / -1' }}>
+                      <label htmlFor="wizard-aws-secret" className="sbx-field-label">
+                        AWS Secret Access Key
+                      </label>
+                      <PasswordInput
+                        value={newIntSecret}
+                        onValueChange={setNewIntSecret}
+                        disabled={isDemo || !canAdmin}
+                        autoComplete="off"
+                      >
+                        <PasswordInputControl
+                          id="wizard-aws-secret"
+                          aria-label="Wizard AWS Secret Access Key"
+                          className="sbx-input mono"
+                          data-agent-secret=""
+                          onChange={(e) => setNewIntSecret(e.target.value)}
+                        />
+                        <PasswordInputToggle aria-label="Show or hide AWS credential">
+                          {(st) => (st.visible ? 'Hide' : 'Show')}
+                        </PasswordInputToggle>
+                      </PasswordInput>
+                    </div>
+                  )}
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <Button
+                    type="submit"
+                    className="sbx-btn sbx-btn-primary sbx-btn-xs"
+                    disabled={isDemo || !canAdmin || busy}
+                    onClick={(_e, details) => {
+                      addIntegrationSourceRef.current = details.source;
+                    }}
+                  >
+                    {isDemo ? 'Read-only demo' : 'Add Connection'}
+                  </Button>
+                </div>
+              </form>
+
+              {integrations.map((it) => (
+                <div key={it.id} className="sbx-settings-card">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+                      <span className="sbx-badge sbx-badge-low mono">{it.provider.toUpperCase()}</span>
+                      <strong className="sbx-wrap-anywhere">{it.name}</strong>
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        {(it.discovered ?? []).length} {pluralize((it.discovered ?? []).length, 'resource')}
+                      </span>
+                    </div>
+                    <Tooltip content="Read-only demo" disabled={!isDemo}>
+                      <Button
+                        type="button"
+                        className="sbx-btn sbx-btn-xs"
+                        aria-label={`Discover ${it.name}`}
+                        disabled={isDemo || !canOperate || busy}
+                        focusableWhenDisabled
+                        onClick={() => {
+                          if (isDemo || !canOperate || busy) return;
+                          void handleDiscover(it.id);
+                        }}
+                      >
+                        <IconRefresh size={11} /> Discover
+                      </Button>
+                    </Tooltip>
+                  </div>
+
+                  {(it.discovered ?? []).slice(0, 3).map((r) => {
+                    const key = `${it.id}:${r.id}`;
+                    const kind = r.kind || 'repo';
+                    const isLinkable =
+                      kind === 'repo' ||
+                      kind === 'ecs_service' ||
+                      kind === 'rds_instance' ||
+                      kind === 'elasticache' ||
+                      kind === 'waf_webacl';
+                    return (
+                      <div key={r.id} className="sbx-dossier-baseline-row">
+                        <span className="mono sbx-wrap-anywhere" style={{ fontSize: 11.5 }}>{r.name}</span>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', maxWidth: '100%', alignItems: 'center' }}>
+                          {isLinkable ? (
+                            <>
+                              <input
+                                aria-label={`Wizard link ${r.name}`}
+                                className="sbx-input sbx-input-compact mono"
+                                style={{ width: 'min(132px, 100%)' }}
+                                disabled={isDemo || !canAdmin}
+                                placeholder={
+                                  kind === 'rds_instance' || kind === 'elasticache'
+                                    ? 'orders-db'
+                                    : 'checkout-api'
+                                }
+                                value={linkTargets[key] ?? ''}
+                                onChange={(e) =>
+                                  setLinkTargets((prev) => ({ ...prev, [key]: e.target.value }))
+                                }
+                              />
+                              <button
+                                type="button"
+                                className="sbx-btn sbx-btn-xs"
+                                aria-label={`Link ${r.name} in ${it.name}`}
+                                disabled={isDemo || !canAdmin || busy}
+                                onClick={() => void handleLinkRepo(it, r.id, kind, r.name)}
+                              >
+                                Link
+                              </button>
+                            </>
+                          ) : (
+                            <span className="sbx-badge sbx-badge-low mono">{kind}</span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          )}
+        </TabsPanel>
+
+        <TabsPanel
+          value="3"
+          style={{
+            flex: 1,
+            minHeight: 0,
+            display: step === 3 ? 'flex' : 'none',
+            flexDirection: 'column',
+          }}
+        >
+          {step === 3 && (
+            <div className="sbx-wizard-body" data-testid="wizard-step-3">
+              {error && <div className="sbx-toast" role="alert">{error}</div>}
+
+              <form className="sbx-settings-card" onSubmit={(e) => void handleAddUser(e)}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span className="sbx-field-label">
+                    Team roster ({users.length} {pluralize(users.length, 'account')})
+                  </span>
                   <HoverCard delay={250} closeDelay={120}>
                     <HoverCardTrigger
                       render={
                         <button
                           type="button"
                           className="sbx-m3b-info-btn"
-                          aria-label={`${storageBackend.toUpperCase()} info: Selected storage backend details`}
+                          aria-label="5-Role RBAC — Team RBAC role permissions matrix"
                         >
-                          {storageBackend.toUpperCase()} info
+                          5-Role RBAC
                         </button>
                       }
                     />
                     <HoverCardContent side="bottom" align="end">
                       <HoverCardArrow />
                       <div className="sbx-ui-card-meta">
-                        <div className="sbx-ui-card-title">
-                          {storageBackend === 'r2'
-                            ? 'Cloudflare R2 Object Storage'
-                            : storageBackend === 's3'
-                            ? 'AWS S3 Object Storage'
-                            : 'Local Disk Volume'}
+                        <div className="sbx-ui-card-title">Workspace RBAC Tiers</div>
+                        <div className="sbx-ui-card-row">
+                          <span>owner</span>
+                          <span className="mono">Storage + billing + all admins</span>
                         </div>
-                        <p style={{ margin: 0, fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                          {storageBackend === 'r2'
-                            ? 'Zero egress fees with path-style addressing and region "auto".'
-                            : storageBackend === 's3'
-                            ? 'Virtual-hosted S3 bucket with a local byte-range cache for cold queries.'
-                            : 'Stores immutable segments directly on the Siembox node disk.'}
-                        </p>
+                        <div className="sbx-ui-card-row">
+                          <span>admin</span>
+                          <span className="mono">Users, keys, SIEM rules</span>
+                        </div>
+                        <div className="sbx-ui-card-row">
+                          <span>operator</span>
+                          <span className="mono">Integrations &amp; cleanup</span>
+                        </div>
+                        <div className="sbx-ui-card-row">
+                          <span>analyst</span>
+                          <span className="mono">Triage, cases &amp; audit verify</span>
+                        </div>
+                        <div className="sbx-ui-card-row">
+                          <span>viewer</span>
+                          <span className="mono">Read-only telemetry</span>
+                        </div>
                       </div>
                     </HoverCardContent>
                   </HoverCard>
                 </div>
-                <Select
-                  ariaLabel="Wizard Storage Engine"
-                  value={storageBackend}
-                  disabled={isDemo || !settingsResp?.can_manage_storage}
-                  options={[
-                    { value: 'local', label: 'Local Disk (default)' },
-                    { value: 's3', label: 'AWS S3' },
-                    { value: 'r2', label: 'Cloudflare R2' },
-                  ]}
-                  onChange={(v) => {
-                    const next = v as 'local' | 's3' | 'r2';
-                    setStorageBackend(next);
-                    if (next === 's3' && (!s3Region || s3Region.toLowerCase() === 'auto')) {
-                      setS3Region('us-east-1');
-                    } else if (next === 'r2') {
-                      setS3Region('auto');
-                    }
-                  }}
-                />
-              </div>
-            </div>
-
-            {storageBackend !== 'local' && (
-              <div className="sbx-settings-grid-2">
-                <label style={{ display: 'grid', gap: 4 }}>
-                  <span className="sbx-kpi-label">Endpoint</span>
-                  <input
-                    aria-label="Wizard Storage Endpoint"
-                    className="sbx-input mono"
-                    disabled={isDemo || !settingsResp?.can_manage_storage}
-                    placeholder={
-                      storageBackend === 'r2'
-                        ? 'https://<account>.r2.cloudflarestorage.com'
-                        : 'https://s3.eu-west-1.amazonaws.com (optional)'
-                    }
-                    value={s3Endpoint}
-                    onChange={(e) => setS3Endpoint(e.target.value)}
-                  />
-                </label>
-                <label style={{ display: 'grid', gap: 4 }}>
-                  <span className="sbx-kpi-label">Region</span>
-                  <input
-                    aria-label="Wizard Storage Region"
-                    className="sbx-input mono"
-                    disabled={isDemo || !settingsResp?.can_manage_storage}
-                    placeholder={storageBackend === 'r2' ? 'auto' : 'eu-west-1'}
-                    value={s3Region}
-                    onChange={(e) => setS3Region(e.target.value)}
-                  />
-                </label>
-                <label style={{ display: 'grid', gap: 4 }}>
-                  <span className="sbx-kpi-label">Bucket</span>
-                  <input
-                    aria-label="Wizard Storage Bucket"
-                    className="sbx-input mono"
-                    disabled={isDemo || !settingsResp?.can_manage_storage}
-                    placeholder="siembox-cold"
-                    value={s3Bucket}
-                    onChange={(e) => setS3Bucket(e.target.value)}
-                  />
-                </label>
-                <label style={{ display: 'grid', gap: 4 }}>
-                  <span className="sbx-kpi-label">Access Key ID</span>
-                  <input
-                    aria-label="Wizard Storage Access Key"
-                    className="sbx-input mono"
-                    disabled={isDemo || !settingsResp?.can_manage_storage}
-                    value={s3AccessKey}
-                    onChange={(e) => setS3AccessKey(e.target.value)}
-                  />
-                </label>
-                <div className="sbx-m3b-field">
-                  <label htmlFor="wizard-s3-secret" className="sbx-kpi-label">
-                    Secret Access Key
-                  </label>
-                  <PasswordInput
-                    value={s3SecretKey}
-                    onValueChange={setS3SecretKey}
-                    disabled={isDemo || !settingsResp?.can_manage_storage}
-                    autoComplete="off"
-                  >
-                    <PasswordInputControl
-                      id="wizard-s3-secret"
-                      className="sbx-input mono"
-                      data-agent-secret=""
-                      onChange={(e) => setS3SecretKey(e.target.value)}
-                    />
-                    <PasswordInputToggle aria-label="Show / Hide masked field (wizard-storage-cred)">
-                      {(st) => (st.visible ? 'Hide' : 'Show')}
-                    </PasswordInputToggle>
-                  </PasswordInput>
-                </div>
-              </div>
-            )}
-
-            <div className="sbx-settings-grid-3">
-              <div className="sbx-m3b-field">
-                <div className="sbx-m3b-field-head">
-                  <label htmlFor="wizard-logs-days" className="sbx-kpi-label">
-                    Logs retention (days)
-                  </label>
-                  <Tooltip content="Days before log segments expire during retention cleanup">
-                    <button
-                      type="button"
-                      className="sbx-m3b-info-btn"
-                      aria-label="Logs retention help"
-                    >
-                      ?
-                    </button>
-                  </Tooltip>
-                </div>
-                <input
-                  id="wizard-logs-days"
-                  aria-label="Wizard Logs Retention"
-                  type="number"
-                  min={1}
-                  className="sbx-input mono"
-                  disabled={isDemo || !canAdmin}
-                  value={logsDays}
-                  onChange={(e) => setLogsDays(e.target.value)}
-                />
-              </div>
-              <div className="sbx-m3b-field">
-                <div className="sbx-m3b-field-head">
-                  <label htmlFor="wizard-spans-days" className="sbx-kpi-label">
-                    Spans retention (days)
-                  </label>
-                  <Tooltip content="Days before distributed trace spans age out">
-                    <button
-                      type="button"
-                      className="sbx-m3b-info-btn"
-                      aria-label="Spans retention help"
-                    >
-                      ?
-                    </button>
-                  </Tooltip>
-                </div>
-                <input
-                  id="wizard-spans-days"
-                  aria-label="Wizard Spans Retention"
-                  type="number"
-                  min={1}
-                  className="sbx-input mono"
-                  disabled={isDemo || !canAdmin}
-                  value={spansDays}
-                  onChange={(e) => setSpansDays(e.target.value)}
-                />
-              </div>
-              <div className="sbx-m3b-field">
-                <div className="sbx-m3b-field-head">
-                  <label htmlFor="wizard-metrics-days" className="sbx-kpi-label">
-                    Metrics retention (days)
-                  </label>
-                  <Tooltip content="Downsampled metric rollups retention window">
-                    <button
-                      type="button"
-                      className="sbx-m3b-info-btn"
-                      aria-label="Metrics retention help"
-                    >
-                      ?
-                    </button>
-                  </Tooltip>
-                </div>
-                <input
-                  id="wizard-metrics-days"
-                  aria-label="Wizard Metrics Retention"
-                  type="number"
-                  min={1}
-                  className="sbx-input mono"
-                  disabled={isDemo || !canAdmin}
-                  value={metricsDays}
-                  onChange={(e) => setMetricsDays(e.target.value)}
-                />
-              </div>
-            </div>
-          </>
-        )}
-
-        {/* STEP 2: Connect Stack */}
-        {step === 2 && (
-          <>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-              <div className="sbx-panel-title">2. Connect GitHub, GitLab, AWS &amp; Cloudflare</div>
-              <Popover>
-                <PopoverTrigger
-                  render={
-                    <button
-                      type="button"
-                      className="sbx-m3b-info-btn"
-                      aria-label="IAM & token guidance — Least-privilege scopes"
-                    >
-                      IAM &amp; token guidance
-                    </button>
-                  }
-                />
-                <PopoverContent side="bottom" align="end">
-                  <PopoverArrow />
-                  <div className="sbx-m3b-popover-meta">
-                    <div className="sbx-topbar-popover-head">
-                      <PopoverTitle>Least-Privilege Integration Scopes</PopoverTitle>
-                      <PopoverClose aria-label="Close IAM and token guidance">
-                        <IconClose size={11} />
-                      </PopoverClose>
-                    </div>
-                    <PopoverDescription>
-                      SIEMbox only requires read/discovery permissions to map cloud services, R2 buckets, and CI repos.
-                    </PopoverDescription>
-                    <div className="sbx-m3b-kv-list mono">
-                      <div className="sbx-m3b-kv-row">
-                        <span>AWS IAM</span>
-                        <span>ecs:Describe*, rds:Describe*, wafv2:List*</span>
-                      </div>
-                      <div className="sbx-m3b-kv-row">
-                        <span>Cloudflare</span>
-                        <span>Zone:Read, R2:Read</span>
-                      </div>
-                      <div className="sbx-m3b-kv-row">
-                        <span>GitHub / GitLab</span>
-                        <span>repo / read_api (metadata only)</span>
-                      </div>
-                    </div>
-                  </div>
-                </PopoverContent>
-              </Popover>
-            </div>
-
-            <form className="sbx-settings-card" onSubmit={(e) => void handleAddIntegration(e)}>
-              <div className="sbx-settings-grid-2">
-                <div className="sbx-m3b-field">
-                  <span className="sbx-kpi-label">Provider</span>
-                  <Select
-                    ariaLabel="Wizard Integration Provider"
-                    value={newProv}
-                    disabled={isDemo || !canAdmin}
-                    options={[
-                      { value: 'github', label: 'GitHub' },
-                      { value: 'gitlab', label: 'GitLab' },
-                      { value: 'aws', label: 'AWS' },
-                      { value: 'cloudflare', label: 'Cloudflare' },
-                    ]}
-                    onChange={(v) => setNewProv(v as IntegrationProvider)}
-                  />
-                </div>
-                <label style={{ display: 'grid', gap: 4 }}>
-                  <span className="sbx-kpi-label">Connection name</span>
-                  <input
-                    aria-label="Wizard Integration Name"
-                    className="sbx-input"
-                    required
-                    disabled={isDemo || !canAdmin}
-                    placeholder="Production GitHub"
-                    value={newIntName}
-                    onChange={(e) => setNewIntName(e.target.value)}
-                  />
-                </label>
-                <label style={{ display: 'grid', gap: 4 }}>
-                  <span className="sbx-kpi-label">
-                    {newProv === 'aws'
-                      ? 'AWS Region'
-                      : newProv === 'cloudflare'
-                      ? 'Cloudflare Account ID'
-                      : newProv === 'gitlab'
-                      ? 'GitLab URL (optional)'
-                      : 'GitHub Org or Enterprise URL (optional)'}
-                  </span>
-                  <input
-                    aria-label="Wizard Integration Scope"
-                    className="sbx-input mono"
-                    disabled={isDemo || !canAdmin}
-                    placeholder={
-                      newProv === 'aws'
-                        ? 'eu-west-1'
-                        : newProv === 'cloudflare'
-                        ? 'cf-account-id'
-                        : newProv === 'gitlab'
-                        ? 'https://gitlab.com'
-                        : 'acme'
-                    }
-                    value={newIntRegionOrOrg}
-                    onChange={(e) => setNewIntRegionOrOrg(e.target.value)}
-                  />
-                </label>
-                <div className="sbx-m3b-field">
-                  <label htmlFor="wizard-int-token" className="sbx-kpi-label">
-                    {newProv === 'aws'
-                      ? 'AWS Access Key ID'
-                      : newProv === 'cloudflare'
-                      ? 'Cloudflare API Token'
-                      : 'Personal / Project Access Token'}
-                  </label>
-                  {newProv === 'aws' ? (
+                <div className="sbx-settings-grid-3">
+                  <div className="sbx-field">
+                    <label className="sbx-field-label" htmlFor="sbx-wizard-user-email">
+                      Email
+                    </label>
                     <input
-                      id="wizard-int-token"
-                      aria-label="Wizard Integration Token"
-                      type="text"
+                      id="sbx-wizard-user-email"
+                      aria-label="Wizard User Email"
+                      type="email"
+                      required
                       className="sbx-input mono"
                       disabled={isDemo || !canAdmin}
-                      value={newIntToken}
-                      onChange={(e) => setNewIntToken(e.target.value)}
+                      placeholder="sre@acme-shop.com"
+                      value={newEmail}
+                      onChange={(e) => setNewEmail(e.target.value)}
                     />
-                  ) : (
-                    <PasswordInput
-                      value={newIntToken}
-                      onValueChange={setNewIntToken}
-                      disabled={isDemo || !canAdmin}
-                      autoComplete="off"
-                    >
-                      <PasswordInputControl
-                        id="wizard-int-token"
-                        aria-label="Wizard Integration Token"
-                        className="sbx-input mono"
-                        data-agent-secret=""
-                        onChange={(e) => setNewIntToken(e.target.value)}
-                      />
-                      <PasswordInputToggle aria-label="Show / Hide masked field (wizard-int-cred)">
-                        {(st) => (st.visible ? 'Hide' : 'Show')}
-                      </PasswordInputToggle>
-                    </PasswordInput>
-                  )}
-                </div>
-                {newProv === 'aws' && (
-                  <div className="sbx-m3b-field" style={{ gridColumn: '1 / -1' }}>
-                    <label htmlFor="wizard-aws-secret" className="sbx-kpi-label">
-                      AWS Secret Access Key
+                  </div>
+                  <div className="sbx-field">
+                    <label className="sbx-field-label" htmlFor="sbx-wizard-user-password">
+                      Password
                     </label>
                     <PasswordInput
-                      value={newIntSecret}
-                      onValueChange={setNewIntSecret}
+                      value={newPassword}
+                      onValueChange={setNewPassword}
+                      required
                       disabled={isDemo || !canAdmin}
-                      autoComplete="off"
+                      autoComplete="new-password"
                     >
                       <PasswordInputControl
-                        id="wizard-aws-secret"
-                        aria-label="Wizard AWS Secret Access Key"
-                        className="sbx-input mono"
+                        id="sbx-wizard-user-password"
+                        aria-label="Wizard User Password"
+                        minLength={8}
+                        className="sbx-input"
+                        placeholder="Min 8 chars"
                         data-agent-secret=""
-                        onChange={(e) => setNewIntSecret(e.target.value)}
+                        onChange={(e) => setNewPassword(e.target.value)}
                       />
-                      <PasswordInputToggle aria-label="Show / Hide masked field (wizard-aws-cred)">
+                      <PasswordInputToggle aria-label="Show or hide user credential">
                         {(st) => (st.visible ? 'Hide' : 'Show')}
                       </PasswordInputToggle>
                     </PasswordInput>
                   </div>
-                )}
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                <Button
-                  type="submit"
-                  className="sbx-btn sbx-btn-primary sbx-btn-xs"
-                  disabled={isDemo || !canAdmin || busy}
-                  onClick={(_e, details) => {
-                    addIntegrationSourceRef.current = details.source;
-                  }}
-                >
-                  {isDemo ? 'Read-only demo' : 'Add Connection'}
-                </Button>
-              </div>
-            </form>
-
-            {integrations.map((it) => (
-              <div key={it.id} className="sbx-settings-card">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-                    <span className="sbx-badge sbx-badge-low mono">{it.provider.toUpperCase()}</span>
-                    <strong className="sbx-wrap-anywhere">{it.name}</strong>
-                    <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      {(it.discovered ?? []).length} resources
-                    </span>
+                  <div className="sbx-field">
+                    <span className="sbx-field-label">Role</span>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <Select
+                        ariaLabel="Wizard User Role"
+                        mono
+                        value={newRole}
+                        disabled={isDemo || !canAdmin}
+                        options={roleOptions}
+                        onChange={(v) => setNewRole(v as RoleType)}
+                      />
+                      <Button
+                        type="submit"
+                        className="sbx-btn sbx-btn-xs"
+                        disabled={isDemo || !canAdmin || busy}
+                        data-agent-confirm="Create workspace user"
+                        onClick={(_e, details) => {
+                          addUserSourceRef.current = details.source;
+                        }}
+                      >
+                        Add
+                      </Button>
+                    </div>
                   </div>
-                  <Tooltip content="Read-only demo" disabled={!isDemo}>
+                </div>
+              </form>
+
+              <div className="sbx-settings-card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span className="sbx-field-label">Optional AI Agent MCP Key (sbx_agt_)</span>
+                    <Popover>
+                      <PopoverTrigger
+                        render={
+                          <button
+                            type="button"
+                            className="sbx-m3b-info-btn"
+                            aria-label="MCP setup — AI Agent MCP setup guide"
+                          >
+                            MCP setup
+                          </button>
+                        }
+                      />
+                      <PopoverContent side="top" align="start">
+                        <PopoverArrow />
+                        <div className="sbx-m3b-popover-meta">
+                          <div className="sbx-topbar-popover-head">
+                            <PopoverTitle>MCP Server Tiers &amp; Guardrails</PopoverTitle>
+                            <PopoverClose aria-label="Close MCP setup guide">
+                              <IconClose size={11} />
+                            </PopoverClose>
+                          </div>
+                          <PopoverDescription>
+                            Bind <code className="mono">sbx_agt_</code> tokens to Claude, Cursor, or
+                            Codex via <code className="mono">.mcp.json</code>. All calls are
+                            rate-limited and recorded in the SHA-256 audit trail.
+                          </PopoverDescription>
+                          <div className="sbx-m3b-kv-list mono">
+                            <div className="sbx-m3b-kv-row">
+                              <span>read</span>
+                              <span>SiQL, posture, traces</span>
+                            </div>
+                            <div className="sbx-m3b-kv-row">
+                              <span>triage</span>
+                              <span>Cases, baselines, signals</span>
+                            </div>
+                            <div className="sbx-m3b-kv-row">
+                              <span>ops_admin</span>
+                              <span>Mappings, retention, cleanup</span>
+                            </div>
+                          </div>
+                        </div>
+                      </PopoverContent>
+                    </Popover>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap', maxWidth: '100%' }}>
+                    <div className="sbx-field" style={{ flex: '1 1 140px', minWidth: 120, maxWidth: 180 }}>
+                      <label className="sbx-field-label" htmlFor="sbx-wizard-agent-name">
+                        Agent name
+                      </label>
+                      <input
+                        id="sbx-wizard-agent-name"
+                        aria-label="Wizard Agent Name"
+                        className="sbx-input mono"
+                        disabled={isDemo || !canAdmin}
+                        value={agentName}
+                        onChange={(e) => setAgentName(e.target.value)}
+                      />
+                    </div>
+                    <div className="sbx-field">
+                      <span className="sbx-field-label">Permission</span>
+                      <Select
+                        ariaLabel="Wizard Agent Permission"
+                        mono
+                        value={agentPerm}
+                        disabled={isDemo || !canAdmin}
+                        options={[
+                          { value: 'read', label: 'read' },
+                          { value: 'triage', label: 'triage' },
+                          { value: 'ops_admin', label: 'ops_admin' },
+                        ]}
+                        onChange={(v) => setAgentPerm(v as AgentPermissions)}
+                      />
+                    </div>
                     <Button
                       type="button"
-                      className="sbx-btn sbx-btn-xs"
-                      aria-label={`Discover ${it.name}`}
-                      disabled={isDemo || !canOperate || busy}
-                      focusableWhenDisabled
-                      onClick={() => {
-                        if (isDemo || !canOperate || busy) return;
-                        void handleDiscover(it.id);
-                      }}
-                    >
-                      <IconRefresh size={11} /> Discover
-                    </Button>
-                  </Tooltip>
-                </div>
-
-                {(it.discovered ?? []).slice(0, 3).map((r) => {
-                  const key = `${it.id}:${r.id}`;
-                  const kind = r.kind || 'repo';
-                  const isLinkable =
-                    kind === 'repo' ||
-                    kind === 'ecs_service' ||
-                    kind === 'rds_instance' ||
-                    kind === 'elasticache' ||
-                    kind === 'waf_webacl';
-                  return (
-                    <div key={r.id} className="sbx-dossier-baseline-row">
-                      <span className="mono sbx-wrap-anywhere" style={{ fontSize: 11.5 }}>{r.name}</span>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', maxWidth: '100%', alignItems: 'center' }}>
-                        {isLinkable ? (
-                          <>
-                            <input
-                              aria-label={`Wizard link ${r.name}`}
-                              className="sbx-input sbx-input-compact mono"
-                              style={{ width: 'min(132px, 100%)' }}
-                              disabled={isDemo || !canAdmin}
-                              placeholder={
-                                kind === 'rds_instance' || kind === 'elasticache'
-                                  ? 'orders-db'
-                                  : 'checkout-api'
-                              }
-                              value={linkTargets[key] ?? ''}
-                              onChange={(e) =>
-                                setLinkTargets((prev) => ({ ...prev, [key]: e.target.value }))
-                              }
-                            />
-                            <button
-                              type="button"
-                              className="sbx-btn sbx-btn-xs"
-                              aria-label={`Link ${r.name} in ${it.name}`}
-                              disabled={isDemo || !canAdmin || busy}
-                              onClick={() => void handleLinkRepo(it, r.id, kind, r.name)}
-                            >
-                              Link
-                            </button>
-                          </>
-                        ) : (
-                          <span className="sbx-badge sbx-badge-low mono">{kind}</span>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            ))}
-          </>
-        )}
-
-        {/* STEP 3: Team Users & AI Agents */}
-        {step === 3 && (
-          <>
-            <div className="sbx-panel-title">3. Team RBAC &amp; AI Agent MCP Key</div>
-            <form className="sbx-settings-card" onSubmit={(e) => void handleAddUser(e)}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <span className="sbx-kpi-label">Team roster ({users.length} accounts)</span>
-                <HoverCard delay={250} closeDelay={120}>
-                  <HoverCardTrigger
-                    render={
-                      <button
-                        type="button"
-                        className="sbx-m3b-info-btn"
-                        aria-label="5-Role RBAC — Team RBAC role permissions matrix"
-                      >
-                        5-Role RBAC
-                      </button>
-                    }
-                  />
-                  <HoverCardContent side="bottom" align="end">
-                    <HoverCardArrow />
-                    <div className="sbx-ui-card-meta">
-                      <div className="sbx-ui-card-title">Workspace RBAC Tiers</div>
-                      <div className="sbx-ui-card-row">
-                        <span>owner</span>
-                        <span className="mono">Storage + billing + all admins</span>
-                      </div>
-                      <div className="sbx-ui-card-row">
-                        <span>admin</span>
-                        <span className="mono">Users, keys, SIEM rules</span>
-                      </div>
-                      <div className="sbx-ui-card-row">
-                        <span>operator</span>
-                        <span className="mono">Integrations &amp; cleanup</span>
-                      </div>
-                      <div className="sbx-ui-card-row">
-                        <span>analyst</span>
-                        <span className="mono">Triage, cases &amp; audit verify</span>
-                      </div>
-                      <div className="sbx-ui-card-row">
-                        <span>viewer</span>
-                        <span className="mono">Read-only telemetry</span>
-                      </div>
-                    </div>
-                  </HoverCardContent>
-                </HoverCard>
-              </div>
-              <div className="sbx-settings-grid-3">
-                <label className="sbx-field" htmlFor="sbx-wizard-user-email">
-                  <span className="sbx-field-label">Email</span>
-                  <input
-                    id="sbx-wizard-user-email"
-                    aria-label="Wizard User Email"
-                    type="email"
-                    required
-                    className="sbx-input mono"
-                    disabled={isDemo || !canAdmin}
-                    placeholder="sre@acme-shop.com"
-                    value={newEmail}
-                    onChange={(e) => setNewEmail(e.target.value)}
-                  />
-                </label>
-                <div className="sbx-field">
-                  <label className="sbx-field-label" htmlFor="sbx-wizard-user-password">
-                    Password
-                  </label>
-                  <PasswordInput
-                    value={newPassword}
-                    onValueChange={setNewPassword}
-                    required
-                    disabled={isDemo || !canAdmin}
-                    autoComplete="new-password"
-                  >
-                    <PasswordInputControl
-                      id="sbx-wizard-user-password"
-                      aria-label="Wizard User Password"
-                      minLength={8}
-                      className="sbx-input"
-                      placeholder="Min 8 chars"
-                      data-agent-secret=""
-                      onChange={(e) => setNewPassword(e.target.value)}
-                    />
-                    <PasswordInputToggle aria-label="Show / Hide masked field (wizard-user-pass)">
-                      {(st) => (st.visible ? 'Hide' : 'Show')}
-                    </PasswordInputToggle>
-                  </PasswordInput>
-                </div>
-                <div className="sbx-field">
-                  <span className="sbx-field-label">Role</span>
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    <Select
-                      ariaLabel="Wizard User Role"
-                      mono
-                      value={newRole}
-                      disabled={isDemo || !canAdmin}
-                      options={roleOptions}
-                      onChange={(v) => setNewRole(v as RoleType)}
-                    />
-                    <Button
-                      type="submit"
-                      className="sbx-btn sbx-btn-xs"
+                      className="sbx-btn sbx-btn-primary sbx-btn-xs"
                       disabled={isDemo || !canAdmin || busy}
-                      data-agent-confirm="Create workspace user"
-                      onClick={(_e, details) => {
-                        addUserSourceRef.current = details.source;
-                      }}
+                      data-agent-confirm="Mint scoped AI agent MCP key"
+                      onClick={(_e, details) => void handleMintAgentKey(details)}
                     >
-                      Add
+                      {isDemo ? 'Read-only demo' : 'Mint Key'}
                     </Button>
                   </div>
                 </div>
-              </div>
-            </form>
 
-            <div className="sbx-settings-card">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <span className="sbx-kpi-label">Optional AI Agent MCP Key (sbx_agt_)</span>
-                  <Popover>
-                    <PopoverTrigger
-                      render={
-                        <button
-                          type="button"
-                          className="sbx-m3b-info-btn"
-                          aria-label="MCP setup — AI Agent MCP setup guide"
-                        >
-                          MCP setup
-                        </button>
-                      }
-                    />
-                    <PopoverContent side="top" align="start">
-                      <PopoverArrow />
-                      <div className="sbx-m3b-popover-meta">
-                        <div className="sbx-topbar-popover-head">
-                          <PopoverTitle>MCP Server Tiers &amp; Guardrails</PopoverTitle>
-                          <PopoverClose aria-label="Close MCP setup guide">
-                            <IconClose size={11} />
-                          </PopoverClose>
-                        </div>
-                        <PopoverDescription>
-                          Bind <code className="mono">sbx_agt_</code> tokens to Claude, Cursor, or Codex via <code className="mono">.mcp.json</code>. All calls are rate-limited and recorded in the SHA-256 audit trail.
-                        </PopoverDescription>
-                        <div className="sbx-m3b-kv-list mono">
-                          <div className="sbx-m3b-kv-row">
-                            <span>read</span>
-                            <span>SiQL, posture, traces</span>
-                          </div>
-                          <div className="sbx-m3b-kv-row">
-                            <span>triage</span>
-                            <span>Cases, baselines, signals</span>
-                          </div>
-                          <div className="sbx-m3b-kv-row">
-                            <span>ops_admin</span>
-                            <span>Mappings, retention, cleanup</span>
-                          </div>
-                        </div>
-                      </div>
-                    </PopoverContent>
-                  </Popover>
-                </div>
-                <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap', maxWidth: '100%' }}>
-                  <label className="sbx-field" htmlFor="sbx-wizard-agent-name" style={{ flex: '1 1 140px', minWidth: 120, maxWidth: 180 }}>
-                    <span className="sbx-field-label">Agent name</span>
-                    <input
-                      id="sbx-wizard-agent-name"
-                      aria-label="Wizard Agent Name"
-                      className="sbx-input mono"
-                      disabled={isDemo || !canAdmin}
-                      value={agentName}
-                      onChange={(e) => setAgentName(e.target.value)}
-                    />
-                  </label>
-                  <div className="sbx-field">
-                    <span className="sbx-field-label">Permission</span>
-                    <Select
-                      ariaLabel="Wizard Agent Permission"
-                      mono
-                      value={agentPerm}
-                      disabled={isDemo || !canAdmin}
-                      options={[
-                        { value: 'read', label: 'read' },
-                        { value: 'triage', label: 'triage' },
-                        { value: 'ops_admin', label: 'ops_admin' },
-                      ]}
-                      onChange={(v) => setAgentPerm(v as AgentPermissions)}
-                    />
-                  </div>
-                  <Button
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    .mcp.json (Claude / Cursor / Codex)
+                  </span>
+                  <button
                     type="button"
-                    className="sbx-btn sbx-btn-primary sbx-btn-xs"
-                    disabled={isDemo || !canAdmin || busy}
-                    data-agent-confirm="Mint scoped AI agent MCP key"
-                    onClick={(_e, details) => void handleMintAgentKey(details)}
+                    className="sbx-btn sbx-btn-xs"
+                    onClick={() => void copy(mcpSnippet, 'mcp-json')}
                   >
-                    {isDemo ? 'Read-only demo' : 'Mint Key'}
-                  </Button>
+                    {isCopied('mcp-json') ? <IconCheck size={11} /> : <IconCopy size={11} />}
+                    {isCopied('mcp-json') ? 'Copied' : 'Copy'}
+                  </button>
                 </div>
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  .mcp.json (Claude / Cursor / Codex)
-                </span>
-                <button
-                  type="button"
-                  className="sbx-btn sbx-btn-xs"
-                  onClick={() => {
-                    if (navigator.clipboard?.writeText) {
-                      void navigator.clipboard.writeText(mcpSnippet);
-                    }
-                    setCopied(true);
-                    toast.success('Copied MCP config');
-                    window.setTimeout(() => setCopied(false), 1500);
-                  }}
-                >
-                  {copied ? <IconCheck size={11} /> : <IconCopy size={11} />}
-                  {copied ? 'Copied' : 'Copy'}
-                </button>
-              </div>
-              <pre
-                className="sbx-pre"
-                data-agent-secret={mintedAgentKey ? '' : undefined}
-                dangerouslySetInnerHTML={{ __html: highlightCode('json', mcpSnippet) }}
-              />
-            </div>
-          </>
-        )}
-
-        {/* STEP 4: Verify & Launch */}
-        {step === 4 && (
-          <>
-            <div className="sbx-panel-title">4. Verify &amp; Launch</div>
-            <div className="sbx-settings-grid-2">
-              <div className="sbx-dossier-meta-card">
-                <span className="sbx-kpi-label">Storage Engine</span>
-                <strong className="mono">{storageBackend.toUpperCase()}</strong>
-                <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  Logs {logsDays}d · Spans {spansDays}d · Metrics {metricsDays}d
-                </span>
-              </div>
-              <div className="sbx-dossier-meta-card">
-                <span className="sbx-kpi-label">Connected Integrations</span>
-                <strong className="mono tabular">{integrations.length}</strong>
-                <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  GitHub, GitLab, AWS, Cloudflare
-                </span>
-              </div>
-              <div className="sbx-dossier-meta-card">
-                <span className="sbx-kpi-label">Team Accounts</span>
-                <strong className="mono tabular">{users.length}</strong>
-                <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  5-role RBAC active
-                </span>
-              </div>
-              <div className="sbx-dossier-meta-card">
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                  <span className="sbx-kpi-label">SHA-256 Audit Chain</span>
-                  <HoverCard delay={250} closeDelay={120}>
-                    <HoverCardTrigger
-                      render={
-                        <button
-                          type="button"
-                          className="sbx-m3b-info-btn"
-                          aria-label="Audit hash-chain proof details"
-                        >
-                          Proof
-                        </button>
-                      }
-                    />
-                    <HoverCardContent side="top" align="end">
-                      <HoverCardArrow />
-                      <div className="sbx-ui-card-meta">
-                        <div className="sbx-ui-card-title">Tamper-Evident Audit Chain</div>
-                        <p style={{ margin: 0, fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                          Every audit action links <code className="mono">prev_hash</code> to <code className="mono">entry_hash</code>{' '}
-                          from genesis <code className="mono">seq=1</code>.
-                        </p>
-                      </div>
-                    </HoverCardContent>
-                  </HoverCard>
-                </div>
-                <strong
-                  className="mono"
-                  style={{ color: verifyAudit?.valid ? 'var(--sev-ok)' : 'var(--text-primary)' }}
-                >
-                  {verifyAudit
-                    ? verifyAudit.valid
-                      ? `Valid (${verifyAudit.checked_entries} entries)`
-                      : `Broken at seq ${verifyAudit.broken_at_seq}`
-                    : 'Unverified'}
-                </strong>
-                <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  Append-only governance trail
-                </span>
+                <pre
+                  className="sbx-pre"
+                  data-agent-secret={mintedAgentKey ? '' : undefined}
+                  dangerouslySetInnerHTML={{ __html: highlightCode('json', mcpSnippet) }}
+                />
               </div>
             </div>
-          </>
-        )}
-      </div>
+          )}
+        </TabsPanel>
+
+        <TabsPanel
+          value="4"
+          style={{
+            flex: 1,
+            minHeight: 0,
+            display: step === 4 ? 'flex' : 'none',
+            flexDirection: 'column',
+          }}
+        >
+          {step === 4 && (
+            <div className="sbx-wizard-body" data-testid="wizard-step-4">
+              {error && <div className="sbx-toast" role="alert">{error}</div>}
+
+              <div className="sbx-settings-grid-2">
+                <div className="sbx-dossier-meta-card">
+                  <span className="sbx-kpi-label">Workspace &amp; Storage</span>
+                  <strong className="mono">
+                    {workspaceName || workspaceSlug} · {storageBackend.toUpperCase()}
+                  </strong>
+                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    Slug: {workspaceSlug} · Logs {logsDays}d · Spans {spansDays}d · Metrics{' '}
+                    {metricsDays}d
+                  </span>
+                </div>
+                <div className="sbx-dossier-meta-card">
+                  <span className="sbx-kpi-label">Connected Integrations</span>
+                  <strong className="mono tabular">{integrations.length}</strong>
+                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    GitHub, GitLab, AWS, Cloudflare
+                  </span>
+                </div>
+                <div className="sbx-dossier-meta-card">
+                  <span className="sbx-kpi-label">Team Accounts</span>
+                  <strong className="mono tabular">{users.length}</strong>
+                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    {users.length} {pluralize(users.length, 'account')} · 5-role RBAC
+                  </span>
+                </div>
+                <div className="sbx-dossier-meta-card">
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                    <span className="sbx-kpi-label">SHA-256 Audit Chain</span>
+                    <HoverCard delay={250} closeDelay={120}>
+                      <HoverCardTrigger
+                        render={
+                          <button
+                            type="button"
+                            className="sbx-m3b-info-btn"
+                            aria-label="Audit hash-chain proof details"
+                          >
+                            Proof
+                          </button>
+                        }
+                      />
+                      <HoverCardContent side="top" align="end">
+                        <HoverCardArrow />
+                        <div className="sbx-ui-card-meta">
+                          <div className="sbx-ui-card-title">Tamper-Evident Audit Chain</div>
+                          <p style={{ margin: 0, fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                            Every audit action links <code className="mono">prev_hash</code> to{' '}
+                            <code className="mono">entry_hash</code> from genesis{' '}
+                            <code className="mono">seq=1</code>.
+                          </p>
+                        </div>
+                      </HoverCardContent>
+                    </HoverCard>
+                  </div>
+                  <strong
+                    className="mono"
+                    style={{ color: verifyAudit?.valid ? 'var(--sev-ok)' : 'var(--text-primary)' }}
+                  >
+                    {verifyAudit
+                      ? verifyAudit.valid
+                        ? `Valid (${verifyAudit.checked_entries} entries)`
+                        : `Broken at seq ${verifyAudit.broken_at_seq}`
+                      : 'Unverified'}
+                  </strong>
+                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    Append-only governance trail
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
+        </TabsPanel>
+      </Tabs>
 
       <div className="sbx-wizard-footer">
         <button

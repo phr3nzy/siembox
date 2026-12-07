@@ -22,6 +22,8 @@ import {
   parseConsoleUrl,
   type ConsoleRouteState,
 } from './utils/router';
+import { SIEMBOX_VERSION } from '@siembox/ui/dom';
+import { formatPlatformShortcut } from './utils/format';
 import {
   IconChevronDown,
   IconClose,
@@ -30,7 +32,6 @@ import {
   IconLock,
   IconMenu,
   IconMetrics,
-  IconMoreVertical,
   IconOnboarding,
   IconOverview,
   IconScans,
@@ -40,6 +41,11 @@ import {
   IconTraces,
   SiemboxLogo,
 } from '@siembox/ui/react';
+import {
+  ErrorBoundary,
+  TimeRangePicker,
+  TimeRangeProvider,
+} from './components/shared';
 import { CommandPalette } from './components/CommandPalette';
 import { AuthModal } from './components/AuthModal';
 const SettingsModal = lazy(() =>
@@ -52,16 +58,11 @@ import { Drawer } from '@siembox/ui/react';
 import { Tooltip } from '@siembox/ui/react';
 import { ToastHost, toast } from '@siembox/ui/react';
 import {
-  HoverCard,
-  HoverCardArrow,
-  HoverCardContent,
-  HoverCardTrigger,
   Menu,
   MenuContent,
   MenuGroup,
   MenuItem,
   MenuSeparator,
-  MenuShortcut,
   MenuTrigger,
   Popover,
   PopoverArrow,
@@ -167,7 +168,7 @@ function ConsoleNavList({
               {item.icon}
               <span>{item.label}</span>
             </span>
-            <span className="sbx-kbd">{item.shortcut}</span>
+            <kbd className="sbx-kbd">{item.shortcut}</kbd>
           </Button>
         );
       })}
@@ -195,9 +196,14 @@ export function App() {
     }
     return parsed;
   });
-  const [settingsOpen, setSettingsOpen] = useState(() => Boolean(route.settingsOpen));
-  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>(
-    () => route.settingsSection ?? 'alerts'
+  const routeRef = useRef<ConsoleRouteState>(route);
+  routeRef.current = route;
+
+  const [settingsOpen, setSettingsOpen] = useState(() =>
+    Boolean(route.settingsOpen || (route.view === 'siem' && route.siemTab === 'webhooks'))
+  );
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>(() =>
+    route.siemTab === 'webhooks' ? 'alerts' : (route.settingsSection ?? 'alerts')
   );
   const [wizardOpen, setWizardOpen] = useState(false);
   const wizardCheckedRef = useRef<string | null>(null);
@@ -211,19 +217,19 @@ export function App() {
       if (opts?.instant !== undefined) {
         setStageInstant(opts.instant);
       }
-      setRoute((prev) => {
-        const next = typeof updater === 'function' ? updater(prev) : updater;
-        const targetUrl = buildConsoleUrl(next);
-        const currentUrl = `${window.location.pathname}${window.location.search}`;
-        if (targetUrl !== currentUrl) {
-          if (opts?.replace) {
-            window.history.replaceState(null, '', targetUrl);
-          } else {
-            window.history.pushState(null, '', targetUrl);
-          }
+      const prev = routeRef.current;
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      routeRef.current = next;
+      setRoute(next);
+      const targetUrl = buildConsoleUrl(next);
+      const currentUrl = `${window.location.pathname}${window.location.search}`;
+      if (targetUrl !== currentUrl) {
+        if (opts?.replace) {
+          window.history.replaceState(null, '', targetUrl);
+        } else {
+          window.history.pushState(null, '', targetUrl);
         }
-        return next;
-      });
+      }
     },
     []
   );
@@ -236,10 +242,13 @@ export function App() {
       if (window.location.pathname.toLowerCase().startsWith('/command')) {
         window.history.replaceState(null, '', buildConsoleUrl(parsed));
       }
+      routeRef.current = parsed;
       setRoute(parsed);
-      if (parsed.settingsOpen) {
+      if (parsed.settingsOpen || (parsed.view === 'siem' && parsed.siemTab === 'webhooks')) {
         setSettingsOpen(true);
-        if (parsed.settingsSection) setSettingsSection(parsed.settingsSection);
+        setSettingsSection(
+          parsed.siemTab === 'webhooks' ? 'alerts' : (parsed.settingsSection ?? 'alerts')
+        );
       } else {
         setSettingsOpen(false);
       }
@@ -255,14 +264,20 @@ export function App() {
   );
   const authRequiredGate = Boolean(!booting && !principal && !authStatus?.demo_enabled);
   const settingsActive = settingsOpen && !authRequiredGate;
-  const [settingsMounted, setSettingsMounted] = useState(false);
-  if (settingsActive && !settingsMounted) {
-    setSettingsMounted(true);
-  }
-  const [wizardMounted, setWizardMounted] = useState(false);
-  if (wizardOpen && !wizardMounted) {
-    setWizardMounted(true);
-  }
+  const [settingsMounted, setSettingsMounted] = useState(settingsActive);
+  const [wizardMounted, setWizardMounted] = useState(wizardOpen);
+
+  useEffect(() => {
+    if (settingsActive && !settingsMounted) {
+      setSettingsMounted(true);
+    }
+  }, [settingsActive, settingsMounted]);
+
+  useEffect(() => {
+    if (wizardOpen && !wizardMounted) {
+      setWizardMounted(true);
+    }
+  }, [wizardOpen, wizardMounted]);
 
   const isDemoRef = useRef(isDemoMode);
   isDemoRef.current = isDemoMode;
@@ -377,10 +392,22 @@ export function App() {
 
   const closeSettings = useCallback(() => {
     setSettingsOpen(false);
-    if (window.location.pathname.toLowerCase().startsWith('/settings')) {
+    const path = window.location.pathname.toLowerCase();
+    if (path.startsWith('/settings')) {
       commitRoute(
         (prev) => ({
           ...prev,
+          settingsOpen: false,
+          settingsSection: undefined,
+        }),
+        { replace: true }
+      );
+    } else if (path.startsWith('/siem/webhooks')) {
+      commitRoute(
+        (prev) => ({
+          ...prev,
+          view: 'siem',
+          siemTab: 'signals',
           settingsOpen: false,
           settingsSection: undefined,
         }),
@@ -504,7 +531,17 @@ export function App() {
           setPaletteOpen(false);
           return;
         }
-        if (e.eventPhase === Event.AT_TARGET && mobileNavOpen) {
+        if (wizardOpen) {
+          e.preventDefault();
+          setWizardOpen(false);
+          return;
+        }
+        if (settingsOpen) {
+          e.preventDefault();
+          closeSettings();
+          return;
+        }
+        if (mobileNavOpen) {
           e.preventDefault();
           setMobileNavOpen(false);
           return;
@@ -530,7 +567,7 @@ export function App() {
           target.getAttribute('role') === 'combobox' ||
           Boolean(target.closest('[role="listbox"]')))
       ) {
-        if (e.key === 'Escape' && target.getAttribute('role') !== 'combobox') target.blur();
+        if (e.key === 'Escape' && target.getAttribute('aria-expanded') !== 'true') target.blur();
         return;
       }
 
@@ -581,10 +618,47 @@ export function App() {
       }
 
       if (e.key === '/') {
-        const input = document.querySelector<HTMLInputElement>('.sbx-siql-input');
+        const inputs = Array.from(
+          document.querySelectorAll<HTMLInputElement>('[data-view-search="true"], .sbx-siql-input')
+        );
+        const input = inputs.find((el) => {
+          if (el.disabled) return false;
+          if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return false;
+          const hasLayout = document.body.offsetHeight > 0 || document.documentElement.clientHeight > 0;
+          return !hasLayout || el.offsetParent !== null;
+        });
         if (input) {
           e.preventDefault();
-          input.focus();
+          e.stopPropagation();
+          const prevVal = input.value;
+          const blockSlash = (ev: Event) => {
+            const ch = (ev as InputEvent).data ?? (ev as KeyboardEvent).key;
+            if (ch === '/') {
+              ev.preventDefault();
+              ev.stopPropagation();
+            }
+          };
+          const stripLeakedSlash = () => {
+            if (input.value === `${prevVal}/`) {
+              const setter = Object.getOwnPropertyDescriptor(
+                HTMLInputElement.prototype,
+                'value'
+              )?.set;
+              if (setter) {
+                setter.call(input, prevVal);
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+              }
+            }
+          };
+          window.addEventListener('keypress', blockSlash, { capture: true });
+          window.addEventListener('beforeinput', blockSlash, { capture: true });
+          input.addEventListener('input', stripLeakedSlash, { capture: true, once: true });
+          window.setTimeout(() => {
+            window.removeEventListener('keypress', blockSlash, { capture: true });
+            window.removeEventListener('beforeinput', blockSlash, { capture: true });
+            input.removeEventListener('input', stripLeakedSlash, { capture: true });
+          }, 200);
+          window.requestAnimationFrame(() => input.focus());
         }
       }
     };
@@ -681,6 +755,10 @@ export function App() {
       },
       instant = false
     ) => {
+      if (opts.tab === 'webhooks') {
+        openSettings('alerts');
+        return;
+      }
       commitRoute(
         {
           view: 'siem',
@@ -695,7 +773,7 @@ export function App() {
         { replace: false, instant }
       );
     },
-    [commitRoute]
+    [commitRoute, openSettings]
   );
 
   const jumpToMetrics = useCallback(
@@ -940,7 +1018,7 @@ export function App() {
           <SiemboxLogo size={22} alt="" />
           <span>Siembox</span>
         </div>
-        <span className="sbx-version-tag">v3.1.1</span>
+        <span className="sbx-version-tag">{SIEMBOX_VERSION}</span>
       </div>
 
       <ConsoleNavList
@@ -964,13 +1042,18 @@ export function App() {
             <IconSettings size={14} />
             <span>Settings</span>
           </span>
-          <span className="sbx-kbd" aria-hidden="true">Ctrl+,</span>
+          <kbd className="sbx-kbd" aria-hidden="true">
+            {formatPlatformShortcut('Ctrl+,')}
+          </kbd>
         </Button>
       </div>
     </>
   );
 
+  const isAuthenticated = Boolean(principal && !isDemoMode);
+
   return (
+    <TimeRangeProvider>
     <div className="sbx-shell">
       <a href="#sbx-main-content" className="sbx-skip-link">
         Skip to main content
@@ -1002,88 +1085,69 @@ export function App() {
             >
               <IconMenu size={15} />
             </Button>
-            <HoverCard delay={300} closeDelay={120}>
-              <HoverCardTrigger
+
+            <Popover>
+              <PopoverTrigger
                 render={
                   <button
                     type="button"
                     className="sbx-tenant-pill sbx-tenant-trigger"
-                    title={principal?.tenant_id ?? 'demo'}
                     aria-label={`Workspace ${principal?.tenant_id ?? 'demo'}`}
                   >
                     <strong>{principal?.tenant_id ?? 'demo'}</strong>
                   </button>
                 }
               />
-              <HoverCardContent side="bottom" align="start">
-                <HoverCardArrow />
-                <div className="sbx-ui-card-meta">
-                  <div className="sbx-ui-card-title">
-                    Workspace:{' '}
-                    <span className="mono">{principal?.tenant_id ?? 'demo'}</span>
-                  </div>
+              <PopoverContent side="bottom" align="start" className="sbx-topbar-popover">
+                <PopoverArrow />
+                <div className="sbx-topbar-popover-head">
+                  <PopoverTitle>
+                    Workspace <span className="mono">{principal?.tenant_id ?? 'demo'}</span>
+                  </PopoverTitle>
+                  <PopoverClose aria-label="Close workspace details">
+                    <IconClose size={11} />
+                  </PopoverClose>
+                </div>
+                <PopoverDescription>
+                  {isDemoMode
+                    ? 'Read-only demo workspace with sample telemetry. Sign in to modify settings.'
+                    : 'Authenticated workspace session.'}
+                </PopoverDescription>
+                <div className="sbx-ui-card-meta" style={{ marginTop: 8 }}>
                   <div className="sbx-ui-card-row">
                     <span>Access mode</span>
-                    <span className="mono">
-                      {isDemoMode ? 'Read-Only Demo' : 'Authenticated'}
-                    </span>
+                    <span className="mono">{isDemoMode ? 'Read-Only Demo' : 'Authenticated'}</span>
+                  </div>
+                  <div className="sbx-ui-card-row">
+                    <span>Role</span>
+                    <span className="mono">{principal?.role ?? principal?.scope ?? 'demo-guest'}</span>
                   </div>
                   <div className="sbx-ui-card-row">
                     <span>Principal</span>
-                    <span className="mono">
-                      {principal?.email ?? principal?.role ?? principal?.scope ?? 'demo-guest'}
-                    </span>
-                  </div>
-                  <div className="sbx-ui-card-row">
-                    <span>Active view</span>
-                    <span className="mono">{activeView}</span>
+                    <span className="mono">{principal?.email ?? principal?.scope ?? 'demo-guest'}</span>
                   </div>
                 </div>
-              </HoverCardContent>
-            </HoverCard>
-
-            {isDemoMode && (
-              <Popover>
-                <PopoverTrigger
-                  render={
-                    <button
-                      type="button"
-                      className="sbx-demo-banner sbx-status-trigger"
-                      aria-label="READ-ONLY DEMO: Demo mode status"
-                    >
-                      READ-ONLY DEMO
-                    </button>
-                  }
-                />
-                <PopoverContent side="bottom" align="start" className="sbx-topbar-popover">
-                  <PopoverArrow />
-                  <div className="sbx-topbar-popover-head">
-                    <PopoverTitle>Read-Only Demo Workspace</PopoverTitle>
-                    <PopoverClose aria-label="Close demo status">
-                      <IconClose size={11} />
-                    </PopoverClose>
-                  </div>
-                  <PopoverDescription>
-                    Sample data only. Sign in to change settings or update alerts.
-                  </PopoverDescription>
-                  <div className="sbx-topbar-popover-actions">
+                <div className="sbx-topbar-popover-actions">
+                  {isDemoMode && (
                     <Button
                       className="sbx-btn sbx-btn-xs sbx-btn-primary"
                       onClick={() => setAuthModalOpen(true)}
                     >
                       <IconLock size={11} /> Sign in
                     </Button>
-                    <Button
-                      className="sbx-btn sbx-btn-xs"
-                      onClick={() => openSettings()}
-                      disabled={authRequiredGate}
-                    >
-                      Settings
-                    </Button>
-                  </div>
-                </PopoverContent>
-              </Popover>
-            )}
+                  )}
+                  <Button
+                    className="sbx-btn sbx-btn-xs"
+                    onClick={() => setWizardOpen(true)}
+                    disabled={authRequiredGate}
+                  >
+                    Guided Setup
+                  </Button>
+                </div>
+              </PopoverContent>
+            </Popover>
+
+            {isDemoMode && <span className="sbx-demo-banner">READ-ONLY DEMO</span>}
 
             {chordArmed && (
               <span className="sbx-chord-pill" role="status">
@@ -1093,41 +1157,11 @@ export function App() {
           </div>
 
           <div className="sbx-topbar-right">
-            <Menu>
-              <MenuTrigger
-                aria-label="Quick Actions"
-                className="sbx-btn sbx-topbar-actions-btn"
-              >
-                <IconMoreVertical size={15} className="sbx-topbar-actions-mobile-icon" aria-hidden="true" />
-                <IconChevronDown size={12} className="sbx-topbar-actions-chevron" aria-hidden="true" />
-                <span className="sbx-topbar-actions-label">Actions</span>
-              </MenuTrigger>
-              <MenuContent align="end" sideOffset={6}>
-                <MenuGroup>
-                  <MenuItem onSelect={() => setWizardOpen(true)} disabled={authRequiredGate}>
-                    Guided Setup Wizard
-                  </MenuItem>
-                  <MenuItem onSelect={() => openSettings()} disabled={authRequiredGate}>
-                    Workspace Settings <MenuShortcut>Ctrl+,</MenuShortcut>
-                  </MenuItem>
-                  <MenuItem onSelect={() => setPaletteOpen(true)}>
-                    Command Palette <MenuShortcut>Ctrl+K</MenuShortcut>
-                  </MenuItem>
-                  <MenuSeparator />
-                  {isDemoMode || !principal ? (
-                    <MenuItem onSelect={() => setAuthModalOpen(true)}>Sign in</MenuItem>
-                  ) : (
-                    <MenuItem destructive onSelect={() => void handleLogout()}>
-                      Sign out
-                    </MenuItem>
-                  )}
-                </MenuGroup>
-              </MenuContent>
-            </Menu>
+            <TimeRangePicker ariaLabel="Global time window" />
 
             <Tooltip
               content="Search views, presets, and auth"
-              shortcut="Ctrl+K"
+              shortcut={formatPlatformShortcut('Ctrl+K')}
               side="bottom"
               align="right"
             >
@@ -1138,11 +1172,13 @@ export function App() {
               >
                 <IconSearch size={13} />
                 <span className="sbx-topbar-cmd-label">Command</span>
-                <span className="sbx-kbd" aria-hidden="true">Ctrl+K</span>
+                <kbd className="sbx-kbd" aria-hidden="true">
+                  {formatPlatformShortcut('Ctrl+K')}
+                </kbd>
               </Button>
             </Tooltip>
 
-            {isDemoMode || !principal ? (
+            {!isAuthenticated ? (
               <Button
                 className="sbx-btn sbx-btn-primary"
                 onClick={() => setAuthModalOpen(true)}
@@ -1150,20 +1186,28 @@ export function App() {
                 <IconLock size={12} /> Sign in
               </Button>
             ) : (
-              <div className="sbx-topbar-user">
-                <span
-                  className="mono sbx-topbar-user-email"
-                  title={principal.email ?? principal.scope}
+              <Menu>
+                <MenuTrigger
+                  className="sbx-btn sbx-topbar-user"
+                  aria-label={`Account menu for ${principal?.email ?? principal?.scope ?? 'user'}`}
                 >
-                  {principal.email ?? principal.scope}
-                </span>
-                <Button
-                  className="sbx-btn sbx-btn-xs"
-                  onClick={() => void handleLogout()}
-                >
-                  Sign out
-                </Button>
-              </div>
+                  <span className="mono sbx-topbar-user-email">
+                    {principal?.email ?? principal?.scope}
+                  </span>
+                  <IconChevronDown size={12} aria-hidden="true" />
+                </MenuTrigger>
+                <MenuContent align="end" sideOffset={6}>
+                  <MenuGroup>
+                    <MenuItem onSelect={() => setWizardOpen(true)} disabled={authRequiredGate}>
+                      Guided Setup
+                    </MenuItem>
+                    <MenuSeparator />
+                    <MenuItem destructive onSelect={() => void handleLogout()}>
+                      Sign out
+                    </MenuItem>
+                  </MenuGroup>
+                </MenuContent>
+              </Menu>
             )}
           </div>
         </header>
@@ -1172,7 +1216,8 @@ export function App() {
           {booting || authRequiredGate ? (
             <WorkspaceSkeleton />
           ) : (
-            <Suspense fallback={<WorkspaceSkeleton />}>
+            <ErrorBoundary resetKey={activeView}>
+              <Suspense fallback={<WorkspaceSkeleton />}>
               <div
                 key={`${principal?.tenant_id ?? 'anon'}:${isDemoMode ? 'demo' : 'live'}:${activeView}`}
                 data-testid={`view-stage-${activeView}`}
@@ -1203,6 +1248,7 @@ export function App() {
                     onPivotExplorer={(q) => pivotToExplorer(q, false)}
                     onJumpToMetrics={(name) => jumpToMetrics(name, false)}
                     onJumpToScans={(opts) => jumpToScans(opts, false)}
+                    onJumpToPosture={(opts) => jumpToCommand(opts, false)}
                   />
                 )}
                 {activeView === 'explorer' && (
@@ -1245,8 +1291,9 @@ export function App() {
                 {activeView === 'siem' && (
                   <SiemView
                     api={api}
+                    principal={principal}
                     isDemo={isDemoMode}
-                    initialTab={route.siemTab ?? 'signals'}
+                    initialTab={route.siemTab === 'webhooks' ? 'signals' : (route.siemTab ?? 'signals')}
                     initialSeverity={route.siemSeverity}
                     initialStatus={route.siemStatus}
                     initialTechnique={route.siemTechnique}
@@ -1302,18 +1349,21 @@ export function App() {
                 )}
               </div>
             </Suspense>
+            </ErrorBoundary>
           )}
         </main>
       </div>
 
       <CommandPalette
         open={paletteOpen}
+        isAuthenticated={isAuthenticated}
         onClose={() => setPaletteOpen(false)}
         onNavigate={(view) => navigateView(view, true)}
         onNavigateCommand={(focus) => jumpToCommand({ focus }, true)}
         onNavigateSiem={(tab) => jumpToSiem({ tab }, true)}
         onRunSiqlPreset={(q) => pivotToExplorer(q, true)}
         onOpenAuthModal={() => setAuthModalOpen(true)}
+        onLogout={() => void handleLogout()}
         onOpenSettings={() => openSettings()}
         onOpenSetupWizard={() => setWizardOpen(true)}
       />
@@ -1360,6 +1410,7 @@ export function App() {
         open={authModalOpen || authRequiredGate}
         required={authRequiredGate}
         singleOrg={authStatus?.single_org ?? true}
+        isAuthenticated={isAuthenticated}
         onClose={() => setAuthModalOpen(false)}
         onLogin={handleLogin}
       />
@@ -1367,6 +1418,7 @@ export function App() {
       <OverlayHost />
       <ToastHost />
     </div>
+    </TimeRangeProvider>
   );
 }
 

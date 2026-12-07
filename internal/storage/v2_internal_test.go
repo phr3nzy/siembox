@@ -758,3 +758,81 @@ func BenchmarkTryAggregateLogSegmentWAF(b *testing.B) {
 		}
 	}
 }
+
+func TestCompactL1ToL2EnforcesCapsBeforeMinBatch(t *testing.T) {
+	ctx := context.Background()
+	eng, _, ms := newInternalTestEngine(t)
+	baseTS := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC).UnixNano()
+
+	// Create 4 real small L1 segments, then artificially bump their recorded SizeBytes to 60 MiB each
+	// (4 * 60 MiB = 240 MiB > maxCompactedL2Bytes=128 MiB). compactL1ToL2 must split into a 2-segment
+	// batch (120 MiB <= 128 MiB) instead of forcing minBatch=4 (240 MiB).
+	var l1 []model.SegmentMeta
+	for s := 0; s < 4; s++ {
+		seg, err := eng.WriteLogSegment(ctx, "t-cap", 1, []model.LogRecord{{
+			Seq:       uint64(s + 1),
+			Timestamp: baseTS + int64(s)*1000,
+			Severity:  "INFO",
+			Service:   "api",
+			Host:      "h1",
+			Body:      fmt.Sprintf("l1-%d", s),
+		}})
+		if err != nil {
+			t.Fatalf("WriteLogSegment L1 %d: %v", s, err)
+		}
+		seg.SizeBytes = 60 << 20
+		l1 = append(l1, *seg)
+	}
+
+	compacted, err := eng.compactL1ToL2(ctx, "t-cap", model.SignalLogs, l1, 4)
+	if err != nil {
+		t.Fatalf("compactL1ToL2: %v", err)
+	}
+	if compacted != 2 {
+		t.Fatalf("expected 2 segments compacted within 128 MiB cap before minBatch=4, got %d", compacted)
+	}
+	segs, err := ms.ListSegments(ctx, "t-cap", model.SignalLogs, 0, math.MaxInt64)
+	if err != nil {
+		t.Fatalf("ListSegments: %v", err)
+	}
+	var l2Count, l1Count int
+	for _, s := range segs {
+		switch s.Level {
+		case 1:
+			l1Count++
+		case 2:
+			l2Count++
+		}
+	}
+	if l2Count != 1 || l1Count != 2 {
+		t.Fatalf("expected 1 L2 and 2 remaining L1 segments, got l2=%d l1=%d", l2Count, l1Count)
+	}
+
+	// If head segments individually exceed cap with their neighbor (e.g. 90 MiB each),
+	// compactL1ToL2 must skip oversized heads and compact the 4 trailing small segments.
+	var mixed []model.SegmentMeta
+	for i := 0; i < 6; i++ {
+		seg, err := eng.WriteLogSegment(ctx, "t-skip", 1, []model.LogRecord{{
+			Seq:       uint64(i + 1),
+			Timestamp: baseTS + int64(i)*1000,
+			Severity:  "INFO",
+			Service:   "api",
+			Host:      "h1",
+			Body:      fmt.Sprintf("mixed-%d", i),
+		}})
+		if err != nil {
+			t.Fatalf("WriteLogSegment mixed %d: %v", i, err)
+		}
+		if i < 2 {
+			seg.RowCount = maxCompactedL2Rows // saturates L2 row cap with any neighbor
+		}
+		mixed = append(mixed, *seg)
+	}
+	compactedMixed, err := eng.compactL1ToL2(ctx, "t-skip", model.SignalLogs, mixed, 4)
+	if err != nil {
+		t.Fatalf("compactL1ToL2 mixed: %v", err)
+	}
+	if compactedMixed != 4 {
+		t.Fatalf("expected 4 trailing small L1 segments compacted after skipping 2 oversized heads, got %d", compactedMixed)
+	}
+}
