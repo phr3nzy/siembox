@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"sync"
 	"unsafe"
 
 	"github.com/parquet-go/parquet-go"
@@ -23,6 +24,7 @@ const (
 	v2MaxCLPSVars      = 32
 	v2MaxCLPIVars      = 16
 	v2MaxCLPIPVars     = 8
+	v2MaxCLPHVars      = 8
 	v2WriteBatchSize   = 512
 
 	v2L0RowsPerRG  = 8192
@@ -37,10 +39,120 @@ const (
 )
 
 var (
-	parquetZstdL0Fast    = &pzstd.Codec{Level: pzstd.SpeedDefault}
+	parquetZstdL0Fast    = &pzstd.Codec{Level: pzstd.SpeedFastest}
 	parquetZstdL1Better  = &pzstd.Codec{Level: pzstd.SpeedBetterCompression}
 	parquetZstdL2Best    = &pzstd.Codec{Level: pzstd.SpeedBestCompression}
 )
+
+type v2WriteScratch struct {
+	localArena      clpArena
+	clpSc           clpScratch
+	valBuf          []parquet.Value
+	seenStr         map[string]struct{}
+	seenInt         map[int64]struct{}
+	seenIP          map[uint32]struct{}
+	keysScratch     []string
+	evKeysScratch   []string
+	attrsScratch    []byte
+	evAttrScratch   []byte
+	eventsScratch   []byte
+	overflowScratch []byte
+	hexArena        []byte
+	bScratch        []byte
+	bcScratch       []byte
+}
+
+var v2WriteScratchPool = sync.Pool{
+	New: func() any {
+		return &v2WriteScratch{
+			clpSc:   clpScratch{tmplIntern: make(map[string]string, 64)},
+			valBuf:  make([]parquet.Value, 0, v2WriteBatchSize),
+			seenStr: make(map[string]struct{}, 128),
+			seenInt: make(map[int64]struct{}, 128),
+			seenIP:  make(map[uint32]struct{}, 64),
+		}
+	},
+}
+
+func acquireV2WriteScratch() *v2WriteScratch {
+	ws := v2WriteScratchPool.Get().(*v2WriteScratch)
+	clear(ws.clpSc.tmplIntern)
+	clear(ws.seenStr)
+	clear(ws.seenInt)
+	clear(ws.seenIP)
+	ws.valBuf = ws.valBuf[:0]
+	ws.keysScratch = ws.keysScratch[:0]
+	ws.evKeysScratch = ws.evKeysScratch[:0]
+	ws.attrsScratch = ws.attrsScratch[:0]
+	ws.evAttrScratch = ws.evAttrScratch[:0]
+	ws.eventsScratch = ws.eventsScratch[:0]
+	ws.overflowScratch = ws.overflowScratch[:0]
+	ws.hexArena = ws.hexArena[:0]
+	ws.bScratch = ws.bScratch[:0]
+	ws.bcScratch = ws.bcScratch[:0]
+	return ws
+}
+
+func releaseV2WriteScratch(ws *v2WriteScratch) {
+	if ws == nil {
+		return
+	}
+	if cap(ws.localArena.rows) > 16384 {
+		ws.localArena = clpArena{}
+	} else {
+		ws.localArena.rows = ws.localArena.rows[:0]
+		ws.localArena.sVars = ws.localArena.sVars[:0]
+		ws.localArena.iVars = ws.localArena.iVars[:0]
+		ws.localArena.ipVars = ws.localArena.ipVars[:0]
+	}
+	clear(ws.clpSc.tmplIntern)
+	if len(ws.seenStr) > 16384 {
+		ws.seenStr = make(map[string]struct{}, 128)
+	} else {
+		clear(ws.seenStr)
+	}
+	if len(ws.seenInt) > 16384 {
+		ws.seenInt = make(map[int64]struct{}, 128)
+	} else {
+		clear(ws.seenInt)
+	}
+	clear(ws.seenIP)
+	ws.valBuf = ws.valBuf[:0]
+	v2WriteScratchPool.Put(ws)
+}
+
+func observeRecordAttrsV3(ib *indexBuilderV3, attrs map[string]string) {
+	if len(attrs) == 0 {
+		ib.addFieldValue("user", "")
+		ib.addFieldValue("src_ip", "")
+		return
+	}
+	var addedUser, addedIP bool
+	for k, v := range attrs {
+		switch k {
+		case "user", "user.name", "suser", "duser", "username":
+			ib.addFieldValue("user", v)
+			addedUser = true
+		case "src_ip", "src", "source.ip", "client.address":
+			ib.addFieldValue("src_ip", v)
+			addedIP = true
+		case "service.name", "service":
+			if v != "" {
+				ib.addFieldValue("service", v)
+			}
+		case "host.name", "host":
+			if v != "" {
+				ib.addFieldValue("host", v)
+			}
+		}
+	}
+	if !addedUser {
+		ib.addFieldValue("user", "")
+	}
+	if !addedIP {
+		ib.addFieldValue("src_ip", "")
+	}
+}
 
 func tieredParquetConfig(explicitRowsPerRG, level int) (rowsPerRG, pageBuf int, codec compress.Codec) {
 	switch {
@@ -185,33 +297,47 @@ func appendOverflowAttrsBinary(m map[string]string, promo map[string]int, keys *
 	return buf[start:], true
 }
 
-func appendCLPOverflowArena(sVars []string, iVars []int64, ipVars []uint32, arena *[]byte) ([]byte, bool) {
+func appendCLPOverflowArena(sVars []string, iVars []int64, ipVars []uint32, hVars []string, arena *[]byte) ([]byte, bool) {
 	extraS := max(0, len(sVars)-v2MaxCLPSVars)
 	extraI := max(0, len(iVars)-v2MaxCLPIVars)
 	extraIP := max(0, len(ipVars)-v2MaxCLPIPVars)
-	if extraS == 0 && extraI == 0 && extraIP == 0 {
+	extraH := max(0, len(hVars)-v2MaxCLPHVars)
+	if extraS == 0 && extraI == 0 && extraIP == 0 && extraH == 0 {
 		return nil, false
 	}
 	start := len(*arena)
 	buf := append(*arena, v2TinyBinMagic)
 	buf = binary.AppendUvarint(buf, uint64(extraS))
-	for _, s := range sVars[v2MaxCLPSVars:] {
-		buf = binary.AppendUvarint(buf, uint64(len(s)))
-		buf = append(buf, s...)
+	if extraS > 0 {
+		for _, s := range sVars[v2MaxCLPSVars:] {
+			buf = binary.AppendUvarint(buf, uint64(len(s)))
+			buf = append(buf, s...)
+		}
 	}
 	buf = binary.AppendUvarint(buf, uint64(extraI))
-	for _, iv := range iVars[v2MaxCLPIVars:] {
-		buf = binary.AppendVarint(buf, iv)
+	if extraI > 0 {
+		for _, iv := range iVars[v2MaxCLPIVars:] {
+			buf = binary.AppendVarint(buf, iv)
+		}
 	}
 	buf = binary.AppendUvarint(buf, uint64(extraIP))
-	for _, ip := range ipVars[v2MaxCLPIPVars:] {
-		buf = binary.BigEndian.AppendUint32(buf, ip)
+	if extraIP > 0 {
+		for _, ip := range ipVars[v2MaxCLPIPVars:] {
+			buf = binary.BigEndian.AppendUint32(buf, ip)
+		}
+	}
+	if extraH > 0 {
+		buf = binary.AppendUvarint(buf, uint64(extraH))
+		for _, h := range hVars[v2MaxCLPHVars:] {
+			buf = binary.AppendUvarint(buf, uint64(len(h)))
+			buf = append(buf, h...)
+		}
 	}
 	*arena = buf
 	return buf[start:], true
 }
 
-func decodeCLPOverflow(raw []byte, sVars *[]string, iVars *[]int64, ipVars *[]uint32) error {
+func decodeCLPOverflow(raw []byte, sVars *[]string, iVars *[]int64, ipVars *[]uint32, hVars *[]string) error {
 	if len(raw) == 0 {
 		return nil
 	}
@@ -254,6 +380,22 @@ func decodeCLPOverflow(raw []byte, sVars *[]string, iVars *[]int64, ipVars *[]ui
 	for i := uint64(0); i < ipc; i++ {
 		*ipVars = append(*ipVars, binary.BigEndian.Uint32(raw[off:off+4]))
 		off += 4
+	}
+	if off < len(raw) && hVars != nil {
+		hc, hn := binary.Uvarint(raw[off:])
+		if hn <= 0 {
+			return errors.New("storage: corrupt clp overflow h_count")
+		}
+		off += hn
+		for i := uint64(0); i < hc; i++ {
+			hlen, sn := binary.Uvarint(raw[off:])
+			if sn <= 0 || hlen > uint64(len(raw)-off-sn) {
+				return errors.New("storage: corrupt clp overflow h_var")
+			}
+			off += sn
+			*hVars = append(*hVars, string(raw[off:off+int(hlen)]))
+			off += int(hlen)
+		}
 	}
 	return nil
 }
@@ -485,9 +627,79 @@ func sampleStringEncoding(n int, get func(i int) (string, bool)) encoding.Encodi
 		return &parquet.DeltaByteArray
 	}
 	if n > 8192 {
-		return &parquet.Plain
+		return &parquet.DeltaLengthByteArray
 	}
 	return &parquet.RLEDictionary
+}
+
+func sampleHVarEncoding(n int, get func(i int) (string, bool)) encoding.Encoding {
+	if n < 64 {
+		return &parquet.RLEDictionary
+	}
+	step := max(1, n/128)
+	seen := make(map[string]struct{}, 128)
+	total := 0
+	for i := 0; i < n; i += step {
+		if v, ok := get(i); ok {
+			total++
+			seen[v] = struct{}{}
+		}
+	}
+	if total >= 32 && len(seen)*100 > total*75 {
+		return &parquet.DeltaLengthByteArray
+	}
+	return &parquet.RLEDictionary
+}
+
+func indexHexRawTokens(ib *indexBuilderV3, raw string) {
+	if raw == "" || ib.curNumHexOver || len(raw)*2 > maxIndexedTokenLen {
+		return
+	}
+	var hb [maxIndexedTokenLen]byte
+	hl := len(raw) * 2
+	for i := 0; i < len(raw); i++ {
+		b := raw[i]
+		hb[i*2] = lowerHexDigits[b>>4]
+		hb[i*2+1] = lowerHexDigits[b&0x0f]
+	}
+	ib.addTokenBytes(hb[:hl])
+	if len(raw) == 16 && !ib.curNumHexOver {
+		ib.addTokenBytes(hb[0:8])
+		ib.addTokenBytes(hb[8:12])
+		ib.addTokenBytes(hb[12:16])
+		ib.addTokenBytes(hb[16:20])
+		ib.addTokenBytes(hb[20:32])
+	}
+}
+
+func sampleAttrAllIPv4(n int, rows []model.LogRecord, key string) (allIP bool, highCard bool) {
+	if n < 16 {
+		return false, false
+	}
+	step := max(1, n/128)
+	seen := make(map[uint32]struct{}, 128)
+	total := 0
+	for i := 0; i < n; i += step {
+		if v, ok := rows[i].Attrs[key]; ok {
+			ip, okIP := parseCanonicalIPv4(v)
+			if !okIP {
+				return false, false
+			}
+			total++
+			seen[ip] = struct{}{}
+		}
+	}
+	if total < 8 {
+		return false, false
+	}
+	for i := 0; i < n; i++ {
+		if v, ok := rows[i].Attrs[key]; ok {
+			if _, okIP := parseCanonicalIPv4(v); !okIP {
+				return false, false
+			}
+		}
+	}
+	return true, len(seen)*100 > total*60
 }
 
 func sampleUint32HighCard(n int, get func(i int) (uint32, bool)) bool {
@@ -511,14 +723,15 @@ func encodeLogSegmentV2(rows []model.LogRecord, arena *clpArena, order []int, ex
 	rowsPerRG, pageBufBytes, codec := tieredParquetConfig(explicitRowsPerRG, level)
 	useCLP := n >= v2TinyRowThreshold
 
-	var localArena clpArena
+	ws := acquireV2WriteScratch()
+	defer releaseV2WriteScratch(ws)
+
 	if useCLP && arena == nil {
-		localArena.reset(n)
-		sc := clpScratch{tmplIntern: make(map[string]string, 64)}
+		ws.localArena.reset(n)
 		for i := 0; i < n; i++ {
-			localArena.encodeRow(rows[i].Body, true, &sc)
+			ws.localArena.encodeRow(rows[i].Body, true, &ws.clpSc)
 		}
-		arena = &localArena
+		arena = &ws.localArena
 	}
 
 	clpRowAt := func(i int) *clpArenaRow {
@@ -537,6 +750,7 @@ func encodeLogSegmentV2(rows []model.LogRecord, arena *clpArena, order []int, ex
 		maxS           int
 		maxI           int
 		maxIP          int
+		maxH           int
 		hasOverflow    bool
 	)
 	for i := 0; i < n; i++ {
@@ -569,7 +783,10 @@ func encodeLogSegmentV2(rows []model.LogRecord, arena *clpArena, order []int, ex
 			if int(c.IPLen) > maxIP {
 				maxIP = int(c.IPLen)
 			}
-			if int(c.SLen) > v2MaxCLPSVars || int(c.ILen) > v2MaxCLPIVars || int(c.IPLen) > v2MaxCLPIPVars {
+			if int(c.HLen) > maxH {
+				maxH = int(c.HLen)
+			}
+			if int(c.SLen) > v2MaxCLPSVars || int(c.ILen) > v2MaxCLPIVars || int(c.IPLen) > v2MaxCLPIPVars || int(c.HLen) > v2MaxCLPHVars {
 				hasOverflow = true
 			}
 		}
@@ -582,6 +799,9 @@ func encodeLogSegmentV2(rows []model.LogRecord, arena *clpArena, order []int, ex
 	}
 	if maxIP > v2MaxCLPIPVars {
 		maxIP = v2MaxCLPIPVars
+	}
+	if maxH > v2MaxCLPHVars {
+		maxH = v2MaxCLPHVars
 	}
 
 	promotedKeys, promoMap := selectPromotedAttrs(n, func(i int) map[string]string { return rows[i].Attrs })
@@ -630,6 +850,7 @@ func encodeLogSegmentV2(rows []model.LogRecord, arena *clpArena, order []int, ex
 	sVarCols := make([]string, maxS)
 	iVarCols := make([]string, maxI)
 	ipVarCols := make([]string, maxIP)
+	hVarCols := make([]string, maxH)
 	if useCLP {
 		group["body_tmpl"] = parquet.Encoded(parquet.String(), &parquet.RLEDictionary)
 		for k := 0; k < maxS; k++ {
@@ -664,6 +885,18 @@ func encodeLogSegmentV2(rows []model.LogRecord, arena *clpArena, order []int, ex
 				group[name] = parquet.Optional(parquet.Encoded(parquet.Uint(32), &parquet.RLEDictionary))
 			}
 		}
+		for k := 0; k < maxH; k++ {
+			name := fmt.Sprintf("bv_h%d", k)
+			hVarCols[k] = name
+			enc := sampleHVarEncoding(n, func(i int) (string, bool) {
+				c := clpRowAt(i)
+				if k < int(c.HLen) {
+					return arena.hVars[int(c.HOff)+k], true
+				}
+				return "", false
+			})
+			group[name] = parquet.Optional(parquet.Encoded(parquet.Leaf(parquet.ByteArrayType), enc))
+		}
 		if hasOverflow {
 			group["bv_overflow"] = parquet.Optional(parquet.Encoded(parquet.Leaf(parquet.ByteArrayType), &parquet.DeltaLengthByteArray))
 		}
@@ -672,7 +905,19 @@ func encodeLogSegmentV2(rows []model.LogRecord, arena *clpArena, order []int, ex
 	}
 
 	promoColNames := make([]string, len(promotedKeys))
+	promoIsIPv4 := make([]bool, len(promotedKeys))
 	for i, pk := range promotedKeys {
+		if allIP, highCard := sampleAttrAllIPv4(n, rows, pk); allIP {
+			promoIsIPv4[i] = true
+			colName := "attr_ip." + pk
+			promoColNames[i] = colName
+			if highCard {
+				group[colName] = parquet.Optional(parquet.Uint(32))
+			} else {
+				group[colName] = parquet.Optional(parquet.Encoded(parquet.Uint(32), &parquet.RLEDictionary))
+			}
+			continue
+		}
 		colName := "attr." + pk
 		promoColNames[i] = colName
 		enc := sampleStringEncoding(n, func(ri int) (string, bool) {
@@ -689,7 +934,8 @@ func encodeLogSegmentV2(rows []model.LogRecord, arena *clpArena, order []int, ex
 	colMap := buildSchemaColMap(schema)
 
 	numRG := (n + rowsPerRG - 1) / rowsPerRG
-	ib := newIndexBuilderV3(numRG, level >= 1)
+	ib := acquireIndexBuilderV3(numRG, level >= 1)
+	defer releaseIndexBuilderV3(ib)
 
 	var buf bytes.Buffer
 	buf.Grow(max(4096, n*32))
@@ -703,14 +949,14 @@ func encodeLogSegmentV2(rows []model.LogRecord, arena *clpArena, order []int, ex
 		parquet.KeyValueMetadata(v2FormatKey, v2FormatVal),
 	)
 
-	valBuf := make([]parquet.Value, 0, v2WriteBatchSize)
-	seenStr := make(map[string]struct{}, 128)
-	seenInt := make(map[int64]struct{}, 128)
-	seenIP := make(map[uint32]struct{}, 64)
-	var keysScratch []string
-	var attrsScratch []byte
-	var overflowScratch []byte
-	var hexArena []byte
+	valBuf := ws.valBuf
+	seenStr := ws.seenStr
+	seenInt := ws.seenInt
+	seenIP := ws.seenIP
+	keysScratch := ws.keysScratch
+	attrsScratch := ws.attrsScratch
+	overflowScratch := ws.overflowScratch
+	hexArena := ws.hexArena
 
 	for start := 0; start < n; start += rowsPerRG {
 		end := min(start+rowsPerRG, n)
@@ -727,47 +973,20 @@ func encodeLogSegmentV2(rows []model.LogRecord, arena *clpArena, order []int, ex
 			ib.addFieldValue("service", r.Service)
 			ib.addFieldValue("host", r.Host)
 			if r.TraceID != "" {
-				ib.addTokensFromText(r.TraceID)
+				if isLowerHexLen(r.TraceID, 32) {
+					ib.addTokenString(r.TraceID)
+				} else {
+					ib.addTokensFromText(r.TraceID)
+				}
 			}
 			if r.SpanID != "" {
-				ib.addTokensFromText(r.SpanID)
-			}
-			if len(r.Attrs) == 0 {
-				ib.addFieldValue("user", "")
-				ib.addFieldValue("src_ip", "")
-			} else {
-				var addedUser, addedIP bool
-				for _, uk := range userAttrKeys {
-					if v, ok := r.Attrs[uk]; ok {
-						ib.addFieldValue("user", v)
-						addedUser = true
-					}
-				}
-				if !addedUser {
-					ib.addFieldValue("user", "")
-				}
-				for _, sk := range srcIPAttrKeys {
-					if v, ok := r.Attrs[sk]; ok {
-						ib.addFieldValue("src_ip", v)
-						addedIP = true
-					}
-				}
-				if !addedIP {
-					ib.addFieldValue("src_ip", "")
-				}
-				if v, ok := r.Attrs["service.name"]; ok && v != "" {
-					ib.addFieldValue("service", v)
-				}
-				if v, ok := r.Attrs["service"]; ok && v != "" {
-					ib.addFieldValue("service", v)
-				}
-				if v, ok := r.Attrs["host.name"]; ok && v != "" {
-					ib.addFieldValue("host", v)
-				}
-				if v, ok := r.Attrs["host"]; ok && v != "" {
-					ib.addFieldValue("host", v)
+				if isLowerHexLen(r.SpanID, 16) {
+					ib.addTokenString(r.SpanID)
+				} else {
+					ib.addTokensFromText(r.SpanID)
 				}
 			}
+			observeRecordAttrsV3(ib, r.Attrs)
 		}
 
 		rgWriter := pw.BeginRowGroup()
@@ -976,6 +1195,29 @@ func encodeLogSegmentV2(rows []model.LogRecord, arena *clpArena, order []int, ex
 				}
 			}
 
+			for k, colName := range hVarCols {
+				ci := colMap[colName]
+				clear(seenStr)
+				prevH := ""
+				if err := writeColumnChunked(cw[ci], rgLen, valBuf, func(i int) parquet.Value {
+					c := clpRowAt(start + i)
+					if k < int(c.HLen) {
+						v := arena.hVars[int(c.HOff)+k]
+						if v != "" && v != prevH && !ib.curNumHexOver {
+							prevH = v
+							if _, ok := seenStr[v]; !ok {
+								seenStr[v] = struct{}{}
+								indexHexRawTokens(ib, v)
+							}
+						}
+						return parquet.ByteArrayValue(stringToReadOnlyBytes(v)).Level(0, 1, ci)
+					}
+					return parquet.NullValue().Level(0, 0, ci)
+				}); err != nil {
+					return nil, nil, err
+				}
+			}
+
 			if hasOverflow {
 				ci := colMap["bv_overflow"]
 				if err := writeColumnChunkedArena(cw[ci], rgLen, valBuf, &overflowScratch, func(i int, bArena *[]byte) parquet.Value {
@@ -983,15 +1225,27 @@ func encodeLogSegmentV2(rows []model.LogRecord, arena *clpArena, order []int, ex
 					sSlice := arena.sVars[c.SOff : int(c.SOff)+int(c.SLen)]
 					iSlice := arena.iVars[c.IOff : int(c.IOff)+int(c.ILen)]
 					ipSlice := arena.ipVars[c.IPOff : int(c.IPOff)+int(c.IPLen)]
-					if ob, has := appendCLPOverflowArena(sSlice, iSlice, ipSlice, bArena); has {
-						for _, s := range sSlice[v2MaxCLPSVars:] {
-							ib.addTokensFromText(s)
+					hSlice := arena.hVars[c.HOff : int(c.HOff)+int(c.HLen)]
+					if ob, has := appendCLPOverflowArena(sSlice, iSlice, ipSlice, hSlice, bArena); has {
+						if len(sSlice) > v2MaxCLPSVars {
+							for _, s := range sSlice[v2MaxCLPSVars:] {
+								ib.addTokensFromText(s)
+							}
 						}
-						for _, iv := range iSlice[v2MaxCLPIVars:] {
-							ib.addInt64Token(iv)
+						if len(iSlice) > v2MaxCLPIVars {
+							for _, iv := range iSlice[v2MaxCLPIVars:] {
+								ib.addInt64Token(iv)
+							}
 						}
-						for _, ip := range ipSlice[v2MaxCLPIPVars:] {
-							ib.addIPv4Tokens(ip)
+						if len(ipSlice) > v2MaxCLPIPVars {
+							for _, ip := range ipSlice[v2MaxCLPIPVars:] {
+								ib.addIPv4Tokens(ip)
+							}
+						}
+						if len(hSlice) > v2MaxCLPHVars {
+							for _, hv := range hSlice[v2MaxCLPHVars:] {
+								indexHexRawTokens(ib, hv)
+							}
 						}
 						return parquet.ByteArrayValue(ob).Level(0, 1, ci)
 					}
@@ -1020,6 +1274,25 @@ func encodeLogSegmentV2(rows []model.LogRecord, arena *clpArena, order []int, ex
 		for pi, pk := range promotedKeys {
 			ci := colMap[promoColNames[pi]]
 			ib.addTokensFromText(pk)
+			if promoIsIPv4[pi] {
+				clear(seenIP)
+				if err := writeColumnChunked(cw[ci], rgLen, valBuf, func(i int) parquet.Value {
+					if v, ok := rgRows[i].Attrs[pk]; ok {
+						ip, _ := parseCanonicalIPv4(v)
+						if !ib.curNumHexOver {
+							if _, seen := seenIP[ip]; !seen {
+								seenIP[ip] = struct{}{}
+								ib.addIPv4Tokens(ip)
+							}
+						}
+						return parquet.Int32Value(int32(ip)).Level(0, 1, ci)
+					}
+					return parquet.NullValue().Level(0, 0, ci)
+				}); err != nil {
+					return nil, nil, err
+				}
+				continue
+			}
 			clear(seenStr)
 			if err := writeColumnChunked(cw[ci], rgLen, valBuf, func(i int) parquet.Value {
 				if v, ok := rgRows[i].Attrs[pk]; ok {
@@ -1194,8 +1467,12 @@ func encodeSpanSegmentV2(rows []model.SpanRecord, explicitRowsPerRG, level int) 
 	schema := parquet.NewSchema("span_v2", group)
 	colMap := buildSchemaColMap(schema)
 
+	ws := acquireV2WriteScratch()
+	defer releaseV2WriteScratch(ws)
+
 	numRG := (n + rowsPerRG - 1) / rowsPerRG
-	ib := newIndexBuilderV3(numRG, level >= 1)
+	ib := acquireIndexBuilderV3(numRG, level >= 1)
+	defer releaseIndexBuilderV3(ib)
 
 	var buf bytes.Buffer
 	buf.Grow(max(4096, n*48))
@@ -1209,11 +1486,14 @@ func encodeSpanSegmentV2(rows []model.SpanRecord, explicitRowsPerRG, level int) 
 		parquet.KeyValueMetadata(v2FormatKey, v2FormatVal),
 	)
 
-	valBuf := make([]parquet.Value, 0, v2WriteBatchSize)
-	seenStr := make(map[string]struct{}, 128)
-	var keysScratch, evKeysScratch []string
-	var attrsScratch, evAttrScratch, eventsScratch []byte
-	var hexArena []byte
+	valBuf := ws.valBuf
+	seenStr := ws.seenStr
+	keysScratch := ws.keysScratch
+	evKeysScratch := ws.evKeysScratch
+	attrsScratch := ws.attrsScratch
+	evAttrScratch := ws.evAttrScratch
+	eventsScratch := ws.eventsScratch
+	hexArena := ws.hexArena
 
 	for start := 0; start < n; start += rowsPerRG {
 		end := min(start+rowsPerRG, n)
@@ -1230,50 +1510,27 @@ func encodeSpanSegmentV2(rows []model.SpanRecord, explicitRowsPerRG, level int) 
 			ib.addFieldValue("service", r.Service)
 			ib.addFieldValue("host", r.Host)
 			if r.TraceID != "" {
-				ib.addTokensFromText(r.TraceID)
+				if isLowerHexLen(r.TraceID, 32) {
+					ib.addTokenString(r.TraceID)
+				} else {
+					ib.addTokensFromText(r.TraceID)
+				}
 			}
 			if r.SpanID != "" {
-				ib.addTokensFromText(r.SpanID)
+				if isLowerHexLen(r.SpanID, 16) {
+					ib.addTokenString(r.SpanID)
+				} else {
+					ib.addTokensFromText(r.SpanID)
+				}
 			}
 			if r.ParentSpanID != "" {
-				ib.addTokensFromText(r.ParentSpanID)
-			}
-			if len(r.Attrs) == 0 {
-				ib.addFieldValue("user", "")
-				ib.addFieldValue("src_ip", "")
-			} else {
-				var addedUser, addedIP bool
-				for _, uk := range userAttrKeys {
-					if v, ok := r.Attrs[uk]; ok {
-						ib.addFieldValue("user", v)
-						addedUser = true
-					}
-				}
-				if !addedUser {
-					ib.addFieldValue("user", "")
-				}
-				for _, sk := range srcIPAttrKeys {
-					if v, ok := r.Attrs[sk]; ok {
-						ib.addFieldValue("src_ip", v)
-						addedIP = true
-					}
-				}
-				if !addedIP {
-					ib.addFieldValue("src_ip", "")
-				}
-				if v, ok := r.Attrs["service.name"]; ok && v != "" {
-					ib.addFieldValue("service", v)
-				}
-				if v, ok := r.Attrs["service"]; ok && v != "" {
-					ib.addFieldValue("service", v)
-				}
-				if v, ok := r.Attrs["host.name"]; ok && v != "" {
-					ib.addFieldValue("host", v)
-				}
-				if v, ok := r.Attrs["host"]; ok && v != "" {
-					ib.addFieldValue("host", v)
+				if isLowerHexLen(r.ParentSpanID, 16) {
+					ib.addTokenString(r.ParentSpanID)
+				} else {
+					ib.addTokensFromText(r.ParentSpanID)
 				}
 			}
+			observeRecordAttrsV3(ib, r.Attrs)
 		}
 
 		rgWriter := pw.BeginRowGroup()
@@ -1617,8 +1874,12 @@ func encodeMetricSegmentV2(rows []model.MetricPoint, explicitRowsPerRG, level in
 	schema := parquet.NewSchema("metric_v2", group)
 	colMap := buildSchemaColMap(schema)
 
+	ws := acquireV2WriteScratch()
+	defer releaseV2WriteScratch(ws)
+
 	numRG := (n + rowsPerRG - 1) / rowsPerRG
-	ib := newIndexBuilderV3(numRG, level >= 1)
+	ib := acquireIndexBuilderV3(numRG, level >= 1)
+	defer releaseIndexBuilderV3(ib)
 
 	var buf bytes.Buffer
 	buf.Grow(max(4096, n*32))
@@ -1632,11 +1893,13 @@ func encodeMetricSegmentV2(rows []model.MetricPoint, explicitRowsPerRG, level in
 		parquet.KeyValueMetadata(v2FormatKey, v2FormatVal),
 	)
 
-	valBuf := make([]parquet.Value, 0, v2WriteBatchSize)
-	seenStr := make(map[string]struct{}, 128)
-	var keysScratch []string
-	var attrsScratch, bScratch, bcScratch []byte
-	var hexArena []byte
+	valBuf := ws.valBuf
+	seenStr := ws.seenStr
+	keysScratch := ws.keysScratch
+	attrsScratch := ws.attrsScratch
+	bScratch := ws.bScratch
+	bcScratch := ws.bcScratch
+	hexArena := ws.hexArena
 
 	for start := 0; start < n; start += rowsPerRG {
 		end := min(start+rowsPerRG, n)
@@ -1653,47 +1916,20 @@ func encodeMetricSegmentV2(rows []model.MetricPoint, explicitRowsPerRG, level in
 			ib.addFieldValue("service", r.Service)
 			ib.addFieldValue("host", r.Host)
 			if r.ExemplarTraceID != "" {
-				ib.addTokensFromText(r.ExemplarTraceID)
+				if isLowerHexLen(r.ExemplarTraceID, 32) {
+					ib.addTokenString(r.ExemplarTraceID)
+				} else {
+					ib.addTokensFromText(r.ExemplarTraceID)
+				}
 			}
 			if r.ExemplarSpanID != "" {
-				ib.addTokensFromText(r.ExemplarSpanID)
-			}
-			if len(r.Attrs) == 0 {
-				ib.addFieldValue("user", "")
-				ib.addFieldValue("src_ip", "")
-			} else {
-				var addedUser, addedIP bool
-				for _, uk := range userAttrKeys {
-					if v, ok := r.Attrs[uk]; ok {
-						ib.addFieldValue("user", v)
-						addedUser = true
-					}
-				}
-				if !addedUser {
-					ib.addFieldValue("user", "")
-				}
-				for _, sk := range srcIPAttrKeys {
-					if v, ok := r.Attrs[sk]; ok {
-						ib.addFieldValue("src_ip", v)
-						addedIP = true
-					}
-				}
-				if !addedIP {
-					ib.addFieldValue("src_ip", "")
-				}
-				if v, ok := r.Attrs["service.name"]; ok && v != "" {
-					ib.addFieldValue("service", v)
-				}
-				if v, ok := r.Attrs["service"]; ok && v != "" {
-					ib.addFieldValue("service", v)
-				}
-				if v, ok := r.Attrs["host.name"]; ok && v != "" {
-					ib.addFieldValue("host", v)
-				}
-				if v, ok := r.Attrs["host"]; ok && v != "" {
-					ib.addFieldValue("host", v)
+				if isLowerHexLen(r.ExemplarSpanID, 16) {
+					ib.addTokenString(r.ExemplarSpanID)
+				} else {
+					ib.addTokensFromText(r.ExemplarSpanID)
 				}
 			}
+			observeRecordAttrsV3(ib, r.Attrs)
 		}
 
 		rgWriter := pw.BeginRowGroup()

@@ -68,14 +68,44 @@ func TestCLPRoundTripEdgeCases(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := EncodeCLP(tc.in)
-			got, err := DecodeCLP(rec.Template, rec.SVars, rec.IVars, rec.IPVars)
+			got, err := DecodeCLPRecord(rec)
 			if err != nil {
-				t.Fatalf("DecodeCLP error: %v", err)
+				t.Fatalf("DecodeCLPRecord error: %v", err)
 			}
 			if got != tc.in {
 				t.Fatalf("roundtrip mismatch (len got=%d want=%d)", len(got), len(tc.in))
 			}
+			ct := compileCLPTemplate(rec.Template)
+			if ct == nil {
+				t.Fatalf("compileCLPTemplate returned nil")
+			}
+			var slab clpBodySlab
+			got2, err := slab.allocString(ct, rec.Template, rec.SVars, rec.IVars, rec.IPVars, rec.HVars)
+			if err != nil {
+				t.Fatalf("compiled slab Decode error: %v", err)
+			}
+			if got2 != tc.in {
+				t.Fatalf("compiled slab mismatch (len got=%d want=%d)", len(got2), len(tc.in))
+			}
 		})
+	}
+}
+
+func TestCLPBackrefAndSpecialBytes(t *testing.T) {
+	in := `{"id":"11112222-3333-4444-8555-666677778888","req":"req_0123456789abcdef","ts":1764583200000,"ip":"198.51.100.77","detail":{"eventID":"11112222-3333-4444-8555-666677778888","req2":"req_0123456789abcdef","xff":"198.51.100.77","ts2":1764583200000},"raw":"` + "\x14\x15\x16\x17\x18\x19\x1a" + `"}`
+	rec := EncodeCLP(in)
+	if len(rec.HVars) != 2 || len(rec.IPVars) != 1 || len(rec.IVars) != 1 {
+		t.Fatalf("expected backrefs + HVars deduplication, got h=%d s=%d ip=%d i=%d", len(rec.HVars), len(rec.SVars), len(rec.IPVars), len(rec.IVars))
+	}
+	got, err := DecodeCLPRecord(rec)
+	if err != nil || got != in {
+		t.Fatalf("DecodeCLPRecord mismatch: got=%q err=%v", got, err)
+	}
+	ct := compileCLPTemplate(rec.Template)
+	var slab clpBodySlab
+	got2, err := slab.allocString(ct, rec.Template, rec.SVars, rec.IVars, rec.IPVars, rec.HVars)
+	if err != nil || got2 != in {
+		t.Fatalf("compiled Decode mismatch: got=%q err=%v", got2, err)
 	}
 }
 
@@ -118,9 +148,9 @@ func FuzzCLPRoundTrip(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, in string) {
 		rec := EncodeCLP(in)
-		out, err := DecodeCLP(rec.Template, rec.SVars, rec.IVars, rec.IPVars)
+		out, err := DecodeCLPRecord(rec)
 		if err != nil {
-			t.Fatalf("DecodeCLP(%q) failed: %v", in, err)
+			t.Fatalf("DecodeCLPRecord(%q) failed: %v", in, err)
 		}
 		if out != in {
 			t.Fatalf("FuzzCLPRoundTrip mismatch: len(in)=%d len(out)=%d", len(in), len(out))
@@ -166,7 +196,7 @@ func BenchmarkCLPWAFHeaderModes(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				r := &encoded[i%len(encoded)]
 				var err error
-				dst, err = appendDecodedCLP(dst[:0], r.Template, r.SVars, r.IVars, r.IPVars)
+				dst, err = appendDecodedCLP(dst[:0], r.Template, r.SVars, r.IVars, r.IPVars, r.HVars)
 				if err != nil {
 					b.Fatal(err)
 				}

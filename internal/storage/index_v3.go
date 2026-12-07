@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/zeebo/xxh3"
@@ -235,6 +236,87 @@ type indexBuilderV3 struct {
 	hashScratch    []uint64
 }
 
+var indexBuilderV3Pool = sync.Pool{
+	New: func() any {
+		return newIndexBuilderV3(1, false)
+	},
+}
+
+func acquireIndexBuilderV3(numRowGroups int, preferFuse bool) *indexBuilderV3 {
+	b := indexBuilderV3Pool.Get().(*indexBuilderV3)
+	b.reset(numRowGroups, preferFuse)
+	return b
+}
+
+func releaseIndexBuilderV3(b *indexBuilderV3) {
+	if b == nil {
+		return
+	}
+	// Clear fieldSets & rgTokens slice references so SegmentIndex slices can be GC'd independently.
+	for f, set := range b.fieldSets {
+		if len(set) > 32768 {
+			// Cap retained map size so giant outlier segments don't bloat pool.
+			b.fieldSets[f] = make(map[string]struct{}, 64)
+		} else {
+			clear(set)
+		}
+	}
+	clear(b.fieldHasEmpty)
+	clear(b.curWordSet)
+	clear(b.curNumHexSet)
+	for i := range b.rgTokens {
+		b.rgTokens[i] = rgTokenFilterV3{}
+	}
+	indexBuilderV3Pool.Put(b)
+}
+
+func (b *indexBuilderV3) reset(numRowGroups int, preferFuse bool) {
+	if numRowGroups <= 0 {
+		numRowGroups = 1
+	}
+	b.numRowGroups = numRowGroups
+	b.preferFuse = preferFuse
+	b.minTS = 0
+	b.maxTS = 0
+	b.rowCount = 0
+	if cap(b.rgMinTS) < numRowGroups {
+		b.rgMinTS = make([]int64, numRowGroups)
+	} else {
+		b.rgMinTS = b.rgMinTS[:numRowGroups]
+		clear(b.rgMinTS)
+	}
+	if cap(b.rgMaxTS) < numRowGroups {
+		b.rgMaxTS = make([]int64, numRowGroups)
+	} else {
+		b.rgMaxTS = b.rgMaxTS[:numRowGroups]
+		clear(b.rgMaxTS)
+	}
+	if cap(b.rgRows) < numRowGroups {
+		b.rgRows = make([]int64, numRowGroups)
+	} else {
+		b.rgRows = b.rgRows[:numRowGroups]
+		clear(b.rgRows)
+	}
+	if cap(b.rgTokens) < numRowGroups {
+		b.rgTokens = make([]rgTokenFilterV3, numRowGroups)
+	} else {
+		b.rgTokens = b.rgTokens[:numRowGroups]
+	}
+	clear(b.fieldHasEmpty)
+	for _, f := range indexedBloomFields {
+		if set, ok := b.fieldSets[f]; ok && set != nil {
+			clear(set)
+		} else {
+			b.fieldSets[f] = make(map[string]struct{}, 64)
+		}
+	}
+	b.curRG = -1
+	clear(b.curWordSet)
+	clear(b.curNumHexSet)
+	b.curWordOver = false
+	b.curNumHexOver = false
+}
+
 func newIndexBuilderV3(numRowGroups int, preferFuse bool) *indexBuilderV3 {
 	if numRowGroups <= 0 {
 		numRowGroups = 1
@@ -362,12 +444,49 @@ func (b *indexBuilderV3) addTokenBytes(tok []byte) {
 	b.curWordSet[string(tok)] = struct{}{}
 }
 
+func (b *indexBuilderV3) addTokenString(tok string) {
+	if len(tok) == 0 {
+		return
+	}
+	if isNumHexTokenString(tok) {
+		if b.curNumHexOver {
+			return
+		}
+		if _, ok := b.curNumHexSet[tok]; ok {
+			return
+		}
+		if len(b.curNumHexSet) >= sbidxV3NumHexCap {
+			b.curNumHexOver = true
+			clear(b.curNumHexSet)
+			return
+		}
+		b.curNumHexSet[tok] = struct{}{}
+		return
+	}
+	if b.curWordOver {
+		return
+	}
+	if _, ok := b.curWordSet[tok]; ok {
+		return
+	}
+	if len(b.curWordSet) >= sbidxV3WordCap {
+		b.curWordOver = true
+		clear(b.curWordSet)
+		return
+	}
+	b.curWordSet[tok] = struct{}{}
+}
+
 func (b *indexBuilderV3) addTokensFromText(text string) {
 	if text == "" || (b.curWordOver && b.curNumHexOver) {
 		return
 	}
-	forEachTokenBytes(text, &b.tokBuf, func(tLen int) bool {
-		b.addTokenBytes(b.tokBuf[:tLen])
+	forEachTokenString(text, &b.tokBuf, func(tok string, tLen int) bool {
+		if tok != "" {
+			b.addTokenString(tok)
+		} else {
+			b.addTokenBytes(b.tokBuf[:tLen])
+		}
 		return !(b.curWordOver && b.curNumHexOver)
 	})
 }
@@ -409,16 +528,22 @@ func (b *indexBuilderV3) build() *SegmentIndex {
 	for field, set := range b.fieldSets {
 		fieldFilters[field] = buildCompactFilterFromSet(set, b.fieldHasEmpty[field], b.preferFuse, &b.hashScratch)
 	}
+	rgMin := make([]int64, len(b.rgMinTS))
+	copy(rgMin, b.rgMinTS)
+	rgMax := make([]int64, len(b.rgMaxTS))
+	copy(rgMax, b.rgMaxTS)
+	rgToks := make([]rgTokenFilterV3, len(b.rgTokens))
+	copy(rgToks, b.rgTokens)
 	return &SegmentIndex{
 		isV3:         true,
 		numRowGroups: b.numRowGroups,
 		minTS:        b.minTS,
 		maxTS:        b.maxTS,
 		rowCount:     b.rowCount,
-		rgMinTS:      b.rgMinTS,
-		rgMaxTS:      b.rgMaxTS,
+		rgMinTS:      rgMin,
+		rgMaxTS:      rgMax,
 		fieldFilters: fieldFilters,
-		rgTokens:     b.rgTokens,
+		rgTokens:     rgToks,
 	}
 }
 
