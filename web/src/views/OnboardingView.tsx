@@ -114,10 +114,15 @@ export function OnboardingView({
   );
 
   useEffect(() => {
+    if (isDemo) {
+      setKeys([]);
+      setKeysLoading(false);
+      return undefined;
+    }
     const ctrl = new AbortController();
     void loadKeys(ctrl.signal);
     return () => ctrl.abort();
-  }, [loadKeys]);
+  }, [isDemo, loadKeys]);
 
   const ingestOrigin = resolveIngestOrigin();
   const parsedUrl = useMemo(() => {

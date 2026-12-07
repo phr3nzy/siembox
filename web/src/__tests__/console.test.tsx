@@ -747,7 +747,7 @@ describe('Siembox Operator Web Console (Task 6)', () => {
     const escapedOrigin = window.location.origin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const ingestMentions = await screen.findAllByText(new RegExp(escapedOrigin, 'i'));
     expect(ingestMentions.length).toBeGreaterThanOrEqual(1);
-    expect(await screen.findByText('prod-otel-collector')).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /Generate Scoped API Key/i })).toBeDisabled();
   });
 
   it('supports instant single-key (1-8), G+key chord navigation, and / SiQL focus', async () => {

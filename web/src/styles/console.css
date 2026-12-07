@@ -3218,8 +3218,14 @@ button.sbx-badge {
 }
 
 .sbx-inspector-card-foot .sbx-link-btn, .sbx-inspector-card-foot .sbx-inspector-expand-btn {
-  white-space: nowrap;
+  width: auto;
+    white-space: nowrap;
     flex-shrink: 0;
+}
+
+.sbx-inspector-card-foot .sbx-inspector-expand-btn {
+  min-height: 24px;
+    padding: 2px 4px;
 }
 
 .sbx-inspector-expand-btn {

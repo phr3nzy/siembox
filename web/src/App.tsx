@@ -630,6 +630,34 @@ export function App() {
         if (input) {
           e.preventDefault();
           e.stopPropagation();
+          const prevVal = input.value;
+          const blockSlash = (ev: Event) => {
+            const ch = (ev as InputEvent).data ?? (ev as KeyboardEvent).key;
+            if (ch === '/') {
+              ev.preventDefault();
+              ev.stopPropagation();
+            }
+          };
+          const stripLeakedSlash = () => {
+            if (input.value === `${prevVal}/`) {
+              const setter = Object.getOwnPropertyDescriptor(
+                HTMLInputElement.prototype,
+                'value'
+              )?.set;
+              if (setter) {
+                setter.call(input, prevVal);
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+              }
+            }
+          };
+          window.addEventListener('keypress', blockSlash, { capture: true });
+          window.addEventListener('beforeinput', blockSlash, { capture: true });
+          input.addEventListener('input', stripLeakedSlash, { capture: true, once: true });
+          window.setTimeout(() => {
+            window.removeEventListener('keypress', blockSlash, { capture: true });
+            window.removeEventListener('beforeinput', blockSlash, { capture: true });
+            input.removeEventListener('input', stripLeakedSlash, { capture: true });
+          }, 200);
           window.requestAnimationFrame(() => input.focus());
         }
       }
