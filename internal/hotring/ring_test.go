@@ -444,3 +444,53 @@ func TestRingEvictionToEmptyRetainsNewEntryAndSubscriberSafety(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestPushOwnedAndConcurrentGlobalFIFOEviction(t *testing.T) {
+	ring := hotring.New(2048, 1200)
+
+	ring.PushLogsOwned("ten-owned", []model.LogRecord{{
+		Seq: 1, Timestamp: 10, TraceID: "tr-owned", Service: "svc", Body: "owned-log",
+		Attrs: map[string]string{"k": "v"},
+	}})
+	ring.PushSpansOwned("ten-owned", []model.SpanRecord{{
+		Seq: 2, Timestamp: 20, TraceID: "tr-owned", SpanID: "sp-1", Service: "svc", Operation: "GET",
+		Attrs:  map[string]string{"k": "v"},
+		Events: []model.SpanEvent{{Timestamp: 21, Name: "ev", Attrs: map[string]string{"ek": "ev"}}},
+	}})
+	ring.PushMetricsOwned("ten-owned", []model.MetricPoint{{
+		Seq: 3, Timestamp: 30, Name: "m", Kind: model.MetricKindGauge, Value: 1.5, Service: "svc",
+		Attrs: map[string]string{"k": "v"}, Buckets: []float64{1, 2}, BucketCounts: []uint64{1, 1},
+	}})
+
+	sp, lg := ring.SnapshotTrace("ten-owned", "tr-owned")
+	if len(sp) != 1 || len(lg) != 1 {
+		t.Fatalf("unexpected SnapshotTrace counts: spans=%d logs=%d", len(sp), len(lg))
+	}
+	if len(ring.SnapshotMetrics("ten-owned", 0, 100, 0)) != 1 {
+		t.Fatalf("expected 1 metric in SnapshotMetrics")
+	}
+
+	// Concurrent multi-tenant pushes triggering global eviction under -race
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			ten := fmt.Sprintf("ten-%d", id)
+			for j := 0; j < 40; j++ {
+				ring.PushLogsOwned(ten, []model.LogRecord{{
+					Seq:       uint64(j + 1),
+					Timestamp: int64(j + 1),
+					Service:   "svc",
+					Body:      strings.Repeat("x", 80),
+				}})
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	st := ring.Stats()
+	if st.GlobalBytes > 2048 {
+		t.Fatalf("GlobalBytes %d exceeded cap 2048", st.GlobalBytes)
+	}
+}

@@ -23,11 +23,91 @@ const (
 	frameHeaderSize      = 31 // [magic:4][crc32c:4][seq:8][ts:8][signal:1][tenant_len:2][payload_len:4]
 	DefaultMaxSegmentCap = 64 << 20
 	maxFramePayloadBytes = 64 << 20
+	maxPooledWALFrameCap = 1 << 20
 )
 
 var (
-	crcTable  = crc32.MakeTable(crc32.Castagnoli)
-	ErrClosed = errors.New("wal: closed")
+	crcTable      = crc32.MakeTable(crc32.Castagnoli)
+	crcCombineMat [32][32]uint32
+	ErrClosed     = errors.New("wal: closed")
+)
+
+func init() {
+	// Precompute GF(2) squaring matrices for Castagnoli CRC32C combine (poly 0x82f63b78).
+	var odd, even [32]uint32
+	odd[0] = 0x82f63b78
+	row := uint32(1)
+	for n := 1; n < 32; n++ {
+		odd[n] = row
+		row <<= 1
+	}
+	gf2MatrixSquare(&even, &odd) // 2 bits
+	gf2MatrixSquare(&odd, &even) // 4 bits
+	gf2MatrixSquare(&even, &odd) // 8 bits = 1 byte
+	crcCombineMat[0] = even
+	for k := 1; k < 32; k++ {
+		gf2MatrixSquare(&crcCombineMat[k], &crcCombineMat[k-1])
+	}
+}
+
+func gf2MatrixTimes(mat *[32]uint32, vec uint32) uint32 {
+	var sum uint32
+	idx := 0
+	for vec != 0 {
+		if vec&1 != 0 {
+			sum ^= mat[idx]
+		}
+		vec >>= 1
+		idx++
+	}
+	return sum
+}
+
+func gf2MatrixSquare(square, mat *[32]uint32) {
+	for n := 0; n < 32; n++ {
+		square[n] = gf2MatrixTimes(mat, mat[n])
+	}
+}
+
+func crc32Combine(crc1, crc2 uint32, len2 int) uint32 {
+	if len2 <= 0 {
+		return crc1
+	}
+	u := uint32(len2)
+	k := 0
+	for u != 0 {
+		if u&1 != 0 {
+			crc1 = gf2MatrixTimes(&crcCombineMat[k], crc1)
+		}
+		u >>= 1
+		k++
+	}
+	return crc1 ^ crc2
+}
+
+type walAppendReq struct {
+	buf       []byte
+	tailCRC   uint32
+	forceSync bool
+	seq       uint64
+	err       error
+	done      chan struct{}
+}
+
+var (
+	walFramePool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 16384)
+			return &b
+		},
+	}
+	walReqPool = sync.Pool{
+		New: func() any {
+			return &walAppendReq{
+				done: make(chan struct{}, 1),
+			}
+		},
+	}
 )
 
 type segmentInfo struct {
@@ -42,6 +122,11 @@ type segmentInfo struct {
 // WAL implements a segmented, CRC32C-framed write-ahead log with torn-frame recovery.
 type WAL struct {
 	mu              sync.Mutex
+	queueMu         sync.Mutex
+	pending         []*walAppendReq
+	batchScratch    []*walAppendReq
+	flushing        bool
+	coalesceBuf     []byte
 	dir             string
 	syncInterval    time.Duration
 	maxSegmentBytes int64
@@ -52,7 +137,6 @@ type WAL struct {
 	closed          bool
 	stopCh          chan struct{}
 	doneCh          chan struct{}
-	frameScratch    []byte
 }
 
 // Open opens or initializes a segmented CRC32C WAL in dir.
@@ -113,6 +197,8 @@ func (w *WAL) LastSeq() uint64 {
 }
 
 // Append writes a CRC32C-protected telemetry batch frame and returns its assigned monotonic sequence number.
+// Frame encoding and tail CRC32C are computed in caller-owned pooled buffers before acquiring w.mu,
+// and concurrent callers are coalesced into grouped OS writes.
 func (w *WAL) Append(tenantID string, signal model.SignalType, payload []byte, forceSync bool) (uint64, error) {
 	if tenantID == "" {
 		return 0, errors.New("wal: tenant_id must not be empty")
@@ -127,67 +213,223 @@ func (w *WAL) Append(tenantID string, signal model.SignalType, payload []byte, f
 		return 0, fmt.Errorf("wal: payload size %d exceeds max %d", len(payload), maxFramePayloadBytes)
 	}
 
+	// Pre-encode frame and payload CRC32C in caller-owned pooled buffer before taking any lock.
+	tLen := len(tenantID)
+	pLen := len(payload)
+	need := frameHeaderSize + tLen + pLen
+	var (
+		bp  *[]byte
+		buf []byte
+	)
+	if need <= maxPooledWALFrameCap {
+		bp = walFramePool.Get().(*[]byte)
+		if cap(*bp) >= need {
+			buf = (*bp)[:need]
+		} else {
+			buf = make([]byte, need)
+			*bp = buf
+		}
+	} else {
+		buf = make([]byte, need)
+	}
+
+	ts := time.Now().UnixNano()
+	copy(buf[0:4], frameMagic)
+	binary.BigEndian.PutUint64(buf[16:24], uint64(ts))
+	buf[24] = signal.Byte()
+	binary.BigEndian.PutUint16(buf[25:27], uint16(tLen))
+	binary.BigEndian.PutUint32(buf[27:31], uint32(pLen))
+	copy(buf[31:31+tLen], tenantID)
+	copy(buf[31+tLen:], payload)
+	tailCRC := crc32.Checksum(buf[16:need], crcTable)
+
+	req := walReqPool.Get().(*walAppendReq)
+	req.buf = buf
+	req.tailCRC = tailCRC
+	req.forceSync = forceSync
+	req.seq = 0
+	req.err = nil
+
+	w.queueMu.Lock()
+	w.pending = append(w.pending, req)
+	becameLeader := !w.flushing
+	if becameLeader {
+		w.flushing = true
+	}
+	w.queueMu.Unlock()
+
+	if becameLeader {
+		w.flushPendingLoop(req)
+	} else {
+		<-req.done
+	}
+
+	seq := req.seq
+	err := req.err
+
+	req.buf = nil
+	req.err = nil
+	walReqPool.Put(req)
+	if bp != nil {
+		*bp = (*bp)[:0]
+		walFramePool.Put(bp)
+	}
+	return seq, err
+}
+
+func (w *WAL) flushPendingLoop(leaderReq *walAppendReq) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.closed {
-		return 0, ErrClosed
+	for {
+		w.queueMu.Lock()
+		if len(w.pending) == 0 {
+			w.flushing = false
+			w.queueMu.Unlock()
+			return
+		}
+		batch := w.pending
+		w.pending = w.batchScratch[:0]
+		w.batchScratch = batch[:0]
+		w.queueMu.Unlock()
+
+		if w.closed {
+			for _, r := range batch {
+				r.seq = 0
+				r.err = ErrClosed
+				if r != leaderReq {
+					r.done <- struct{}{}
+				}
+			}
+			continue
+		}
+
+		w.commitBatchLocked(batch, leaderReq)
+	}
+}
+
+func (w *WAL) commitBatchLocked(batch []*walAppendReq, leaderReq *walAppendReq) {
+	failRest := func(from int, err error) {
+		for i := from; i < len(batch); i++ {
+			r := batch[i]
+			r.seq = 0
+			r.err = err
+			if r != leaderReq {
+				r.done <- struct{}{}
+			}
+		}
 	}
 
-	seq := w.lastSeq + 1
-	ts := time.Now().UnixNano()
-	frame := encodeFrameInto(w.frameScratch, seq, ts, signal, tenantID, payload)
-	w.frameScratch = frame
-
-	if len(w.segments) == 0 {
-		if err := w.openNewSegmentLocked(seq); err != nil {
-			return 0, err
-		}
-	} else {
-		cur := w.segments[len(w.segments)-1]
-		if cur.size > 0 && cur.size+int64(len(frame)) > w.maxSegmentBytes {
-			if err := w.rotateLocked(seq); err != nil {
-				return 0, err
+	subStart := 0
+	for subStart < len(batch) {
+		if len(w.segments) == 0 {
+			if err := w.openNewSegmentLocked(w.lastSeq + 1); err != nil {
+				failRest(subStart, err)
+				return
 			}
+		}
+		cur := w.segments[len(w.segments)-1]
+		if cur.size > 0 && cur.size+int64(len(batch[subStart].buf)) > w.maxSegmentBytes {
+			if err := w.rotateLocked(w.lastSeq + 1); err != nil {
+				failRest(subStart, err)
+				return
+			}
+			cur = w.segments[len(w.segments)-1]
 		} else if w.active == nil {
 			if err := w.reopenActiveLocked(cur); err != nil {
-				return 0, err
+				failRest(subStart, err)
+				return
 			}
 		}
-	}
-
-	cur := w.segments[len(w.segments)-1]
-	if w.active == nil {
-		if err := w.reopenActiveLocked(cur); err != nil {
-			return 0, err
+		if w.active == nil {
+			if err := w.reopenActiveLocked(cur); err != nil {
+				failRest(subStart, err)
+				return
+			}
 		}
-	}
-	prevSize := cur.size
-	n, err := w.active.Write(frame)
-	if err != nil || n != len(frame) {
-		_ = w.active.Truncate(prevSize)
-		if err == nil {
-			err = io.ErrShortWrite
+
+		// Accumulate as many consecutive frames from batch as fit in cur before rotation.
+		projectedSize := cur.size
+		subEnd := subStart
+		needSync := w.syncInterval <= 0
+		totalBytes := 0
+		for subEnd < len(batch) {
+			fLen := int64(len(batch[subEnd].buf))
+			if subEnd > subStart && projectedSize > 0 && projectedSize+fLen > w.maxSegmentBytes {
+				break
+			}
+			projectedSize += fLen
+			totalBytes += int(fLen)
+			if batch[subEnd].forceSync {
+				needSync = true
+			}
+			subEnd++
 		}
-		return 0, fmt.Errorf("wal: write frame: %w", err)
-	}
 
-	cur.size += int64(n)
-	if cur.minSeq == 0 {
-		cur.minSeq = seq
-	}
-	cur.maxSeq = seq
-	w.lastSeq = seq
-	w.dirty = true
-
-	if forceSync || w.syncInterval <= 0 {
-		if err := w.active.Sync(); err != nil {
-			return 0, fmt.Errorf("wal: fsync: %w", err)
+		// Stamp contiguous seq + combined CRC32C into each frame in [subStart:subEnd].
+		seq := w.lastSeq
+		for i := subStart; i < subEnd; i++ {
+			seq++
+			r := batch[i]
+			r.seq = seq
+			binary.BigEndian.PutUint64(r.buf[8:16], seq)
+			seqCRC := crc32.Checksum(r.buf[8:16], crcTable)
+			crc := crc32Combine(seqCRC, r.tailCRC, len(r.buf)-16)
+			binary.BigEndian.PutUint32(r.buf[4:8], crc)
 		}
-		w.dirty = false
-	}
 
-	return seq, nil
+		var writePayload []byte
+		if subEnd-subStart == 1 {
+			writePayload = batch[subStart].buf
+		} else {
+			if cap(w.coalesceBuf) < totalBytes {
+				w.coalesceBuf = make([]byte, 0, totalBytes)
+			}
+			cb := w.coalesceBuf[:0]
+			for i := subStart; i < subEnd; i++ {
+				cb = append(cb, batch[i].buf...)
+			}
+			w.coalesceBuf = cb
+			writePayload = cb
+		}
+
+		prevSize := cur.size
+		n, err := w.active.Write(writePayload)
+		if err != nil || n != len(writePayload) {
+			_ = w.active.Truncate(prevSize)
+			if err == nil {
+				err = io.ErrShortWrite
+			}
+			failRest(subStart, fmt.Errorf("wal: write frame: %w", err))
+			return
+		}
+
+		cur.size += int64(n)
+		if cur.minSeq == 0 {
+			cur.minSeq = w.lastSeq + 1
+		}
+		cur.maxSeq = seq
+		w.lastSeq = seq
+		w.dirty = true
+
+		if needSync {
+			if err := w.active.Sync(); err != nil {
+				// Frames are already written to the fd, but fsync failed; surface error to callers in this sub-batch.
+				failRest(subStart, fmt.Errorf("wal: fsync: %w", err))
+				return
+			}
+			w.dirty = false
+		}
+
+		for i := subStart; i < subEnd; i++ {
+			r := batch[i]
+			r.err = nil
+			if r != leaderReq {
+				r.done <- struct{}{}
+			}
+		}
+		subStart = subEnd
+	}
 }
 
 // Replay streams all valid committed frames across WAL segments in monotonic order.
@@ -536,30 +778,6 @@ func (w *WAL) rewriteSegmentFromLocked(seg *segmentInfo, minKeepSeq uint64) (*se
 		maxSeq:  newMax,
 		size:    newSize,
 	}, nil
-}
-
-func encodeFrameInto(dst []byte, seq uint64, ts int64, signal model.SignalType, tenantID string, payload []byte) []byte {
-	tLen := len(tenantID)
-	pLen := len(payload)
-	need := frameHeaderSize + tLen + pLen
-	var buf []byte
-	if cap(dst) >= need {
-		buf = dst[:need]
-	} else {
-		buf = make([]byte, need)
-	}
-	copy(buf[0:4], frameMagic)
-	binary.BigEndian.PutUint64(buf[8:16], seq)
-	binary.BigEndian.PutUint64(buf[16:24], uint64(ts))
-	buf[24] = signal.Byte()
-	binary.BigEndian.PutUint16(buf[25:27], uint16(tLen))
-	binary.BigEndian.PutUint32(buf[27:31], uint32(pLen))
-	copy(buf[31:31+tLen], tenantID)
-	copy(buf[31+tLen:], payload)
-
-	crc := crc32.Checksum(buf[8:], crcTable)
-	binary.BigEndian.PutUint32(buf[4:8], crc)
-	return buf
 }
 
 func scanSegment(

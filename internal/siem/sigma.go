@@ -91,7 +91,7 @@ func (r *CompiledRule) MatchLog(rec model.LogRecord) bool {
 	if r.targetSignal == "spans" {
 		return false
 	}
-	return r.condAST.eval(logEventView{rec: rec}, r.selections)
+	return r.condAST.eval(logEventView{rec: &rec, tenantID: rec.TenantID}, r.selections)
 }
 
 // MatchSpan evaluates the base Sigma detection AST against a single SpanRecord.
@@ -102,7 +102,7 @@ func (r *CompiledRule) MatchSpan(rec model.SpanRecord) bool {
 	if r.targetSignal == "logs" {
 		return false
 	}
-	return r.condAST.eval(spanEventView{rec: rec}, r.selections)
+	return r.condAST.eval(spanEventView{rec: &rec, tenantID: rec.TenantID}, r.selections)
 }
 
 func (r *CompiledRule) matchesEvent(ev eventAccessor) bool {
@@ -787,6 +787,31 @@ func compileFieldClauseWithMeta(spec string, rawVal any) (selectionMatcher, clau
 	}
 
 	if !requireAll {
+		if mode == modeContains && !caseSensitive && len(rawItems) >= 2 && len(clauseLits) == len(rawItems) {
+			pats := make([]acPattern, 0, len(clauseLits))
+			for _, lit := range clauseLits {
+				if lit != "" {
+					pats = append(pats, acPattern{lit: lit, ruleIdx: 0})
+				}
+			}
+			if len(pats) == len(clauseLits) {
+				if ac := buildACAutomaton(pats); ac != nil {
+					singlePreds := preds
+					preds = []func(string) bool{func(actual string) bool {
+						matched, asciiOnly := ac.scanAnyASCII(actual)
+						if asciiOnly {
+							return matched
+						}
+						for _, p := range singlePreds {
+							if p(actual) {
+								return true
+							}
+						}
+						return false
+					}}
+				}
+			}
+		}
 		return func(ev eventAccessor) bool {
 			return ev.matchAnyFieldValue(normField, preds)
 		}, cm, nil
@@ -1279,24 +1304,54 @@ type eventAccessor interface {
 }
 
 type logEventView struct {
-	rec model.LogRecord
+	rec      *model.LogRecord
+	tenantID string
 }
 
 func (v logEventView) signalType() model.SignalType { return model.SignalLogs }
 func (v logEventView) timestamp() int64             { return v.rec.Timestamp }
 func (v logEventView) seq() uint64                  { return v.rec.Seq }
-func (v logEventView) service() string              { return firstNonEmpty3(v.rec.Service, v.rec.Attrs["service.name"], v.rec.Attrs["service"]) }
-func (v logEventView) host() string                 { return firstNonEmpty3(v.rec.Host, v.rec.Attrs["host.name"], v.rec.Attrs["host"]) }
-func (v logEventView) summaryText() string          { return v.rec.Body }
+
+func (v logEventView) service() string {
+	if v.rec.Service != "" {
+		return v.rec.Service
+	}
+	if s := v.rec.Attrs["service.name"]; s != "" {
+		return s
+	}
+	return v.rec.Attrs["service"]
+}
+
+func (v logEventView) host() string {
+	if v.rec.Host != "" {
+		return v.rec.Host
+	}
+	if h := v.rec.Attrs["host.name"]; h != "" {
+		return h
+	}
+	return v.rec.Attrs["host"]
+}
+
+func (v logEventView) summaryText() string { return v.rec.Body }
 
 func (v logEventView) traceID() string {
-	return firstNonEmpty3(v.rec.TraceID, v.rec.Attrs["trace_id"], v.rec.Attrs["traceId"])
+	if v.rec.TraceID != "" {
+		return v.rec.TraceID
+	}
+	if t := v.rec.Attrs["trace_id"]; t != "" {
+		return t
+	}
+	return v.rec.Attrs["traceId"]
 }
 
 func (v logEventView) resolveSingle(key string) (string, bool) {
 	switch key {
 	case "tenant_id":
-		return v.rec.TenantID, v.rec.TenantID != ""
+		tid := v.tenantID
+		if tid == "" {
+			tid = v.rec.TenantID
+		}
+		return tid, tid != ""
 	case "seq":
 		return strconv.FormatUint(v.rec.Seq, 10), true
 	case "timestamp", "ts":
@@ -1305,10 +1360,16 @@ func (v logEventView) resolveSingle(key string) (string, bool) {
 		s := v.traceID()
 		return s, s != ""
 	case "span_id", "spanId":
-		s := firstNonEmpty2(v.rec.SpanID, v.rec.Attrs["span_id"])
+		if v.rec.SpanID != "" {
+			return v.rec.SpanID, true
+		}
+		s := v.rec.Attrs["span_id"]
 		return s, s != ""
 	case "severity", "level":
-		s := firstNonEmpty2(v.rec.Severity, v.rec.Attrs["severity"])
+		if v.rec.Severity != "" {
+			return v.rec.Severity, true
+		}
+		s := v.rec.Attrs["severity"]
 		return s, s != ""
 	case "severity_num":
 		return strconv.FormatInt(int64(v.rec.SeverityNum), 10), true
@@ -1319,7 +1380,13 @@ func (v logEventView) resolveSingle(key string) (string, bool) {
 		s := v.host()
 		return s, s != ""
 	case "body", "message", "msg":
-		s := firstNonEmpty3(v.rec.Body, v.rec.Attrs["body"], v.rec.Attrs["message"])
+		if v.rec.Body != "" {
+			return v.rec.Body, true
+		}
+		if s := v.rec.Attrs["body"]; s != "" {
+			return s, true
+		}
+		s := v.rec.Attrs["message"]
 		return s, s != ""
 	}
 	return lookupAttrWithAliasesSingle(v.rec.Attrs, key)
@@ -1399,15 +1466,40 @@ func (v logEventView) snapshotAttrs() map[string]string {
 }
 
 type spanEventView struct {
-	rec model.SpanRecord
+	rec      *model.SpanRecord
+	tenantID string
 }
 
 func (v spanEventView) signalType() model.SignalType { return model.SignalSpans }
 func (v spanEventView) timestamp() int64             { return v.rec.Timestamp }
 func (v spanEventView) seq() uint64                  { return v.rec.Seq }
-func (v spanEventView) traceID() string { return firstNonEmpty2(v.rec.TraceID, v.rec.Attrs["trace_id"]) }
-func (v spanEventView) service() string { return firstNonEmpty3(v.rec.Service, v.rec.Attrs["service.name"], v.rec.Attrs["service"]) }
-func (v spanEventView) host() string    { return firstNonEmpty3(v.rec.Host, v.rec.Attrs["host.name"], v.rec.Attrs["host"]) }
+
+func (v spanEventView) traceID() string {
+	if v.rec.TraceID != "" {
+		return v.rec.TraceID
+	}
+	return v.rec.Attrs["trace_id"]
+}
+
+func (v spanEventView) service() string {
+	if v.rec.Service != "" {
+		return v.rec.Service
+	}
+	if s := v.rec.Attrs["service.name"]; s != "" {
+		return s
+	}
+	return v.rec.Attrs["service"]
+}
+
+func (v spanEventView) host() string {
+	if v.rec.Host != "" {
+		return v.rec.Host
+	}
+	if h := v.rec.Attrs["host.name"]; h != "" {
+		return h
+	}
+	return v.rec.Attrs["host"]
+}
 
 func (v spanEventView) summaryText() string {
 	if v.rec.StatusMsg != "" {
@@ -1419,7 +1511,11 @@ func (v spanEventView) summaryText() string {
 func (v spanEventView) resolveBuiltIn(key string) (val string, hasVal bool, handled bool) {
 	switch key {
 	case "tenant_id":
-		return v.rec.TenantID, v.rec.TenantID != "", true
+		tid := v.tenantID
+		if tid == "" {
+			tid = v.rec.TenantID
+		}
+		return tid, tid != "", true
 	case "seq":
 		return strconv.FormatUint(v.rec.Seq, 10), true, true
 	case "timestamp", "ts":
@@ -1446,10 +1542,16 @@ func (v spanEventView) resolveBuiltIn(key string) (val string, hasVal bool, hand
 	case "kind", "span.kind":
 		return v.rec.Kind, v.rec.Kind != "", true
 	case "status_code", "status":
-		s := firstNonEmpty2(v.rec.StatusCode, v.rec.Attrs["status_code"])
+		if v.rec.StatusCode != "" {
+			return v.rec.StatusCode, true, true
+		}
+		s := v.rec.Attrs["status_code"]
 		return s, s != "", true
 	case "status_msg", "status.message":
-		s := firstNonEmpty2(v.rec.StatusMsg, v.rec.Attrs["status_msg"])
+		if v.rec.StatusMsg != "" {
+			return v.rec.StatusMsg, true, true
+		}
+		s := v.rec.Attrs["status_msg"]
 		return s, s != "", true
 	case "host", "host.name", "hostname":
 		s := v.host()
@@ -1658,52 +1760,89 @@ func lookupAttrWithAliasesSingle(attrs map[string]string, key string) (string, b
 	if v, ok := attrs[key]; ok && v != "" {
 		return v, true
 	}
-	var v string
 	switch key {
 	case "src_ip":
-		v = firstNonEmpty(
-			attrs["client.address"], attrs["http.client_ip"], attrs["source.ip"],
-			attrs["src"], attrs["ClientIP"], attrs["httpRequest.clientIp"],
-			attrs["sourceIPAddress"], attrs["output_fields.ct.srcip"],
-		)
+		for _, k := range [8]string{"client.address", "http.client_ip", "source.ip", "src", "ClientIP", "httpRequest.clientIp", "sourceIPAddress", "output_fields.ct.srcip"} {
+			if v := attrs[k]; v != "" {
+				return v, true
+			}
+		}
 	case "dst_ip":
-		v = firstNonEmpty3(attrs["destination.ip"], attrs["server.address"], attrs["dst"])
+		if v := attrs["destination.ip"]; v != "" {
+			return v, true
+		}
+		if v := attrs["server.address"]; v != "" {
+			return v, true
+		}
+		if v := attrs["dst"]; v != "" {
+			return v, true
+		}
 	case "user.name", "user":
-		v = firstNonEmpty(
-			attrs["user.name"], attrs["user"], attrs["suser"], attrs["duser"],
-			attrs["username"], attrs["actor_id"], attrs["actorId"],
-			attrs["userIdentity.userName"], attrs["output_fields.ct.user"],
-		)
+		for _, k := range [9]string{"user.name", "user", "suser", "duser", "username", "actor_id", "actorId", "userIdentity.userName", "output_fields.ct.user"} {
+			if v := attrs[k]; v != "" {
+				return v, true
+			}
+		}
 	case "http.target", "url.path":
-		v = firstNonEmpty(
-			attrs["http.target"], attrs["url.path"], attrs["http.url"],
-			attrs["url.full"], attrs["ClientRequestURI"], attrs["httpRequest.uri"],
-		)
+		for _, k := range [6]string{"http.target", "url.path", "http.url", "url.full", "ClientRequestURI", "httpRequest.uri"} {
+			if v := attrs[k]; v != "" {
+				return v, true
+			}
+		}
 	case "http.status_code":
-		v = firstNonEmpty3(attrs["http.status_code"], attrs["http.response.status_code"], attrs["EdgeResponseStatus"])
+		if v := attrs["http.response.status_code"]; v != "" {
+			return v, true
+		}
+		if v := attrs["EdgeResponseStatus"]; v != "" {
+			return v, true
+		}
 	case "db.statement":
-		v = firstNonEmpty2(attrs["db.statement"], attrs["db.query.text"])
+		if v := attrs["db.query.text"]; v != "" {
+			return v, true
+		}
 	case "db.error":
-		v = firstNonEmpty3(attrs["db.error"], attrs["error.message"], attrs["exception.message"])
+		if v := attrs["error.message"]; v != "" {
+			return v, true
+		}
+		if v := attrs["exception.message"]; v != "" {
+			return v, true
+		}
 	case "process.command_line":
-		v = firstNonEmpty3(attrs["process.command_line"], attrs["cmdline"], attrs["command"])
+		if v := attrs["cmdline"]; v != "" {
+			return v, true
+		}
+		if v := attrs["command"]; v != "" {
+			return v, true
+		}
 	case "cf.waf_action":
-		v = firstNonEmpty2(attrs["cf.waf_action"], attrs["WAFAction"])
+		if v := attrs["WAFAction"]; v != "" {
+			return v, true
+		}
 	case "aws.waf.action":
-		v = firstNonEmpty2(attrs["aws.waf.action"], attrs["action"])
+		if v := attrs["action"]; v != "" {
+			return v, true
+		}
 	case "aws.waf.rule_id":
-		v = firstNonEmpty2(attrs["aws.waf.rule_id"], attrs["terminatingRuleId"])
+		if v := attrs["terminatingRuleId"]; v != "" {
+			return v, true
+		}
 	case "cloud.event_name":
-		v = firstNonEmpty3(attrs["cloud.event_name"], attrs["eventName"], attrs["output_fields.ct.name"])
+		if v := attrs["eventName"]; v != "" {
+			return v, true
+		}
+		if v := attrs["output_fields.ct.name"]; v != "" {
+			return v, true
+		}
 	case "falco.rule":
-		v = firstNonEmpty2(attrs["falco.rule"], attrs["rule"])
+		if v := attrs["rule"]; v != "" {
+			return v, true
+		}
 	case "activity_name":
-		v = firstNonEmpty2(attrs["activity_name"], attrs["activityName"])
+		if v := attrs["activityName"]; v != "" {
+			return v, true
+		}
 	}
-	if v == "" {
-		return "", false
-	}
-	return v, true
+	return "", false
 }
 
 func firstNonEmpty2(a, b string) string {
@@ -1761,25 +1900,65 @@ func containsFold(s, lowerNeedle string, needleASCII bool) bool {
 	if lowerNeedle == "" {
 		return true
 	}
-	if !needleASCII || !isASCII(s) {
+	n := len(lowerNeedle)
+	if !needleASCII {
 		return strings.Contains(strings.ToLower(s), lowerNeedle)
 	}
-	n := len(lowerNeedle)
 	if len(s) < n {
 		return false
 	}
 	c0 := lowerNeedle[0]
-	for i := 0; i <= len(s)-n; i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
+	limit := len(s) - n
+	if c0 < 'a' || c0 > 'z' {
+		off := 0
+		for off <= limit {
+			idx := strings.IndexByte(s[off:limit+1], c0)
+			if idx < 0 {
+				break
+			}
+			i := off + idx
+			matched := true
+			for j := 1; j < n; j++ {
+				cj := s[i+j]
+				if cj >= 0x80 {
+					return strings.Contains(strings.ToLower(s), lowerNeedle)
+				}
+				if cj >= 'A' && cj <= 'Z' {
+					cj += 'a' - 'A'
+				}
+				if cj != lowerNeedle[j] {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return true
+			}
+			off = i + 1
 		}
-		if c != c0 {
+		// Check if tail or skipped prefix had non-ASCII bytes that could lower to ASCII.
+		for i := 0; i < len(s); i++ {
+			if s[i] >= 0x80 {
+				return strings.Contains(strings.ToLower(s), lowerNeedle)
+			}
+		}
+		return false
+	}
+
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return strings.Contains(strings.ToLower(s), lowerNeedle)
+		}
+		if (c | 0x20) != c0 {
 			continue
 		}
 		matched := true
 		for j := 1; j < n; j++ {
 			cj := s[i+j]
+			if cj >= 0x80 {
+				return strings.Contains(strings.ToLower(s), lowerNeedle)
+			}
 			if cj >= 'A' && cj <= 'Z' {
 				cj += 'a' - 'A'
 			}
@@ -1790,6 +1969,11 @@ func containsFold(s, lowerNeedle string, needleASCII bool) bool {
 		}
 		if matched {
 			return true
+		}
+	}
+	for i := limit + 1; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return strings.Contains(strings.ToLower(s), lowerNeedle)
 		}
 	}
 	return false
