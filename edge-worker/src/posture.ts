@@ -131,6 +131,30 @@ function rowToBaseline(r: Record<string, unknown>): TenantBaseline {
   };
 }
 
+function reconcileStoriesWithLiveSignals(
+  sql: SqlAdapter,
+  tenantId: string,
+  stories: AttackStory[]
+): AttackStory[] {
+  if (stories.length === 0) return stories;
+  const liveIds = new Set(
+    sql
+      .exec<{ id: string }>(
+        `SELECT id FROM security_signals WHERE tenant_id = ? AND status != 'benign'`,
+        tenantId
+      )
+      .map((r) => asStr(r.id))
+  );
+  return stories.map((st) => {
+    const filteredIds = st.signal_ids.filter((id) => liveIds.has(id));
+    return {
+      ...st,
+      signal_ids: filteredIds,
+      signal_count: filteredIds.length,
+    };
+  });
+}
+
 // --- Auto-Derived Attack Stories ---
 
 export function syncAutoDerivedStories(sql: SqlAdapter, tenantId: string): void {
@@ -281,7 +305,7 @@ export function syncAutoDerivedStories(sql: SqlAdapter, tenantId: string): void 
 
     const firstTs = timeline[0]?.timestamp ?? now;
     const lastTs = timeline[timeline.length - 1]?.timestamp ?? now;
-    const signalCount = Math.max(1, bundle.signals.length + bundle.findings.length);
+    const signalCount = bundle.signals.length;
 
     if (!existing) {
       sql.exec(
@@ -332,17 +356,65 @@ export function syncAutoDerivedStories(sql: SqlAdapter, tenantId: string): void 
       );
     }
   }
+
+  // Reconcile any previously auto-derived open/investigating stories whose signals/findings are all cleared.
+  const activeAutoKeys = new Set(
+    [...svcBundles.entries()]
+      .filter(([, b]) =>
+        b.signals.length > 0 ||
+        b.findings.some((f) => f.severity === 'critical' || f.category === 'secret') ||
+        b.findings.some((f) => f.runtime_exposed && f.severity === 'high')
+      )
+      .map(([, b]) => `auto:svc:${b.service.toLowerCase()}`)
+  );
+  for (const row of sql.exec<{ id: string; cluster_key: string; status: string; case_id: string }>(
+    `SELECT id, cluster_key, status, case_id FROM attack_stories
+     WHERE tenant_id = ? AND cluster_key LIKE 'auto:svc:%' AND status IN ('open', 'investigating')`,
+    tenantId
+  )) {
+    if (activeAutoKeys.has(row.cluster_key)) continue;
+    const nextStatus = row.status === 'open' && !row.case_id ? 'contained' : row.status;
+    sql.exec(
+      `UPDATE attack_stories SET status = ?, signal_ids = '[]', finding_ids = '[]', signal_count = 0
+       WHERE tenant_id = ? AND id = ?`,
+      nextStatus,
+      tenantId,
+      row.id
+    );
+  }
+  invalidateFleetCache(sql, tenantId);
 }
 
 // --- Topology & Fleet Snapshot ---
+
+const FLEET_CACHE_TTL_MS = 5000;
+const FLEET_CACHE_MAX_ENTRIES = 64;
+const fleetCacheBySql = new WeakMap<
+  SqlAdapter,
+  Map<string, { expiresAt: number; snap: FleetSnapshot }>
+>();
+
+export function invalidateFleetCache(sql: SqlAdapter, tenantId?: string): void {
+  const map = fleetCacheBySql.get(sql);
+  if (!map) return;
+  if (!tenantId) {
+    map.clear();
+    return;
+  }
+  const prefix = `${tenantId}\0`;
+  for (const k of [...map.keys()]) {
+    if (k.startsWith(prefix)) map.delete(k);
+  }
+}
 
 interface ServiceREDStats {
   service: string;
   calls: number;
   errors: number;
-  p50_ms: number;
-  p95_ms: number;
-  p99_ms: number;
+  has_spans: boolean;
+  p50_ms?: number;
+  p95_ms?: number;
+  p99_ms?: number;
 }
 
 interface FleetSnapshot {
@@ -366,14 +438,26 @@ interface FleetSnapshot {
   summary: CommandSitrepSummary;
 }
 
-function percentile(sorted: number[], p: number): number {
-  if (sorted.length === 0) return 0;
+function percentile(sorted: number[], p: number): number | undefined {
+  if (sorted.length === 0) return undefined;
   const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
   return Math.round(sorted[idx] * 100) / 100;
 }
 
 function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string | null): FleetSnapshot {
   const { label: rangeLabel, durNs } = parseCommandRange(rawRange);
+  const cacheKey = `${tenantId}\0${rangeLabel}`;
+  let cache = fleetCacheBySql.get(sql);
+  if (!cache) {
+    cache = new Map();
+    fleetCacheBySql.set(sql, cache);
+  }
+  const nowMs = Date.now();
+  const cached = cache.get(cacheKey);
+  if (cached && nowMs < cached.expiresAt) {
+    return cached.snap;
+  }
+
   const nowNS = nowNs();
   const sinceNS = nowNS - durNs;
   const since24h = nowNS - 24 * 3600 * 1e9;
@@ -389,13 +473,14 @@ function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string
     branch: 'default',
     limit: 3000,
   });
-  const stories = sql
+  const rawStories = sql
     .exec(
       `SELECT * FROM attack_stories WHERE tenant_id = ? AND status IN ('open', 'investigating')
        ORDER BY last_seen_ts DESC LIMIT 100`,
       tenantId
     )
     .map(rowToStory);
+  const stories = reconcileStoriesWithLiveSignals(sql, tenantId, rawStories);
 
   const signals24h: SecuritySignal[] = sql
     .exec(
@@ -450,7 +535,7 @@ function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string
     duration_ns: number;
   }>(
     `SELECT trace_id, span_id, parent_span_id, service, status_code, duration_ns
-     FROM spans WHERE tenant_id = ? AND timestamp >= ? LIMIT 5000`,
+     FROM spans WHERE tenant_id = ? AND timestamp >= ? ORDER BY timestamp DESC LIMIT 5000`,
     tenantId,
     sinceNS
   );
@@ -526,13 +611,19 @@ function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string
   const redBySvc = new Map<string, ServiceREDStats>();
   for (const [low, v] of svcDurations) {
     const sorted = [...v.durs].sort((a, b) => a - b);
+    const hasSpans = sorted.length > 0;
     redBySvc.set(low, {
       service: v.name,
       calls: v.calls,
       errors: v.errors,
-      p50_ms: percentile(sorted, 50),
-      p95_ms: percentile(sorted, 95),
-      p99_ms: percentile(sorted, 99),
+      has_spans: hasSpans,
+      ...(hasSpans
+        ? {
+            p50_ms: percentile(sorted, 50),
+            p95_ms: percentile(sorted, 95),
+            p99_ms: percentile(sorted, 99),
+          }
+        : {}),
     });
   }
 
@@ -543,8 +634,8 @@ function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string
       target: e.target,
       calls: e.calls,
       errors: e.errors,
-      p95_ms: percentile(sorted, 95),
-      p99_ms: percentile(sorted, 99),
+      p95_ms: percentile(sorted, 95) ?? 0,
+      p99_ms: percentile(sorted, 99) ?? 0,
     };
   });
 
@@ -945,7 +1036,7 @@ function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string
     posture,
   };
 
-  return {
+  const snap: FleetSnapshot = {
     rangeLabel,
     nowNS,
     sinceNS,
@@ -965,6 +1056,11 @@ function buildFleetSnapshot(sql: SqlAdapter, tenantId: string, rawRange?: string
     toxicBySvc,
     summary,
   };
+  if (cache.size >= FLEET_CACHE_MAX_ENTRIES) {
+    cache.clear();
+  }
+  cache.set(cacheKey, { expiresAt: Date.now() + FLEET_CACHE_TTL_MS, snap });
+  return snap;
 }
 
 function buildGraphFromSnapshot(snap: FleetSnapshot): CommandGraphResponse {
@@ -1005,8 +1101,6 @@ function buildGraphFromSnapshot(snap: FleetSnapshot): CommandGraphResponse {
         calls: ws.blocked + ws.allowed,
         errors: ws.blocked,
         error_rate: ws.blocked + ws.allowed > 0 ? (ws.blocked * 100) / (ws.blocked + ws.allowed) : 0,
-        p95_ms: 0,
-        p99_ms: 0,
         active_stories: 0,
         anomaly_count: 0,
         toxic_score: 0,
@@ -1035,7 +1129,7 @@ function buildGraphFromSnapshot(snap: FleetSnapshot): CommandGraphResponse {
     }
   }
 
-  // Layer 1: Mapped Repository nodes -> Service edges (visualizes Code-to-Runtime link!)
+  // Layer 2 (non-WAF/EDGE): Mapped Repository nodes -> Service edges (visualizes Code-to-Runtime link!)
   const ensureRepoNode = (repoSlug: string): string => {
     const repoId = `repo:${repoSlug}`;
     if (!nodeMap.has(repoId)) {
@@ -1051,14 +1145,12 @@ function buildGraphFromSnapshot(snap: FleetSnapshot): CommandGraphResponse {
         asset_type: 'repo',
         asset_id: repoSlug,
         label: repoSlug,
-        layer: 1,
+        layer: 2,
         status: crit > 0 ? 'critical' : high > 0 ? 'warn' : 'ok',
         internet_facing: false,
-        calls: repoFinds.length,
-        errors: crit + high,
+        calls: 0,
+        errors: 0,
         error_rate: 0,
-        p95_ms: 0,
-        p99_ms: 0,
         posture_counts: Object.keys(pCounts).length ? pCounts : undefined,
         active_stories: 0,
         anomaly_count: 0,
@@ -1119,9 +1211,7 @@ function buildGraphFromSnapshot(snap: FleetSnapshot): CommandGraphResponse {
         internet_facing: false,
         calls: st.signal_count,
         errors: st.signal_count,
-        error_rate: 100,
-        p95_ms: 0,
-        p99_ms: 0,
+        error_rate: st.signal_count > 0 ? 100 : 0,
         active_stories: 1,
         anomaly_count: 0,
         toxic_score: 0,
@@ -1189,8 +1279,7 @@ function buildGraphFromSnapshot(snap: FleetSnapshot): CommandGraphResponse {
       calls,
       errors,
       error_rate: Math.round(errRate * 100) / 100,
-      p95_ms: red?.p95_ms ?? 0,
-      p99_ms: red?.p99_ms ?? 0,
+      ...(red?.has_spans ? { p95_ms: red.p95_ms, p99_ms: red.p99_ms } : {}),
       posture_counts: isDS ? postureByDS.get(low) : postureBySvc.get(low),
       active_stories: tc?.active_stories ?? 0,
       anomaly_count: tc?.anomaly_count ?? 0,
@@ -1217,8 +1306,6 @@ function buildGraphFromSnapshot(snap: FleetSnapshot): CommandGraphResponse {
             calls: eg.hit_count ?? 1,
             errors: 0,
             error_rate: 0,
-            p95_ms: 0,
-            p99_ms: 0,
             active_stories: 0,
             anomaly_count: eg.state === 'anomalous' ? 1 : 0,
             toxic_score: 0,
@@ -1559,8 +1646,14 @@ export function getCommandAssetDossier(
       calls,
       errors,
       error_rate: calls > 0 ? Math.round((errors * 10000) / calls) / 100 : 0,
-      p95_ms: redStats?.p95_ms ?? 0,
-      p99_ms: redStats?.p99_ms ?? 0,
+      has_spans: Boolean(redStats?.has_spans),
+      ...(redStats?.has_spans
+        ? {
+            p50_ms: redStats.p50_ms,
+            p95_ms: redStats.p95_ms,
+            p99_ms: redStats.p99_ms,
+          }
+        : {}),
     },
     waf: {
       blocked_count: wafBlocked,
@@ -1618,7 +1711,7 @@ export function listCommandStories(
       s.affected_services.some((x) => x.toLowerCase() === svcLow)
     );
   }
-  return stories;
+  return reconcileStoriesWithLiveSignals(sql, tenantId, stories);
 }
 
 export function getCommandStory(
@@ -1631,7 +1724,8 @@ export function getCommandStory(
     tenantId,
     id
   );
-  return rows[0] ? rowToStory(rows[0]) : null;
+  if (!rows[0]) return null;
+  return reconcileStoriesWithLiveSignals(sql, tenantId, [rowToStory(rows[0])])[0];
 }
 
 export function updateCommandStoryStatus(
@@ -1657,6 +1751,7 @@ export function updateCommandStoryStatus(
     tenantId,
     id
   );
+  invalidateFleetCache(sql, tenantId);
   return { ...existing, status, suppressed_until: suppressedUntil || undefined };
 }
 
@@ -1668,6 +1763,31 @@ export function promoteCommandStory(
 ): { caseRecord: CaseRecord; story: AttackStory } | null {
   const story = getCommandStory(sql, tenantId, id);
   if (!story) return null;
+  if (story.case_id) {
+    const existingRow = sql.exec(
+      `SELECT * FROM cases WHERE tenant_id = ? AND id = ?`,
+      tenantId,
+      story.case_id
+    )[0];
+    if (existingRow) {
+      const existingCase: CaseRecord = {
+        id: asStr(existingRow.id),
+        tenant_id: asStr(existingRow.tenant_id),
+        title: asStr(existingRow.title),
+        description: asStr(existingRow.description) || undefined,
+        severity: asStr(existingRow.severity),
+        status: asStr(existingRow.status),
+        assignee: asStr(existingRow.assignee) || undefined,
+        signal_ids: safeJsonParse<string[]>(existingRow.signal_ids, []),
+        log_seqs: safeJsonParse<number[]>(existingRow.log_seqs, []),
+        trace_ids: safeJsonParse<string[]>(existingRow.trace_ids, []),
+        ioc_tags: safeJsonParse<string[]>(existingRow.ioc_tags, []),
+        created_at: asNum(existingRow.created_at),
+        updated_at: asNum(existingRow.updated_at),
+      };
+      return { caseRecord: existingCase, story };
+    }
+  }
   const now = nowNs();
   const caseId = randomId();
   const caseRec: CaseRecord = {
@@ -1708,6 +1828,7 @@ export function promoteCommandStory(
     tenantId,
     id
   );
+  invalidateFleetCache(sql, tenantId);
   return {
     caseRecord: caseRec,
     story: { ...story, status: 'investigating', case_id: caseId },
@@ -1762,6 +1883,7 @@ export function upsertCommandMapping(
     matchKind,
     pattern
   )[0];
+  invalidateFleetCache(sql, tenantId);
   return rowToMapping(row);
 }
 
@@ -1773,6 +1895,7 @@ export function deleteCommandMapping(sql: SqlAdapter, tenantId: string, id: stri
   );
   if (existing.length === 0) return false;
   sql.exec(`DELETE FROM asset_mappings WHERE tenant_id = ? AND id = ?`, tenantId, id);
+  invalidateFleetCache(sql, tenantId);
   return true;
 }
 
@@ -1807,6 +1930,7 @@ export function trustCommandBaseline(
     `SELECT id, attrs FROM security_signals WHERE tenant_id = ? AND status IN ('open', 'triaging')`,
     tenantId
   );
+  const benignIds = new Set<string>();
   for (const s of sigs) {
     const attrs = safeJsonParse<Record<string, string>>(s.attrs, {});
     if (
@@ -1820,6 +1944,25 @@ export function trustCommandBaseline(
         tenantId,
         s.id
       );
+      benignIds.add(s.id);
+    }
+  }
+  if (benignIds.size > 0) {
+    for (const st of sql.exec<{ id: string; signal_ids: string }>(
+      `SELECT id, signal_ids FROM attack_stories WHERE tenant_id = ?`,
+      tenantId
+    )) {
+      const ids = safeJsonParse<string[]>(st.signal_ids, []);
+      const nextIds = ids.filter((id) => !benignIds.has(id));
+      if (nextIds.length !== ids.length) {
+        sql.exec(
+          `UPDATE attack_stories SET signal_ids = ?, signal_count = ? WHERE tenant_id = ? AND id = ?`,
+          JSON.stringify(nextIds),
+          nextIds.length,
+          tenantId,
+          st.id
+        );
+      }
     }
   }
 
@@ -1830,6 +1973,7 @@ export function trustCommandBaseline(
     kind,
     value
   )[0];
+  invalidateFleetCache(sql, tenantId);
   return rowToBaseline(row);
 }
 

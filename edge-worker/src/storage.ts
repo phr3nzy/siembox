@@ -1,6 +1,8 @@
 import { asNum, asStr, nowNs, type SqlAdapter } from './types';
 
 export const MAX_INGEST_BYTES = 16 * 1024 * 1024; // 16 MiB cap (prevents gzip bomb OOM)
+export const MAX_SQLITE_BLOB_BYTES = 8 * 1024 * 1024; // 8 MiB DO SQLite BLOB ceiling
+const R2_DELETE_BATCH_SIZE = 1000;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -9,7 +11,7 @@ export function isGzipMagic(bytes: Uint8Array): boolean {
   return bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
 }
 
-async function readStreamBounded(
+export async function readStreamBounded(
   stream: ReadableStream<Uint8Array>,
   maxBytes: number
 ): Promise<Uint8Array> {
@@ -169,6 +171,12 @@ export class BlobStorage {
       };
     }
 
+    if (compressed.byteLength > MAX_SQLITE_BLOB_BYTES) {
+      throw new Error(
+        `storage: compressed blob (${compressed.byteLength} bytes) exceeds DO SQLite 8 MiB BLOB limit`
+      );
+    }
+
     this.sql.exec(
       `INSERT OR REPLACE INTO blob_store
         (key, tenant_id, kind, backend, content_encoding, raw_bytes, stored_bytes, data, created_at)
@@ -211,6 +219,13 @@ export class BlobStorage {
     return decoder.decode(plain);
   }
 
+  private async deleteR2KeysChunked(keys: string[]): Promise<void> {
+    if (!this.r2 || keys.length === 0) return;
+    for (let i = 0; i < keys.length; i += R2_DELETE_BATCH_SIZE) {
+      await this.r2.delete(keys.slice(i, i + R2_DELETE_BATCH_SIZE));
+    }
+  }
+
   async deleteExpiredBlobs(
     tenantId: string,
     kind: string | undefined,
@@ -239,7 +254,7 @@ export class BlobStorage {
       if (r.backend === 'r2') r2Keys.push(r.key);
     }
     if (this.r2 && r2Keys.length > 0) {
-      await this.r2.delete(r2Keys);
+      await this.deleteR2KeysChunked(r2Keys);
     }
     if (kind) {
       this.sql.exec(
@@ -267,7 +282,7 @@ export class BlobStorage {
     if (this.r2) {
       const r2Keys = rows.filter((r) => r.backend === 'r2').map((r) => r.key);
       if (r2Keys.length > 0) {
-        await this.r2.delete(r2Keys);
+        await this.deleteR2KeysChunked(r2Keys);
       }
     }
     this.sql.exec(`DELETE FROM blob_store WHERE tenant_id = ?`, tenantId);

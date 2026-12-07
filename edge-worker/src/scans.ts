@@ -1,5 +1,6 @@
 import { randomId, sha256Hex } from './crypto';
 import type { BlobStorage } from './storage';
+import { assertTenantQuota } from './telemetry';
 import {
   asNum,
   asStr,
@@ -58,12 +59,8 @@ const RE_SECRET_KV_QUOTED =
 const RE_SECRET_KV =
   /([A-Z0-9_.-]*(?:SECRET|PASSWORD|PASSWD|TOKEN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH_?KEY)[A-Z0-9_.-]*)(\s*[:=]\s*)(['"`]?)([^\s'"`,;}\])]{6,})(['"`]?)/gi;
 
-export function redactCodeSnippet(raw: string, maxBytes = 1024): string {
-  if (!raw) return '';
-  let s = raw.replace(/\r\n/g, '\n').replace(/[\n\t ]+$/, '');
-  if (!s.trim()) return '';
-
-  s = s
+function applySecretRegexRedactions(raw: string): string {
+  return raw
     .replace(RE_PEM_CLOSED, '-----BEGIN PRIVATE KEY----- [REDACTED] -----END PRIVATE KEY-----')
     .replace(RE_PEM_OPEN, '-----BEGIN PRIVATE KEY----- [REDACTED]')
     .replace(RE_AWS_KEY_ID, '[REDACTED_AWS_KEY]')
@@ -108,6 +105,14 @@ export function redactCodeSnippet(raw: string, maxBytes = 1024): string {
         return `${key}${sep}${q1}[REDACTED]${q2}`;
       }
     );
+}
+
+export function redactCodeSnippet(raw: string, maxBytes = 1024): string {
+  if (!raw) return '';
+  let s = raw.replace(/\r\n/g, '\n').replace(/[\n\t ]+$/, '');
+  if (!s.trim()) return '';
+
+  s = applySecretRegexRedactions(s);
 
   const enc = new TextEncoder();
   if (enc.encode(s).byteLength > maxBytes) {
@@ -118,6 +123,49 @@ export function redactCodeSnippet(raw: string, maxBytes = 1024): string {
     s = `${out}…`;
   }
   return s;
+}
+
+function collectLiteralSecrets(node: unknown, out: Set<string>): void {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectLiteralSecrets(item, out);
+    return;
+  }
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    const kl = k.trim().toLowerCase();
+    if (
+      typeof v === 'string' &&
+      v.trim().length >= 4 &&
+      !v.includes('REDACTED') &&
+      (kl === 'secret' || kl === 'raw_secret' || kl === 'private_key' || kl === 'password')
+    ) {
+      out.add(v.trim());
+    } else if (v && typeof v === 'object') {
+      collectLiteralSecrets(v, out);
+    }
+  }
+}
+
+export function redactRawScanPayload(rawText: string): string {
+  if (!rawText) return '';
+  const secrets = new Set<string>();
+  try {
+    const parsed = parseJsonOrJsonl(rawText);
+    collectLiteralSecrets(parsed, secrets);
+  } catch {
+    // Non-JSON or malformed payload still gets pattern-redacted below.
+  }
+  let out = rawText;
+  for (const s of secrets) {
+    out = out.split(s).join(maskSecretPreview(s));
+  }
+  // Also redact JSON `"Secret": "..."` / `"Match": "..."` fields even if short
+  out = out.replace(
+    /("(?:Secret|raw_secret|private_key)"\s*:\s*")([^"\n]{1,512})(")/gi,
+    (_m, pre: string, val: string, post: string) =>
+      val.includes('REDACTED') ? _m : `${pre}${maskSecretPreview(val)}${post}`
+  );
+  return applySecretRegexRedactions(out);
 }
 
 function maskSecretPreview(secret: string): string {
@@ -1783,14 +1831,18 @@ export async function ingestScanReport(
   tsNsOverride?: number
 ): Promise<ScanUploadResponse> {
   const tsNs = tsNsOverride && tsNsOverride > 0 ? tsNsOverride : nowNs();
+  const redactedRawText = redactRawScanPayload(rawText);
+  const rawByteLen = new TextEncoder().encode(redactedRawText).byteLength;
+  assertTenantQuota(sql, tenantId, rawByteLen, blobs);
+
   const parsed = await parseScanReport(meta, rawText, tsNs);
   const run = parsed.run;
   run.id = randomId();
   run.tenant_id = tenantId;
   run.timestamp = tsNs;
 
-  // Store compressed raw report payload in R2 (if bound) or DO SQLite blob_store fallback.
-  await blobs.putCompressedBlob(tenantId, 'scans', run.id, rawText);
+  // Store compressed redacted report payload in R2 (if bound) or DO SQLite blob_store fallback.
+  await blobs.putCompressedBlob(tenantId, 'scans', run.id, redactedRawText);
 
   // Deduplicate incoming batch by fingerprint.
   const byFP = new Map<string, ScanFinding>();
@@ -2091,28 +2143,7 @@ export async function ingestScanReport(
     run.attrs ? JSON.stringify(run.attrs) : '{}'
   );
 
-  // Register observed service & repo mapping hints automatically so Posture lights up immediately.
-  if (run.service) {
-    sql.exec(
-      `INSERT INTO runtime_assets (
-        tenant_id, asset_type, asset_id, service, environment, image_digest, commit_sha,
-        internet_facing, first_seen_ts, last_seen_ts, attrs
-      ) VALUES (?, 'service', ?, ?, ?, ?, ?, 0, ?, ?, '{}')
-      ON CONFLICT(tenant_id, asset_type, asset_id) DO UPDATE SET
-        environment = CASE WHEN excluded.environment != '' THEN excluded.environment ELSE runtime_assets.environment END,
-        commit_sha = CASE WHEN excluded.commit_sha != '' THEN excluded.commit_sha ELSE runtime_assets.commit_sha END,
-        image_digest = CASE WHEN excluded.image_digest != '' THEN excluded.image_digest ELSE runtime_assets.image_digest END,
-        last_seen_ts = MAX(runtime_assets.last_seen_ts, excluded.last_seen_ts)`,
-      tenantId,
-      run.service,
-      run.service,
-      run.environment ?? '',
-      run.image_digest ?? '',
-      run.commit_sha ?? '',
-      tsNs,
-      tsNs
-    );
-  }
+  // Register repo -> service mapping hints without fabricating runtime_assets from static scans.
   if (run.repo && run.service) {
     sql.exec(
       `INSERT OR IGNORE INTO asset_mappings
@@ -2308,28 +2339,63 @@ export function buildRuntimeExposureIndex(
   const activeServices = new Set<string>();
   const signalsByService = new Map<string, number>();
   const hostToService = new Map<string, string>();
+  const recentCutoffNs = nowNs() - 7 * 86_400 * 1e9;
 
   for (const r of sql.exec<{ service: string }>(
-    `SELECT DISTINCT service FROM logs WHERE tenant_id = ? AND service != '' AND service != 'ci-scanner' LIMIT 500`,
-    tenantId
+    `SELECT DISTINCT service FROM logs
+     WHERE tenant_id = ? AND timestamp >= ? AND service != '' AND service != 'ci-scanner' LIMIT 500`,
+    tenantId,
+    recentCutoffNs
   )) {
     activeServices.add(r.service.toLowerCase());
   }
   for (const r of sql.exec<{ service: string }>(
-    `SELECT DISTINCT service FROM spans WHERE tenant_id = ? AND service != '' LIMIT 500`,
-    tenantId
+    `SELECT DISTINCT service FROM spans
+     WHERE tenant_id = ? AND timestamp >= ? AND service != '' LIMIT 500`,
+    tenantId,
+    recentCutoffNs
   )) {
     activeServices.add(r.service.toLowerCase());
   }
-  for (const r of sql.exec<{ asset_type: string; asset_id: string; observed_hosts: string }>(
-    `SELECT asset_type, asset_id, observed_hosts FROM runtime_assets
-     WHERE tenant_id = ? AND asset_type IN ('service', 'datastore') LIMIT 500`,
-    tenantId
+  for (const r of sql.exec<{
+    asset_type: string;
+    asset_id: string;
+    host: string;
+    container_id: string;
+    ecs_task_arn: string;
+    internet_facing: number;
+    observed_hosts: string;
+    observed_egress: string;
+    observed_tls_issuers: string;
+    attrs: string;
+  }>(
+    `SELECT asset_type, asset_id, host, container_id, ecs_task_arn, internet_facing,
+            observed_hosts, observed_egress, observed_tls_issuers, attrs
+     FROM runtime_assets
+     WHERE tenant_id = ? AND asset_type IN ('service', 'datastore') AND last_seen_ts >= ? LIMIT 500`,
+    tenantId,
+    recentCutoffNs
   )) {
     const k = r.asset_id.trim().toLowerCase();
+    const attrs = safeJsonParse<Record<string, string>>(r.attrs, {});
+    if (attrs.origin === 'scan') continue;
+    const obsHosts = safeJsonParse<string[]>(r.observed_hosts, []);
+    const obsEgress = safeJsonParse<unknown[]>(r.observed_egress, []);
+    const obsTls = safeJsonParse<unknown[]>(r.observed_tls_issuers, []);
+    const hasRuntimeEvidence =
+      r.asset_type === 'datastore' ||
+      Boolean(asStr(r.host).trim()) ||
+      Boolean(asStr(r.container_id).trim()) ||
+      Boolean(asStr(r.ecs_task_arn).trim()) ||
+      asNum(r.internet_facing) === 1 ||
+      obsHosts.length > 0 ||
+      obsEgress.length > 0 ||
+      obsTls.length > 0 ||
+      attrs.origin === 'runtime';
+    if (!hasRuntimeEvidence) continue;
     if (k) activeServices.add(k);
     if (r.asset_type === 'service') {
-      for (const h of safeJsonParse<string[]>(r.observed_hosts, [])) {
+      for (const h of obsHosts) {
         const hl = h.trim().toLowerCase();
         if (hl) hostToService.set(hl, k);
       }
@@ -2353,19 +2419,18 @@ export function buildRuntimeExposureIndex(
 
   for (const r of sql.exec<{ entity_type: string; entity_id: string; attrs: string }>(
     `SELECT entity_type, entity_id, attrs FROM security_signals
-     WHERE tenant_id = ? AND status != 'benign' LIMIT 500`,
-    tenantId
+     WHERE tenant_id = ? AND status != 'benign' AND timestamp >= ? LIMIT 500`,
+    tenantId,
+    recentCutoffNs
   )) {
     const attrs = safeJsonParse<Record<string, string>>(r.attrs, {});
     const svc = (attrs.service ?? '').trim().toLowerCase();
     if (svc && svc !== 'ci-scanner') {
-      activeServices.add(svc);
       signalsByService.set(svc, (signalsByService.get(svc) ?? 0) + 1);
     }
     if (r.entity_type === 'service' && r.entity_id) {
       const k = r.entity_id.trim().toLowerCase();
       if (k !== 'ci-scanner') {
-        activeServices.add(k);
         signalsByService.set(k, (signalsByService.get(k) ?? 0) + 1);
       }
     }

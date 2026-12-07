@@ -97,7 +97,7 @@ export async function verifyPasswordPBKDF2(password: string, stored: string): Pr
     return false;
   }
   const iterations = Number(parts[1]);
-  if (!Number.isInteger(iterations) || iterations < 10_000 || iterations > 1_000_000) {
+  if (!Number.isInteger(iterations) || iterations < 10_000 || iterations > PBKDF2_ITERATIONS) {
     return false;
   }
   try {
@@ -108,6 +108,29 @@ export async function verifyPasswordPBKDF2(password: string, stored: string): Pr
   } catch {
     return false;
   }
+}
+
+const DUMMY_PBKDF2_SALT = new Uint8Array(16).fill(0x5a);
+
+/** Run full-cost PBKDF2 derivation on missing/disabled users to prevent timing enumeration. */
+export async function dummyVerifyPBKDF2(password: string): Promise<void> {
+  await derivePBKDF2(password || 'dummy-password', DUMMY_PBKDF2_SALT, PBKDF2_ITERATIONS);
+}
+
+/** Compute HMAC-SHA256 webhook signature in "sha256=<hex>" format. */
+export async function computeWebhookSignature(secret: string, body: string): Promise<string> {
+  const keyBytes = encoder.encode(secret);
+  const keyCopy = new Uint8Array(keyBytes.byteLength);
+  keyCopy.set(keyBytes);
+  const key = await crypto.subtle.importKey(
+    'raw',
+    keyCopy.buffer,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, encoder.encode(body));
+  return `sha256=${toHex(new Uint8Array(sig))}`;
 }
 
 async function derivePBKDF2(
@@ -143,8 +166,19 @@ async function derivePBKDF2(
 export class SecretVault {
   private keyPromise: Promise<CryptoKey>;
 
-  constructor(keyMaterial: string) {
-    const material = keyMaterial.trim() || 'siembox-dev-fallback-vault-key';
+  constructor(keyMaterial: string, opts?: { isFallback?: boolean }) {
+    const trimmed = keyMaterial.trim();
+    const usingFallback = Boolean(opts?.isFallback) || !trimmed;
+    if (usingFallback) {
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          component: 'SecretVault',
+          msg: 'SIEMBOX_ENCRYPTION_KEY is not configured; using fallback encryption key',
+        })
+      );
+    }
+    const material = trimmed || 'siembox-dev-fallback-vault-key';
     this.keyPromise = sha256Bytes(material).then((raw) => {
       const copy = new Uint8Array(raw.byteLength);
       copy.set(raw);
@@ -204,19 +238,27 @@ export class SecretVault {
 
   async decryptJSON(ciphertext: string): Promise<Record<string, string>> {
     if (!ciphertext) return {};
+    let raw: string;
     try {
-      const raw = await this.decrypt(ciphertext);
-      if (!raw) return {};
-      const parsed = JSON.parse(raw) as unknown;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-      const out: Record<string, string> = {};
-      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-        if (typeof v === 'string') out[k] = v;
-      }
-      return out;
-    } catch {
-      return {};
+      raw = await this.decrypt(ciphertext);
+    } catch (e) {
+      throw new Error(`vault: decryption failed: ${(e as Error).message}`);
     }
+    if (!raw) return {};
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw) as unknown;
+    } catch (e) {
+      throw new Error(`vault: decrypted payload is not valid JSON: ${(e as Error).message}`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('vault: decrypted payload must be a JSON object');
+    }
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string') out[k] = v;
+    }
+    return out;
   }
 }
 

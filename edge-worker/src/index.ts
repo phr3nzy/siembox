@@ -45,13 +45,7 @@ function resolveCorsOrigin(request: Request, env: Env): string | null {
   const raw = (env.SIEMBOX_ALLOWED_ORIGINS ?? '').trim();
   const allowed = raw
     ? raw.split(',').map((s) => stripTrailingSlashes(s.trim()).toLowerCase())
-    : [
-        'https://app.siembox.com',
-        'http://localhost:5173',
-        'http://127.0.0.1:5173',
-        'http://localhost:18787',
-        'http://127.0.0.1:18787',
-      ];
+    : ['https://app.siembox.com'];
   const norm = stripTrailingSlashes(origin).toLowerCase();
   if (allowed.includes('*') || allowed.includes(norm)) return origin;
   try {
@@ -63,6 +57,26 @@ function resolveCorsOrigin(request: Request, env: Env): string | null {
     return null;
   }
   return null;
+}
+
+const API_CSP = "default-src 'none'; frame-ancestors 'none'";
+const SPA_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
+function applySecurityHeaders(response: Response, isAsset: boolean): Response {
+  if (response.status === 101) return response;
+  const headers = new Headers(response.headers);
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('X-Frame-Options', 'DENY');
+  headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+  headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  headers.set('Content-Security-Policy', isAsset ? SPA_CSP : API_CSP);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }
 
 function applyCors(response: Response, origin: string | null): Response {
@@ -77,11 +91,14 @@ function applyCors(response: Response, origin: string | null): Response {
   headers.set('Access-Control-Allow-Headers', ALLOWED_HEADERS);
   headers.set('Access-Control-Expose-Headers', 'Mcp-Session-Id, MCP-Protocol-Version');
   headers.set('Access-Control-Max-Age', '300');
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
+  return applySecurityHeaders(
+    new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    }),
+    false
+  );
 }
 
 function getWorkspaceStub(env: Env): DurableObjectStub {
@@ -102,7 +119,8 @@ export default {
     // Route /mcp handles its own strict DNS-rebinding Origin guard and MCP CORS headers.
     if (path === '/mcp') {
       const stub = getWorkspaceStub(env);
-      return stub.fetch(request);
+      const res = await stub.fetch(request);
+      return applySecurityHeaders(res, false);
     }
 
     const corsOrigin = resolveCorsOrigin(request, env);
@@ -134,8 +152,9 @@ export default {
 
     // Full v3.1.1 React Console SPA served via Cloudflare Workers Static Assets
     if (env.ASSETS) {
-      return env.ASSETS.fetch(request);
+      const res = await env.ASSETS.fetch(request);
+      return applySecurityHeaders(res, true);
     }
-    return jsonError(404, 'static assets binding unavailable');
+    return applySecurityHeaders(jsonError(404, 'static assets binding unavailable'), false);
   },
 } satisfies ExportedHandler<Env>;

@@ -9,6 +9,7 @@ import {
   getCommandAssetDossier,
   getCommandSitrep,
   getCommandStory,
+  invalidateFleetCache,
   promoteCommandStory,
   trustCommandBaseline,
   updateCommandStoryStatus,
@@ -29,6 +30,7 @@ import {
 import {
   asNum,
   canAdmin,
+  canOperate,
   canUseMCP,
   firstNonEmpty,
   jsonError,
@@ -44,6 +46,7 @@ export const MCP_PROTOCOL_VERSION = '2025-03-26';
 const MAX_MCP_BATCH_SIZE = 32;
 const MAX_MCP_BODY_BYTES = 4 * 1024 * 1024;
 const RATE_AUDIT_DEBOUNCE_MS = 10_000;
+const MAX_MCP_RATE_BUCKETS = 4096;
 
 interface JSONRPCRequest {
   jsonrpc?: string;
@@ -330,6 +333,15 @@ export class MCPHandler {
     const now = Date.now();
     let b = this.buckets.get(keyId);
     if (!b || b.rpm !== effectiveRpm) {
+      if (!b && this.buckets.size >= MAX_MCP_RATE_BUCKETS) {
+        for (const [k, v] of this.buckets) {
+          if (now - v.lastRefillMs > 10 * 60_000) this.buckets.delete(k);
+        }
+        if (this.buckets.size >= MAX_MCP_RATE_BUCKETS) {
+          const oldest = this.buckets.keys().next().value;
+          if (oldest !== undefined) this.buckets.delete(oldest);
+        }
+      }
       b = { tokens: effectiveRpm, lastRefillMs: now, rpm: effectiveRpm };
       this.buckets.set(keyId, b);
     }
@@ -346,6 +358,15 @@ export class MCPHandler {
     const now = Date.now();
     const prev = this.lastRateAuditMs.get(p.key_id) ?? 0;
     if (now - prev < RATE_AUDIT_DEBOUNCE_MS) return;
+    if (!this.lastRateAuditMs.has(p.key_id) && this.lastRateAuditMs.size >= MAX_MCP_RATE_BUCKETS) {
+      for (const [k, ts] of this.lastRateAuditMs) {
+        if (now - ts >= RATE_AUDIT_DEBOUNCE_MS) this.lastRateAuditMs.delete(k);
+      }
+      if (this.lastRateAuditMs.size >= MAX_MCP_RATE_BUCKETS) {
+        const oldest = this.lastRateAuditMs.keys().next().value;
+        if (oldest !== undefined) this.lastRateAuditMs.delete(oldest);
+      }
+    }
     this.lastRateAuditMs.set(p.key_id, now);
     await recordPrincipalAudit(
       this.sql,
@@ -652,7 +673,7 @@ export class MCPHandler {
             error: { code: -32602, message: 'uri is required' },
           };
         }
-        return this.handleResourceRead(p, req.id, uri);
+        return this.handleResourceRead(request, p, req.id, uri);
       }
 
       default:
@@ -665,6 +686,7 @@ export class MCPHandler {
   }
 
   private async handleResourceRead(
+    request: Request,
     p: Principal,
     id: unknown,
     uri: string
@@ -678,6 +700,29 @@ export class MCPHandler {
         data = getOverview(this.sql, this.blobs, p.tenant_id);
         break;
       case 'siembox://integrations': {
+        const allowed =
+          principalHasToolPermission(p, 'ops_admin') || (p.scope !== 'agent' && canOperate(p));
+        if (!allowed) {
+          await recordPrincipalAudit(
+            this.sql,
+            p,
+            request,
+            'mcp.resources.read',
+            'mcp_resource',
+            uri,
+            'denied',
+            null,
+            { required_permission: 'ops_admin', caller_permission: p.agent_permissions ?? p.role ?? p.scope }
+          );
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: -32003,
+              message: 'permission denied: siembox://integrations requires operator+ or ops_admin permission',
+            },
+          };
+        }
         const list = await listIntegrations(this.sql, this.vault, p.tenant_id, false);
         data = { integrations: list.map(sanitizeIntegrationForAPI) };
         break;
@@ -691,12 +736,32 @@ export class MCPHandler {
         break;
       }
       default:
+        await recordPrincipalAudit(
+          this.sql,
+          p,
+          request,
+          'mcp.resources.read',
+          'mcp_resource',
+          uri,
+          'error',
+          null,
+          { reason: 'unknown_resource' }
+        );
         return {
           jsonrpc: '2.0',
           id,
           error: { code: -32002, message: `unknown resource uri: ${uri}` },
         };
     }
+    await recordPrincipalAudit(
+      this.sql,
+      p,
+      request,
+      'mcp.resources.read',
+      'mcp_resource',
+      uri,
+      'ok'
+    );
     return {
       jsonrpc: '2.0',
       id,
@@ -880,6 +945,7 @@ export class MCPHandler {
           if (prevRow) before = { status: prevRow.status };
           const ok = updateScanFindingStatus(this.sql, p.tenant_id, findingId, status);
           if (!ok) throw new Error('finding not found');
+          invalidateFleetCache(this.sql, p.tenant_id);
           out = { finding_id: findingId, status, ok: true };
           break;
         }
@@ -953,6 +1019,7 @@ export class MCPHandler {
             saved,
             this.allowPrivateUrls
           );
+          invalidateFleetCache(this.sql, p.tenant_id);
           resType = 'integration';
           resId = saved.id;
           out = { integration: sanitizeIntegrationForAPI(saved), synced_mappings: syncedMappings };
@@ -1002,6 +1069,7 @@ export class MCPHandler {
             dryRun,
             confirmToken
           );
+          if (!dryRun) invalidateFleetCache(this.sql, p.tenant_id);
           break;
         }
 
