@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"bytes"
 	"container/list"
 	"context"
 	"encoding/binary"
@@ -31,7 +30,6 @@ type parquetCacheEntry struct {
 	pf      *parquet.File
 	mu      sync.RWMutex
 	f       *os.File
-	memRA   io.ReaderAt
 	refs    atomic.Int64
 	retired atomic.Bool
 }
@@ -47,9 +45,6 @@ func (e *parquetCacheEntry) ReadAt(p []byte, off int64) (int, error) {
 			// Partial overlap past end of file.
 			return n, io.EOF
 		}
-	}
-	if e.memRA != nil {
-		return e.memRA.ReadAt(p, off)
 	}
 	e.mu.RLock()
 	f := e.f
@@ -279,7 +274,9 @@ func (r *cachedTailReaderAt) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (e *Engine) openSegmentParquet(ctx context.Context, seg model.SegmentMeta) (*parquet.File, func(), error) {
-	if e.parquetCache != nil && seg.ObjectKey != "" {
+	primary, _ := e.storeForBackend(seg.StorageBackend)
+	_, isDirectLocal := primary.(*LocalFSStore)
+	if isDirectLocal && e.parquetCache != nil && seg.ObjectKey != "" {
 		if ent, ok := e.parquetCache.acquireFile(seg.ObjectKey, 0); ok {
 			return ent.pf, ent.release, nil
 		}
@@ -291,6 +288,12 @@ func (e *Engine) openSegmentParquet(ctx context.Context, seg model.SegmentMeta) 
 	}
 
 	if e.parquetCache != nil && seg.ObjectKey != "" && raSize >= 12 {
+		if !isDirectLocal {
+			if ent, ok := e.parquetCache.acquireFile(seg.ObjectKey, raSize); ok {
+				closeFn()
+				return ent.pf, ent.release, nil
+			}
+		}
 		if ent, ok := e.parquetCache.Get(seg.ObjectKey, raSize); ok {
 			tailRA := &cachedTailReaderAt{
 				inner:      ra,
@@ -335,9 +338,6 @@ func (e *Engine) openSegmentParquet(ctx context.Context, seg model.SegmentMeta) 
 							ent.f = f
 							canCachePF = true
 						}
-					} else if br, ok := ra.(*bytes.Reader); ok {
-						ent.memRA = br
-						canCachePF = true
 					}
 
 					if canCachePF {
@@ -354,9 +354,6 @@ func (e *Engine) openSegmentParquet(ctx context.Context, seg model.SegmentMeta) 
 							if !e.parquetCache.Put(ent) {
 								// Too large for LRU; close file on release.
 								ent.retired.Store(true)
-								if ent.f == nil {
-									return pf, closeFn, nil
-								}
 							}
 							return pf, ent.release, nil
 						}
