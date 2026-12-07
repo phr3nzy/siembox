@@ -120,12 +120,17 @@ func (b *bloomFilter) mayContain(val string) bool {
 // SegmentIndex represents a decoded .sbidx companion file containing XXH3 Bloom filters
 // and lowercase token-to-row-group posting bitsets protected by a CRC32C checksum.
 type SegmentIndex struct {
+	isV3         bool
 	numRowGroups int
 	minTS        int64
 	maxTS        int64
 	rowCount     int64
 	blooms       map[string]*bloomFilter
 	postings     map[string][]uint64
+	rgMinTS      []int64
+	rgMaxTS      []int64
+	fieldFilters map[string]compactFilter
+	rgTokens     []rgTokenFilterV3
 }
 
 func (idx *SegmentIndex) MinTS() int64      { return idx.minTS }
@@ -140,6 +145,13 @@ func (idx *SegmentIndex) MayContain(field, val string) bool {
 		return true
 	}
 	norm := normalizeBloomField(field)
+	if idx.isV3 {
+		cf, ok := idx.fieldFilters[norm]
+		if !ok {
+			return true
+		}
+		return cf.mayContainField(val)
+	}
 	bf, ok := idx.blooms[norm]
 	if !ok {
 		return true
@@ -152,6 +164,13 @@ func (idx *SegmentIndex) MayContain(field, val string) bool {
 func (idx *SegmentIndex) MatchingRowGroups(tokens []string) []int {
 	if idx == nil || idx.numRowGroups <= 0 {
 		return nil
+	}
+	if idx.isV3 {
+		rgs, skip := idx.MatchingRowGroupsWithTS(0, 0, tokens)
+		if skip {
+			return nil
+		}
+		return rgs
 	}
 
 	wordsPerRG := (idx.numRowGroups + 63) / 64
@@ -204,6 +223,9 @@ func (idx *SegmentIndex) MatchingRowGroups(tokens []string) []int {
 // MarshalBinary encodes SegmentIndex into the Zstd-compressed "SBIX" v2 + CRC32C binary wire format
 // (falling back to uncompressed v1 if compression does not reduce size).
 func (idx *SegmentIndex) MarshalBinary() ([]byte, error) {
+	if idx.isV3 {
+		return idx.marshalBinaryV3()
+	}
 	wordsPerRG := (idx.numRowGroups + 63) / 64
 
 	fieldNames := make([]string, 0, len(idx.blooms))
@@ -333,6 +355,8 @@ func UnmarshalSegmentIndex(data []byte) (*SegmentIndex, error) {
 			return nil, fmt.Errorf("storage: sbidx uncompressed length mismatch: got %d, want %d", len(body), uncompLen)
 		}
 		return unmarshalSegmentIndexBody(body)
+	case sbidxVersionV3:
+		return unmarshalSegmentIndexV3(data)
 	default:
 		return nil, fmt.Errorf("storage: unsupported sbidx version %d", ver)
 	}

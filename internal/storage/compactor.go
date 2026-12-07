@@ -8,10 +8,14 @@ import (
 	"github.com/phr3nzy/siembox/internal/model"
 )
 
-const maxCompactedL1Bytes int64 = 128 << 20 // 128 MiB target L1 segment cap
+const (
+	maxCompactedL1Bytes int64 = 128 << 20 // 128 MiB target L1 segment cap
+	maxCompactedL2Bytes int64 = 128 << 20 // 128 MiB target L2 segment cap
+	maxCompactedL2Rows  int64 = 524288    // 524,288 rows target L2 segment cap
+)
 
 // CompactOnce merges groups of >=2 L0 segments of the same signal for tenantID (or all tenants if tenantID is empty)
-// into sorted L1 segments via atomic SQLite metadata replacement, then deletes old L0 blobs.
+// into sorted L1 segments, and consolidates >=4 L1 segments into L2 segments, via atomic SQLite metadata replacement.
 func (e *Engine) CompactOnce(ctx context.Context, tenantID string) (int, error) {
 	e.compactMu.Lock()
 	defer e.compactMu.Unlock()
@@ -47,17 +51,21 @@ func (e *Engine) compactTenantSignal(ctx context.Context, tenantID string, sig m
 	}
 
 	var l0 []model.SegmentMeta
+	var l1 []model.SegmentMeta
 	for _, s := range allSegs {
-		if s.Level == 0 && s.TenantID == tenantID {
+		if s.TenantID != tenantID {
+			continue
+		}
+		switch s.Level {
+		case 0:
 			l0 = append(l0, s)
+		case 1:
+			l1 = append(l1, s)
 		}
 	}
-	if len(l0) < 2 {
-		return 0, nil
-	}
 
-	// Group consecutive L0 segments into batches up to 128 MiB (always at least 2 per batch).
 	var compactedCount int
+	// Group consecutive L0 segments into batches up to 128 MiB (always at least 2 per batch).
 	for len(l0) >= 2 {
 		var batch []model.SegmentMeta
 		var batchBytes int64
@@ -73,16 +81,101 @@ func (e *Engine) compactTenantSignal(ctx context.Context, tenantID string, sig m
 		}
 		l0 = l0[len(batch):]
 
-		if err := e.mergeSegmentBatch(ctx, tenantID, sig, batch); err != nil {
+		if err := e.mergeSegmentBatch(ctx, tenantID, sig, batch, 1); err != nil {
 			return compactedCount, err
 		}
 		compactedCount += len(batch)
 	}
 
+	// Re-list L1 segments if any L0 -> L1 compaction ran so newly created L1s are eligible for L2.
+	if compactedCount > 0 {
+		allSegs, err = e.meta.ListSegments(ctx, tenantID, sig, 0, math.MaxInt64)
+		if err != nil {
+			return compactedCount, err
+		}
+		l1 = l1[:0]
+		for _, s := range allSegs {
+			if s.TenantID == tenantID && s.Level == 1 {
+				l1 = append(l1, s)
+			}
+		}
+	}
+
+	l2Compacted, err := e.compactL1ToL2(ctx, tenantID, sig, l1, 4)
+	compactedCount += l2Compacted
+	return compactedCount, err
+}
+
+func (e *Engine) compactL1ToL2(ctx context.Context, tenantID string, sig model.SignalType, l1 []model.SegmentMeta, minBatch int) (int, error) {
+	if minBatch < 2 {
+		minBatch = 2
+	}
+	var compactedCount int
+	for len(l1) >= minBatch {
+		var batch []model.SegmentMeta
+		var batchBytes int64
+		var batchRows int64
+		for i := 0; i < len(l1); i++ {
+			if len(batch) >= minBatch && (batchBytes+l1[i].SizeBytes > maxCompactedL2Bytes || batchRows+l1[i].RowCount > maxCompactedL2Rows) {
+				break
+			}
+			batch = append(batch, l1[i])
+			batchBytes += l1[i].SizeBytes
+			batchRows += l1[i].RowCount
+		}
+		if len(batch) < minBatch {
+			break
+		}
+		l1 = l1[len(batch):]
+
+		if err := e.mergeSegmentBatch(ctx, tenantID, sig, batch, 2); err != nil {
+			return compactedCount, err
+		}
+		compactedCount += len(batch)
+	}
 	return compactedCount, nil
 }
 
-func (e *Engine) mergeSegmentBatch(ctx context.Context, tenantID string, sig model.SignalType, batch []model.SegmentMeta) error {
+// CompactLevel2 consolidates eligible L1 segments for tenantID (or all tenants if empty) into L2 segments.
+func (e *Engine) CompactLevel2(ctx context.Context, tenantID string) (int, error) {
+	e.compactMu.Lock()
+	defer e.compactMu.Unlock()
+
+	tenants, err := e.resolveTargetTenants(ctx, tenantID)
+	if err != nil {
+		return 0, err
+	}
+
+	signals := []model.SignalType{
+		model.SignalLogs,
+		model.SignalSpans,
+		model.SignalMetrics,
+	}
+
+	var totalCompacted int
+	for _, tID := range tenants {
+		for _, sig := range signals {
+			allSegs, err := e.meta.ListSegments(ctx, tID, sig, 0, math.MaxInt64)
+			if err != nil {
+				return totalCompacted, err
+			}
+			var l1 []model.SegmentMeta
+			for _, s := range allSegs {
+				if s.TenantID == tID && s.Level == 1 {
+					l1 = append(l1, s)
+				}
+			}
+			n, err := e.compactL1ToL2(ctx, tID, sig, l1, 2)
+			if err != nil {
+				return totalCompacted, err
+			}
+			totalCompacted += n
+		}
+	}
+	return totalCompacted, nil
+}
+
+func (e *Engine) mergeSegmentBatch(ctx context.Context, tenantID string, sig model.SignalType, batch []model.SegmentMeta, targetLevel int) error {
 	oldIDs := make([]string, len(batch))
 	for i, seg := range batch {
 		oldIDs[i] = seg.ID
@@ -104,7 +197,7 @@ func (e *Engine) mergeSegmentBatch(ctx context.Context, tenantID string, sig mod
 				return err
 			}
 		}
-		newSeg, err = e.writeLogSegmentBlobs(ctx, tenantID, 1, merged)
+		newSeg, err = e.writeLogSegmentBlobs(ctx, tenantID, targetLevel, merged)
 	case model.SignalSpans:
 		var merged []model.SpanRecord
 		for _, seg := range batch {
@@ -115,7 +208,7 @@ func (e *Engine) mergeSegmentBatch(ctx context.Context, tenantID string, sig mod
 				return err
 			}
 		}
-		newSeg, err = e.writeSpanSegmentBlobs(ctx, tenantID, 1, merged)
+		newSeg, err = e.writeSpanSegmentBlobs(ctx, tenantID, targetLevel, merged)
 	case model.SignalMetrics:
 		var merged []model.MetricPoint
 		for _, seg := range batch {
@@ -126,7 +219,7 @@ func (e *Engine) mergeSegmentBatch(ctx context.Context, tenantID string, sig mod
 				return err
 			}
 		}
-		newSeg, err = e.writeMetricSegmentBlobs(ctx, tenantID, 1, merged)
+		newSeg, err = e.writeMetricSegmentBlobs(ctx, tenantID, targetLevel, merged)
 	default:
 		return nil
 	}
