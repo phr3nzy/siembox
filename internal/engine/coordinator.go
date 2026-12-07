@@ -24,6 +24,7 @@ import (
 	"github.com/phr3nzy/siembox/internal/crypto"
 	"github.com/phr3nzy/siembox/internal/demo"
 	"github.com/phr3nzy/siembox/internal/hotring"
+	"github.com/phr3nzy/siembox/internal/integrations"
 	"github.com/phr3nzy/siembox/internal/metrics"
 	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/scans"
@@ -36,11 +37,16 @@ import (
 	"github.com/phr3nzy/siembox/internal/wal"
 )
 
+type backpressureError string
+
+func (e backpressureError) Error() string      { return string(e) }
+func (e backpressureError) Backpressure() bool { return true }
+
 var (
 	// ErrClosed is returned when an ingest operation is attempted after Coordinator.Close begins.
 	ErrClosed = errors.New("engine: coordinator is closed")
 	// ErrBackpressure is returned when buffered L0 bytes exceed the configured pending cap.
-	ErrBackpressure = errors.New("engine: l0 buffer backpressure limit exceeded")
+	ErrBackpressure error = backpressureError("engine: l0 buffer backpressure limit exceeded")
 )
 
 const (
@@ -234,6 +240,7 @@ func NewCoordinator(cfg *config.Config) (*Coordinator, error) {
 						SecretKey:    savedIS.S3SecretKey,
 						SessionToken: savedIS.S3SessionToken,
 						UsePathStyle: savedIS.S3PathStyle,
+						HTTPClient:   integrations.NewSafeHTTPClient(cfg.AllowPrivateWebhooks, 60*time.Second),
 					}
 					if savedIS.ObjectCacheBytes > 0 {
 						effectiveCacheBytes = savedIS.ObjectCacheBytes

@@ -119,6 +119,13 @@ func tenantIDFromContext(ctx context.Context) string {
 	return "default"
 }
 
+func mapGRPCIngestError(err error) error {
+	if isBackpressureError(err) {
+		return status.Error(codes.ResourceExhausted, err.Error())
+	}
+	return status.Error(codes.Internal, err.Error())
+}
+
 type otlpLogsGRPCServer struct {
 	collogspb.UnimplementedLogsServiceServer
 	sink Sink
@@ -129,7 +136,7 @@ func (s *otlpLogsGRPCServer) Export(ctx context.Context, req *collogspb.ExportLo
 	rows := ConvertOTLPLogs(tenantID, req, time.Now())
 	if len(rows) > 0 && s.sink != nil {
 		if err := s.sink.IngestLogs(ctx, tenantID, rows); err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, mapGRPCIngestError(err)
 		}
 	}
 	return &collogspb.ExportLogsServiceResponse{}, nil
@@ -145,7 +152,7 @@ func (s *otlpTraceGRPCServer) Export(ctx context.Context, req *coltracepb.Export
 	rows := ConvertOTLPTraces(tenantID, req, time.Now())
 	if len(rows) > 0 && s.sink != nil {
 		if err := s.sink.IngestSpans(ctx, tenantID, rows); err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, mapGRPCIngestError(err)
 		}
 	}
 	return &coltracepb.ExportTraceServiceResponse{}, nil
@@ -161,7 +168,7 @@ func (s *otlpMetricsGRPCServer) Export(ctx context.Context, req *colmetricspb.Ex
 	rows := ConvertOTLPMetrics(tenantID, req, time.Now())
 	if len(rows) > 0 && s.sink != nil {
 		if err := s.sink.IngestMetrics(ctx, tenantID, rows); err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, mapGRPCIngestError(err)
 		}
 	}
 	return &colmetricspb.ExportMetricsServiceResponse{}, nil

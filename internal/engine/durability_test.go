@@ -12,6 +12,7 @@ import (
 
 	"github.com/phr3nzy/siembox/internal/config"
 	"github.com/phr3nzy/siembox/internal/engine"
+	"github.com/phr3nzy/siembox/internal/integrations"
 	"github.com/phr3nzy/siembox/internal/model"
 	"github.com/phr3nzy/siembox/internal/storage"
 )
@@ -202,6 +203,12 @@ func TestCoordinatorC5L0BackpressureAndCloseRejection(t *testing.T) {
 		t.Fatalf("CreateTenant: %v", err)
 	}
 
+	var bp interface{ Backpressure() bool }
+	if !errors.As(engine.ErrBackpressure, &bp) || !bp.Backpressure() {
+		_ = coord.Close()
+		t.Fatalf("expected ErrBackpressure to implement Backpressure() bool == true")
+	}
+
 	// Cap L0 bytes tightly and verify ErrBackpressure across all 3 ingest paths.
 	coord.SetMaxPendingL0BytesForTest(1024)
 	bigBody := string(make([]byte, 800))
@@ -357,5 +364,64 @@ func TestCoordinatorEnsureTopologyHydratedRetriesOnScanErrorAndWALReplaySurfaces
 	}
 	if len(g2.Nodes) != 1 || g2.Nodes[0].Service != "edge-gw" {
 		t.Fatalf("expected hydrated node edge-gw on retry, got %+v", g2.Nodes)
+	}
+}
+
+func TestCoordinatorStartupPersistedS3UsesSafeHTTPClient(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dataDir
+	cfg.FlushInterval = time.Hour
+	cfg.AllowPrivateWebhooks = false
+
+	coord1, err := engine.NewCoordinator(cfg)
+	if err != nil {
+		t.Fatalf("NewCoordinator 1: %v", err)
+	}
+	ten, err := coord1.Tenants().CreateTenant(ctx, "s3-ssrf", "S3 SSRF")
+	if err != nil {
+		_ = coord1.Close()
+		t.Fatalf("CreateTenant: %v", err)
+	}
+	usePath := true
+	if _, err := coord1.Meta().UpsertInstanceSettings(ctx, model.InstanceSettings{
+		StorageBackend: "r2",
+		S3Endpoint:     "http://127.0.0.1:19999",
+		S3Region:       "auto",
+		S3Bucket:       "test-r2-bucket",
+		S3AccessKey:    "ak",
+		S3SecretKey:    "sk",
+		S3PathStyle:    &usePath,
+	}); err != nil {
+		_ = coord1.Close()
+		t.Fatalf("UpsertInstanceSettings: %v", err)
+	}
+	if err := coord1.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+
+	coord2, err := engine.NewCoordinator(cfg)
+	if err != nil {
+		t.Fatalf("NewCoordinator 2: %v", err)
+	}
+	defer func() { _ = coord2.Close() }()
+	if got := coord2.ActiveStorageBackend(); got != "r2" {
+		t.Fatalf("ActiveStorageBackend = %q, want r2", got)
+	}
+	if err := coord2.Start(ctx); err != nil {
+		t.Fatalf("Start 2: %v", err)
+	}
+	if err := coord2.IngestLogs(ctx, ten.ID, []model.LogRecord{{
+		Timestamp: time.Now().UTC().UnixNano(),
+		Severity:  "INFO",
+		Service:   "ssrf-check",
+		Body:      "must fail SSRF dial",
+	}}); err != nil {
+		t.Fatalf("IngestLogs: %v", err)
+	}
+	err = coord2.FlushAll(ctx)
+	if !errors.Is(err, integrations.ErrBlockedURL) {
+		t.Fatalf("expected integrations.ErrBlockedURL on startup-wired S3 flush to loopback, got %v", err)
 	}
 }
