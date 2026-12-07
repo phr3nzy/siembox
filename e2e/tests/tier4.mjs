@@ -22,7 +22,7 @@ export function buildTier4Tests() {
         await cdp.goto(`${baseUrl}/`, { waitSelector: '[data-testid="view-stage-overview"]' });
         await checkDarkDesignSystem(cdp);
         const ver = await cdp.evalJs(() => document.querySelector('.sbx-version-tag')?.textContent?.trim());
-        assertEqual(ver, 'v3.0.0', 'Console version tag');
+        assertEqual(ver, 'v3.1.0', 'Console version tag');
 
         // Navigate to Posture via keyboard shortcut 1
         await cdp.pressKey('1');
@@ -288,9 +288,9 @@ export function buildTier4Tests() {
         await cdp.setViewport({ width: 320, height: 640, mobile: true });
         await cdp.goto(baseUrl, { waitSelector: '.sbx-shell' });
 
-        // Verify v3.0.0, dark design system, and 320px Reflow
+        // Verify v3.1.0, dark design system, and 320px Reflow
         const version = await cdp.evalJs(() => document.querySelector('.sbx-version-tag')?.textContent?.trim());
-        assertEqual(version, 'v3.0.0', 'Live/local version tag');
+        assertEqual(version, 'v3.1.0', 'Live/local version tag');
         await checkDarkDesignSystem(cdp);
         await check320pxReflow(cdp, { expectMobileNav: true });
 

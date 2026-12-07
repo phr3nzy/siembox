@@ -52,6 +52,10 @@ type Config struct {
 	S3SessionToken   string `yaml:"s3_session_token"`
 	S3PathStyle      *bool  `yaml:"s3_path_style"`
 	ObjectCacheBytes int64  `yaml:"object_cache_bytes"`
+
+	// Optional directories of declarative YAML log and scan field mappers.
+	MappersDir     string `yaml:"mappers_dir"`
+	ScanMappersDir string `yaml:"scan_mappers_dir"`
 }
 
 // DefaultAllowedOrigins returns the default CORS and WebSocket allowed origin list.
@@ -353,6 +357,8 @@ func applyEnv(cfg *Config, env func(string) string) error {
 	if err := setInt64("SIEMBOX_OBJECT_CACHE_BYTES", &cfg.ObjectCacheBytes); err != nil {
 		return err
 	}
+	setStr("SIEMBOX_MAPPERS_DIR", &cfg.MappersDir)
+	setStr("SIEMBOX_SCAN_MAPPERS_DIR", &cfg.ScanMappersDir)
 	return nil
 }
 
@@ -388,6 +394,8 @@ func applyFlags(cfg *Config, args []string) error {
 	fs.StringVar(&cfg.MetricsToken, "metrics-token", cfg.MetricsToken, "bearer token for GET /api/v1/prometheus/metrics")
 	fs.StringVar(&cfg.StorageBackend, "storage-backend", cfg.StorageBackend, "cold storage backend: local, s3, or r2")
 	fs.Int64Var(&cfg.ObjectCacheBytes, "object-cache-bytes", cfg.ObjectCacheBytes, "local disk LRU cache cap for S3/R2 cold objects in bytes")
+	fs.StringVar(&cfg.MappersDir, "mappers-dir", cfg.MappersDir, "directory of YAML log normalizer mapper files")
+	fs.StringVar(&cfg.ScanMappersDir, "scan-mappers-dir", cfg.ScanMappersDir, "directory of YAML security scan mapper files")
 
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("config: parse flags: %w", err)

@@ -109,11 +109,18 @@ func NewServer(coord *engine.Coordinator, cfg *config.Config) *Server {
 	otlpHandler := ingest.NewOTLPHTTPHandler(coord, coord.Tenants(), coord.Meta())
 	syslogHandler := ingest.NewSyslogHandler(coord, coord.Tenants(), coord.Meta())
 	ndjsonHandler := ingest.NewNDJSONHandler(coord, coord.Tenants(), coord.Meta())
+	hecHandler := ingest.NewHECHandler(coord, coord.Tenants(), coord.Meta())
 	scanHandler := ingest.NewScanHandler(coord, coord, coord.Tenants(), coord.Meta())
 
 	r.Post("/v1/logs", otlpHandler.HandleLogs)
 	r.Post("/v1/traces", otlpHandler.HandleTraces)
 	r.Post("/v1/metrics", otlpHandler.HandleMetrics)
+
+	// Splunk HEC compatible endpoints
+	r.Get("/services/collector/health", hecHandler.HandleHECHealth)
+	r.Post("/services/collector", hecHandler.HandleHECEvent)
+	r.Post("/services/collector/event", hecHandler.HandleHECEvent)
+	r.Post("/services/collector/raw", hecHandler.HandleHECRaw)
 
 	r.Route("/api/v1", func(apiRouter chi.Router) {
 		// Ingest endpoints

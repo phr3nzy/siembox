@@ -95,52 +95,30 @@ func Parse(meta model.ScanIngestMetadata, rawPayload []byte, now time.Time) (*Pa
 	}
 
 	format := strings.ToLower(strings.TrimSpace(meta.Format))
+	var (
+		parser ScanParser
+		ok     bool
+	)
 	if format == "" || format == FormatAuto {
-		detected, err := detectFormat(trimmed, meta.Scanner)
-		if err != nil {
-			return nil, err
+		parser, ok = detectScanParser(trimmed, meta.Scanner)
+		if !ok {
+			return nil, fmt.Errorf("scans: unable to auto-detect report format (supported: %s)", strings.Join(SupportedFormats(), "|"))
 		}
-		format = detected
+		format = parser.Name()
+	} else {
+		parser, ok = findScanParserByName(format)
+		if !ok {
+			return nil, fmt.Errorf("scans: unsupported scan format %q (expected auto or one of %s)", format, strings.Join(SupportedFormats(), ", "))
+		}
+		format = parser.Name()
 	}
 
-	// Non-repo DAST and cloud feeds default reconcile=false so incremental uploads do not clobber open findings.
-	reconcile := true
-	switch format {
-	case FormatNuclei, FormatZAP, FormatProwler, FormatASFF:
-		reconcile = false
-	}
+	reconcile := parser.DefaultReconcile()
 	if meta.Reconcile != nil {
 		reconcile = *meta.Reconcile
 	}
 
-	var (
-		run      model.ScanRun
-		findings []model.ScanFinding
-		err      error
-	)
-
-	switch format {
-	case FormatSARIF:
-		run, findings, err = parseSARIF(meta, trimmed, now)
-	case FormatTrivy:
-		run, findings, err = parseTrivy(meta, trimmed, now)
-	case FormatSemgrep:
-		run, findings, err = parseSemgrep(meta, trimmed, now)
-	case FormatGitleaks:
-		run, findings, err = parseGitleaks(meta, trimmed, now)
-	case FormatNuclei:
-		run, findings, err = parseNuclei(meta, trimmed, now)
-	case FormatZAP:
-		run, findings, err = parseZAP(meta, trimmed, now)
-	case FormatCheckov:
-		run, findings, err = parseCheckov(meta, trimmed, now)
-	case FormatProwler:
-		run, findings, err = parseProwler(meta, trimmed, now)
-	case FormatASFF:
-		run, findings, err = parseASFF(meta, trimmed, now)
-	default:
-		return nil, fmt.Errorf("scans: unsupported scan format %q (expected auto, sarif, trivy, semgrep, gitleaks, nuclei, zap, checkov, prowler, or asff)", format)
-	}
+	run, findings, err := parser.Parse(meta, trimmed, now)
 	if err != nil {
 		return nil, err
 	}
@@ -265,122 +243,6 @@ func mergeMetaFromEnvelope(dst *model.ScanIngestMetadata, env uploadEnvelope) {
 	}
 }
 
-func detectFormat(trimmed []byte, scannerHint string) (string, error) {
-	hint := strings.ToLower(strings.TrimSpace(scannerHint))
-	if trimmed[0] == '[' {
-		var arr []json.RawMessage
-		if err := json.Unmarshal(trimmed, &arr); err == nil && len(arr) > 0 {
-			var firstObj map[string]json.RawMessage
-			if err := json.Unmarshal(arr[0], &firstObj); err == nil {
-				if hasKeyFold(firstObj, "template-id") || hasKeyFold(firstObj, "matched-at") {
-					return FormatNuclei, nil
-				}
-				if hasKeyFold(firstObj, "check_type") && hasKeyFold(firstObj, "results") {
-					return FormatCheckov, nil
-				}
-				if hasKeyFold(firstObj, "AwsAccountId") && hasKeyFold(firstObj, "GeneratorId") {
-					return FormatASFF, nil
-				}
-				if hasKeyFold(firstObj, "CheckID") || hasKeyFold(firstObj, "finding_info") || hasKeyFold(firstObj, "status_code") {
-					return FormatProwler, nil
-				}
-			}
-		}
-		switch {
-		case strings.Contains(hint, "nuclei"):
-			return FormatNuclei, nil
-		case strings.Contains(hint, "checkov"):
-			return FormatCheckov, nil
-		case strings.Contains(hint, "prowler"):
-			return FormatProwler, nil
-		case strings.Contains(hint, "asff") || strings.Contains(hint, "securityhub"):
-			return FormatASFF, nil
-		default:
-			return FormatGitleaks, nil
-		}
-	}
-	if trimmed[0] != '{' {
-		return "", errors.New("scans: payload must be a JSON object, array, or JSONL stream")
-	}
-
-	var probe map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &probe); err != nil {
-		// Support newline-delimited JSONL (e.g., Nuclei JSONL, Prowler OCSF JSONL, ASFF JSONL).
-		firstLine := trimmed
-		if nl := bytes.IndexByte(trimmed, '\n'); nl > 0 {
-			firstLine = bytes.TrimSpace(trimmed[:nl])
-		}
-		if err2 := json.Unmarshal(firstLine, &probe); err2 != nil {
-			return "", fmt.Errorf("scans: invalid JSON report: %w", err)
-		}
-	}
-
-	if hasKeyFold(probe, "Findings") {
-		return FormatASFF, nil
-	}
-	if hasKeyFold(probe, "AwsAccountId") && hasKeyFold(probe, "GeneratorId") {
-		return FormatASFF, nil
-	}
-	if hasKeyFold(probe, "site") && (hasKeyFold(probe, "@version") || hasKeyFold(probe, "@programName")) {
-		return FormatZAP, nil
-	}
-	if hasKeyFold(probe, "template-id") || hasKeyFold(probe, "matched-at") {
-		return FormatNuclei, nil
-	}
-	if hasKeyFold(probe, "check_type") {
-		return FormatCheckov, nil
-	}
-	if rawRes, ok := probe["results"]; ok && len(bytes.TrimSpace(rawRes)) > 0 && bytes.TrimSpace(rawRes)[0] == '{' {
-		var resObj map[string]json.RawMessage
-		if json.Unmarshal(rawRes, &resObj) == nil && hasKeyFold(resObj, "failed_checks") {
-			return FormatCheckov, nil
-		}
-	}
-	if hasKeyFold(probe, "finding_info") || (hasKeyFold(probe, "CheckID") && hasKeyFold(probe, "Status")) {
-		return FormatProwler, nil
-	}
-	if hasKeyFold(probe, "$schema") || (hasKeyFold(probe, "runs") && hasKeyFold(probe, "version")) {
-		var ver string
-		if rawV, ok := getKeyFold(probe, "version"); ok {
-			_ = json.Unmarshal(rawV, &ver)
-		}
-		if strings.HasPrefix(ver, "2.1") || hasKeyFold(probe, "runs") {
-			return FormatSARIF, nil
-		}
-	}
-	if hasKeyFold(probe, "SchemaVersion") || hasKeyFold(probe, "ArtifactType") || hasKeyFold(probe, "Results") {
-		if _, exactLower := probe["results"]; !exactLower || hasKeyFold(probe, "SchemaVersion") || hasKeyFold(probe, "ArtifactType") {
-			return FormatTrivy, nil
-		}
-	}
-	if _, ok := probe["results"]; ok {
-		return FormatSemgrep, nil
-	}
-
-	switch {
-	case strings.Contains(hint, "trivy"):
-		return FormatTrivy, nil
-	case strings.Contains(hint, "semgrep"):
-		return FormatSemgrep, nil
-	case strings.Contains(hint, "gitleaks"):
-		return FormatGitleaks, nil
-	case strings.Contains(hint, "sarif"):
-		return FormatSARIF, nil
-	case strings.Contains(hint, "nuclei"):
-		return FormatNuclei, nil
-	case strings.Contains(hint, "zap"):
-		return FormatZAP, nil
-	case strings.Contains(hint, "checkov"):
-		return FormatCheckov, nil
-	case strings.Contains(hint, "prowler"):
-		return FormatProwler, nil
-	case strings.Contains(hint, "asff") || strings.Contains(hint, "securityhub"):
-		return FormatASFF, nil
-	}
-
-	return "", errors.New("scans: unable to auto-detect report format (specify format=sarif|trivy|semgrep|gitleaks|nuclei|zap|checkov|prowler|asff)")
-}
-
 func hasKeyFold(m map[string]json.RawMessage, target string) bool {
 	_, ok := getKeyFold(m, target)
 	return ok
@@ -425,16 +287,18 @@ type trivyResult struct {
 }
 
 type trivyVuln struct {
-	VulnerabilityID  string                         `json:"VulnerabilityID"`
-	PkgName          string                         `json:"PkgName"`
-	InstalledVersion string                         `json:"InstalledVersion"`
-	FixedVersion     string                         `json:"FixedVersion"`
-	Severity         string                         `json:"Severity"`
-	Title            string                         `json:"Title"`
-	Description      string                         `json:"Description"`
-	CweIDs           []string                       `json:"CweIDs"`
-	CVSS             map[string]trivyCVSSSource     `json:"CVSS"`
-	PkgIdentifier    struct{ PURL string `json:"PURL"` } `json:"PkgIdentifier"`
+	VulnerabilityID  string                     `json:"VulnerabilityID"`
+	PkgName          string                     `json:"PkgName"`
+	InstalledVersion string                     `json:"InstalledVersion"`
+	FixedVersion     string                     `json:"FixedVersion"`
+	Severity         string                     `json:"Severity"`
+	Title            string                     `json:"Title"`
+	Description      string                     `json:"Description"`
+	CweIDs           []string                   `json:"CweIDs"`
+	CVSS             map[string]trivyCVSSSource `json:"CVSS"`
+	PkgIdentifier    struct {
+		PURL string `json:"PURL"`
+	} `json:"PkgIdentifier"`
 }
 
 type trivyCVSSSource struct {
@@ -1238,6 +1102,36 @@ func normalizeScannerName(raw string) string {
 		return "prowler"
 	case strings.Contains(s, "security-hub") || strings.Contains(s, "securityhub") || s == "asff":
 		return "aws-security-hub"
+	case strings.Contains(s, "gcp-scc") || s == "gcp_scc":
+		return "gcp-scc"
+	case strings.Contains(s, "azure-defender") || s == "azure_defender":
+		return "azure-defender"
+	case strings.Contains(s, "trufflehog"):
+		return "trufflehog"
+	case strings.Contains(s, "osv"):
+		return "osv-scanner"
+	case strings.Contains(s, "kubescape"):
+		return "kubescape"
+	case strings.Contains(s, "kics"):
+		return "kics"
+	case strings.Contains(s, "snyk"):
+		return "snyk"
+	case strings.Contains(s, "wiz"):
+		return "wiz"
+	case strings.Contains(s, "sonar"):
+		return "sonarqube"
+	case strings.Contains(s, "tenable") || strings.Contains(s, "nessus"):
+		return "tenable"
+	case strings.Contains(s, "qualys"):
+		return "qualys"
+	case strings.Contains(s, "crowdstrike"):
+		return "crowdstrike"
+	case strings.Contains(s, "burp"):
+		return "burp"
+	case strings.Contains(s, "cyclonedx"):
+		return "cyclonedx"
+	case strings.Contains(s, "gitlab"):
+		return "gitlab"
 	case s == "":
 		return "sarif"
 	default:

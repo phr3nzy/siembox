@@ -34,35 +34,25 @@ func (h *NDJSONHandler) HandleNDJSONHTTP(w http.ResponseWriter, r *http.Request)
 	h.base.HandleNDJSONHTTP(w, r)
 }
 
-// HandleNDJSONHTTP ingests newline-delimited JSON objects and Cloudflare Logpush HTTP events.
+// HandleNDJSONHTTP ingests newline-delimited JSON objects and cloud batch envelopes.
 func (h *OTLPHTTPHandler) HandleNDJSONHTTP(w http.ResponseWriter, r *http.Request) {
 	tenantID, payload, ok := h.authenticateAndReadBody(w, r)
 	if !ok {
 		return
 	}
 
+	lines, err := ExpandJSONPayload(payload)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid NDJSON payload: %v", err))
+		return
+	}
+
 	now := time.Now().UTC()
-	lineHint := bytes.Count(payload, []byte{'\n'}) + 1
-	rows := make([]model.LogRecord, 0, lineHint)
-	rem := payload
-	lineNum := 0
-	for len(rem) > 0 {
-		lineNum++
-		var rawLine []byte
-		if idx := bytes.IndexByte(rem, '\n'); idx >= 0 {
-			rawLine = rem[:idx]
-			rem = rem[idx+1:]
-		} else {
-			rawLine = rem
-			rem = nil
-		}
-		trimmed := bytes.TrimSpace(rawLine)
-		if len(trimmed) == 0 {
-			continue
-		}
-		rec, err := ParseNDJSONLine(tenantID, trimmed, now)
-		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid NDJSON on line %d: %v", lineNum, err))
+	rows := make([]model.LogRecord, 0, len(lines))
+	for i, line := range lines {
+		rec, pErr := ParseNDJSONLine(tenantID, line, now)
+		if pErr != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid NDJSON on record %d: %v", i+1, pErr))
 			return
 		}
 		rows = append(rows, rec)
@@ -94,80 +84,16 @@ func ParseNDJSONLine(tenantID string, rawLine []byte, now time.Time) (model.LogR
 		return model.LogRecord{}, err
 	}
 
-	attrs := make(map[string]string, len(obj))
+	attrs := make(map[string]string, 16)
 	flattenJSONMap("", obj, attrs)
 
 	ts := extractTimestampNS(attrs, ingestNS)
-	traceID := firstAttr(attrs, "trace_id", "traceId")
-	spanID := firstAttr(attrs, "span_id", "spanId")
-	service := firstAttr(attrs, "service", "service.name", "app")
-	host := firstAttr(attrs, "host", "host.name", "hostname")
-	body := firstAttr(attrs, "body", "message", "msg", "log")
-	sevRaw := firstAttr(attrs, "severity", "level", "lvl")
-
-	// Apply Cloudflare Logpush HTTP semantic field mappings.
-	isCF := false
-	if v, ok := popAttr(attrs, "ClientIP"); ok {
-		attrs["src_ip"] = v
-		isCF = true
-	}
-	if v, ok := popAttr(attrs, "ClientRequestHost"); ok {
-		attrs["http.host"] = v
-		if host == "" {
-			host = v
-		}
-		isCF = true
-	}
-	if v, ok := popAttr(attrs, "EdgeResponseStatus"); ok {
-		attrs["http.status_code"] = v
-		isCF = true
-	}
-	if v, ok := popAttr(attrs, "RayID"); ok {
-		attrs["cf.ray_id"] = v
-		isCF = true
-	}
-	if v, ok := popAttr(attrs, "WAFAction"); ok {
-		attrs["cf.waf_action"] = v
-		attrs["waf.action"] = strings.ToUpper(v)
-		attrs["waf.webacl"] = "cloudflare-edge"
-		isCF = true
-	}
-	if v, ok := popAttr(attrs, "ClientRequestMethod"); ok {
-		attrs["http.method"] = v
-		isCF = true
-	}
-	if v, ok := popAttr(attrs, "ClientRequestURI"); ok {
-		attrs["http.target"] = v
-		isCF = true
-	}
-	if v, ok := popAttr(attrs, "ClientRequestUserAgent"); ok {
-		attrs["http.user_agent"] = v
-		isCF = true
-	}
-
-	if isCF {
-		if service == "" {
-			service = "cloudflare-edge"
-		}
-		if body == "" {
-			method := attrs["http.method"]
-			uri := attrs["http.target"]
-			status := attrs["http.status_code"]
-			body = strings.TrimSpace(fmt.Sprintf("%s %s %s", method, uri, status))
-		}
-		if sevRaw == "" {
-			status, _ := strconv.Atoi(attrs["http.status_code"])
-			waf := strings.ToLower(attrs["cf.waf_action"])
-			switch {
-			case status >= 500:
-				sevRaw = "ERROR"
-			case waf == "block" || waf == "challenge" || waf == "managed_challenge" || status >= 400:
-				sevRaw = "WARN"
-			default:
-				sevRaw = "INFO"
-			}
-		}
-	}
+	traceID := firstAttr(attrs, "trace_id", "traceId", "trace.id")
+	spanID := firstAttr(attrs, "span_id", "spanId", "span.id")
+	service := firstAttr(attrs, "service.name", "service", "app")
+	host := firstAttr(attrs, "host", "host.name", "hostname", "host.hostname")
+	body := firstAttr(attrs, "body", "message", "msg", "log", "displayMessage")
+	sevRaw := firstAttr(attrs, "severity", "level", "lvl", "log.level")
 
 	enrichStructuredLogAttrs(attrs, &service, &host, &body, &sevRaw, &traceID, &spanID, true)
 
@@ -235,7 +161,11 @@ func flattenJSONMap(prefix string, m map[string]any, dst map[string]string) {
 }
 
 func extractTimestampNS(attrs map[string]string, fallback int64) int64 {
-	raw := firstAttr(attrs, "timestamp", "ts", "time", "@timestamp", "EdgeStartTimestamp")
+	raw := firstAttr(
+		attrs,
+		"timestamp", "ts", "time", "@timestamp", "EdgeStartTimestamp",
+		"eventTime", "receiveTimestamp", "published", "stageTimestamp", "requestReceivedTimestamp", "EventCreationTime",
+	)
 	if raw == "" {
 		return fallback
 	}
@@ -279,9 +209,8 @@ func popAttr(attrs map[string]string, key string) (string, bool) {
 	return v, true
 }
 
-// enrichStructuredLogAttrs promotes AWS WAFv2, AWS CloudTrail, Falco CloudTrail,
-// AWS EventBridge ECS, structured AuthAuditHook JSON, and CloudWatch log-group
-// attributes into canonical Siembox semantic fields without dropping source evidence.
+// enrichStructuredLogAttrs runs all registered multi-cloud and universal log normalizers
+// plus any configured custom YAML mappers against a parsed log attribute map.
 func enrichStructuredLogAttrs(
 	attrs map[string]string,
 	service, host, body, sevRaw, traceID, spanID *string,
@@ -290,180 +219,22 @@ func enrichStructuredLogAttrs(
 	if len(attrs) == 0 {
 		return
 	}
-
-	setIfMissing := func(dstKey, val string) {
-		val = strings.TrimSpace(val)
-		if val == "" {
-			return
-		}
-		if strings.TrimSpace(attrs[dstKey]) == "" {
-			attrs[dstKey] = val
-		}
+	ctx := &LogContext{
+		Attrs:          attrs,
+		Service:        service,
+		Host:           host,
+		Body:           body,
+		SeverityRaw:    sevRaw,
+		TraceID:        traceID,
+		SpanID:         spanID,
+		SynthesizeBody: synthesizeBody,
 	}
-
-	isDefaultService := func(s string) bool {
-		s = strings.TrimSpace(s)
-		return s == "" || s == "unknown" || s == "ndjson"
+	for _, n := range builtinLogNormalizers {
+		n.Normalize(ctx)
 	}
-
-	// Trace & Span IDs from Pino / Next.js / OTel JSON logs
-	if *traceID == "" {
-		*traceID = firstAttr(attrs, "trace_id", "traceId")
-	}
-	if *spanID == "" {
-		*spanID = firstAttr(attrs, "span_id", "spanId")
-	}
-	if *sevRaw == "" {
-		*sevRaw = firstAttr(attrs, "severity", "level", "lvl", "priority")
-	}
-	if *host == "" {
-		*host = firstAttr(attrs, "host", "host.name", "hostname")
-	}
-
-	// NestJS Pino (pino-http) & application security audit fields
-	setIfMissing("activity_name", attrs["activityName"])
-	setIfMissing("event.category", attrs["eventCategory"])
-	setIfMissing("actor_id", attrs["actorId"])
-	setIfMissing("merchant_id", attrs["merchantId"])
-	setIfMissing("correlation_id", firstAttr(attrs, "correlationId", "req.id"))
-	setIfMissing("security_audit", attrs["securityAudit"])
-	setIfMissing("nestjs.context", attrs["context"])
-	setIfMissing("previous_role", attrs["previousRole"])
-	setIfMissing("failure_type", attrs["failureType"])
-	setIfMissing("failure_reason", attrs["failureReason"])
-	setIfMissing("http.method", attrs["req.method"])
-	setIfMissing("http.target", attrs["req.url"])
-	setIfMissing("http.host", attrs["req.headers.host"])
-	setIfMissing("http.user_agent", attrs["req.headers.user-agent"])
-	setIfMissing("http.status_code", attrs["res.statusCode"])
-	setIfMissing("http.request.header.x_middleware_subrequest", attrs["req.headers.x-middleware-subrequest"])
-	if xff := strings.TrimSpace(attrs["req.headers.x-forwarded-for"]); xff != "" {
-		if comma := strings.IndexByte(xff, ','); comma >= 0 {
-			xff = strings.TrimSpace(xff[:comma])
-		}
-		setIfMissing("src_ip", strings.TrimPrefix(xff, "::ffff:"))
-	}
-	if raddr := strings.TrimSpace(attrs["req.remoteAddress"]); raddr != "" {
-		setIfMissing("src_ip", strings.TrimPrefix(raddr, "::ffff:"))
-	}
-	setIfMissing("error.type", firstAttr(attrs, "err.type", "err.name"))
-	setIfMissing("error.message", attrs["err.message"])
-	if errMsg := strings.TrimSpace(attrs["err.message"]); errMsg != "" {
-		if *body == "" {
-			*body = errMsg
-		} else if !strings.Contains(*body, errMsg) {
-			*body = *body + ": " + errMsg
-		}
-	}
-	if attrs["user.name"] == "" && attrs["actor_id"] != "" {
-		attrs["user.name"] = attrs["actor_id"]
-	}
-
-	// AWS WAFv2 Regional / CloudFront JSON logs
-	if attrs["webaclId"] != "" || attrs["httpRequest.clientIp"] != "" || attrs["terminatingRuleId"] != "" {
-		setIfMissing("src_ip", attrs["httpRequest.clientIp"])
-		wafAction := strings.ToUpper(strings.TrimSpace(attrs["action"]))
-		setIfMissing("aws.waf.action", wafAction)
-		setIfMissing("waf.action", wafAction)
-		setIfMissing("aws.waf.rule_id", attrs["terminatingRuleId"])
-		setIfMissing("aws.waf.rule_type", attrs["terminatingRuleType"])
-		setIfMissing("aws.waf.webacl_id", attrs["webaclId"])
-		setIfMissing("waf.webacl", attrs["webaclId"])
-		setIfMissing("http.method", attrs["httpRequest.httpMethod"])
-		setIfMissing("http.target", attrs["httpRequest.uri"])
-		setIfMissing("geo.country", attrs["httpRequest.country"])
-		if rawHdrs := strings.TrimSpace(attrs["httpRequest.headers"]); strings.HasPrefix(rawHdrs, "[") {
-			var hdrs []struct {
-				Name  string `json:"name"`
-				Value string `json:"value"`
-			}
-			if err := json.Unmarshal([]byte(rawHdrs), &hdrs); err == nil {
-				for _, h := range hdrs {
-					switch strings.ToLower(strings.TrimSpace(h.Name)) {
-					case "host":
-						setIfMissing("http.host", h.Value)
-					case "user-agent":
-						setIfMissing("http.user_agent", h.Value)
-					}
-				}
-			}
-		}
-		if isDefaultService(*service) {
-			*service = "aws-waf"
-		}
-		if *sevRaw == "" {
-			act := strings.ToUpper(attrs["aws.waf.action"])
-			if act == "BLOCK" || act == "CAPTCHA" || act == "CHALLENGE" {
-				*sevRaw = "WARN"
-			} else {
-				*sevRaw = "INFO"
-			}
-		}
-		if synthesizeBody && *body == "" {
-			*body = strings.TrimSpace(fmt.Sprintf("AWS WAF %s %s %s (%s)",
-				attrs["aws.waf.action"], attrs["http.method"], attrs["http.target"], attrs["aws.waf.rule_id"]))
-		}
-	}
-
-	// AWS CloudTrail & Falco CloudTrail JSON logs
-	if attrs["eventSource"] != "" || attrs["eventName"] != "" || attrs["output_fields.ct.name"] != "" || attrs["source"] == "aws_cloudtrail" {
-		setIfMissing("cloud.event_name", firstAttr(attrs, "eventName", "output_fields.ct.name"))
-		setIfMissing("cloud.event_source", attrs["eventSource"])
-		setIfMissing("src_ip", firstAttr(attrs, "sourceIPAddress", "output_fields.ct.srcip"))
-		setIfMissing("user.name", firstAttr(attrs, "userIdentity.userName", "userIdentity.sessionContext.sessionIssuer.userName", "output_fields.ct.user", "userIdentity.arn"))
-		setIfMissing("user.type", firstAttr(attrs, "userIdentity.type", "output_fields.ct.user.identitytype"))
-		setIfMissing("cloud.mfa_used", attrs["additionalEventData.MFAUsed"])
-		setIfMissing("cloud.error_code", firstAttr(attrs, "errorCode", "output_fields.ct.error"))
-		setIfMissing("falco.rule", attrs["rule"])
-		if isDefaultService(*service) {
-			if attrs["rule"] != "" {
-				*service = "falco-cloudtrail"
-			} else {
-				*service = "aws-cloudtrail"
-			}
-		}
-		if synthesizeBody && *body == "" {
-			if out := strings.TrimSpace(attrs["output"]); out != "" {
-				*body = out
-			}
-		}
-	}
-
-	// AWS EventBridge ECS Task / Deployment State Changes
-	if attrs["source"] == "aws.ecs" || attrs["detail.clusterArn"] != "" {
-		setIfMissing("ecs.detail_type", attrs["detail-type"])
-		setIfMissing("ecs.event_name", attrs["detail.eventName"])
-		setIfMissing("ecs.last_status", attrs["detail.lastStatus"])
-		setIfMissing("ecs.stop_code", attrs["detail.stopCode"])
-		setIfMissing("ecs.stopped_reason", attrs["detail.stoppedReason"])
-		setIfMissing("ecs.service_group", attrs["detail.group"])
-		if isDefaultService(*service) {
-			if grp := strings.TrimPrefix(attrs["detail.group"], "service:"); grp != "" {
-				*service = grp
-			} else {
-				*service = "aws-ecs"
-			}
-		}
-		if *sevRaw == "" && (attrs["ecs.stop_code"] == "EssentialContainerExited" || attrs["ecs.event_name"] == "SERVICE_DEPLOYMENT_FAILED") {
-			*sevRaw = "ERROR"
-		}
-	}
-
-	// Derive clean service name from CloudWatch log group when OTel resource service.name is unset
-	if isDefaultService(*service) {
-		if lg := strings.TrimSpace(attrs["cloudwatch.log.group.name"]); lg != "" {
-			clean := strings.Trim(lg, "/")
-			if idx := strings.LastIndexByte(clean, '/'); idx >= 0 && idx+1 < len(clean) {
-				*service = clean[idx+1:]
-			} else {
-				*service = clean
-			}
-		}
-	}
-
-	if synthesizeBody && *body == "" {
-		if act := attrs["activity_name"]; act != "" {
-			*body = act
+	if customPtr := customLogMappers.Load(); customPtr != nil {
+		for _, n := range *customPtr {
+			n.Normalize(ctx)
 		}
 	}
 }
