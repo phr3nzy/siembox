@@ -124,10 +124,10 @@ jobs:
       - name: Verify Cloudflare credentials
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           if [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
-            echo "::error::CLOUDFLARE_ACCOUNT_ID secret is not set. Configure secrets.CLOUDFLARE_ACCOUNT_ID before releasing."
+            echo "::error::CLOUDFLARE_ACCOUNT_ID secret or variable is not set. Configure secrets.CLOUDFLARE_ACCOUNT_ID or vars.CLOUDFLARE_ACCOUNT_ID before releasing."
             exit 1
           fi
           if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
@@ -139,7 +139,7 @@ jobs:
         with:
           workingDirectory: edge-worker
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
 
   deploy-docs:
     needs: verify
@@ -160,10 +160,10 @@ jobs:
       - name: Verify Cloudflare credentials
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           if [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
-            echo "::error::CLOUDFLARE_ACCOUNT_ID secret is not set. Configure secrets.CLOUDFLARE_ACCOUNT_ID before releasing."
+            echo "::error::CLOUDFLARE_ACCOUNT_ID secret or variable is not set. Configure secrets.CLOUDFLARE_ACCOUNT_ID or vars.CLOUDFLARE_ACCOUNT_ID before releasing."
             exit 1
           fi
           if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
@@ -175,7 +175,7 @@ jobs:
         with:
           workingDirectory: docs-site
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
 
   deploy-site:
     needs: verify
@@ -196,10 +196,10 @@ jobs:
       - name: Verify Cloudflare credentials
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           if [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
-            echo "::error::CLOUDFLARE_ACCOUNT_ID secret is not set. Configure secrets.CLOUDFLARE_ACCOUNT_ID before releasing."
+            echo "::error::CLOUDFLARE_ACCOUNT_ID secret or variable is not set. Configure secrets.CLOUDFLARE_ACCOUNT_ID or vars.CLOUDFLARE_ACCOUNT_ID before releasing."
             exit 1
           fi
           if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
@@ -211,4 +211,4 @@ jobs:
         with:
           workingDirectory: site
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
