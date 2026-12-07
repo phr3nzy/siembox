@@ -494,3 +494,61 @@ func TestPushOwnedAndConcurrentGlobalFIFOEviction(t *testing.T) {
 		t.Fatalf("GlobalBytes %d exceeded cap 2048", st.GlobalBytes)
 	}
 }
+
+func TestVisitLogsSpansMetrics(t *testing.T) {
+	ring := hotring.New(1<<20, 1<<20)
+
+	ring.PushLogsOwned("ten-a", []model.LogRecord{
+		{Seq: 1, Timestamp: 100, Service: "svc-a", Body: "l1", Attrs: map[string]string{"env": "prod"}},
+		{Seq: 2, Timestamp: 200, Service: "svc-a", Body: "l2"},
+		{Seq: 3, Timestamp: 300, Service: "svc-a", Body: "l3"},
+	})
+	ring.PushLogsOwned("ten-b", []model.LogRecord{
+		{Seq: 4, Timestamp: 200, Service: "svc-b", Body: "secret"},
+	})
+	ring.PushSpansOwned("ten-a", []model.SpanRecord{
+		{Seq: 10, Timestamp: 150, TraceID: "tr1", SpanID: "sp1", Service: "svc-a", Operation: "op1"},
+		{Seq: 11, Timestamp: 250, TraceID: "tr1", SpanID: "sp2", Service: "svc-a", Operation: "op2"},
+	})
+	ring.PushMetricsOwned("ten-a", []model.MetricPoint{
+		{Seq: 20, Timestamp: 160, Name: "m1", Kind: model.MetricKindGauge, Value: 1, Service: "svc-a"},
+		{Seq: 21, Timestamp: 260, Name: "m2", Kind: model.MetricKindGauge, Value: 2, Service: "svc-a"},
+	})
+
+	var gotLogs []uint64
+	ring.VisitLogs("ten-a", 100, 300, 1, func(r *model.LogRecord) bool {
+		gotLogs = append(gotLogs, r.Seq)
+		return r.Seq < 2 // early stop after seq 2
+	})
+	if len(gotLogs) != 1 || gotLogs[0] != 2 {
+		t.Fatalf("VisitLogs got %v, want [2]", gotLogs)
+	}
+
+	var gotSpans []uint64
+	ring.VisitSpans("ten-a", 100, 300, 0, func(s *model.SpanRecord) bool {
+		gotSpans = append(gotSpans, s.Seq)
+		return true
+	})
+	if len(gotSpans) != 2 || gotSpans[0] != 10 || gotSpans[1] != 11 {
+		t.Fatalf("VisitSpans got %v, want [10 11]", gotSpans)
+	}
+
+	var gotMetrics []uint64
+	ring.VisitMetrics("ten-a", 200, 300, 0, func(m *model.MetricPoint) bool {
+		gotMetrics = append(gotMetrics, m.Seq)
+		return true
+	})
+	if len(gotMetrics) != 1 || gotMetrics[0] != 21 {
+		t.Fatalf("VisitMetrics got %v, want [21]", gotMetrics)
+	}
+
+	// Verify VisitLogs allocates 0 bytes/op on hot read path.
+	allocs := testing.AllocsPerRun(20, func() {
+		ring.VisitLogs("ten-a", 0, 1000, 0, func(r *model.LogRecord) bool {
+			return r.Body != ""
+		})
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs in VisitLogs, got %.1f", allocs)
+	}
+}

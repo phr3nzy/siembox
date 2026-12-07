@@ -243,33 +243,30 @@ func (r *Ring) pushLogsInternal(tenantID string, rows []model.LogRecord, clone b
 	baseSeq := r.nextGlobalSeq.Add(uint64(len(rows))) - uint64(len(rows))
 	var deltaGlobal int64
 	for i := range rows {
-		var cp model.LogRecord
+		nd := &slab[i]
 		if clone {
-			cp = cloneLog(tenantID, rows[i])
+			nd.rec = cloneLog(tenantID, rows[i])
 		} else {
-			cp = rows[i]
-			cp.TenantID = tenantID
+			nd.rec = rows[i]
+			nd.rec.TenantID = tenantID
 		}
-		sz := estimateLogBytes(&cp)
+		sz := estimateLogBytes(&nd.rec)
 		if sz > r.tenantCapBytes || sz > r.globalCapBytes {
+			nd.rec = model.LogRecord{}
 			continue
 		}
 		for tb.bytes+sz > r.tenantCapBytes && tb.head != nil {
 			deltaGlobal -= r.removeNodeLocked(tb, tb.head)
 		}
 
-		nd := &slab[i]
-		nd.rec = cp
-		nd.hdr = ringNode{
-			tenantID:  tenantID,
-			signal:    model.SignalLogs,
-			traceID:   cp.TraceID,
-			seq:       cp.Seq,
-			ts:        cp.Timestamp,
-			size:      sz,
-			globalSeq: baseSeq + uint64(i) + 1,
-			owner:     nd,
-		}
+		nd.hdr.tenantID = tenantID
+		nd.hdr.signal = model.SignalLogs
+		nd.hdr.traceID = nd.rec.TraceID
+		nd.hdr.seq = nd.rec.Seq
+		nd.hdr.ts = nd.rec.Timestamp
+		nd.hdr.size = sz
+		nd.hdr.globalSeq = baseSeq + uint64(i) + 1
+		nd.hdr.owner = nd
 		linkTenantNodeLocked(tb, &nd.hdr)
 		nd.sigPrev = tb.logTail
 		nd.sigNext = nil
@@ -607,6 +604,30 @@ func (r *Ring) SnapshotLogs(tenantID string, minTS, maxTS int64, afterSeq uint64
 	return out
 }
 
+// VisitLogs invokes fn under the per-tenant read lock for each buffered log strictly matching
+// tenantID, row.Seq > afterSeq, and minTS <= row.Timestamp <= maxTS, without cloning Attrs maps.
+// Callers must not mutate the passed *model.LogRecord (or its Attrs map) or call back into Ring.
+func (r *Ring) VisitLogs(tenantID string, minTS, maxTS int64, afterSeq uint64, fn func(*model.LogRecord) bool) {
+	if r == nil || fn == nil || tenantID == "" || maxTS < minTS {
+		return
+	}
+	tb := r.getTenantBucket(tenantID)
+	if tb == nil {
+		return
+	}
+
+	tb.mu.RLock()
+	defer tb.mu.RUnlock()
+
+	for cur := tb.logHead; cur != nil; cur = cur.sigNext {
+		if cur.hdr.seq > afterSeq && cur.hdr.ts >= minTS && cur.hdr.ts <= maxTS {
+			if !fn(&cur.rec) {
+				return
+			}
+		}
+	}
+}
+
 // SnapshotSpans returns deep copies of buffered spans strictly matching tenantID,
 // row.Seq > afterSeq, and minTS <= row.Timestamp <= maxTS.
 func (r *Ring) SnapshotSpans(tenantID string, minTS, maxTS int64, afterSeq uint64) []model.SpanRecord {
@@ -628,6 +649,30 @@ func (r *Ring) SnapshotSpans(tenantID string, minTS, maxTS int64, afterSeq uint6
 		}
 	}
 	return out
+}
+
+// VisitSpans invokes fn under the per-tenant read lock for each buffered span strictly matching
+// tenantID, row.Seq > afterSeq, and minTS <= row.Timestamp <= maxTS, without cloning Attrs or Events.
+// Callers must not mutate the passed *model.SpanRecord or call back into Ring.
+func (r *Ring) VisitSpans(tenantID string, minTS, maxTS int64, afterSeq uint64, fn func(*model.SpanRecord) bool) {
+	if r == nil || fn == nil || tenantID == "" || maxTS < minTS {
+		return
+	}
+	tb := r.getTenantBucket(tenantID)
+	if tb == nil {
+		return
+	}
+
+	tb.mu.RLock()
+	defer tb.mu.RUnlock()
+
+	for cur := tb.spanHead; cur != nil; cur = cur.sigNext {
+		if cur.hdr.seq > afterSeq && cur.hdr.ts >= minTS && cur.hdr.ts <= maxTS {
+			if !fn(&cur.rec) {
+				return
+			}
+		}
+	}
 }
 
 // SnapshotSpansNewest returns deep copies of up to limit most recent buffered spans matching
@@ -714,6 +759,30 @@ func (r *Ring) SnapshotMetrics(tenantID string, minTS, maxTS int64, afterSeq uin
 		}
 	}
 	return out
+}
+
+// VisitMetrics invokes fn under the per-tenant read lock for each buffered metric strictly matching
+// tenantID, row.Seq > afterSeq, and minTS <= row.Timestamp <= maxTS, without cloning Attrs or slices.
+// Callers must not mutate the passed *model.MetricPoint or call back into Ring.
+func (r *Ring) VisitMetrics(tenantID string, minTS, maxTS int64, afterSeq uint64, fn func(*model.MetricPoint) bool) {
+	if r == nil || fn == nil || tenantID == "" || maxTS < minTS {
+		return
+	}
+	tb := r.getTenantBucket(tenantID)
+	if tb == nil {
+		return
+	}
+
+	tb.mu.RLock()
+	defer tb.mu.RUnlock()
+
+	for cur := tb.metricHead; cur != nil; cur = cur.sigNext {
+		if cur.hdr.seq > afterSeq && cur.hdr.ts >= minTS && cur.hdr.ts <= maxTS {
+			if !fn(&cur.rec) {
+				return
+			}
+		}
+	}
 }
 
 // SnapshotSignals returns deep copies of buffered security signals strictly matching tenantID and [minTS, maxTS].
