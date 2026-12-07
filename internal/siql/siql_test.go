@@ -747,3 +747,108 @@ func TestParseStageWithOptionalAsAliases(t *testing.T) {
 		t.Fatalf("expected syntax error on mismatched alias count")
 	}
 }
+
+func TestNewestFirstTopKEarlyExitAndParallelCutoff(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+	base := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC).UnixNano()
+
+	// Write 6 chronological segments, 10 rows each (seqs 1..60).
+	// Make seg 1 (oldest) contain rare severity="CRITICAL" rows so selective parallel path is also exercised.
+	for s := 0; s < 6; s++ {
+		segRows := make([]model.LogRecord, 10)
+		for j := 0; j < 10; j++ {
+			seq := uint64(s*10 + j + 1)
+			sev := "INFO"
+			if s == 0 && j < 3 {
+				sev = "CRITICAL"
+			}
+			if s == 5 && j >= 8 {
+				sev = "ERROR"
+			}
+			segRows[j] = model.LogRecord{
+				TenantID:    "t-topk",
+				Seq:         seq,
+				Timestamp:   base + int64(seq)*int64(time.Second),
+				Severity:    sev,
+				SeverityNum: 9,
+				Service:     "edge",
+				Host:        "h1",
+				Body:        fmt.Sprintf(`{"timestamp":%d,"msg":"row-%d"}`, base+int64(1000-seq)*int64(time.Second), seq),
+			}
+		}
+		if _, err := h.storage.WriteLogSegment(ctx, "t-topk", 0, segRows); err != nil {
+			t.Fatalf("WriteLogSegment %d: %v", s, err)
+		}
+	}
+
+	// 1. Unfiltered top-5 descending: must open ONLY the newest segment (1 parquet get) and prune the older 5!
+	h.blob.resetCounts()
+	res, err := h.engine.Execute(ctx, "t-topk", model.QueryRequest{
+		Query: `logs | sort by timestamp desc | limit 5`,
+	})
+	if err != nil {
+		t.Fatalf("Execute top5: %v", err)
+	}
+	pGets, _ := h.blob.counts()
+	if pGets != 1 {
+		t.Fatalf("expected only 1 parquet file opened on newest-first top-5, got %d (%v)", pGets, h.blob.openedKeys)
+	}
+	if res.Stats.SegmentsEvaluated != 6 || res.Stats.SegmentsPruned != 5 {
+		t.Fatalf("expected evaluated=6 pruned=5, got %+v", res.Stats)
+	}
+	if len(res.Rows) != 5 || res.Rows[0]["seq"] != uint64(60) || res.Rows[4]["seq"] != uint64(56) {
+		t.Fatalf("unexpected top5 rows: %+v", res.Rows)
+	}
+
+	// 2. Selective top-5 where matches live in oldest segment (triggers parallel scan after newest segment).
+	h.blob.resetCounts()
+	resCrit, err := h.engine.Execute(ctx, "t-topk", model.QueryRequest{
+		Query: `logs | where severity == "CRITICAL" | sort by timestamp desc | limit 5`,
+	})
+	if err != nil {
+		t.Fatalf("Execute selective top5: %v", err)
+	}
+	if resCrit.Stats.SegmentsEvaluated != 6 {
+		t.Fatalf("expected all 6 segments evaluated for selective filter, got %+v", resCrit.Stats)
+	}
+	if len(resCrit.Rows) != 3 || resCrit.Rows[0]["seq"] != uint64(3) || resCrit.Rows[2]["seq"] != uint64(1) {
+		t.Fatalf("unexpected selective top5 rows: %+v", resCrit.Rows)
+	}
+
+	// 3. Mutating `json body` overwrites `timestamp` in reverse order -> must NOT early-exit!
+	resMut, err := h.engine.Execute(ctx, "t-topk", model.QueryRequest{
+		Query: `logs | json body | sort by timestamp desc | limit 3`,
+	})
+	if err != nil {
+		t.Fatalf("Execute mutating json top3: %v", err)
+	}
+	if len(resMut.Rows) != 3 || resMut.Rows[0]["seq"] != uint64(1) || resMut.Rows[2]["seq"] != uint64(3) {
+		t.Fatalf("expected json-overwritten timestamp desc to pick seq 1..3, got %+v", resMut.Rows)
+	}
+
+	// 4. Global stats without group-by across cold + hot, plus Unicode search and IN fast path.
+	h.ring.PushLogs("t-topk", []model.LogRecord{
+		{TenantID: "t-topk", Seq: 61, Timestamp: base + 61*int64(time.Second), Severity: "ERROR", SeverityNum: 17, Service: "edge", Host: "h2", Body: "Über-timeout"},
+	})
+	resGlobal, err := h.engine.Execute(ctx, "t-topk", model.QueryRequest{
+		Query: `logs | where severity in ("ERROR", "CRITICAL") | stats count() as cnt, sum(severity_num) as sev_sum, dc(host) as hosts`,
+	})
+	if err != nil {
+		t.Fatalf("Execute global stats: %v", err)
+	}
+	// 3 CRITICAL (seq 1..3, sevNum 9) + 2 ERROR cold (seq 59..60, sevNum 9) + 1 ERROR hot (seq 61, sevNum 17) = 6 rows, sum=62, dc=2.
+	if len(resGlobal.Rows) != 1 || resGlobal.Rows[0]["cnt"] != int64(6) || resGlobal.Rows[0]["sev_sum"] != float64(62) || resGlobal.Rows[0]["hosts"] != int64(2) {
+		t.Fatalf("unexpected global stats: %+v", resGlobal.Rows)
+	}
+
+	resUni, err := h.engine.Execute(ctx, "t-topk", model.QueryRequest{
+		Query: `logs | search "über"`,
+	})
+	if err != nil {
+		t.Fatalf("Execute unicode search: %v", err)
+	}
+	if len(resUni.Rows) != 1 || resUni.Rows[0]["seq"] != uint64(61) {
+		t.Fatalf("expected 1 unicode search match (seq 61), got %+v", resUni.Rows)
+	}
+}
