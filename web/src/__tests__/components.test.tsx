@@ -1,18 +1,18 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, act, within } from '@testing-library/react';
 import { useState } from 'react';
-import { Select } from '../components/Select';
-import { Switch } from '../components/Switch';
+import { Select } from '@siembox/ui/react';
+import { Switch } from '@siembox/ui/react';
 import {
   Tooltip,
   getTooltipOpenDelay,
   markTooltipClosed,
   resetTooltipWarmState,
-} from '../components/Tooltip';
-import { Modal, Drawer } from '../components/Dialog';
-import { ToastHost, toast } from '../components/ToastHost';
-import { CodeEditor } from '../components/CodeEditor';
-import { ExpandableSegment } from '../components/ExpandableSegment';
+} from '@siembox/ui/react';
+import { Modal, Drawer } from '@siembox/ui/react';
+import { ToastHost, toast } from '@siembox/ui/react';
+import { CodeEditor } from '@siembox/ui/react';
+import { ExpandableSegment } from '@siembox/ui/react';
 
 describe('Custom Native Replacement Components & Motion Physics', () => {
   beforeEach(() => {

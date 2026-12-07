@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Field,
   FieldDescription,
@@ -15,9 +15,9 @@ import {
   recordAgentTelemetry,
   updateConsoleAgentContext,
 } from '../agent/consoleAgent';
-import { IconClose, IconLock, SiemboxLogo } from './Icons';
-import { Modal } from './Dialog';
-import { Tooltip } from './Tooltip';
+import { IconClose, IconLock, SiemboxLogo } from '@siembox/ui/react';
+import { Modal } from '@siembox/ui/react';
+import { Tooltip } from '@siembox/ui/react';
 import {
   Popover,
   PopoverArrow,
@@ -31,7 +31,7 @@ import {
   TabsList,
   TabsPanel,
   TabsTab,
-} from './ui';
+} from '@siembox/ui/react';
 import '../styles/views-m3b.css';
 
 interface AuthModalProps {
@@ -56,6 +56,7 @@ export function AuthModal({
   const [apiKey, setApiKey] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const emailInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -107,6 +108,7 @@ export function AuthModal({
       onClose={onClose}
       ariaLabel="Sign in"
       width="min(440px, 92vw)"
+      initialFocus={() => emailInputRef.current}
     >
       <div className="sbx-panel-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
@@ -223,6 +225,7 @@ export function AuthModal({
                   </FieldLabel>
                 </div>
                 <input
+                  ref={emailInputRef}
                   id="sbx-auth-email"
                   className="sbx-input"
                   type="email"

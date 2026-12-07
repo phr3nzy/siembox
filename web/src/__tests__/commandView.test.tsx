@@ -1155,7 +1155,7 @@ describe('Virtual Commander Command Center UI & SIEM Webhooks (Task 9)', () => {
     expect(Number(stage.getAttribute('data-pan-y'))).toBe(panYBefore + 45);
 
     // 5. Toolbar +, -, 100%, Fit, Reset, and Fullscreen (+ Escape exit)
-    fireEvent.click(screen.getByRole('button', { name: 'Reset zoom to 100%' }));
+    fireEvent.click(screen.getByRole('button', { name: /Reset zoom to 100%/i }));
     expect(readout).toHaveTextContent('100%');
 
     fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));

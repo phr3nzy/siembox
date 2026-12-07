@@ -4,12 +4,12 @@ import { recordAgentTelemetry, updateConsoleAgentContext } from '../agent/consol
 import type { MetricSamplePoint, MetricSeriesResponse } from '../types';
 import { escapeSiqlString, formatNsTimestamp, formatShortTime } from '../utils/format';
 import { useContainerWidth } from '../utils/useContainerWidth';
-import { IconCheck, IconChevronDown, IconEye, IconRefresh, IconTraces } from '../components/Icons';
-import { ExpandableSegment } from '../components/ExpandableSegment';
-import { Select } from '../components/Select';
-import { Switch } from '../components/Switch';
-import { toast } from '../components/ToastHost';
-import { ChartSkeleton, SectionSpinner, TableSkeleton } from '../components/Skeleton';
+import { IconCheck, IconChevronDown, IconEye, IconRefresh, IconTraces } from '@siembox/ui/react';
+import { ExpandableSegment } from '@siembox/ui/react';
+import { Select } from '@siembox/ui/react';
+import { Switch } from '@siembox/ui/react';
+import { toast } from '@siembox/ui/react';
+import { ChartSkeleton, SectionSpinner, TableSkeleton } from '@siembox/ui/react';
 import {
   DataGrid,
   DataGridBody,
@@ -42,7 +42,7 @@ import {
   useRovingFocus,
   useSelection,
   type DataGridSortDirection,
-} from '../components/ui';
+} from '@siembox/ui/react';
 import '../styles/views-m2b.css';
 
 interface MetricsViewProps {
@@ -334,13 +334,12 @@ export function MetricsView({
   // Compute responsive SVG chart geometry matching container width 1:1
   const chart = useMemo(() => {
     const padL = 54;
-    const padR = 24;
     const padT = 18;
     const padB = 30;
+    const series = seriesRes?.series ?? [];
+    const padR = svgWidth >= 640 && series.length > 0 && series.length <= 4 ? 124 : 24;
     const plotW = Math.max(120, svgWidth - padL - padR);
     const plotH = CHART_HEIGHT - padT - padB;
-
-    const series = seriesRes?.series ?? [];
     const allPoints: Array<{ service: string; pt: MetricSamplePoint }> = [];
     for (const s of series) {
       for (const pt of s.points) {
@@ -914,29 +913,43 @@ export function MetricsView({
               {(() => {
                 const visibleSeries = chart.series.filter((s) => !hiddenServices.has(s.service));
                 const showDirectLabels =
-                  svgWidth >= 420 && visibleSeries.length > 0 && visibleSeries.length <= 4;
+                  svgWidth >= 640 && visibleSeries.length > 0 && visibleSeries.length <= 4;
                 const labelYByService = new Map<string, number>();
                 if (showDirectLabels && chart.toY) {
-                  const minY = chart.padT + 11;
-                  const maxY = chart.padT + chart.plotH - 4;
-                  const minGap = 14;
+                  const minY = chart.padT + 10;
+                  const maxY = chart.padT + chart.plotH - 6;
+                  const minGap = 16;
                   const candidates = visibleSeries
                     .map((s) => {
                       const lastPt = s.points[s.points.length - 1];
                       if (!lastPt || !chart.toY) return null;
                       return {
                         service: s.service,
-                        y: Math.max(minY, Math.min(maxY, chart.toY(lastPt.value) - 5)),
+                        y: Math.max(minY, Math.min(maxY, chart.toY(lastPt.value))),
                       };
                     })
                     .filter((item): item is { service: string; y: number } => item !== null)
                     .sort((a, b) => a.y - b.y);
-                  let prevY = -Infinity;
-                  for (const item of candidates) {
-                    const placedY = Math.max(item.y, prevY + minGap);
-                    if (placedY <= maxY) {
-                      labelYByService.set(item.service, placedY);
-                      prevY = placedY;
+                  const placed: number[] = [];
+                  for (let i = 0; i < candidates.length; i++) {
+                    const prev = i === 0 ? -Infinity : placed[i - 1] + minGap;
+                    placed.push(Math.max(candidates[i].y, prev));
+                  }
+                  if (placed.length > 0 && placed[placed.length - 1] > maxY) {
+                    placed[placed.length - 1] = maxY;
+                    for (let i = placed.length - 2; i >= 0; i--) {
+                      placed[i] = Math.min(placed[i], placed[i + 1] - minGap);
+                    }
+                    if (placed[0] < minY) {
+                      placed[0] = minY;
+                      for (let i = 1; i < placed.length; i++) {
+                        placed[i] = Math.max(placed[i], placed[i - 1] + minGap);
+                      }
+                    }
+                  }
+                  for (let i = 0; i < candidates.length; i++) {
+                    if (placed[i] >= minY && placed[i] <= maxY) {
+                      labelYByService.set(candidates[i].service, placed[i]);
                     }
                   }
                 }
@@ -965,9 +978,10 @@ export function MetricsView({
                       )}
                       {placedY !== undefined && (
                         <text
-                          x={chart.padL + chart.plotW - 4}
+                          x={chart.padL + chart.plotW + 8}
                           y={placedY}
-                          textAnchor="end"
+                          textAnchor="start"
+                          dominantBaseline="central"
                           fill={s.color}
                           fontSize={10}
                           fontWeight={600}
@@ -1285,8 +1299,9 @@ export function MetricsView({
                         <span
                           style={{ width: 8, height: 8, borderRadius: 2, background: s.color }}
                         />
-                        <span>{s.service}</span>{' '}
-                        {s.points.length > 0 && <span>{stats.latest.toFixed(1)}</span>}
+                        <span>{s.service}</span>
+                        {!(svgWidth >= 640 && chart.series.filter((item) => !hiddenServices.has(item.service)).length <= 4) &&
+                          s.points.length > 0 && <span> {stats.latest.toFixed(1)}</span>}
                       </button>
                     }
                   />
@@ -1314,7 +1329,10 @@ export function MetricsView({
                         <span>Rate / Cadence</span>
                         <span className="mono">
                           {stats.ratePerSec !== null
-                            ? `${stats.ratePerSec >= 0 ? '+' : ''}${stats.ratePerSec.toFixed(2)}/s`
+                            ? (() => {
+                                const normRate = Math.abs(stats.ratePerSec) < 0.005 ? 0 : stats.ratePerSec;
+                                return `${normRate > 0 ? '+' : ''}${normRate.toFixed(2)}/s`;
+                              })()
                             : '—'}{' '}
                           ·{' '}
                           {stats.samplesPerMin !== null
@@ -1646,8 +1664,8 @@ export function MetricsView({
                             {exemplarSelection.isSelected(rowKey) ? <IconCheck size={11} /> : null}
                           </DataGridCheckbox>
                         </DataGridCell>
-                        <DataGridCell className="mono">
-                          <ExpandableSegment>{formatNsTimestamp(ex.pt.timestamp)}</ExpandableSegment>
+                        <DataGridCell className="mono" title={formatNsTimestamp(ex.pt.timestamp)}>
+                          <ExpandableSegment>{formatNsTimestamp(ex.pt.timestamp).slice(11, 19)}</ExpandableSegment>
                         </DataGridCell>
                         <DataGridCell className="mono">
                           <button

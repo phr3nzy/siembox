@@ -21,9 +21,9 @@ import {
   createCommandController,
 } from '@ui-sdk/react/command';
 import type { CommandFocus, ConsoleViewId, SiemTabId } from '../types';
-import { highlightSiql, normalizeSignalSource } from '../utils/siql';
-import { IconChevronDown, IconClose, IconSearch } from './Icons';
-import { SiqlEditor } from './SiqlEditor';
+import { highlightSiql, normalizeSignalSource } from '@siembox/ui/dom';
+import { IconChevronDown, IconClose, IconSearch } from '@siembox/ui/react';
+import { SiqlEditor } from '@siembox/ui/react';
 
 function isShortcutHint(hint: string): boolean {
   return hint === 'Enter' || hint.includes('+') || /^G\s+[A-Z]$/.test(hint);
@@ -580,7 +580,7 @@ export function CommandPalette({
                       onClose();
                     }
                   }}
-                  placeholder="Type a command, view, or SiQL preset..."
+                  placeholder="Search commands, views, or SiQL…"
                   ariaLabel="Command Palette Search"
                   inputProps={cmdInputProps}
                 />
@@ -659,7 +659,6 @@ export function CommandPalette({
                       >
                         <div className="sbx-palette-item-main">
                           <CommandItemText className="sbx-palette-item-label" />
-                          <span className="sbx-palette-item-group">{cmd.group}</span>
                         </div>
                         {isShortcutHint(cmd.hint) ? (
                           <span className="sbx-kbd">{cmd.hint}</span>
@@ -738,7 +737,6 @@ export function CommandPalette({
                   >
                     <div className="sbx-palette-item-main">
                       <CommandItemText className="sbx-palette-item-label" />
-                      <span className="sbx-palette-item-group">{cmd.group}</span>
                     </div>
                     {isShortcutHint(cmd.hint) ? (
                       <span className="sbx-kbd">{cmd.hint}</span>
@@ -766,7 +764,6 @@ export function CommandPalette({
                   >
                     <div className="sbx-palette-item-main">
                       <CommandItemText className="sbx-palette-item-label" />
-                      <span className="sbx-palette-item-group">{cmd.group}</span>
                     </div>
                     {isShortcutHint(cmd.hint) ? (
                       <span className="sbx-kbd">{cmd.hint}</span>
@@ -794,7 +791,6 @@ export function CommandPalette({
                   >
                     <div className="sbx-palette-item-main">
                       <CommandItemText className="sbx-palette-item-label" />
-                      <span className="sbx-palette-item-group">{cmd.group}</span>
                     </div>
                     {isShortcutHint(cmd.hint) ? (
                       <span className="sbx-kbd">{cmd.hint}</span>

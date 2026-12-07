@@ -8,8 +8,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@ui-sdk/react/select';
-import type { GuardAgentChangeDetails } from '../agent/consoleAgent';
 import { IconCheck, IconChevronDown } from './Icons';
+
+export interface SelectChangeDetails {
+  source?: string;
+  reason?: string;
+  cancel?: () => void;
+}
 
 export interface SelectOption<T extends string | number = string> {
   value: T;
@@ -20,7 +25,7 @@ export interface SelectOption<T extends string | number = string> {
 interface SelectProps<T extends string | number = string> {
   value: T;
   options: Array<SelectOption<T>>;
-  onChange: (value: T, details?: GuardAgentChangeDetails) => void;
+  onChange: (value: T, details?: SelectChangeDetails) => void;
   ariaLabel: string;
   align?: 'left' | 'right';
   mono?: boolean;

@@ -1,4 +1,4 @@
-import type { CodeLang } from './highlight';
+import type { CodeLang } from '@siembox/ui/dom';
 
 export type DocBlock =
   | { type: 'p'; text: string }
@@ -669,9 +669,34 @@ siembox scan list --status open --severity critical --format table`,
             type: 'list',
             items: [
               'Canvas navigation: click-drag empty space to pan, pinch with two fingers on touchpads/touchscreens, or hold `Ctrl + scrollwheel` to zoom (`0.4x` to `2.2x`) anchored under the cursor while plain scroll continues scrolling the page.',
-              'Toolbar controls: use `-`, `100%`, `+`, `Fit`, `Reset`, and `Fullscreen` (`Escape` exits) in the top-right corner of the map. Dragging any node scales `1:1` by `1 / zoom`.',
+              'Toolbar & keyboard controls: use `-`, `100%`, `+`, `Fit`, `Reset`, and `Fullscreen` (`Escape` exits) in the top-right corner of the map. Dragging any node scales `1:1` by `1 / zoom`; focused nodes also support `i` (or `Shift+F10`) to open the Asset Inspector and `Alt + Arrow` keys to reposition nodes.',
               'Asset Inspector: click any node to open its structured dossier with expandable key-value cards showing containers, digest drift status, risk factors, redacted offending source lines, correlated traces, and Trust Baseline controls.',
             ],
+          },
+        ],
+      },
+      {
+        id: 'console-shortcuts-span-inspector',
+        heading: 'Console navigation, shortcuts & Span Inspector',
+        blocks: [
+          {
+            type: 'p',
+            text: 'The embedded Console SPA (built on the shared `@siembox/ui` design system) provides a global keyboard router for switching views, opening the Command Palette, and pivoting from Posture findings into the structured Span Inspector.',
+          },
+          {
+            type: 'table',
+            headers: ['Shortcut', 'Action'],
+            rows: [
+              ['`Ctrl/Cmd + K`', 'Open or close the Command Palette (views, SiQL presets, recent traces, and settings).'],
+              ['`Ctrl/Cmd + ,`', 'Open Workspace Settings (Storage & Retention, Integrations, RBAC, AI Agents, and Webhooks).'],
+              ['`1` – `8`', 'Jump directly to views `1` Posture, `2` Overview, `3` Explorer, `4` Traces, `5` Metrics, `6` SIEM, `7` Command, `8` Onboarding.'],
+              ['`G` then `P/O/E/T/M/S/C/K`', 'Chord navigation to Posture (`P`), Overview (`O`), Explorer (`E`), Traces (`T`), Metrics (`M`), SIEM (`S`), Command (`C`), or Onboarding (`K`).'],
+              ['`/` or `Escape`', 'Focus the active search/SiQL input (`/`), or close modals, drawers, and inspectors (`Escape`).'],
+            ],
+          },
+          {
+            type: 'p',
+            text: 'In `Traces` (Nav `4` or `G` then `T`), selecting any trace opens the Trace Waterfall alongside the structured Span Inspector: inspect span timing, HTTP/DB attributes with 1-click copy, correlated logs, service dependency topology, and raw JSON.',
           },
         ],
       },

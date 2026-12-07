@@ -1,15 +1,43 @@
 /**
- * Zero-dependency syntax highlighter for Siembox documentation code blocks.
+ * Zero-dependency syntax highlighter shared across web, site, and docs-site.
  * Rule regexes must not contain capture groups.
  */
 
-export type CodeLang = 'bash' | 'yaml' | 'siql' | 'json' | 'go' | 'ini' | 'hcl' | 'ts' | 'http' | 'text';
+import { highlightSiql } from './siql';
+
+export type CodeLang =
+  | 'bash'
+  | 'yaml'
+  | 'siql'
+  | 'json'
+  | 'go'
+  | 'ini'
+  | 'hcl'
+  | 'ts'
+  | 'typescript'
+  | 'toml'
+  | 'python'
+  | 'http'
+  | 'text';
 
 type Rule = readonly [cls: string, re: RegExp];
 
 const STRING = /"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/;
 const HASH_COMMENT = /#[^\n]*/;
 const SLASH_COMMENT = /\/\/[^\n]*/;
+
+const TS_RULES: readonly Rule[] = [
+  ['comment', /\/\/[^\n]*|\/\*[\s\S]*?\*\//],
+  ['string', /`(?:[^`\\]|\\.)*`|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/],
+  [
+    'keyword',
+    /\b(?:async|await|const|let|var|function|return|if|else|for|while|try|catch|throw|new|import|export|from|type|interface|class|extends|implements|private|public|readonly|default|switch|case|break)\b/,
+  ],
+  ['bool', /\b(?:true|false|null|undefined)\b/],
+  ['func', /\b[A-Za-z_$][\w$]*(?=\()/],
+  ['number', /\b\d+(?:\.\d+)?\b/],
+  ['op', /=>|===|!==|==|!=|<=|>=|&&|\|\||[{}()[\].,;:+\-*/=<>!&|?]/],
+];
 
 const LANGS: Record<string, readonly Rule[]> = {
   siql: [
@@ -23,18 +51,28 @@ const LANGS: Record<string, readonly Rule[]> = {
     ['func', /\b[a-z_][a-z_0-9]*(?=\()/],
     [
       'field',
-      /\b(?:attrs|resource)\.[\w.]+|\b(?:trace_id|span_id|severity|service|kind|timestamp|duration_ns|body|host|status_code|actor_type|actor_id|action|resource_type|status|rule_id|entity_id|fails|seq)\b/,
+      /\b(?:attrs|resource)\.[\w.]+|\b(?:trace_id|span_id|severity|service|kind|timestamp|duration_ns|body|host|status_code|actor_type|actor_id|action|resource_type|status|rule_id|entity_id|primary_actor|signal_count|affected_services|fails|seq)\b/,
     ],
     ['number', /\b\d+(?:\.\d+)?(?:ms|ns|us|µs|s|m|h|d|w)?\b/],
-    ['op', /==|!=|>=|<=|[|<>]/],
+    ['op', /==|!=|>=|<=|=~|[|<>]/],
   ],
   yaml: [
     ['comment', HASH_COMMENT],
+    ['op', /^[ \t]*-(?=[ \t]|$)/],
     ['string', STRING],
-    ['key', /^[ \t]*(?:-[ \t]+)?[A-Za-z_][\w.|-]*(?=:)/],
-    ['bool', /\b(?:true|false|null)\b/],
-    ['number', /\b\d+(?:\.\d+)?[smhd]?\b/],
-    ['op', /[[\]{}]/],
+    ['string', /\bhttps?:\/\/[^\s'"#]+/],
+    ['key', /(?<=^|[ \t])[A-Za-z_@"][\w./|"@'-]*(?=:(?:[ \t]|$))/],
+    ['bool', /\b(?:true|false|null|yes|no|on|off)\b/i],
+    ['number', /\b\d+(?:\.\d+)?(?:ms|[smhd%])?\b/],
+    ['op', /[:[\]{},]|---|^\.\.\.$/],
+  ],
+  toml: [
+    ['comment', HASH_COMMENT],
+    ['source', /^\[[^\]]+\]/],
+    ['string', STRING],
+    ['key', /^[ \t]*[A-Za-z_][\w.-]*(?=\s*=)/],
+    ['bool', /\b(?:true|false)\b/],
+    ['number', /\b\d+(?:\.\d+)?\b/],
   ],
   json: [
     ['comment', SLASH_COMMENT],
@@ -64,28 +102,39 @@ const LANGS: Record<string, readonly Rule[]> = {
     ['number', /\b\d+\b/],
   ],
   go: [
-    ['comment', SLASH_COMMENT],
+    ['comment', /\/\/[^\n]*|\/\*[\s\S]*?\*\//],
     ['string', /`[^`]*`|"(?:[^"\\\n]|\\.)*"/],
-    ['keyword', /\b(?:package|import|func|return|if|else|for|range|var|const|type|struct|interface|defer|go|select|case|nil|err)\b/],
+    [
+      'keyword',
+      /\b(?:package|import|func|return|if|else|for|range|switch|case|default|type|struct|interface|var|const|defer|go|select|chan|map|make|new|error|err)\b/,
+    ],
+    ['bool', /\b(?:true|false|nil|iota)\b/],
     ['func', /\b[A-Za-z_]\w*(?=\()/],
     ['number', /\b\d+(?:\.\d+)?\b/],
-    ['op', /:=|==|!=|<=|>=|&&|\|\|/],
+    ['op', /:=|==|!=|<=|>=|<-|&&|\|\||[{}()[\].,;:+*\-/=<>!&|]/],
   ],
-  ts: [
-    ['comment', SLASH_COMMENT],
-    ['string', /`(?:[^`\\]|\\.)*`|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/],
-    ['keyword', /\b(?:import|from|export|async|await|const|let|return|function|if|else|new|interface|type)\b/],
-    ['func', /\b[A-Za-z_$][\w$]*(?=\()/],
-    ['number', /\b\d+(?:\.\d+)?\b/],
-    ['op', /=>|===|!==|==|!=|&&|\|\|/],
-  ],
-  hcl: [
+  python: [
     ['comment', HASH_COMMENT],
     ['string', STRING],
-    ['keyword', /\b(?:resource|data|variable|output|locals|module|ingress|egress)\b/],
+    [
+      'keyword',
+      /\b(?:def|class|return|if|elif|else|for|while|in|not|and|or|import|from|as|try|except|finally|with|raise|pass|yield|async|await|lambda)\b/,
+    ],
+    ['bool', /\b(?:True|False|None)\b/],
+    ['func', /\b[A-Za-z_]\w*(?=\()/],
+    ['number', /\b\d+(?:\.\d+)?\b/],
+    ['op', /==|!=|<=|>=|[{}()[\].,;:=+\-*/<>]/],
+  ],
+  ts: TS_RULES,
+  typescript: TS_RULES,
+  hcl: [
+    ['comment', /(?:#|\/\/)[^\n]*/],
+    ['string', STRING],
+    ['keyword', /\b(?:resource|data|variable|output|locals|module|provider|terraform|ingress|egress|dynamic|for_each)\b/],
     ['key', /^[ \t]*[A-Za-z_][\w-]*(?=\s*=)/],
     ['bool', /\b(?:true|false|null)\b/],
-    ['number', /\b\d+\b/],
+    ['number', /\b\d+(?:\.\d+)?\b/],
+    ['op', /[{}[\]=]/],
   ],
   http: [
     ['keyword', /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|HTTP\/\d\.\d)\b/],
@@ -135,4 +184,15 @@ export function highlight(lang: CodeLang | string, code: string): string {
     last = start + m[0].length;
   }
   return out + escapeHtml(code.slice(last));
+}
+
+export function highlightCode(lang: string, code: string): string {
+  if (lang === 'siql') return highlightSiql(code);
+  return highlight(lang, code);
+}
+
+export function highlightAll(root: ParentNode): void {
+  root.querySelectorAll<HTMLElement>('pre[data-lang]').forEach((el) => {
+    el.innerHTML = highlight(el.dataset.lang ?? '', el.textContent ?? '');
+  });
 }

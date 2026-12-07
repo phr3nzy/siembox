@@ -1,6 +1,6 @@
 {
   "name": "@siembox/docs",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,6 +9,9 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "@siembox/ui": "workspace:*"
   },
   "devDependencies": {
     "typescript": "^7.0.2",

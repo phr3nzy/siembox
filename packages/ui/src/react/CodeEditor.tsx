@@ -1,5 +1,5 @@
 import React, { useLayoutEffect, useMemo, useRef } from 'react';
-import { highlightCode } from '../utils/highlight';
+import { highlightCode } from '../dom/highlight';
 
 export interface CodeEditorProps {
   ariaLabel: string;
@@ -104,7 +104,10 @@ export function CodeEditor({
           autoCorrect="off"
           wrap="off"
           onScroll={syncScroll}
-          onChange={(e) => onChange(e.target.value)}
+          onChange={(e) => {
+            if (disabled || readOnly) return;
+            onChange(e.target.value);
+          }}
         />
       </div>
     </div>

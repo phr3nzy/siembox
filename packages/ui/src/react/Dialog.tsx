@@ -211,6 +211,7 @@ export interface ModalProps {
   ariaLabel: string;
   required?: boolean;
   width?: string;
+  initialFocus?: DialogInitialFocus;
   className?: string;
   container?: Element | DocumentFragment | null;
   children: React.ReactNode;
@@ -226,6 +227,7 @@ export function Modal({
   ariaLabel,
   required = false,
   width = 'min(520px, 94vw)',
+  initialFocus,
   className = '',
   container,
   children,
@@ -268,6 +270,7 @@ export function Modal({
       <UiDialogBackdrop className="sbx-backdrop sbx-modal-backdrop" />
       <UiDialogContent
         aria-label={ariaLabel}
+        initialFocus={initialFocus}
         className={`sbx-modal sbx-modal-panel ${className}`.trim()}
         style={{ width }}
         container={resolvedContainer}

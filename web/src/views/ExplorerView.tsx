@@ -11,22 +11,22 @@ import {
   formatShortTime,
   severityRank,
 } from '../utils/format';
-import { highlightCode } from '../utils/highlight';
-import { collectObservedSchema } from '../utils/siql';
+import { highlightCode } from '@siembox/ui/dom';
+import { collectObservedSchema } from '@siembox/ui/dom';
 import { useContainerWidth } from '../utils/useContainerWidth';
 import { recordAgentTelemetry, updateConsoleAgentContext } from '../agent/consoleAgent';
-import { toast } from '../components/ToastHost';
-import { IconCheck, IconClose, IconCopy, IconMoreHorizontal, IconPause, IconPlay } from '../components/Icons';
-import { ExpandableSegment } from '../components/ExpandableSegment';
-import { Select } from '../components/Select';
-import { SiqlEditor } from '../components/SiqlEditor';
-import { Tooltip } from '../components/Tooltip';
+import { toast } from '@siembox/ui/react';
+import { IconCheck, IconClose, IconCopy, IconMoreHorizontal, IconPause, IconPlay } from '@siembox/ui/react';
+import { ExpandableSegment } from '@siembox/ui/react';
+import { Select } from '@siembox/ui/react';
+import { SiqlEditor } from '@siembox/ui/react';
+import { Tooltip } from '@siembox/ui/react';
 import {
   ChartSkeleton,
   SectionSpinner,
   SkeletonBar,
   TableSkeleton,
-} from '../components/Skeleton';
+} from '@siembox/ui/react';
 import {
   DataGrid,
   DataGridBody,
@@ -78,7 +78,7 @@ import {
   useTypeahead,
   useVirtualList,
   type DataGridSortDirection,
-} from '../components/ui';
+} from '@siembox/ui/react';
 import '../styles/views-m2c.css';
 
 export interface ExplorerRouteSync {
@@ -997,9 +997,6 @@ export function ExplorerView({
                   <IconClose size={11} />
                 </PopoverClose>
               </div>
-              <PopoverDescription>
-                Toggle columns or reorder with drag or Space + Arrow keys.
-              </PopoverDescription>
               <div className="sbx-col-manager-list">
                 {orderedColumns.map((col, idx) => {
                   const isHidden = hiddenColumns.has(col);
@@ -1040,26 +1037,26 @@ export function ExplorerView({
                         <button
                           type="button"
                           className="sbx-btn sbx-btn-xs"
-                          aria-label={`Move ${col} left`}
+                          aria-label={`Move ${col} up`}
                           disabled={idx === 0}
                           onClick={(e) => {
                             e.stopPropagation();
                             columnReorder.move(col, Math.max(0, idx - 1));
                           }}
                         >
-                          ←
+                          ↑
                         </button>
                         <button
                           type="button"
                           className="sbx-btn sbx-btn-xs"
-                          aria-label={`Move ${col} right`}
+                          aria-label={`Move ${col} down`}
                           disabled={idx === orderedColumns.length - 1}
                           onClick={(e) => {
                             e.stopPropagation();
                             columnReorder.move(col, Math.min(orderedColumns.length - 1, idx + 1));
                           }}
                         >
-                          →
+                          ↓
                         </button>
                       </div>
                     </div>
@@ -1084,65 +1081,72 @@ export function ExplorerView({
       </div>
 
       {/* Live Tail Follow Stream (ScrollArea with stickToEnd) */}
-      {tailActive && tailRows.length > 0 && (
-        <ScrollArea
-          stickToEnd={!tailPaused}
-          className="sbx-tail-scroll"
-          aria-label="Live tail stream"
-        >
-          <ScrollAreaViewport role="log" aria-label="Live tail events">
-            <ScrollAreaContent>
-              {tailRows.map((rec, idx) => {
-                const rawSev = rec.severity ?? rec.status_code;
-                const sev =
-                  rawSev !== undefined && rawSev !== null && String(rawSev).trim() !== ''
-                    ? String(rawSev).trim()
-                    : '';
-                const svc =
-                  rec.service !== undefined && rec.service !== null && String(rec.service).trim() !== ''
-                    ? String(rec.service)
-                    : '—';
-                const body = summarizeRecord(rec);
-                return (
-                  <div
-                    key={getStableRowKey(rec, idx)}
-                    className="sbx-tail-row mono"
-                    onClick={() => {
-                      const revIdx = tailRows.length - 1 - idx;
-                      selectResultRow(revIdx >= 0 ? revIdx : 0);
-                    }}
-                  >
-                    <span style={{ color: 'var(--text-muted)', flexShrink: 0 }}>
-                      {formatShortTime(Number(rec.timestamp))}
-                    </span>
-                    <span className={`sbx-badge sbx-badge-${sev ? severityRank(sev) : 'low'}`}>
-                      {sev || '—'}
-                    </span>
-                    <span style={{ color: 'var(--accent-cyan)', flexShrink: 0 }}>{svc}</span>
-                    <span
-                      style={{
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                        minWidth: 0,
-                        flex: 1,
+      {tailActive && (
+        tailRows.length > 0 ? (
+          <ScrollArea
+            stickToEnd={!tailPaused}
+            className="sbx-tail-scroll"
+            aria-label="Live tail stream"
+          >
+            <ScrollAreaViewport role="log" aria-label="Live tail events">
+              <ScrollAreaContent>
+                {tailRows.map((rec, idx) => {
+                  const rawSev = rec.severity ?? rec.status_code;
+                  const sev =
+                    rawSev !== undefined && rawSev !== null && String(rawSev).trim() !== ''
+                      ? String(rawSev).trim()
+                      : '';
+                  const svc =
+                    rec.service !== undefined && rec.service !== null && String(rec.service).trim() !== ''
+                      ? String(rec.service)
+                      : '—';
+                  const body = summarizeRecord(rec);
+                  return (
+                    <div
+                      key={getStableRowKey(rec, idx)}
+                      className="sbx-tail-row mono"
+                      onClick={() => {
+                        const revIdx = tailRows.length - 1 - idx;
+                        selectResultRow(revIdx >= 0 ? revIdx : 0);
                       }}
                     >
-                      {body}
-                    </span>
-                  </div>
-                );
-              })}
-            </ScrollAreaContent>
-          </ScrollAreaViewport>
-          <ScrollAreaScrollbar orientation="vertical">
-            <ScrollAreaThumb />
-          </ScrollAreaScrollbar>
-          <ScrollAreaScrollToEnd>Jump to latest</ScrollAreaScrollToEnd>
-        </ScrollArea>
+                      <span style={{ color: 'var(--text-muted)', flexShrink: 0 }}>
+                        {formatShortTime(Number(rec.timestamp))}
+                      </span>
+                      <span className={`sbx-badge sbx-badge-${sev ? severityRank(sev) : 'low'}`}>
+                        {sev || '—'}
+                      </span>
+                      <span style={{ color: 'var(--accent-cyan)', flexShrink: 0 }}>{svc}</span>
+                      <span
+                        style={{
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          minWidth: 0,
+                          flex: 1,
+                        }}
+                      >
+                        {body}
+                      </span>
+                    </div>
+                  );
+                })}
+              </ScrollAreaContent>
+            </ScrollAreaViewport>
+            <ScrollAreaScrollbar orientation="vertical">
+              <ScrollAreaThumb />
+            </ScrollAreaScrollbar>
+            <ScrollAreaScrollToEnd>Jump to latest</ScrollAreaScrollToEnd>
+          </ScrollArea>
+        ) : (
+          <div style={{ padding: '24px 14px', color: 'var(--text-muted)', fontSize: 12, borderTop: '1px solid var(--border-hairline)' }}>
+            Waiting for live events on {tailSignal} stream…
+          </div>
+        )
       )}
 
       {/* Virtualized Results Table inside @ui-sdk ScrollArea + DataGrid */}
+      {!tailActive && (
       <ScrollArea className="sbx-table-wrap sbx-explorer-table-scroll" type="auto">
         <ScrollAreaViewport
           ref={virtualList.scrollerRef}
@@ -1545,6 +1549,7 @@ export function ExplorerView({
         </ScrollAreaScrollbar>
         <ScrollAreaCorner />
       </ScrollArea>
+      )}
     </div>
   );
 
@@ -1571,21 +1576,22 @@ export function ExplorerView({
     return (
       <div
         key={selectedRowIdx}
-        className="sbx-panel sbx-inspector-enter sbx-explorer-drawer"
+        className="sbx-panel sbx-explorer-drawer"
         data-testid="explorer-row-drawer"
       >
         <div className="sbx-panel-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
             <span className="sbx-panel-title">Record inspector</span>
             {matchedTraceId && (
               <button
                 type="button"
                 className="sbx-btn sbx-btn-primary sbx-btn-xs"
+                style={{ whiteSpace: 'nowrap' }}
                 onClick={() => onJumpToTrace(matchedTraceId, matchedSpanId)}
               >
                 {matchedSpanId
-                  ? `Inspect Span (${matchedSpanId.slice(0, 8)}…)`
-                  : `Jump to Trace (${matchedTraceId.slice(0, 8)}…)`}
+                  ? `Inspect Span ${matchedSpanId.slice(0, 8)}`
+                  : `Jump to Trace ${matchedTraceId.slice(0, 8)}`}
               </button>
             )}
           </div>
@@ -2889,7 +2895,7 @@ function AttributeChip({
             aria-label={`Exclude ${field} in SiQL filter`}
             onClick={onExclude}
           >
-            -
+            <span aria-hidden="true">− </span>Exclude
           </button>
         </Tooltip>
       </div>

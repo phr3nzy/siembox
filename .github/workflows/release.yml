@@ -96,9 +96,9 @@ jobs:
         with:
           node-version: 22
       - name: Build web
-        run: pnpm --dir web install --frozen-lockfile && pnpm --dir web build
+        run: pnpm install --frozen-lockfile && pnpm --filter @siembox/web build
       - name: Install, typecheck, and test edge-worker
-        run: pnpm --dir edge-worker install --frozen-lockfile && pnpm --dir edge-worker typecheck && pnpm --dir edge-worker test --run
+        run: pnpm --filter @siembox/edge-worker typecheck && pnpm --filter @siembox/edge-worker test --run
       - name: Deploy edge-worker to Cloudflare
         uses: cloudflare/wrangler-action@v3
         with:
@@ -121,7 +121,7 @@ jobs:
         with:
           node-version: 22
       - name: Build docs-site
-        run: pnpm --dir docs-site install --frozen-lockfile && pnpm --dir docs-site build
+        run: pnpm install --frozen-lockfile && pnpm --filter @siembox/docs build
       - name: Deploy docs-site to Cloudflare
         uses: cloudflare/wrangler-action@v3
         with:
@@ -144,7 +144,7 @@ jobs:
         with:
           node-version: 22
       - name: Build site
-        run: pnpm --dir site install --frozen-lockfile && pnpm --dir site build
+        run: pnpm install --frozen-lockfile && pnpm --filter @siembox/site build
       - name: Deploy site to Cloudflare
         uses: cloudflare/wrangler-action@v3
         with:

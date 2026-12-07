@@ -1,4 +1,4 @@
-import type { SignalType } from '../types';
+import type { SignalType } from './brand';
 
 export type SiqlTokenClass =
   | 'plain'

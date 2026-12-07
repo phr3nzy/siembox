@@ -1,7 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { CommandGraphEdge, CommandGraphNode } from '../types';
-import { formatCompactCount } from '../utils/format';
-import { recordAgentTelemetry, updateConsoleAgentContext } from '../agent/consoleAgent';
 import { IconMaximize, IconMinimize, IconMinus, IconPlus } from './Icons';
 import { Tooltip } from './Tooltip';
 import {
@@ -25,7 +22,85 @@ import {
   useRovingFocus,
   useTypeahead,
 } from './ui';
-import '../styles/views-m2a.css';
+
+export interface CommandGraphNode {
+  id: string;
+  asset_type: string;
+  asset_id: string;
+  label: string;
+  layer: number;
+  environment?: string;
+  status: 'ok' | 'warn' | 'critical' | string;
+  drift_status?: string;
+  internet_facing: boolean;
+  calls: number;
+  errors: number;
+  error_rate: number;
+  p95_ms: number;
+  p99_ms: number;
+  posture_counts?: Record<string, number>;
+  active_stories: number;
+  anomaly_count: number;
+  toxic_score: number;
+  waf_blocks?: number;
+  image_digest?: string;
+  running_containers?: number;
+}
+
+export interface CommandGraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  kind: string;
+  label?: string;
+  calls?: number;
+  errors?: number;
+  p95_ms?: number;
+  p99_ms?: number;
+  blocked_count?: number;
+  anomalous?: boolean;
+  badge?: string;
+}
+
+export interface TacticalGraphTelemetryEvent {
+  kind: string;
+  name: string;
+  detail?: Record<string, unknown>;
+}
+
+export interface TacticalGraphContextUpdate {
+  routePath?: string;
+  [key: string]: unknown;
+}
+
+function formatCompactCount(n: number | undefined | null): string {
+  if (n === undefined || n === null || Number.isNaN(n)) return '0';
+  const sign = n < 0 ? '-' : '';
+  const abs = Math.abs(Math.trunc(n));
+  if (abs < 1_000) return `${sign}${abs}`;
+
+  const formatScaled = (scaled: number, maxDecimals: number, suffix: string): string => {
+    if (maxDecimals === 0) {
+      return `${sign}${Math.floor(scaled + 1e-9)}${suffix}`;
+    }
+    const factor = Math.pow(10, maxDecimals);
+    const truncated = Math.floor(scaled * factor + 1e-9) / factor;
+    const text = truncated
+      .toFixed(maxDecimals)
+      .replace(/\.0+$|(\.\d*[1-9])0+$/, '$1');
+    return `${sign}${text}${suffix}`;
+  };
+
+  if (abs < 1_000_000) {
+    return formatScaled(abs / 1_000, abs < 100_000 ? 1 : 0, 'k');
+  }
+  if (abs < 1_000_000_000) {
+    const decimals = abs < 10_000_000 ? 2 : abs < 100_000_000 ? 1 : 0;
+    return formatScaled(abs / 1_000_000, decimals, 'm');
+  }
+  const decimals = abs < 10_000_000_000 ? 2 : abs < 100_000_000_000 ? 1 : 0;
+  return formatScaled(abs / 1_000_000_000, decimals, 'b');
+}
 
 export interface TacticalGraphProps {
   nodes: CommandGraphNode[];
@@ -35,6 +110,8 @@ export interface TacticalGraphProps {
   onPivotExplorer?: (node: CommandGraphNode) => void;
   onPivotTraces?: (node: CommandGraphNode) => void;
   onPivotScans?: (node: CommandGraphNode) => void;
+  onTelemetry?: (event: TacticalGraphTelemetryEvent) => void;
+  onContextUpdate?: (update: TacticalGraphContextUpdate) => void;
 }
 
 type GraphFilterMode = 'all' | 'critical' | 'drifted' | 'internet';
@@ -352,13 +429,30 @@ export function TacticalGraph({
   onPivotExplorer,
   onPivotTraces,
   onPivotScans,
+  onTelemetry,
+  onContextUpdate,
 }: TacticalGraphProps) {
+  const recordAgentTelemetry = useCallback(
+    (event: TacticalGraphTelemetryEvent) => {
+      onTelemetry?.(event);
+    },
+    [onTelemetry]
+  );
+  const updateConsoleAgentContext = useCallback(
+    (update: TacticalGraphContextUpdate) => {
+      onContextUpdate?.(update);
+    },
+    [onContextUpdate]
+  );
   const frameRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const nodeElsRef = useRef<Map<string, SVGGElement>>(new Map());
   const edgeElsRef = useRef<Map<string, SVGElement>>(new Map());
   const hoverCloseTimerRef = useRef<number | null>(null);
+  const hasUserAdjustedViewRef = useRef(false);
+  const hasAutoFittedRef = useRef(false);
+  const [isNarrowViewport, setIsNarrowViewport] = useState(false);
 
   const [customPositions, setCustomPositions] = useState<Record<string, { x: number; y: number }>>(
     {}
@@ -799,6 +893,7 @@ export function TacticalGraph({
       const cy = rect && rect.height > 0 ? rect.height / 2 : 200;
       const factor = direction > 0 ? ZOOM_STEP : 1 / ZOOM_STEP;
       const targetZoom = clampZoom(viewRef.current.zoom * factor);
+      hasUserAdjustedViewRef.current = true;
       zoomAroundViewportPoint(targetZoom, cx, cy);
       recordAgentTelemetry({
         kind: 'action',
@@ -826,15 +921,62 @@ export function TacticalGraph({
     const fitZoom = clampZoom(Math.min((vpW - 32) / contentW, (vpH - 32) / contentH, 1.35));
     const panX = Math.round((vpW - contentW * fitZoom) / 2 - minX * fitZoom);
     const panY = Math.round((vpH - contentH * fitZoom) / 2 - minY * fitZoom);
+    hasUserAdjustedViewRef.current = false;
     commitView({ zoom: fitZoom, panX, panY });
     recordAgentTelemetry({
       kind: 'action',
       name: 'tactical_graph.fit',
       detail: { zoom: fitZoom, panX, panY },
     });
-  }, [resolvedGraph.positioned, commitView]);
+  }, [resolvedGraph.positioned, commitView, recordAgentTelemetry]);
+
+  // Auto-fit on initial graph layout and on container resize so nodes never clip at 1440px or vanish at 375px.
+  // Only auto-fit when the viewport has real measured dimensions (> 0) so 0x0 headless/jsdom mounts keep zoom=1.
+  useEffect(() => {
+    if (resolvedGraph.positioned.length === 0) return;
+    const vp = viewportRef.current;
+    const measuredW = vp?.clientWidth || vp?.getBoundingClientRect().width || 0;
+    const measuredH = vp?.clientHeight || vp?.getBoundingClientRect().height || 0;
+    if (measuredW <= 0 || measuredH <= 0) return;
+    if (!hasAutoFittedRef.current || !hasUserAdjustedViewRef.current) {
+      hasAutoFittedRef.current = true;
+      handleFit();
+    }
+  }, [resolvedGraph.positioned.length, handleFit]);
+
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const updateSize = (width: number, height: number) => {
+      if (width > 0) {
+        setIsNarrowViewport(width < 640);
+      }
+      if (width > 0 && height > 0 && !hasUserAdjustedViewRef.current && resolvedGraph.positioned.length > 0) {
+        handleFit();
+      }
+    };
+    const initW = vp.clientWidth || vp.getBoundingClientRect().width || 0;
+    const initH = vp.clientHeight || vp.getBoundingClientRect().height || 0;
+    updateSize(initW, initH);
+    if (typeof ResizeObserver === 'undefined') return;
+    let lastW = vp.clientWidth;
+    let lastH = vp.clientHeight;
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const nextW = Math.round(entry.contentRect.width);
+      const nextH = Math.round(entry.contentRect.height);
+      if (nextW === lastW && nextH === lastH) return;
+      lastW = nextW;
+      lastH = nextH;
+      updateSize(nextW, nextH);
+    });
+    ro.observe(vp);
+    return () => ro.disconnect();
+  }, [handleFit, resolvedGraph.positioned.length]);
 
   const handleReset = useCallback(() => {
+    hasUserAdjustedViewRef.current = true;
     setCustomPositions({});
     setFilterMode('all');
     setFocusedNeighborsNodeId(null);
@@ -1242,7 +1384,8 @@ export function TacticalGraph({
     <div
       ref={frameRef}
       data-testid="tactical-graph-frame"
-      className="sbx-map-frame"
+      className={`sbx-map-frame ${isNarrowViewport ? 'is-toolbar-docked' : ''}`.trim()}
+      data-narrow={isNarrowViewport ? 'true' : 'false'}
       data-fullscreen={isFullscreen ? 'true' : 'false'}
       data-fallback-fullscreen={fallbackFullscreen ? 'true' : 'false'}
     >
@@ -1279,7 +1422,7 @@ export function TacticalGraph({
             type="button"
             className="sbx-btn sbx-btn-xs sbx-map-zoom-btn mono tabular"
             data-testid="map-zoom-readout"
-            aria-label="Reset zoom to 100%"
+            aria-label={`${zoomPct}% — Reset zoom to 100%`}
             {...toolbarRoving.getItemProps<HTMLButtonElement>('zoom-reset', {
               props: {
                 onClick: () => {

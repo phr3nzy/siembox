@@ -4,6 +4,7 @@ dist/
 !internal/api/ui/dist/
 !internal/api/ui/dist/**
 web/dist/
+node_modules/
 web/node_modules/
 site/dist/
 site/node_modules/

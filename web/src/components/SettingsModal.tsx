@@ -25,7 +25,7 @@ import type {
   WebhookProvider,
 } from '../types';
 import { formatBytes, formatNsTimestamp, formatRelativeAge } from '../utils/format';
-import { highlightCode } from '../utils/highlight';
+import { highlightCode } from '@siembox/ui/dom';
 import {
   guardAgentChange,
   recordAgentTelemetry,
@@ -42,8 +42,8 @@ import {
   IconSettings,
   IconShieldCheck,
   IconTrash,
-} from './Icons';
-import { ExpandableSegment } from './ExpandableSegment';
+} from '@siembox/ui/react';
+import { ExpandableSegment } from '@siembox/ui/react';
 import {
   AlertDialog,
   AlertDialogBackdrop,
@@ -52,12 +52,12 @@ import {
   AlertDialogDescription,
   AlertDialogTitle,
   Modal,
-} from './Dialog';
-import { Select } from './Select';
-import { Switch } from './Switch';
-import { Tooltip } from './Tooltip';
-import { SectionSpinner, TableSkeleton } from './Skeleton';
-import { toast } from './ToastHost';
+} from '@siembox/ui/react';
+import { Select } from '@siembox/ui/react';
+import { Switch } from '@siembox/ui/react';
+import { Tooltip } from '@siembox/ui/react';
+import { SectionSpinner, TableSkeleton } from '@siembox/ui/react';
+import { toast } from '@siembox/ui/react';
 import {
   HoverCard,
   HoverCardArrow,
@@ -82,7 +82,7 @@ import {
   TabsTab,
   useRovingFocus,
   useVirtualList,
-} from './ui';
+} from '@siembox/ui/react';
 import '../styles/views-m3b.css';
 
 export interface SettingsModalProps {
@@ -844,7 +844,7 @@ export function SettingsModal({
   };
 
   const handleDiscoverIntegration = async (id: string) => {
-    if (!canViewIntegrations) return;
+    if (isDemo || !canOperate) return;
     setIntBusyId(id);
     setIntError(null);
     try {
@@ -1580,6 +1580,7 @@ export function SettingsModal({
       ariaLabel="Workspace Settings"
       width="min(960px, 94vw)"
       className="sbx-modal-fixed-lg"
+      initialFocus={() => tabRefs.current[section] ?? null}
     >
       <div className="sbx-panel-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
@@ -1662,7 +1663,7 @@ export function SettingsModal({
                 <>
                   {whError && <div className="sbx-toast" role="alert">{whError}</div>}
                   <div className="sbx-table-wrap">
-                    <table className="sbx-table sbx-table-compact" style={{ minWidth: 720 }}>
+                    <table className="sbx-table sbx-table-compact sbx-settings-table" style={{ minWidth: 720 }}>
                       <colgroup>
                         <col style={{ width: 120 }} />
                         <col style={{ width: 88 }} />
@@ -1981,15 +1982,21 @@ export function SettingsModal({
                           )}
                         </div>
                         <div style={{ display: 'flex', gap: 6 }}>
-                          <button
-                            type="button"
-                            className="sbx-btn sbx-btn-xs"
-                            disabled={intBusyId === it.id}
-                            aria-label={`Discover resources for ${it.name}`}
-                            onClick={() => void handleDiscoverIntegration(it.id)}
-                          >
-                            <IconRefresh size={11} /> Discover
-                          </button>
+                          <Tooltip content="Read-only demo" disabled={!isDemo}>
+                            <Button
+                              type="button"
+                              className="sbx-btn sbx-btn-xs"
+                              disabled={isDemo || !canOperate || intBusyId === it.id}
+                              focusableWhenDisabled
+                              aria-label={`Discover resources for ${it.name}`}
+                              onClick={() => {
+                                if (isDemo || !canOperate || intBusyId === it.id) return;
+                                void handleDiscoverIntegration(it.id);
+                              }}
+                            >
+                              <IconRefresh size={11} /> Discover
+                            </Button>
+                          </Tooltip>
                           <Tooltip content="Read-only demo" disabled={!isDemo}>
                             <Button
                               type="button"
@@ -2028,7 +2035,11 @@ export function SettingsModal({
                                   )}
                                 </div>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', maxWidth: '100%' }}>
+                                  <label className="sbx-field-label" htmlFor={`sbx-repo-target-${key}`}>
+                                    Service
+                                  </label>
                                   <input
+                                    id={`sbx-repo-target-${key}`}
                                     aria-label={`Target service for ${r.name}`}
                                     className="sbx-input sbx-input-compact mono"
                                     style={{ width: 'min(136px, 100%)' }}
@@ -2211,15 +2222,21 @@ export function SettingsModal({
                           {it.has_r2_keys && <span className="sbx-badge sbx-badge-ok">R2 KEYS</span>}
                         </div>
                         <div style={{ display: 'flex', gap: 6 }}>
-                          <button
-                            type="button"
-                            className="sbx-btn sbx-btn-xs"
-                            disabled={intBusyId === it.id}
-                            aria-label={`Discover resources for ${it.name}`}
-                            onClick={() => void handleDiscoverIntegration(it.id)}
-                          >
-                            <IconRefresh size={11} /> Discover
-                          </button>
+                          <Tooltip content="Read-only demo" disabled={!isDemo}>
+                            <Button
+                              type="button"
+                              className="sbx-btn sbx-btn-xs"
+                              disabled={isDemo || !canOperate || intBusyId === it.id}
+                              focusableWhenDisabled
+                              aria-label={`Discover resources for ${it.name}`}
+                              onClick={() => {
+                                if (isDemo || !canOperate || intBusyId === it.id) return;
+                                void handleDiscoverIntegration(it.id);
+                              }}
+                            >
+                              <IconRefresh size={11} /> Discover
+                            </Button>
+                          </Tooltip>
                           <Button
                             type="button"
                             className="sbx-btn sbx-btn-xs"
@@ -3068,7 +3085,7 @@ export function SettingsModal({
                   {usersError && <div className="sbx-toast" role="alert">{usersError}</div>}
 
               <div className="sbx-table-wrap">
-                <table className="sbx-table sbx-table-compact" style={{ minWidth: 680 }}>
+                <table className="sbx-table sbx-table-compact sbx-settings-table" style={{ minWidth: 680 }}>
                   <colgroup>
                     <col />
                     <col style={{ width: 148 }} />
@@ -3504,7 +3521,7 @@ export function SettingsModal({
 
                     {agentKeys.length > 0 && (
                       <div className="sbx-table-wrap">
-                        <table className="sbx-table sbx-table-compact" style={{ minWidth: 540 }}>
+                        <table className="sbx-table sbx-table-compact sbx-settings-table" style={{ minWidth: 540 }}>
                           <colgroup>
                             <col />
                             <col style={{ width: 124 }} />
@@ -3583,7 +3600,6 @@ export function SettingsModal({
                     <pre
                       className="sbx-pre"
                       data-agent-secret={mintedAgentKey ? '' : undefined}
-                      style={{ maxHeight: 150 }}
                       dangerouslySetInnerHTML={{
                         __html: highlightCode('json', mcpSnippets.http),
                       }}
@@ -3593,7 +3609,6 @@ export function SettingsModal({
                     <pre
                       className="sbx-pre"
                       data-agent-secret={mintedAgentKey ? '' : undefined}
-                      style={{ maxHeight: 150 }}
                       dangerouslySetInnerHTML={{
                         __html: highlightCode('json', mcpSnippets.stdio),
                       }}
@@ -3793,22 +3808,28 @@ export function SettingsModal({
                 <>
                   {keysError && <div className="sbx-toast" role="alert">{keysError}</div>}
                   <form className="sbx-settings-card" onSubmit={handleCreateApiKeySubmit}>
-                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                      <input
-                        aria-label="Settings API Key Name"
-                        className="sbx-input mono"
-                        style={{ flex: '1 1 160px', minWidth: 0 }}
-                        placeholder="prod-otel-collector"
-                        value={apiKeyName}
-                        onChange={(e) => setApiKeyName(e.target.value)}
-                      />
-                      <Select
-                        ariaLabel="Settings API Key Scope"
-                        mono
-                        value={apiKeyScope}
-                        options={apiKeyScopeOptions}
-                        onChange={(v) => setApiKeyScope(v as KeyScope)}
-                      />
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+                      <label className="sbx-field" htmlFor="sbx-settings-apikey-name" style={{ flex: '1 1 160px', minWidth: 0 }}>
+                        <span className="sbx-field-label">Key name</span>
+                        <input
+                          id="sbx-settings-apikey-name"
+                          aria-label="Settings API Key Name"
+                          className="sbx-input mono"
+                          placeholder="prod-otel-collector"
+                          value={apiKeyName}
+                          onChange={(e) => setApiKeyName(e.target.value)}
+                        />
+                      </label>
+                      <div className="sbx-field">
+                        <span className="sbx-field-label">Scope</span>
+                        <Select
+                          ariaLabel="Settings API Key Scope"
+                          mono
+                          value={apiKeyScope}
+                          options={apiKeyScopeOptions}
+                          onChange={(v) => setApiKeyScope(v as KeyScope)}
+                        />
+                      </div>
                       <Button
                         type="submit"
                         className="sbx-btn sbx-btn-primary"
@@ -3850,7 +3871,7 @@ export function SettingsModal({
                   )}
 
                   <div className="sbx-table-wrap">
-                    <table className="sbx-table sbx-table-compact" style={{ minWidth: 590 }}>
+                    <table className="sbx-table sbx-table-compact sbx-settings-table" style={{ minWidth: 590 }}>
                       <colgroup>
                         <col />
                         <col style={{ width: 118 }} />

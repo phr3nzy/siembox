@@ -4,18 +4,18 @@ import type { SiemboxApiClient } from '../api/client';
 import type { APIKeyRecord, KeyScope, Principal, SettingsSectionId } from '../types';
 import type { OnboardingSnippetTab } from '../utils/router';
 import { formatNsTimestamp } from '../utils/format';
-import { highlightCode } from '../utils/highlight';
+import { highlightCode } from '@siembox/ui/dom';
 import {
   guardAgentChange,
   recordAgentTelemetry,
   updateConsoleAgentContext,
 } from '../agent/consoleAgent';
-import { toast } from '../components/ToastHost';
-import { IconCheck, IconChevronDown, IconClose, IconCopy, IconLock, IconSettings, IconTrash, IconZap } from '../components/Icons';
-import { ExpandableSegment } from '../components/ExpandableSegment';
-import { Select } from '../components/Select';
-import { Tooltip } from '../components/Tooltip';
-import { SectionSpinner, TableSkeleton } from '../components/Skeleton';
+import { toast } from '@siembox/ui/react';
+import { IconCheck, IconChevronDown, IconClose, IconCopy, IconLock, IconSettings, IconTrash, IconZap } from '@siembox/ui/react';
+import { ExpandableSegment } from '@siembox/ui/react';
+import { Select } from '@siembox/ui/react';
+import { Tooltip } from '@siembox/ui/react';
+import { SectionSpinner, TableSkeleton } from '@siembox/ui/react';
 import {
   AlertDialog,
   AlertDialogBackdrop,
@@ -23,7 +23,7 @@ import {
   AlertDialogContent,
   AlertDialogDescription,
   AlertDialogTitle,
-} from '../components/Dialog';
+} from '@siembox/ui/react';
 import {
   HoverCard,
   HoverCardArrow,
@@ -53,7 +53,7 @@ import {
   TabsList,
   TabsPanel,
   TabsTab,
-} from '../components/ui';
+} from '@siembox/ui/react';
 import '../styles/views-m3b.css';
 
 interface OnboardingViewProps {
@@ -116,7 +116,7 @@ export function OnboardingView({
   const [keys, setKeys] = useState<APIKeyRecord[] | null>(null);
   const [keysLoading, setKeysLoading] = useState(true);
   const [keysError, setKeysError] = useState<string | null>(null);
-  const [keyName, setKeyName] = useState('prod-otel-collector');
+  const [keyName, setKeyName] = useState('');
   const [keyScope, setKeyScope] = useState<KeyScope>('ingest');
   const [mintedPlainKey, setMintedPlainKey] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -378,15 +378,6 @@ action(
                 <IconSettings size={12} /> Settings
               </button>
             </Tooltip>
-          )}
-          {isDemo && (
-            <button
-              type="button"
-              className="sbx-btn sbx-btn-primary sbx-btn-xs"
-              onClick={onOpenAuthModal}
-            >
-              Sign in as admin
-            </button>
           )}
         </div>
       </div>
@@ -702,25 +693,28 @@ action(
                 aria-label="Key Name"
                 className="sbx-input mono"
                 style={{ width: '100%', minWidth: 0 }}
-                placeholder="prod-otel-collector"
+                placeholder="e.g. prod-collector-01"
                 disabled={isDemo || confirmBusy}
                 value={keyName}
                 onChange={(e) => setKeyName(e.target.value)}
               />
             </div>
-            <Select
-              ariaLabel="Key Scope"
-              mono
-              disabled={isDemo || confirmBusy}
-              value={keyScope}
-              options={[
-                { value: 'ingest', label: 'ingest', hint: 'write-only' },
-                { value: 'query', label: 'query', hint: 'read & SiQL' },
-                { value: 'admin', label: 'admin', hint: 'rules & keys' },
-              ]}
-              onChange={(val) => setKeyScope(val)}
-              minMenuWidth={230}
-            />
+            <div style={{ display: 'grid', gap: 4 }}>
+              <span className="sbx-m3b-label">Scope</span>
+              <Select
+                ariaLabel="Key Scope"
+                mono
+                disabled={isDemo || confirmBusy}
+                value={keyScope}
+                options={[
+                  { value: 'ingest', label: 'ingest', hint: 'write-only' },
+                  { value: 'query', label: 'query', hint: 'read & SiQL' },
+                  { value: 'admin', label: 'admin', hint: 'rules & keys' },
+                ]}
+                onChange={(val) => setKeyScope(val)}
+                minMenuWidth={230}
+              />
+            </div>
             <Button
               type="submit"
               className="sbx-btn sbx-btn-primary"
@@ -772,7 +766,7 @@ action(
             <ScrollAreaViewport style={{ maxHeight: 260 }}>
               <ScrollAreaContent>
                 <div className="sbx-table-wrap" style={{ border: 'none' }}>
-                  <table className="sbx-table" style={{ minWidth: 710 }}>
+                  <table className="sbx-table sbx-m3b-keys-table" style={{ minWidth: 710 }}>
                     <colgroup>
                       <col />
                       <col style={{ width: 132 }} />
@@ -863,8 +857,8 @@ action(
                                   </HoverCardContent>
                                 </HoverCard>
                               </td>
-                              <td className="mono" style={{ whiteSpace: 'nowrap' }}>
-                                <ExpandableSegment>{formatNsTimestamp(k.created_at)}</ExpandableSegment>
+                              <td className="mono" style={{ whiteSpace: 'nowrap' }} title={formatNsTimestamp(k.created_at)}>
+                                <ExpandableSegment>{formatNsTimestamp(k.created_at).slice(0, 19)} UTC</ExpandableSegment>
                               </td>
                               <td style={{ textAlign: 'right' }}>
                                 <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>

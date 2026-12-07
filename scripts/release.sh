@@ -67,6 +67,10 @@ replace_exact "e2e/tests/tier1.mjs" "${OLD_TAG}" "${NEW_TAG}"
 replace_exact "e2e/tests/tier4.mjs" "${OLD_TAG}" "${NEW_TAG}"
 replace_exact "e2e/lib/mockServer.mjs" "version: '${OLD_TAG}'" "version: '${NEW_TAG}'"
 
+# Shared UI package
+replace_exact "packages/ui/package.json" "\"version\": \"${OLD_VER}\"" "\"version\": \"${NEW_VER}\""
+replace_exact "packages/ui/src/dom/version.ts" "${OLD_TAG}" "${NEW_TAG}"
+
 # Web console
 replace_exact "web/package.json" "\"version\": \"${OLD_VER}\"" "\"version\": \"${NEW_VER}\""
 replace_exact "web/src/App.tsx" "${OLD_TAG}" "${NEW_TAG}"

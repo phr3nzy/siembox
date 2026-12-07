@@ -1,5 +1,5 @@
 import type { DocBlock, DocGuide } from './content';
-import { escapeHtml } from './highlight';
+import { escapeHtml } from '@siembox/ui/dom';
 
 export interface SearchEntry {
   guideSlug: string;

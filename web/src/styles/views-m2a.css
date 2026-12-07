@@ -522,6 +522,19 @@
   }
 }
 
+.sbx-map-frame.is-toolbar-docked .sbx-map-toolbar {
+  position: static;
+  left: 0;
+  right: 0;
+  display: flex;
+  width: 100%;
+  max-width: 100%;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  overflow-x: visible;
+  box-sizing: border-box;
+}
+
 @media (max-width: 640px) {
   .sbx-map-frame .sbx-map-toolbar {
     position: static;

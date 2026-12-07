@@ -196,7 +196,7 @@ input {
 .kbd {
   font-family: var(--font-mono);
   font-size: 10.5px;
-  padding: 1px 5px;
+  padding: 2px 6px;
   border-radius: 4px;
   border: 1px solid var(--border-hairline);
   background: var(--bg-surface);
@@ -382,7 +382,7 @@ input {
 .cost-row code {
   font-family: var(--font-mono);
   font-size: 0.88em;
-  padding: 1px 5px;
+  padding: 2px 6px;
   border-radius: 4px;
   background: var(--bg-elevated);
   border: 1px solid var(--border-hairline);
@@ -602,10 +602,10 @@ input {
 
 .hop-meta {
   font-size: 11px;
+  line-height: 1.4;
   color: var(--text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .inspector-card {
@@ -985,7 +985,7 @@ input {
   background: var(--bg-canvas);
   border: 1px solid var(--border-hairline);
   display: grid;
-  gap: 3px;
+  gap: 4px;
 }
 
 .mcp-fact-k {
@@ -1039,7 +1039,7 @@ input {
   padding: 20px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .cap-cell h3 {
@@ -1057,6 +1057,7 @@ input {
 
 .cmp-table {
   width: 100%;
+  min-width: 680px;
   border-collapse: collapse;
   font-size: 13px;
 }

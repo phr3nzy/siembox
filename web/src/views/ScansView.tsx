@@ -20,9 +20,9 @@ import {
   formatNumber,
   severityRank,
 } from '../utils/format';
-import { highlightCode } from '../utils/highlight';
-import { collectObservedSchema, evaluateSiqlFilter } from '../utils/siql';
-import { toast } from '../components/ToastHost';
+import { highlightCode } from '@siembox/ui/dom';
+import { collectObservedSchema, evaluateSiqlFilter } from '@siembox/ui/dom';
+import { toast } from '@siembox/ui/react';
 import {
   IconBriefcase,
   IconCheck,
@@ -33,10 +33,10 @@ import {
   IconRefresh,
   IconRotateCcw,
   IconWrench,
-} from '../components/Icons';
-import { ExpandableSegment } from '../components/ExpandableSegment';
-import { Select } from '../components/Select';
-import { SiqlEditor } from '../components/SiqlEditor';
+} from '@siembox/ui/react';
+import { ExpandableSegment } from '@siembox/ui/react';
+import { Select } from '@siembox/ui/react';
+import { SiqlEditor } from '@siembox/ui/react';
 import {
   AlertDialog,
   AlertDialogBackdrop,
@@ -45,8 +45,8 @@ import {
   AlertDialogDescription,
   AlertDialogTitle,
   Modal,
-} from '../components/Dialog';
-import { Tooltip } from '../components/Tooltip';
+} from '@siembox/ui/react';
+import { Tooltip } from '@siembox/ui/react';
 import {
   DataGrid,
   DataGridBody,
@@ -88,8 +88,8 @@ import {
   useSelection,
   useVirtualList,
   type DataGridSortDirection,
-} from '../components/ui';
-import { ListSkeleton, SectionSpinner, SkeletonBar } from '../components/Skeleton';
+} from '@siembox/ui/react';
+import { ListSkeleton, SectionSpinner, SkeletonBar } from '@siembox/ui/react';
 import '../styles/views-m3a.css';
 
 export interface ScansRouteSync {
@@ -1418,7 +1418,7 @@ siembox --url https://ingest.siembox.com scan upload \\
 
       {/* Section 1: Asymmetric Focal Posture Strip with HoverCard & Popover Breakdown */}
       <div
-        className="sbx-posture-strip sbx-section-dim"
+        className="sbx-posture-strip sbx-m3a-scans-kpi-grid sbx-section-dim"
         data-refreshing={summaryLoading && summary !== null ? 'true' : 'false'}
       >
         <div className="sbx-posture-primary" style={{ minHeight: 112 }}>
@@ -1826,6 +1826,7 @@ siembox --url https://ingest.siembox.com scan upload \\
                 orientation={isCompactSplit ? 'vertical' : 'horizontal'}
                 autoSaveId="siembox:scans-findings-split"
                 className="sbx-m3a-scans-split"
+                data-inspector-open={selectedFinding ? 'true' : 'false'}
               >
                 <ResizablePanel id="scans-findings-list" defaultSize={62} minSize={35}>
                   {renderFindingsGrid()}
@@ -1877,21 +1878,23 @@ siembox --url https://ingest.siembox.com scan upload \\
                             )}
                           </div>
 
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
             {selectedFinding.status !== 'false_positive' && (
               <button
                 type="button"
                 className="sbx-btn sbx-btn-xs"
+                style={{ whiteSpace: 'nowrap' }}
                 disabled={isDemo}
                 title={isDemo ? 'Read-only demo: sign in as admin to update findings' : undefined}
                 onClick={() => void handleStatusChange(selectedFinding.id, 'false_positive')}
               >
-                Mark false positive
+                False positive
               </button>
             )}
                             <button
                               type="button"
                               className="sbx-btn sbx-btn-xs"
+                              style={{ whiteSpace: 'nowrap' }}
                               onClick={() => {
                                 setSelectedFindingId(null);
                                 onSyncRoute?.({ findingId: null, replace: true });
@@ -2004,13 +2007,13 @@ siembox --url https://ingest.siembox.com scan upload \\
               <div className="sbx-table-wrap sbx-table-scroll" style={{ minHeight: 180 }}>
                 <table className="sbx-table" style={{ minWidth: 1194 }}>
                   <colgroup>
-                    <col style={{ width: 226 }} />
-                    <col style={{ width: 100 }} />
-                    <col style={{ width: 118 }} />
-                    <col />
+                    <col style={{ width: 184 }} />
+                    <col style={{ width: 96 }} />
+                    <col style={{ width: 112 }} />
+                    <col style={{ width: 220 }} />
                     <col style={{ width: 86 }} />
                     <col style={{ width: 132 }} />
-                    <col style={{ width: 154 }} />
+                    <col style={{ width: 132 }} />
                     <col style={{ width: 116 }} />
                     <col style={{ width: 86 }} />
                   </colgroup>
@@ -2071,8 +2074,8 @@ siembox --url https://ingest.siembox.com scan upload \\
                     ) : (
                       runList.map((r) => (
                         <tr key={r.id}>
-                          <td className="mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
-                            <ExpandableSegment>{formatNsTimestamp(r.timestamp)}</ExpandableSegment>
+                          <td className="mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }} title={formatNsTimestamp(r.timestamp)}>
+                            <ExpandableSegment>{formatNsTimestamp(r.timestamp).slice(0, 19)} UTC</ExpandableSegment>
                           </td>
                           <td className="mono" style={{ fontWeight: 600 }}>
                             <HoverCard>
@@ -2131,16 +2134,16 @@ siembox --url https://ingest.siembox.com scan upload \\
                               }}
                             >
                               +{r.new_findings} new
-                            </span>{' '}
-                            /{' '}
-                            <span
-                              style={{
-                                color:
-                                  r.resolved_findings > 0 ? 'var(--sev-ok)' : 'var(--text-muted)',
-                              }}
-                            >
-                              -{r.resolved_findings} fixed
                             </span>
+                            {r.resolved_findings > 0 && (
+                              <>
+                                {' '}
+                                /{' '}
+                                <span style={{ color: 'var(--sev-ok)' }}>
+                                  -{r.resolved_findings} fixed
+                                </span>
+                              </>
+                            )}
                           </td>
                           <td className="mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
                             {r.critical_count} / {r.high_count} / {r.medium_count} / {r.low_count}

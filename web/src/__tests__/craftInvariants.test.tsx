@@ -1,7 +1,16 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SiemboxApiClient } from '../api/client';
+import {
+  SIEMBOX_VERSION,
+  copyToClipboard,
+  highlightCode,
+  trapFocus,
+} from '@siembox/ui/dom';
+import { App } from '../App';
 import { CommandPalette } from '../components/CommandPalette';
+import { SettingsModal } from '../components/SettingsModal';
+import { SetupWizardModal } from '../components/SetupWizardModal';
 import { ExplorerView } from '../views/ExplorerView';
 import { OnboardingView } from '../views/OnboardingView';
 import { OverviewView } from '../views/OverviewView';
@@ -311,5 +320,91 @@ describe('UI Craft Invariants (Phase 2 Regression Suite)', () => {
     expect(container.querySelector('.sbx-m2b-bulk-bar')).toBeNull();
     const bulkEl = screen.getByText('1 selected');
     expect(bulkEl.closest('.sbx-panel-header')).not.toBeNull();
+  });
+
+  it('@siembox/ui/dom exports SIEMBOX_VERSION, highlightCode, trapFocus, and copyToClipboard cleanly', async () => {
+    expect(SIEMBOX_VERSION).toMatch(/^v\d+\.\d+\.\d+/);
+    const html = highlightCode('json', '{"ok": true}');
+    expect(html).toContain('ok');
+
+    const wrap = document.createElement('div');
+    const b1 = document.createElement('button');
+    const b2 = document.createElement('button');
+    wrap.append(b1, b2);
+    document.body.appendChild(wrap);
+    const onEscape = vi.fn();
+    const detach = trapFocus(wrap, onEscape);
+    fireEvent.keyDown(wrap, { key: 'Escape' });
+    expect(onEscape).toHaveBeenCalledTimes(1);
+    detach();
+    wrap.remove();
+
+    expect(typeof copyToClipboard).toBe('function');
+  });
+
+  it('Sidebar omits .sbx-shortcut-row legend clutter and topbar omits redundant .sbx-topbar-settings-btn', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          demo_enabled: true,
+          single_org: true,
+          principal: null,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    const { container } = render(<App />);
+    await screen.findByText(/READ-ONLY DEMO/i);
+    expect(container.querySelectorAll('.sbx-shortcut-row')).toHaveLength(0);
+    expect(container.querySelector('.sbx-topbar-settings-btn')).toBeNull();
+  });
+
+  it('SettingsModal and SetupWizardModal gate Discover in demo mode and Step 4 shows Unverified when audit is null', async () => {
+    const api = makeApiStub({
+      getSettings: vi.fn().mockResolvedValue({
+        active_backend: 'local',
+        can_manage_storage: false,
+        tenant_settings: { workspace_name: 'Demo', retention_logs_days: 30, retention_spans_days: 30, retention_metrics_days: 90 },
+        instance_settings: { storage_backend: 'local' },
+      }),
+      listIntegrations: vi.fn().mockResolvedValue({
+        integrations: [
+          { id: 'int-1', provider: 'github', name: 'Acme GitHub', status: 'connected', discovered: [] },
+        ],
+      }),
+      listUsers: vi.fn().mockResolvedValue({ users: [] }),
+      verifyAuditChain: vi.fn().mockRejectedValue(new Error('unverified')),
+    });
+
+    const { unmount } = render(
+      <SettingsModal
+        open={true}
+        initialSection="repos"
+        api={api}
+        principal={null}
+        isDemo={true}
+        onClose={vi.fn()}
+      />
+    );
+    const discoverBtn = await screen.findByRole('button', { name: /Discover resources for Acme GitHub/i });
+    expect(discoverBtn).toHaveAttribute('aria-disabled', 'true');
+    unmount();
+
+    render(
+      <SetupWizardModal
+        open={true}
+        api={api}
+        principal={null}
+        isDemo={true}
+        onClose={vi.fn()}
+        onComplete={vi.fn()}
+      />
+    );
+    fireEvent.click(await screen.findByRole('tab', { name: /Connect Stack/i }));
+    const wizDiscover = await screen.findByRole('button', { name: /Discover Acme GitHub/i });
+    expect(wizDiscover).toHaveAttribute('aria-disabled', 'true');
+
+    fireEvent.click(screen.getByRole('tab', { name: /Verify & Launch/i }));
+    expect(await screen.findByText('Unverified')).toBeInTheDocument();
   });
 });

@@ -16,14 +16,14 @@ import type {
   SettingsResponse,
   UserRecord,
 } from '../types';
-import { highlightCode } from '../utils/highlight';
+import { highlightCode } from '@siembox/ui/dom';
 import {
   guardAgentChange,
   recordAgentTelemetry,
   updateConsoleAgentContext,
   type GuardAgentChangeDetails,
 } from '../agent/consoleAgent';
-import { IconCheck, IconClose, IconCopy, IconRefresh, SiemboxLogo } from './Icons';
+import { IconCheck, IconClose, IconCopy, IconRefresh, SiemboxLogo } from '@siembox/ui/react';
 import {
   AlertDialog,
   AlertDialogBackdrop,
@@ -32,10 +32,10 @@ import {
   AlertDialogDescription,
   AlertDialogTitle,
   Modal,
-} from './Dialog';
-import { Select } from './Select';
-import { Tooltip } from './Tooltip';
-import { toast } from './ToastHost';
+} from '@siembox/ui/react';
+import { Select } from '@siembox/ui/react';
+import { Tooltip } from '@siembox/ui/react';
+import { toast } from '@siembox/ui/react';
 import {
   HoverCard,
   HoverCardArrow,
@@ -49,7 +49,7 @@ import {
   PopoverTitle,
   PopoverTrigger,
   useRovingFocus,
-} from './ui';
+} from '@siembox/ui/react';
 import '../styles/views-m3b.css';
 
 export interface SetupWizardModalProps {
@@ -368,7 +368,7 @@ export function SetupWizardModal({
   };
 
   const handleDiscover = async (id: string) => {
-    if (!isDemo && !canOperate) return;
+    if (isDemo || !canOperate) return;
     setBusy(true);
     setError(null);
     try {
@@ -1088,15 +1088,21 @@ export function SetupWizardModal({
                       {(it.discovered ?? []).length} resources
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    className="sbx-btn sbx-btn-xs"
-                    aria-label={`Discover ${it.name}`}
-                    disabled={(!isDemo && !canOperate) || busy}
-                    onClick={() => void handleDiscover(it.id)}
-                  >
-                    <IconRefresh size={11} /> Discover
-                  </button>
+                  <Tooltip content="Read-only demo" disabled={!isDemo}>
+                    <Button
+                      type="button"
+                      className="sbx-btn sbx-btn-xs"
+                      aria-label={`Discover ${it.name}`}
+                      disabled={isDemo || !canOperate || busy}
+                      focusableWhenDisabled
+                      onClick={() => {
+                        if (isDemo || !canOperate || busy) return;
+                        void handleDiscover(it.id);
+                      }}
+                    >
+                      <IconRefresh size={11} /> Discover
+                    </Button>
+                  </Tooltip>
                 </div>
 
                 {(it.discovered ?? []).slice(0, 3).map((r) => {
@@ -1236,55 +1242,68 @@ export function SetupWizardModal({
                 </HoverCard>
               </div>
               <div className="sbx-settings-grid-3">
-                <input
-                  aria-label="Wizard User Email"
-                  type="email"
-                  required
-                  className="sbx-input mono"
-                  disabled={isDemo || !canAdmin}
-                  placeholder="sre@acme-shop.com"
-                  value={newEmail}
-                  onChange={(e) => setNewEmail(e.target.value)}
-                />
-                <PasswordInput
-                  value={newPassword}
-                  onValueChange={setNewPassword}
-                  required
-                  disabled={isDemo || !canAdmin}
-                  autoComplete="new-password"
-                >
-                  <PasswordInputControl
-                    aria-label="Wizard User Password"
-                    minLength={8}
-                    className="sbx-input"
-                    placeholder="Password (8+ chars)"
-                    data-agent-secret=""
-                    onChange={(e) => setNewPassword(e.target.value)}
-                  />
-                  <PasswordInputToggle aria-label="Show / Hide masked field (wizard-user-pass)">
-                    {(st) => (st.visible ? 'Hide' : 'Show')}
-                  </PasswordInputToggle>
-                </PasswordInput>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  <Select
-                    ariaLabel="Wizard User Role"
-                    mono
-                    value={newRole}
+                <label className="sbx-field" htmlFor="sbx-wizard-user-email">
+                  <span className="sbx-field-label">Email</span>
+                  <input
+                    id="sbx-wizard-user-email"
+                    aria-label="Wizard User Email"
+                    type="email"
+                    required
+                    className="sbx-input mono"
                     disabled={isDemo || !canAdmin}
-                    options={roleOptions}
-                    onChange={(v) => setNewRole(v as RoleType)}
+                    placeholder="sre@acme-shop.com"
+                    value={newEmail}
+                    onChange={(e) => setNewEmail(e.target.value)}
                   />
-                  <Button
-                    type="submit"
-                    className="sbx-btn sbx-btn-xs"
-                    disabled={isDemo || !canAdmin || busy}
-                    data-agent-confirm="Create workspace user"
-                    onClick={(_e, details) => {
-                      addUserSourceRef.current = details.source;
-                    }}
+                </label>
+                <div className="sbx-field">
+                  <label className="sbx-field-label" htmlFor="sbx-wizard-user-password">
+                    Password
+                  </label>
+                  <PasswordInput
+                    value={newPassword}
+                    onValueChange={setNewPassword}
+                    required
+                    disabled={isDemo || !canAdmin}
+                    autoComplete="new-password"
                   >
-                    Add
-                  </Button>
+                    <PasswordInputControl
+                      id="sbx-wizard-user-password"
+                      aria-label="Wizard User Password"
+                      minLength={8}
+                      className="sbx-input"
+                      placeholder="Min 8 chars"
+                      data-agent-secret=""
+                      onChange={(e) => setNewPassword(e.target.value)}
+                    />
+                    <PasswordInputToggle aria-label="Show / Hide masked field (wizard-user-pass)">
+                      {(st) => (st.visible ? 'Hide' : 'Show')}
+                    </PasswordInputToggle>
+                  </PasswordInput>
+                </div>
+                <div className="sbx-field">
+                  <span className="sbx-field-label">Role</span>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <Select
+                      ariaLabel="Wizard User Role"
+                      mono
+                      value={newRole}
+                      disabled={isDemo || !canAdmin}
+                      options={roleOptions}
+                      onChange={(v) => setNewRole(v as RoleType)}
+                    />
+                    <Button
+                      type="submit"
+                      className="sbx-btn sbx-btn-xs"
+                      disabled={isDemo || !canAdmin || busy}
+                      data-agent-confirm="Create workspace user"
+                      onClick={(_e, details) => {
+                        addUserSourceRef.current = details.source;
+                      }}
+                    >
+                      Add
+                    </Button>
+                  </div>
                 </div>
               </div>
             </form>
@@ -1335,27 +1354,33 @@ export function SetupWizardModal({
                     </PopoverContent>
                   </Popover>
                 </div>
-                <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', maxWidth: '100%' }}>
-                  <input
-                    aria-label="Wizard Agent Name"
-                    className="sbx-input mono"
-                    style={{ flex: '1 1 140px', minWidth: 120, maxWidth: 180 }}
-                    disabled={isDemo || !canAdmin}
-                    value={agentName}
-                    onChange={(e) => setAgentName(e.target.value)}
-                  />
-                  <Select
-                    ariaLabel="Wizard Agent Permission"
-                    mono
-                    value={agentPerm}
-                    disabled={isDemo || !canAdmin}
-                    options={[
-                      { value: 'read', label: 'read' },
-                      { value: 'triage', label: 'triage' },
-                      { value: 'ops_admin', label: 'ops_admin' },
-                    ]}
-                    onChange={(v) => setAgentPerm(v as AgentPermissions)}
-                  />
+                <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap', maxWidth: '100%' }}>
+                  <label className="sbx-field" htmlFor="sbx-wizard-agent-name" style={{ flex: '1 1 140px', minWidth: 120, maxWidth: 180 }}>
+                    <span className="sbx-field-label">Agent name</span>
+                    <input
+                      id="sbx-wizard-agent-name"
+                      aria-label="Wizard Agent Name"
+                      className="sbx-input mono"
+                      disabled={isDemo || !canAdmin}
+                      value={agentName}
+                      onChange={(e) => setAgentName(e.target.value)}
+                    />
+                  </label>
+                  <div className="sbx-field">
+                    <span className="sbx-field-label">Permission</span>
+                    <Select
+                      ariaLabel="Wizard Agent Permission"
+                      mono
+                      value={agentPerm}
+                      disabled={isDemo || !canAdmin}
+                      options={[
+                        { value: 'read', label: 'read' },
+                        { value: 'triage', label: 'triage' },
+                        { value: 'ops_admin', label: 'ops_admin' },
+                      ]}
+                      onChange={(v) => setAgentPerm(v as AgentPermissions)}
+                    />
+                  </div>
                   <Button
                     type="button"
                     className="sbx-btn sbx-btn-primary sbx-btn-xs"
@@ -1391,7 +1416,6 @@ export function SetupWizardModal({
               <pre
                 className="sbx-pre"
                 data-agent-secret={mintedAgentKey ? '' : undefined}
-                style={{ maxHeight: 140 }}
                 dangerouslySetInnerHTML={{ __html: highlightCode('json', mcpSnippet) }}
               />
             </div>
@@ -1459,7 +1483,7 @@ export function SetupWizardModal({
                     ? verifyAudit.valid
                       ? `Valid (${verifyAudit.checked_entries} entries)`
                       : `Broken at seq ${verifyAudit.broken_at_seq}`
-                    : 'Ready'}
+                    : 'Unverified'}
                 </strong>
                 <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                   Append-only governance trail

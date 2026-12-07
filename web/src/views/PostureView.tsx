@@ -35,7 +35,7 @@ import {
   formatNsTimestamp,
   formatRelativeAge,
 } from '../utils/format';
-import { highlightCode } from '../utils/highlight';
+import { highlightCode } from '@siembox/ui/dom';
 import {
   guardAgentChange,
   recordAgentTelemetry,
@@ -49,8 +49,8 @@ import {
   IconShieldCheck,
   IconTraces,
   IconTrash,
-} from '../components/Icons';
-import { ExpandableSegment } from '../components/ExpandableSegment';
+} from '@siembox/ui/react';
+import { ExpandableSegment } from '@siembox/ui/react';
 import {
   AlertDialog,
   AlertDialogBackdrop,
@@ -59,9 +59,9 @@ import {
   AlertDialogDescription,
   AlertDialogTitle,
   Modal,
-} from '../components/Dialog';
-import { Select } from '../components/Select';
-import { Tooltip } from '../components/Tooltip';
+} from '@siembox/ui/react';
+import { Select } from '@siembox/ui/react';
+import { Tooltip } from '@siembox/ui/react';
 import {
   HoverCard,
   HoverCardArrow,
@@ -84,16 +84,16 @@ import {
   TabsTab,
   useRovingFocus,
   useSelection,
-} from '../components/ui';
+} from '@siembox/ui/react';
 import {
   ChartSkeleton,
   CommandSitrepSkeleton,
   DossierSkeleton,
   SectionSpinner,
   TableSkeleton,
-} from '../components/Skeleton';
-import { TacticalGraph } from '../components/TacticalGraph';
-import { toast } from '../components/ToastHost';
+} from '@siembox/ui/react';
+import { TacticalGraph } from '@siembox/ui/react';
+import { toast } from '@siembox/ui/react';
 import '../styles/views-m2a.css';
 
 export interface PostureRouteSync {
@@ -391,9 +391,9 @@ function FindingLocCard({
             type="button"
             stopPropagation
             className="sbx-m2a-info-chip"
-            aria-label={`Info — Finding context for ${finding.title}`}
+            aria-label={`Details — Finding context for ${finding.title}`}
           >
-            Info
+            Details
           </PopoverTrigger>
           <PopoverContent align="end" side="bottom" stopPropagation className="sbx-m2a-card">
             <PopoverArrow />
@@ -546,6 +546,7 @@ export function PostureView({
 }: PostureViewProps) {
   const [range, setRange] = useState<CommandRange>(initialRange);
   const [selectedAsset, setSelectedAsset] = useState<string | null>(initialAsset ?? null);
+  const dossierPanelRef = useRef<HTMLDivElement | null>(null);
   const [selectedStoryId, setSelectedStoryId] = useState<string | null>(initialStoryId ?? null);
   const [focus, setFocus] = useState<CommandFocus | undefined>(initialFocus);
   const [dossierTab, setDossierTab] = useState<DossierTabId>('all');
@@ -790,6 +791,19 @@ export function PostureView({
         name: 'posture.select_asset',
         detail: { assetKey },
       });
+      if (
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(max-width: 767px)').matches
+      ) {
+        window.requestAnimationFrame(() => {
+          const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+          dossierPanelRef.current?.scrollIntoView({
+            behavior: reduced ? 'auto' : 'smooth',
+            block: 'start',
+          });
+        });
+      }
     },
     [onSyncRoute]
   );
@@ -1597,7 +1611,11 @@ export function PostureView({
         <ResizablePanel id="posture-inspector" defaultSize={42} minSize={26}>
           <div className="sbx-panel sbx-command-dossier-panel">
             {selectedAsset ? (
-              <div data-testid="command-tactical-dossier" className="sbx-command-dossier">
+              <div
+                ref={dossierPanelRef}
+                data-testid="command-tactical-dossier"
+                className="sbx-command-dossier"
+              >
                 <div className="sbx-panel-header">
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                     <HoverCard>
@@ -2604,7 +2622,7 @@ export function PostureView({
                         )}
                       </div>
                       <h2 className="sbx-wrap-anywhere" style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
-                        {activeStory.title}
+                        {activeStory.title.replace(/->/g, '›')}
                       </h2>
                     </div>
 
@@ -2739,17 +2757,15 @@ export function PostureView({
                         aria-label="Attack story kill-chain timeline"
                         orientation="vertical"
                       >
-                        {(activeStory.timeline ?? []).map((ev, idx, arr) => {
+                        {(activeStory.timeline ?? []).map((ev, idx) => {
                           const iso = Number.isFinite(ev.timestamp)
                             ? new Date(Math.floor(ev.timestamp / 1e6)).toISOString()
                             : undefined;
-                          const stepStatus =
-                            idx === arr.length - 1 ? ('current' as const) : ('complete' as const);
                           return (
                             <TimelineItem
                               key={`${ev.timestamp}-${idx}`}
                               value={`${ev.timestamp}-${idx}`}
-                              status={stepStatus}
+                              status="complete"
                             >
                               <TimelineMarker />
                               <TimelineConnector />

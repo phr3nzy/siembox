@@ -28,13 +28,21 @@ export function ExpandableSegment({
   useEffect(() => {
     if (!anchor) return undefined;
     const dismiss = () => setAnchor(null);
+    const onPointerDown = (e: PointerEvent) => {
+      if (probeRef.current && probeRef.current.parentElement?.contains(e.target as Node)) {
+        return;
+      }
+      dismiss();
+    };
     window.addEventListener('scroll', dismiss, true);
     window.addEventListener('resize', dismiss);
     window.addEventListener('blur', dismiss);
+    window.addEventListener('pointerdown', onPointerDown, true);
     return () => {
       window.removeEventListener('scroll', dismiss, true);
       window.removeEventListener('resize', dismiss);
       window.removeEventListener('blur', dismiss);
+      window.removeEventListener('pointerdown', onPointerDown, true);
     };
   }, [anchor]);
 
@@ -90,6 +98,14 @@ export function ExpandableSegment({
       data-truncated={anchor ? 'true' : undefined}
       onMouseEnter={checkTruncated}
       onMouseLeave={() => setAnchor(null)}
+      onClick={(e) => {
+        if (anchor) {
+          e.stopPropagation();
+          setAnchor(null);
+        } else {
+          checkTruncated();
+        }
+      }}
     >
       <span ref={probeRef} className="sbx-seg-ellipsis">
         {children}
