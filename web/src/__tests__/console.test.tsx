@@ -738,7 +738,7 @@ describe('Siembox Operator Web Console (Task 6)', () => {
 
     fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
 
-    const paletteInput = await screen.findByPlaceholderText(/Type a command, view, or SiQL preset/i);
+    const paletteInput = await screen.findByPlaceholderText(/Search commands, views, or SiQL/i);
     fireEvent.change(paletteInput, { target: { value: 'Onboarding' } });
 
     const option = await screen.findByRole('option', { name: /Settings & Onboarding/i });

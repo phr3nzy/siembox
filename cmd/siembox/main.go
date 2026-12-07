@@ -30,7 +30,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var version = "v2.3.0"
+var version = "v2.4.0"
 
 type cliOpts struct {
 	url     string

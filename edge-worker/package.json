@@ -1,6 +1,6 @@
 {
   "name": "@siembox/edge-worker",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -17,11 +17,5 @@
     "typescript": "^5.8.3",
     "vitest": "^5.1.2",
     "wrangler": "^4.169.1"
-  },
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "esbuild",
-      "workerd"
-    ]
   }
 }

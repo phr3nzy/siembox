@@ -14,10 +14,10 @@ import {
   AlertDialogContent,
   AlertDialogDescription,
   AlertDialogTitle,
-} from '../components/Dialog';
+} from '@siembox/ui/react';
 import { AuthModal } from '../components/AuthModal';
-import { Popover, PopoverClose, PopoverContent, PopoverTitle, PopoverTrigger } from '../components/ui/Popover';
-import { HoverCard, HoverCardContent, HoverCardTrigger } from '../components/ui/HoverCard';
+import { Popover, PopoverClose, PopoverContent, PopoverTitle, PopoverTrigger } from '@siembox/ui/react';
+import { HoverCard, HoverCardContent, HoverCardTrigger } from '@siembox/ui/react';
 import {
   Menu,
   MenuCheckboxItem,
@@ -29,14 +29,14 @@ import {
   MenuSubContent,
   MenuSubTrigger,
   MenuTrigger,
-} from '../components/ui/Menu';
-import { Tabs, TabsList, TabsPanel, TabsTab } from '../components/ui/Tabs';
+} from '@siembox/ui/react';
+import { Tabs, TabsList, TabsPanel, TabsTab } from '@siembox/ui/react';
 import {
   Resizable,
   ResizableHandle,
   ResizablePanel,
   resizableStorageKey,
-} from '../components/ui/Resizable';
+} from '@siembox/ui/react';
 import {
   ScrollArea,
   ScrollAreaContent,
@@ -44,7 +44,7 @@ import {
   ScrollAreaScrollbar,
   ScrollAreaThumb,
   ScrollAreaViewport,
-} from '../components/ui/ScrollArea';
+} from '@siembox/ui/react';
 import {
   DataGrid,
   DataGridBody,
@@ -62,7 +62,7 @@ import {
   useSelection,
   useTypeahead,
   type DataGridSortDirection,
-} from '../components/ui/DataGrid';
+} from '@siembox/ui/react';
 import {
   clearConsoleTelemetry,
   getConsoleAgentContext,
@@ -572,7 +572,7 @@ describe('Shared @ui-sdk Primitives (components/ui/* & Upgraded Primitives)', ()
     fireEvent.click(backBtn);
 
     // Type ad-hoc SiQL query and run it
-    const searchInput = screen.getByPlaceholderText(/Type a command, view, or SiQL preset/i);
+    const searchInput = screen.getByPlaceholderText(/Search commands, views, or SiQL/i);
     fireEvent.change(searchInput, { target: { value: 'logs | where severity == "error"' } });
     const adhocOpt = await screen.findByRole('option', { name: /logs \| where severity == "error"/i });
     fireEvent.click(adhocOpt);
@@ -773,7 +773,7 @@ describe('Console Shell Version Tag (App.tsx)', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders .sbx-version-tag as v2.3.0 inside the console rail', async () => {
+  it('renders .sbx-version-tag as v2.4.0 inside the console rail', async () => {
     vi.stubGlobal('fetch', createShellFetchMock());
     window.history.replaceState(null, '', '/posture');
     const { container } = render(<App />);
@@ -781,7 +781,7 @@ describe('Console Shell Version Tag (App.tsx)', () => {
 
     const tag = container.querySelector('.sbx-version-tag');
     expect(tag).not.toBeNull();
-    expect(tag).toHaveTextContent('v2.3.0');
+    expect(tag).toHaveTextContent('v2.4.0');
     expect(window.__SIEMBOX_AGENT__).toBeDefined();
   });
 

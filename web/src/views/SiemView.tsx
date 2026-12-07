@@ -34,10 +34,9 @@ import type {
   WebhookProvider,
 } from '../types';
 import { formatCompactCount, formatNsTimestamp, formatNumber, severityRank } from '../utils/format';
-import { collectObservedSchema, evaluateSiqlFilter } from '../utils/siql';
-import { toast } from '../components/ToastHost';
+import { collectObservedSchema, evaluateSiqlFilter } from '@siembox/ui/dom';
+import { toast } from '@siembox/ui/react';
 import {
-  IconArrowUpRight,
   IconBan,
   IconBriefcase,
   IconCheck,
@@ -50,11 +49,11 @@ import {
   IconTraces,
   IconTrash,
   IconZap,
-} from '../components/Icons';
-import { CodeEditor } from '../components/CodeEditor';
-import { ExpandableSegment } from '../components/ExpandableSegment';
-import { Select } from '../components/Select';
-import { SiqlEditor } from '../components/SiqlEditor';
+} from '@siembox/ui/react';
+import { CodeEditor } from '@siembox/ui/react';
+import { ExpandableSegment } from '@siembox/ui/react';
+import { Select } from '@siembox/ui/react';
+import { SiqlEditor } from '@siembox/ui/react';
 import {
   AlertDialog,
   AlertDialogBackdrop,
@@ -63,8 +62,8 @@ import {
   AlertDialogDescription,
   AlertDialogTitle,
   Modal,
-} from '../components/Dialog';
-import { Tooltip } from '../components/Tooltip';
+} from '@siembox/ui/react';
+import { Tooltip } from '@siembox/ui/react';
 import {
   DataGrid,
   DataGridBody,
@@ -107,12 +106,12 @@ import {
   useSelection,
   useVirtualList,
   type DataGridSortDirection,
-} from '../components/ui';
+} from '@siembox/ui/react';
 import {
   ListSkeleton,
   SectionSpinner,
   SkeletonBar,
-} from '../components/Skeleton';
+} from '@siembox/ui/react';
 import '../styles/views-m3a.css';
 
 export interface SiemRouteSync {
@@ -2422,8 +2421,12 @@ export function SiemView({
                                   flexWrap: 'wrap',
                                 }}
                               >
-                                <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                                  Last seen: {formatNsTimestamp(ent.last_seen_ts)}
+                                <span
+                                  className="mono"
+                                  style={{ fontSize: 10.5, color: 'var(--text-muted)' }}
+                                  title={formatNsTimestamp(ent.last_seen_ts)}
+                                >
+                                  Last seen: {formatNsTimestamp(ent.last_seen_ts).slice(0, 19)} UTC
                                 </span>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                                   <Popover>
@@ -2777,6 +2780,7 @@ export function SiemView({
                         ariaLabel="Sigma Rule YAML"
                         language="yaml"
                         rows={11}
+                        readOnly={isDemo}
                         value={ruleYaml}
                         onChange={(nextVal) => {
                           userEditedYamlRef.current = true;
@@ -2796,6 +2800,7 @@ export function SiemView({
                           ariaLabel="Sample Spans JSON"
                           language="json"
                           rows={6}
+                          readOnly={isDemo}
                           value={spansJson}
                           onChange={setSpansJson}
                         />
@@ -2810,6 +2815,7 @@ export function SiemView({
                           ariaLabel="Sample Logs JSON"
                           language="json"
                           rows={6}
+                          readOnly={isDemo}
                           value={logsJson}
                           onChange={setLogsJson}
                         />
@@ -3114,29 +3120,35 @@ export function SiemView({
                         <Timeline aria-label="Case analyst timeline" orientation="vertical">
                           <TimelineItem
                             value={`opened-${caseDetail.case.id}`}
-                            status={caseDetail.comments.length === 0 ? 'current' : 'complete'}
+                            status="complete"
                           >
                             <TimelineMarker />
                             <TimelineConnector />
-                            <TimelineTime>{formatNsTimestamp(caseDetail.case.created_at)}</TimelineTime>
+                            <TimelineTime title={formatNsTimestamp(caseDetail.case.created_at)}>
+                              {formatNsTimestamp(caseDetail.case.created_at).slice(0, 19)} UTC
+                            </TimelineTime>
                             <TimelineTitle>
                               Case opened · {caseDetail.case.assignee || 'unassigned'}
                             </TimelineTitle>
                             <TimelineDescription>
-                              Severity {caseDetail.case.severity} ·{' '}
-                              {(caseDetail.case.signal_ids ?? []).length} linked signals,{' '}
-                              {(caseDetail.case.trace_ids ?? []).length} traces
+                              {(() => {
+                                const sigCount = (caseDetail.case.signal_ids ?? []).length;
+                                const trCount = (caseDetail.case.trace_ids ?? []).length;
+                                return `Severity ${caseDetail.case.severity}, ${sigCount} ${sigCount === 1 ? 'signal' : 'signals'}, ${trCount} ${trCount === 1 ? 'trace' : 'traces'}`;
+                              })()}
                             </TimelineDescription>
                           </TimelineItem>
-                          {caseDetail.comments.map((cmt, cIdx) => (
+                          {caseDetail.comments.map((cmt) => (
                             <TimelineItem
                               key={cmt.id}
                               value={cmt.id}
-                              status={cIdx === caseDetail.comments.length - 1 ? 'current' : 'complete'}
+                              status="complete"
                             >
                               <TimelineMarker />
                               <TimelineConnector />
-                              <TimelineTime>{formatNsTimestamp(cmt.created_at)}</TimelineTime>
+                              <TimelineTime title={formatNsTimestamp(cmt.created_at)}>
+                                {formatNsTimestamp(cmt.created_at).slice(0, 19)} UTC
+                              </TimelineTime>
                               <TimelineTitle>{cmt.author}</TimelineTitle>
                               <TimelineDescription>{cmt.body}</TimelineDescription>
                             </TimelineItem>
@@ -3184,11 +3196,8 @@ export function SiemView({
               data-instant={tabInstant ? 'true' : 'false'}
             >
               <div className="sbx-panel-header">
-                <span className="sbx-panel-title">Outbound Alert Webhooks</span>
+                <span className="sbx-panel-title">Outbound alert webhooks</span>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                    Slack · Discord · PagerDuty · Generic HMAC-SHA256
-                  </span>
                   {onOpenSettings && (
                     <button
                       type="button"
@@ -3339,7 +3348,7 @@ export function SiemView({
                                       aria-label={`Send Test Sitrep to ${hook.name}`}
                                       onClick={() => void handleTestWebhook(hook.id)}
                                     >
-                                      <IconArrowUpRight size={11} /> Send Test Sitrep
+                                      Send Test Sitrep
                                     </button>
                                     <button
                                       type="button"
@@ -3363,14 +3372,14 @@ export function SiemView({
                       onSubmit={(e) => void handleCreateWebhook(e)}
                       style={{
                         display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fit, minmax(min(210px, 100%), 1fr))',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(min(260px, 100%), 1fr))',
                         gap: 10,
                         borderTop: '1px solid var(--border-hairline)',
                         paddingTop: 12,
                       }}
                     >
                       <label style={{ display: 'grid', gap: 4 }}>
-                        <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>Webhook Name</span>
+                        <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>Webhook name</span>
                         <input
                           aria-label="Webhook Name"
                           className="sbx-input"
@@ -3410,7 +3419,7 @@ export function SiemView({
 
                       <label style={{ display: 'grid', gap: 4 }}>
                         <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                          Min Severity
+                          Min severity
                         </span>
                         <Select
                           ariaLabel="Webhook Min Severity"
@@ -3427,7 +3436,7 @@ export function SiemView({
 
                       <label style={{ display: 'grid', gap: 4 }}>
                         <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                          Signing Secret / Routing Key (optional)
+                          Signing secret / routing key (optional)
                         </span>
                         <input
                           aria-label="Webhook Secret"
@@ -3452,10 +3461,10 @@ export function SiemView({
                         <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
                           {(
                             [
-                              { id: 'attack_story', label: 'Attack Stories' },
-                              { id: 'behavioral_anomaly', label: 'Behavioral Anomalies' },
-                              { id: 'ci_gate_failed', label: 'CI Gate Failures' },
-                              { id: 'signal', label: 'SIEM Signals' },
+                              { id: 'attack_story', label: 'Attack stories' },
+                              { id: 'behavioral_anomaly', label: 'Behavioral anomalies' },
+                              { id: 'ci_gate_failed', label: 'CI gate failures' },
+                              { id: 'signal', label: 'SIEM signals' },
                             ] as const
                           ).map((ev) => (
                             <label key={ev.id} className="sbx-checkbox-label">

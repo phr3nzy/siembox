@@ -1,14 +1,14 @@
 import { useState } from 'react';
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
-import { SiqlEditor } from '../components/SiqlEditor';
+import { SiqlEditor } from '@siembox/ui/react';
 import { CommandPalette } from '../components/CommandPalette';
 import {
   collectObservedSchema,
   evaluateSiqlFilter,
   getSiqlCompletions,
   highlightSiql,
-} from '../utils/siql';
+} from '@siembox/ui/dom';
 
 function Harness({
   initial = '',

@@ -1,0 +1,10 @@
+packages:
+  - 'packages/ui'
+  - 'web'
+  - 'site'
+  - 'docs-site'
+  - 'edge-worker'
+
+onlyBuiltDependencies:
+  - esbuild
+  - workerd

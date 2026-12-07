@@ -15,13 +15,13 @@ import {
   position,
 } from '@ui-sdk/core';
 import { usePart, usePrimitive } from '@ui-sdk/react/primitive';
-import type { SignalType } from '../types';
+import type { SignalType } from '../dom/brand';
 import {
   getSiqlCompletions,
   highlightSiql,
   type SiqlSuggestion,
   type SiqlSuggestionKind,
-} from '../utils/siql';
+} from '../dom/siql';
 
 export interface SiqlEditorProps {
   value: string;

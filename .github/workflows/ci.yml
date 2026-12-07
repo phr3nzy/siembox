@@ -39,7 +39,27 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        dir: [web, site, docs-site, edge-worker]
+        include:
+          - pkg: "@siembox/ui"
+            typecheck: true
+            test: false
+            build: false
+          - pkg: "@siembox/web"
+            typecheck: false
+            test: true
+            build: true
+          - pkg: "@siembox/site"
+            typecheck: false
+            test: false
+            build: true
+          - pkg: "@siembox/docs"
+            typecheck: false
+            test: false
+            build: true
+          - pkg: "@siembox/edge-worker"
+            typecheck: true
+            test: true
+            build: true
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -49,11 +69,14 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-          cache-dependency-path: ${{ matrix.dir }}/pnpm-lock.yaml
-      - run: pnpm --dir ${{ matrix.dir }} install --frozen-lockfile
-      - if: matrix.dir == 'web' || matrix.dir == 'edge-worker'
-        run: pnpm --dir ${{ matrix.dir }} test --run
-      - run: pnpm --dir ${{ matrix.dir }} build
+          cache-dependency-path: pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - if: matrix.typecheck
+        run: pnpm --filter ${{ matrix.pkg }} typecheck
+      - if: matrix.test
+        run: pnpm --filter ${{ matrix.pkg }} test --run
+      - if: matrix.build
+        run: pnpm --filter ${{ matrix.pkg }} build
 
   docker:
     runs-on: ubuntu-latest

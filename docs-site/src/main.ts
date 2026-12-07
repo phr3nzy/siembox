@@ -1,6 +1,8 @@
+import '@siembox/ui/tokens.css';
+import '@siembox/ui/primitives.css';
 import './styles.css';
 import { DOC_GUIDES, type DocBlock, type DocGuide } from './content';
-import { escapeHtml, highlight } from './highlight';
+import { copyToClipboard, escapeHtml, highlight, trapFocus } from '@siembox/ui/dom';
 import { buildSearchIndex, searchDocs, type SearchResult } from './search';
 
 const LINKS = {
@@ -12,62 +14,6 @@ const LINKS = {
 const SEARCH_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.65" y2="16.65"/></svg>`;
 const MENU_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>`;
 const CLOSE_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
-
-async function copyText(text: string): Promise<boolean> {
-  if (!text) return false;
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall through to execCommand fallback in restricted/non-secure contexts.
-    }
-  }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    ta.style.pointerEvents = 'none';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    ta.remove();
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
-function getFocusableElements(container: HTMLElement): HTMLElement[] {
-  const selector =
-    'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
-  return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter(
-    (el) => !el.hasAttribute('hidden') && el.closest('[hidden]') === null && el.offsetParent !== null
-  );
-}
-
-function trapFocus(container: HTMLElement, e: KeyboardEvent): void {
-  if (e.key !== 'Tab') return;
-  const focusables = getFocusableElements(container);
-  if (focusables.length === 0) {
-    e.preventDefault();
-    return;
-  }
-  const first = focusables[0];
-  const last = focusables[focusables.length - 1];
-  const active = document.activeElement;
-  if (e.shiftKey) {
-    if (active === first || !container.contains(active)) {
-      e.preventDefault();
-      last.focus();
-    }
-  } else if (active === last || !container.contains(active)) {
-    e.preventDefault();
-    first.focus();
-  }
-}
 
 function renderInlineCode(raw: string): string {
   const escaped = escapeHtml(raw);
@@ -163,8 +109,8 @@ function renderDocsApp(): void {
   let searchOpen = false;
   let searchResults: SearchResult[] = [];
   let searchActiveIdx = 0;
-  let searchPrevFocus: HTMLElement | null = null;
-  let drawerPrevFocus: HTMLElement | null = null;
+  let releaseSearchTrap: (() => void) | null = null;
+  let releaseDrawerTrap: (() => void) | null = null;
   let cleanupTocSync: (() => void) | null = null;
 
   const groups: Array<DocGuide['group']> = ['Foundation', 'Data & Security', 'Platform & Ops'];
@@ -327,23 +273,20 @@ function renderDocsApp(): void {
   const drawerOpenBtn = root.querySelector<HTMLButtonElement>('#mobile-nav-open')!;
   const drawerCloseBtn = root.querySelector<HTMLButtonElement>('#mobile-nav-close')!;
 
-  const setDrawerOpen = (open: boolean, restoreFocus = true) => {
+  const setDrawerOpen = (open: boolean, _restoreFocus = true) => {
     const wasOpen = drawerBackdrop.dataset.open === 'true';
-    if (open && !wasOpen) {
-      drawerPrevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    }
     drawerBackdrop.dataset.open = String(open);
     drawerBackdrop.setAttribute('aria-hidden', String(!open));
     drawerOpenBtn.setAttribute('aria-expanded', String(open));
-    if (open) {
+    if (open && !wasOpen) {
       // Flush visibility change so focus succeeds synchronously on first frame.
       void drawerBackdrop.offsetWidth;
+      releaseDrawerTrap?.();
+      releaseDrawerTrap = trapFocus(drawerPanelEl, () => setDrawerOpen(false));
       drawerCloseBtn.focus();
-    } else if (wasOpen) {
-      if (restoreFocus && drawerPrevFocus && document.contains(drawerPrevFocus)) {
-        drawerPrevFocus.focus();
-      }
-      drawerPrevFocus = null;
+    } else if (!open && wasOpen) {
+      releaseDrawerTrap?.();
+      releaseDrawerTrap = null;
     }
   };
 
@@ -564,16 +507,15 @@ function renderDocsApp(): void {
     searchBackdrop.dataset.open = String(open);
     searchBackdrop.setAttribute('aria-hidden', String(!open));
     if (open) {
-      searchPrevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       renderSearchResults(searchInput.value);
+      releaseSearchTrap?.();
+      releaseSearchTrap = trapFocus(searchModalEl, () => setSearchOpen(false));
       searchInput.focus();
       searchInput.select();
     } else {
       searchInput.setAttribute('aria-expanded', 'false');
-      if (searchPrevFocus && document.contains(searchPrevFocus)) {
-        searchPrevFocus.focus();
-        searchPrevFocus = null;
-      }
+      releaseSearchTrap?.();
+      releaseSearchTrap = null;
     }
   };
 
@@ -593,7 +535,7 @@ function renderDocsApp(): void {
     if (copyBtn) {
       const id = copyBtn.dataset.copyId ?? '';
       const text = codeStore.get(id) ?? '';
-      void copyText(text).then((ok) => {
+      void copyToClipboard(text).then((ok) => {
         if (!document.contains(copyBtn)) return;
         copyBtn.textContent = ok ? 'Copied' : 'Copy failed';
         const prev = copyTimers.get(id);
@@ -640,7 +582,7 @@ function renderDocsApp(): void {
         }
         if (tocLink.hasAttribute('data-section-anchor')) {
           const shareUrl = `${window.location.origin}${nextPath}`;
-          void copyText(shareUrl).then((ok) => {
+          void copyToClipboard(shareUrl).then((ok) => {
             if (!ok || !document.contains(tocLink)) return;
             tocLink.dataset.copied = 'true';
             let badge = tocLink.querySelector<HTMLElement>('.heading-anchor-copied');
@@ -680,9 +622,7 @@ function renderDocsApp(): void {
   });
 
   searchModalEl.addEventListener('keydown', (e) => {
-    if (e.key === 'Tab') {
-      trapFocus(searchModalEl, e);
-    } else if (e.key === 'ArrowDown') {
+    if (e.key === 'ArrowDown') {
       e.preventDefault();
       syncSearchActive(searchActiveIdx + 1);
     } else if (e.key === 'ArrowUp') {
@@ -691,15 +631,6 @@ function renderDocsApp(): void {
     } else if (e.key === 'Enter' && document.activeElement === searchInput) {
       e.preventDefault();
       selectSearchResult(searchActiveIdx);
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      setSearchOpen(false);
-    }
-  });
-
-  drawerPanelEl.addEventListener('keydown', (e) => {
-    if (e.key === 'Tab') {
-      trapFocus(drawerPanelEl, e);
     }
   });
 

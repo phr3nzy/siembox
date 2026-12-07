@@ -30,6 +30,7 @@ import {
   IconLock,
   IconMenu,
   IconMetrics,
+  IconMoreVertical,
   IconOnboarding,
   IconOverview,
   IconScans,
@@ -38,14 +39,14 @@ import {
   IconSiem,
   IconTraces,
   SiemboxLogo,
-} from './components/Icons';
+} from '@siembox/ui/react';
 import { CommandPalette } from './components/CommandPalette';
 import { AuthModal } from './components/AuthModal';
 import { SettingsModal } from './components/SettingsModal';
 import { SetupWizardModal } from './components/SetupWizardModal';
-import { Drawer } from './components/Dialog';
-import { Tooltip } from './components/Tooltip';
-import { ToastHost, toast } from './components/ToastHost';
+import { Drawer } from '@siembox/ui/react';
+import { Tooltip } from '@siembox/ui/react';
+import { ToastHost, toast } from '@siembox/ui/react';
 import {
   HoverCard,
   HoverCardArrow,
@@ -54,7 +55,6 @@ import {
   Menu,
   MenuContent,
   MenuGroup,
-  MenuGroupLabel,
   MenuItem,
   MenuSeparator,
   MenuShortcut,
@@ -67,8 +67,8 @@ import {
   PopoverTitle,
   PopoverTrigger,
   useRovingFocus,
-} from './components/ui';
-import { WorkspaceSkeleton } from './components/Skeleton';
+} from '@siembox/ui/react';
+import { WorkspaceSkeleton } from '@siembox/ui/react';
 import { PostureView, type PostureRouteSync } from './views/PostureView';
 import { OverviewView } from './views/OverviewView';
 import { ExplorerView, type ExplorerRouteSync } from './views/ExplorerView';
@@ -904,7 +904,7 @@ export function App() {
           <SiemboxLogo size={22} alt="" />
           <span>Siembox</span>
         </div>
-        <span className="sbx-version-tag">v2.3.0</span>
+        <span className="sbx-version-tag">v2.4.0</span>
       </div>
 
       <ConsoleNavList
@@ -930,18 +930,6 @@ export function App() {
           </span>
           <span className="sbx-kbd" aria-hidden="true">Ctrl+,</span>
         </Button>
-        <div className="sbx-shortcut-row">
-          <span>Switch view</span>
-          <span className="sbx-kbd">1–8</span>
-        </div>
-        <div className="sbx-shortcut-row">
-          <span>Jump chord</span>
-          <span className="sbx-kbd">G + key</span>
-        </div>
-        <div className="sbx-shortcut-row">
-          <span>Commands</span>
-          <span className="sbx-kbd">Ctrl+K</span>
-        </div>
       </div>
     </>
   );
@@ -1086,43 +1074,22 @@ export function App() {
                 aria-label="Quick Actions"
                 className="sbx-btn sbx-topbar-actions-btn"
               >
-                <IconChevronDown size={12} />
+                <IconMoreVertical size={15} className="sbx-topbar-actions-mobile-icon" aria-hidden="true" />
+                <IconChevronDown size={12} className="sbx-topbar-actions-chevron" aria-hidden="true" />
                 <span className="sbx-topbar-actions-label">Actions</span>
               </MenuTrigger>
               <MenuContent align="end" sideOffset={6}>
                 <MenuGroup>
-                  <MenuGroupLabel>Jump to View</MenuGroupLabel>
-                  <MenuItem onSelect={() => navigateView('posture', true)}>
-                    Posture <MenuShortcut>G P</MenuShortcut>
-                  </MenuItem>
-                  <MenuItem onSelect={() => navigateView('overview', true)}>
-                    Overview <MenuShortcut>G O</MenuShortcut>
-                  </MenuItem>
-                  <MenuItem onSelect={() => navigateView('explorer', true)}>
-                    Explorer <MenuShortcut>G E</MenuShortcut>
-                  </MenuItem>
-                  <MenuItem onSelect={() => navigateView('traces', true)}>
-                    Traces <MenuShortcut>G T</MenuShortcut>
-                  </MenuItem>
-                  <MenuItem onSelect={() => navigateView('siem', true)}>
-                    SIEM <MenuShortcut>G S</MenuShortcut>
-                  </MenuItem>
-                  <MenuItem onSelect={() => navigateView('scans', true)}>
-                    Scans <MenuShortcut>G C</MenuShortcut>
-                  </MenuItem>
-                </MenuGroup>
-                <MenuSeparator />
-                <MenuGroup>
-                  <MenuGroupLabel>Console Tools</MenuGroupLabel>
-                  <MenuItem onSelect={() => setPaletteOpen(true)}>
-                    Command Palette <MenuShortcut>Ctrl+K</MenuShortcut>
+                  <MenuItem onSelect={() => setWizardOpen(true)} disabled={authRequiredGate}>
+                    Guided Setup Wizard
                   </MenuItem>
                   <MenuItem onSelect={() => openSettings()} disabled={authRequiredGate}>
                     Workspace Settings <MenuShortcut>Ctrl+,</MenuShortcut>
                   </MenuItem>
-                  <MenuItem onSelect={() => setWizardOpen(true)} disabled={authRequiredGate}>
-                    Guided Setup Wizard
+                  <MenuItem onSelect={() => setPaletteOpen(true)}>
+                    Command Palette <MenuShortcut>Ctrl+K</MenuShortcut>
                   </MenuItem>
+                  <MenuSeparator />
                   {isDemoMode || !principal ? (
                     <MenuItem onSelect={() => setAuthModalOpen(true)}>Sign in</MenuItem>
                   ) : (
@@ -1133,21 +1100,6 @@ export function App() {
                 </MenuGroup>
               </MenuContent>
             </Menu>
-
-            <Tooltip
-              content="Workspace Settings"
-              shortcut="Ctrl+,"
-              side="bottom"
-              align="right"
-            >
-              <Button
-                className="sbx-btn sbx-topbar-settings-btn"
-                onClick={() => openSettings()}
-                aria-label="Workspace Settings"
-              >
-                <IconSettings size={13} />
-              </Button>
-            </Tooltip>
 
             <Tooltip
               content="Search views, presets, and auth"

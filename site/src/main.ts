@@ -1,9 +1,16 @@
+import '@siembox/ui/tokens.css';
+import '@siembox/ui/primitives.css';
 import './styles.css';
-import pkg from '../package.json';
 import { cloudflareConfig } from '../cloudflare.config';
-import { escapeHtml, highlight, highlightAll } from './highlight';
-
-const SIEMBOX_VERSION = `v${pkg.version}`;
+import {
+  bindTablistKeyboard,
+  copyToClipboard,
+  escapeHtml,
+  highlight,
+  highlightAll,
+  SIEMBOX_VERSION,
+  trapFocus,
+} from '@siembox/ui/dom';
 
 interface PathHop {
   kind: string;
@@ -497,89 +504,6 @@ function formatNumber(n: number): string {
   return new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 }).format(Math.round(n));
 }
 
-async function copyText(text: string): Promise<boolean> {
-  if (!text) return false;
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall through to execCommand fallback in restricted/non-secure contexts.
-    }
-  }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    ta.style.pointerEvents = 'none';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    ta.remove();
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
-function getFocusableElements(container: HTMLElement): HTMLElement[] {
-  const selector =
-    'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
-  return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter(
-    (el) => !el.hasAttribute('hidden') && el.closest('[hidden]') === null && el.offsetParent !== null
-  );
-}
-
-function trapFocus(container: HTMLElement, e: KeyboardEvent): void {
-  if (e.key !== 'Tab') return;
-  const focusables = getFocusableElements(container);
-  if (focusables.length === 0) {
-    e.preventDefault();
-    return;
-  }
-  const first = focusables[0];
-  const last = focusables[focusables.length - 1];
-  const active = document.activeElement;
-  if (e.shiftKey) {
-    if (active === first || !container.contains(active)) {
-      e.preventDefault();
-      last.focus();
-    }
-  } else if (active === last || !container.contains(active)) {
-    e.preventDefault();
-    first.focus();
-  }
-}
-
-function bindTablistKeyboard(
-  tablist: HTMLElement | null,
-  onActivate: (btn: HTMLButtonElement) => void
-): void {
-  if (!tablist) return;
-  tablist.addEventListener('keydown', (e: KeyboardEvent) => {
-    const tabs = Array.from(tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
-    if (tabs.length === 0) return;
-    const currentIdx = tabs.findIndex((tab) => tab === document.activeElement || tab.getAttribute('aria-selected') === 'true');
-    let nextIdx = -1;
-    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-      nextIdx = (currentIdx + 1) % tabs.length;
-    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-      nextIdx = (currentIdx - 1 + tabs.length) % tabs.length;
-    } else if (e.key === 'Home') {
-      nextIdx = 0;
-    } else if (e.key === 'End') {
-      nextIdx = tabs.length - 1;
-    }
-    if (nextIdx === -1) return;
-    e.preventDefault();
-    const target = tabs[nextIdx];
-    target.focus();
-    onActivate(target);
-  });
-}
-
 function renderSite(): void {
   const root = document.getElementById('site-app');
   if (!root) return;
@@ -679,12 +603,12 @@ function renderSite(): void {
 
           <div class="proof-ledger" aria-label="Verified ${SIEMBOX_VERSION} engineering specifications">
             <div class="proof-primary">
-              <div class="proof-primary-val">1,654x</div>
-              <div class="proof-primary-lbl">Posture fleet build (<code>11.15 ms</code> to <code>6.74 µs</code> in v2.x)</div>
+              <div class="proof-primary-val">26 MiB</div>
+              <div class="proof-primary-lbl">Static <code>CGO_ENABLED=0</code> Go binary, zero external DB</div>
             </div>
             <div class="proof-cell">
-              <div class="proof-val">26 MiB</div>
-              <div class="proof-lbl">Static <code>CGO_ENABLED=0</code> binary, zero external DB</div>
+              <div class="proof-val">6.74 µs</div>
+              <div class="proof-lbl">Posture fleet build (20 services in ${SIEMBOX_VERSION})</div>
             </div>
             <div class="proof-cell">
               <div class="proof-val">125 µs</div>
@@ -768,9 +692,9 @@ function renderSite(): void {
       <section id="benchmarks" class="section">
         <div class="container">
           <div class="section-head">
-            <h2>Measured v2.x performance</h2>
+            <h2>Measured ${SIEMBOX_VERSION} performance</h2>
             <p class="section-sub">
-              Exact <code>go test -bench</code> deltas comparing v1.6.1 against v2.x across seven hot paths.
+              Exact <code>go test -bench</code> deltas comparing v1.6.1 against ${SIEMBOX_VERSION} across seven hot paths.
             </p>
           </div>
 
@@ -791,7 +715,7 @@ function renderSite(): void {
                     <tr>
                       <th>Subsystem</th>
                       <th>v1.6.1</th>
-                      <th>v2.x</th>
+                      <th>${SIEMBOX_VERSION}</th>
                       <th>Speedup</th>
                       <th>Alloc delta</th>
                     </tr>
@@ -1050,7 +974,7 @@ function renderSite(): void {
           <div class="section-head">
             <h2>Quickstart</h2>
             <p class="section-sub">
-              Start locally in under two minutes or read the full deployment and operations manuals at
+              Start locally with one binary or read the full deployment and operations manuals at
               <a class="inline-link" href="${cloudflareConfig.vars.DOCS_URL}" target="_blank" rel="noreferrer">docs.siembox.com ↗</a>.
             </p>
           </div>
@@ -1200,11 +1124,13 @@ function renderSite(): void {
     });
   });
 
-  bindTablistKeyboard(scenarioTablistEl, (btn) => {
-    syncScenario(Number(btn.dataset.scenarioIdx ?? 0));
-  });
+  if (scenarioTablistEl) {
+    bindTablistKeyboard(scenarioTablistEl, (btn) => {
+      syncScenario(Number((btn as HTMLButtonElement).dataset.scenarioIdx ?? 0));
+    });
+  }
   bindTablistKeyboard(hopGridEl, (btn) => {
-    activeHopIdx = Number(btn.dataset.hopIdx ?? 0);
+    activeHopIdx = Number((btn as HTMLButtonElement).dataset.hopIdx ?? 0);
     syncHopDetail();
   });
 
@@ -1292,10 +1218,12 @@ function renderSite(): void {
       syncCostEstimator();
     });
   });
-  bindTablistKeyboard(backendTablistEl, (btn) => {
-    coldBackend = btn.dataset.backend === 's3' ? 's3' : 'r2';
-    syncCostEstimator();
-  });
+  if (backendTablistEl) {
+    bindTablistKeyboard(backendTablistEl, (btn) => {
+      coldBackend = (btn as HTMLButtonElement).dataset.backend === 's3' ? 's3' : 'r2';
+      syncCostEstimator();
+    });
+  }
 
   // 3. MCP AI-Agent & Audit Terminal Preview bindings
   const mcpTablistEl = root.querySelector<HTMLElement>('#mcp-tablist');
@@ -1320,9 +1248,11 @@ function renderSite(): void {
   mcpTabBtns.forEach((btn) => {
     btn.addEventListener('click', () => syncMcpTab(btn.dataset.mcpTab ?? MCP_TABS[0].id));
   });
-  bindTablistKeyboard(mcpTablistEl, (btn) => {
-    syncMcpTab(btn.dataset.mcpTab ?? MCP_TABS[0].id);
-  });
+  if (mcpTablistEl) {
+    bindTablistKeyboard(mcpTablistEl, (btn) => {
+      syncMcpTab((btn as HTMLButtonElement).dataset.mcpTab ?? MCP_TABS[0].id);
+    });
+  }
 
   // 4. Quickstart tabs
   const quickTablistEl = root.querySelector<HTMLElement>('#quickstart-tablist');
@@ -1346,9 +1276,11 @@ function renderSite(): void {
   quickTabs.forEach((btn) => {
     btn.addEventListener('click', () => syncQuickTab(btn.dataset.quickTab ?? 'binary'));
   });
-  bindTablistKeyboard(quickTablistEl, (btn) => {
-    syncQuickTab(btn.dataset.quickTab ?? 'binary');
-  });
+  if (quickTablistEl) {
+    bindTablistKeyboard(quickTablistEl, (btn) => {
+      syncQuickTab((btn as HTMLButtonElement).dataset.quickTab ?? 'binary');
+    });
+  }
 
   // Copy handler
   root.querySelectorAll<HTMLButtonElement>('[data-copy-slot]').forEach((btn) => {
@@ -1363,7 +1295,7 @@ function renderSite(): void {
         text = ATTACK_SCENARIOS[activeScenarioIdx].hops[activeHopIdx].evidenceCode;
       }
 
-      void copyText(text).then((ok) => {
+      void copyToClipboard(text).then((ok) => {
         btn.textContent = ok ? 'Copied' : 'Copy failed';
         const prev = copyTimers.get(slot);
         if (prev !== undefined) window.clearTimeout(prev);
@@ -1383,32 +1315,24 @@ function renderSite(): void {
   const drawerPanelEl = root.querySelector<HTMLElement>('#mobile-drawer')!;
   const drawerOpenBtn = root.querySelector<HTMLButtonElement>('#mobile-menu-open')!;
   const drawerCloseBtn = root.querySelector<HTMLButtonElement>('#mobile-menu-close')!;
-  let drawerPrevFocus: HTMLElement | null = null;
+  let releaseDrawerTrap: (() => void) | null = null;
 
-  const setDrawerOpen = (open: boolean, restoreFocus = true) => {
+  const setDrawerOpen = (open: boolean, _restoreFocus = true) => {
     const wasOpen = drawerBackdrop.dataset.open === 'true';
-    if (open && !wasOpen) {
-      drawerPrevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    }
     drawerBackdrop.dataset.open = String(open);
     drawerBackdrop.setAttribute('aria-hidden', String(!open));
     drawerOpenBtn.setAttribute('aria-expanded', String(open));
-    if (open) {
+    if (open && !wasOpen) {
       void drawerBackdrop.offsetWidth;
+      releaseDrawerTrap?.();
+      releaseDrawerTrap = trapFocus(drawerPanelEl, () => setDrawerOpen(false));
       drawerCloseBtn.focus();
-    } else if (wasOpen) {
-      if (restoreFocus && drawerPrevFocus && document.contains(drawerPrevFocus)) {
-        drawerPrevFocus.focus();
-      }
-      drawerPrevFocus = null;
+    } else if (!open && wasOpen) {
+      releaseDrawerTrap?.();
+      releaseDrawerTrap = null;
     }
   };
 
-  drawerPanelEl.addEventListener('keydown', (e) => {
-    if (e.key === 'Tab') {
-      trapFocus(drawerPanelEl, e);
-    }
-  });
   drawerOpenBtn.addEventListener('click', () => setDrawerOpen(true));
   drawerCloseBtn.addEventListener('click', () => setDrawerOpen(false));
   drawerBackdrop.addEventListener('click', (e) => {

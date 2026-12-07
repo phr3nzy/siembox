@@ -610,7 +610,7 @@ describe('SettingsModal (Ctrl+,), SetupWizardModal, and Multi-Tenant AuthModal',
     vi.restoreAllMocks();
   });
 
-  it('opens centered SettingsModal via Ctrl+, in demo mode across all 7 tabs with zero 403 calls, live Discover preview, and live Audit Chain Verify', async () => {
+  it('opens centered SettingsModal via Ctrl+, in demo mode across all 7 tabs with zero 403 calls, disabled Discover, and live Audit Chain Verify', async () => {
     const mock = createV2Mock({ mode: 'demo' });
     vi.spyOn(globalThis, 'fetch').mockImplementation(mock.fetchImpl);
 
@@ -627,18 +627,15 @@ describe('SettingsModal (Ctrl+,), SetupWizardModal, and Multi-Tenant AuthModal',
       /Read-only demo/i
     );
 
-    // 2. Connected Repos tab: seeded GitHub integration + zero-network Discover preview
+    // 2. Connected Repos tab: seeded GitHub integration + Discover gated in demo mode
     fireEvent.click(within(dialog).getByTestId('settings-tab-repos'));
     expect(await within(dialog).findByText('Acme GitHub Org')).toBeInTheDocument();
-    fireEvent.click(within(dialog).getByRole('button', { name: /Discover/i }));
-    expect(await within(dialog).findByText('acme/payments-worker')).toBeInTheDocument();
-    expect(within(dialog).getByText('DEMO PREVIEW')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: /Discover/i })).toHaveAttribute('aria-disabled', 'true');
 
-    // 3. Cloud & Edge tab: seeded Cloudflare integration + Discover
+    // 3. Cloud & Edge tab: seeded Cloudflare integration + Discover gated in demo mode
     fireEvent.click(within(dialog).getByTestId('settings-tab-cloud'));
     expect(await within(dialog).findByText('Cloudflare Edge')).toBeInTheDocument();
-    fireEvent.click(within(dialog).getByRole('button', { name: /Discover/i }));
-    expect(await within(dialog).findByText('siembox-cold-prod')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: /Discover/i })).toHaveAttribute('aria-disabled', 'true');
 
     // 4. Storage & Retention tab: backend badge + cost estimator + disabled cleanup
     fireEvent.click(within(dialog).getByTestId('settings-tab-storage'));

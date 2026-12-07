@@ -31,19 +31,19 @@ import {
   formatNsTimestamp,
   severityRank,
 } from '../utils/format';
-import { highlightCode } from '../utils/highlight';
+import { highlightCode } from '@siembox/ui/dom';
 import { useContainerWidth } from '../utils/useContainerWidth';
 import { recordAgentTelemetry, updateConsoleAgentContext } from '../agent/consoleAgent';
-import { IconClose, IconCopy, IconRefresh } from '../components/Icons';
-import { ExpandableSegment } from '../components/ExpandableSegment';
-import { Select } from '../components/Select';
-import { Tooltip } from '../components/Tooltip';
+import { IconClose, IconCopy, IconRefresh } from '@siembox/ui/react';
+import { ExpandableSegment } from '@siembox/ui/react';
+import { Select } from '@siembox/ui/react';
+import { Tooltip } from '@siembox/ui/react';
 import {
   ChartSkeleton,
   ListSkeleton,
   SectionSpinner,
   SkeletonBar,
-} from '../components/Skeleton';
+} from '@siembox/ui/react';
 import {
   HoverCard,
   HoverCardArrow,
@@ -73,7 +73,7 @@ import {
   createPopoverController,
   useRovingFocus,
   useTypeahead,
-} from '../components/ui';
+} from '@siembox/ui/react';
 import '../styles/views-m2c.css';
 
 export interface TracesRouteSync {
@@ -306,6 +306,8 @@ export function TracesView({
   const [detailLoading, setDetailLoading] = useState(Boolean(focusedTraceId));
   const [selectedSpanId, setSelectedSpanId] = useState<string | null>(focusedSpanId ?? null);
   const [showRawSpanJson, setShowRawSpanJson] = useState(false);
+  const [expandedLogIdx, setExpandedLogIdx] = useState<number | null>(null);
+  const [topoZoom, setTopoZoom] = useState<'fit' | number>('fit');
   const [copiedSpanField, setCopiedSpanField] = useState<string | null>(null);
 
   const copySpanField = useCallback((key: string, value: string) => {
@@ -1402,12 +1404,49 @@ export function TracesView({
               <span className="sbx-panel-title">Service dependency graph</span>
               {topologyLoading && topology !== null && <SectionSpinner label="Refreshing" />}
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              {hasCustomPositions && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="sbx-btn sbx-btn-xs"
+                aria-label="Zoom out service map"
+                onClick={() =>
+                  setTopoZoom((prev) => {
+                    const cur = prev === 'fit' ? 1 : prev;
+                    return Math.max(0.5, Math.round((cur - 0.15) * 100) / 100);
+                  })
+                }
+              >
+                −
+              </button>
+              <button
+                type="button"
+                className="sbx-btn sbx-btn-xs"
+                aria-label="Zoom in service map"
+                onClick={() =>
+                  setTopoZoom((prev) => {
+                    const cur = prev === 'fit' ? 1 : prev;
+                    return Math.min(2, Math.round((cur + 0.15) * 100) / 100);
+                  })
+                }
+              >
+                +
+              </button>
+              <button
+                type="button"
+                className={`sbx-btn sbx-btn-xs ${topoZoom === 'fit' ? 'sbx-btn-primary' : ''}`}
+                aria-pressed={topoZoom === 'fit'}
+                onClick={() => setTopoZoom('fit')}
+              >
+                Fit
+              </button>
+              {(hasCustomPositions || topoZoom !== 'fit') && (
                 <button
                   type="button"
                   className="sbx-btn sbx-btn-xs"
-                  onClick={() => setCustomPositions({})}
+                  onClick={() => {
+                    setCustomPositions({});
+                    setTopoZoom('fit');
+                  }}
                 >
                   Reset layout
                 </button>
@@ -1455,13 +1494,23 @@ export function TracesView({
                   ref={topoSvgRef}
                   data-testid="service-topology-svg"
                   viewBox={`0 0 ${resolvedGraph.width} ${resolvedGraph.height}`}
-                  width={resolvedGraph.width}
-                  height={resolvedGraph.height}
-                  style={{
-                    width: resolvedGraph.width,
-                    height: resolvedGraph.height,
-                    display: 'block',
-                  }}
+                  preserveAspectRatio="xMidYMid meet"
+                  width={topoZoom === 'fit' ? '100%' : Math.round(resolvedGraph.width * topoZoom)}
+                  height={topoZoom === 'fit' ? undefined : Math.round(resolvedGraph.height * topoZoom)}
+                  style={
+                    topoZoom === 'fit'
+                      ? {
+                          width: '100%',
+                          height: 'auto',
+                          maxHeight: 520,
+                          display: 'block',
+                        }
+                      : {
+                          width: Math.round(resolvedGraph.width * topoZoom),
+                          height: Math.round(resolvedGraph.height * topoZoom),
+                          display: 'block',
+                        }
+                  }
                 >
                   <defs>
                     <clipPath id="sbx-topo-title-clip">
@@ -1947,7 +1996,7 @@ export function TracesView({
                             <span className="sbx-badge sbx-badge-low">{tr.span_count} spans</span>
                             {tr.error_count > 0 && (
                               <span className="sbx-badge sbx-badge-critical">
-                                {tr.error_count} errors
+                                {tr.error_count === 1 ? '1 error' : `${tr.error_count} errors`}
                               </span>
                             )}
                             <span
@@ -2434,6 +2483,9 @@ export function TracesView({
                                           ? ([['parent_span_id', activeSpan.parent_span_id]] as Array<[string, string]>)
                                           : []),
                                         ['duration', formatDurationNs(activeSpan.duration_ns)],
+                                        ...(activeSpan.timestamp
+                                          ? ([['started', formatNsTimestamp(activeSpan.timestamp)]] as Array<[string, string]>)
+                                          : []),
                                         ['status', activeSpan.status_code || '—'],
                                         ...Object.entries(activeSpan.attrs ?? {}).map(
                                           ([k, v]) => [k, String(v ?? '')] as [string, string],
@@ -2646,59 +2698,84 @@ export function TracesView({
                                   </td>
                                 </tr>
                               ) : (
-                                (traceDetail.logs ?? []).map((lg, i) => (
-                                  <tr key={lg.seq ?? i}>
-                                    <td className="mono" style={{ whiteSpace: 'nowrap' }}>
-                                      <ExpandableSegment>{formatNsTimestamp(lg.timestamp)}</ExpandableSegment>
-                                    </td>
-                                    <td>
-                                      <span
-                                        className={`sbx-badge sbx-badge-${severityRank(lg.severity)}`}
+                                (traceDetail.logs ?? []).map((lg, i) => {
+                                  const isExpanded = expandedLogIdx === i;
+                                  return (
+                                    <React.Fragment key={lg.seq ?? i}>
+                                      <tr
+                                        style={{ cursor: 'pointer' }}
+                                        aria-expanded={isExpanded}
+                                        onClick={() => setExpandedLogIdx((prev) => (prev === i ? null : i))}
                                       >
-                                        {lg.severity}
-                                      </span>
-                                    </td>
-                                    <td className="mono" style={{ whiteSpace: 'nowrap' }}>
-                                      <ExpandableSegment>{lg.service}</ExpandableSegment>
-                                    </td>
-                                    <td className="mono">
-                                      {lg.span_id ? (
-                                        <button
-                                          type="button"
-                                          className="sbx-link-btn"
-                                          style={{ width: '100%', textAlign: 'left', overflow: 'hidden', display: 'block' }}
-                                          onClick={() => {
-                                            const targetSpanId = lg.span_id!;
-                                            desiredSpanRef.current = targetSpanId;
-                                            setSelectedSpanId(targetSpanId);
-                                            if (
-                                              criticalOnly &&
-                                              !waterfallModel.metaMap.get(targetSpanId)?.isCritical
-                                            ) {
-                                              setCriticalOnly(false);
-                                            }
-                                            setTabInstant(false);
-                                            setPendingRevealSpanId(targetSpanId);
-                                            setDetailTab('spans');
-                                            onSyncRoute?.({
-                                              traceId: traceDetail.trace_id,
-                                              spanId: targetSpanId,
-                                              tab: 'spans',
-                                              replace: false,
-                                            });
-                                          }}
-                                        >
-                                          <ExpandableSegment>{lg.span_id}</ExpandableSegment>
-                                        </button>
-                                      ) : (
-                                        '—'
+                                        <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                                          <ExpandableSegment>{formatNsTimestamp(lg.timestamp)}</ExpandableSegment>
+                                        </td>
+                                        <td>
+                                          <span
+                                            className={`sbx-badge sbx-badge-${severityRank(lg.severity)}`}
+                                          >
+                                            {lg.severity}
+                                          </span>
+                                        </td>
+                                        <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                                          <ExpandableSegment>{lg.service}</ExpandableSegment>
+                                        </td>
+                                        <td className="mono" onClick={(e) => e.stopPropagation()}>
+                                          {lg.span_id ? (
+                                            <button
+                                              type="button"
+                                              className="sbx-link-btn"
+                                              style={{ width: '100%', textAlign: 'left', overflow: 'hidden', display: 'block' }}
+                                              onClick={() => {
+                                                const targetSpanId = lg.span_id!;
+                                                desiredSpanRef.current = targetSpanId;
+                                                setSelectedSpanId(targetSpanId);
+                                                if (
+                                                  criticalOnly &&
+                                                  !waterfallModel.metaMap.get(targetSpanId)?.isCritical
+                                                ) {
+                                                  setCriticalOnly(false);
+                                                }
+                                                setTabInstant(false);
+                                                setPendingRevealSpanId(targetSpanId);
+                                                setDetailTab('spans');
+                                                onSyncRoute?.({
+                                                  traceId: traceDetail.trace_id,
+                                                  spanId: targetSpanId,
+                                                  tab: 'spans',
+                                                  replace: false,
+                                                });
+                                              }}
+                                            >
+                                              <ExpandableSegment>{lg.span_id}</ExpandableSegment>
+                                            </button>
+                                          ) : (
+                                            '—'
+                                          )}
+                                        </td>
+                                        <td className="mono">
+                                          <ExpandableSegment align="right">{lg.body}</ExpandableSegment>
+                                        </td>
+                                      </tr>
+                                      {isExpanded && (
+                                        <tr className="sbx-traces-log-expanded">
+                                          <td colSpan={5} style={{ background: 'var(--bg-canvas)', padding: '10px 12px' }}>
+                                            <div className="mono" style={{ fontSize: 12, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', color: 'var(--text-primary)' }}>
+                                              {lg.body}
+                                            </div>
+                                            {lg.attrs && Object.keys(lg.attrs).length > 0 && (
+                                              <div className="mono" style={{ marginTop: 6, fontSize: 11, color: 'var(--text-muted)', display: 'flex', flexWrap: 'wrap', gap: '4px 12px' }}>
+                                                {Object.entries(lg.attrs).map(([ak, av]) => (
+                                                  <span key={ak}>{ak}={String(av)}</span>
+                                                ))}
+                                              </div>
+                                            )}
+                                          </td>
+                                        </tr>
                                       )}
-                                    </td>
-                                    <td className="mono">
-                                      <ExpandableSegment align="right">{lg.body}</ExpandableSegment>
-                                    </td>
-                                  </tr>
-                                ))
+                                    </React.Fragment>
+                                  );
+                                })
                               )}
                             </tbody>
                           </table>

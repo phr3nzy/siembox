@@ -1,7 +1,7 @@
 export CGO_ENABLED := 0
 
 GO ?= go
-VERSION ?= v2.3.0
+VERSION ?= v2.4.0
 LDFLAGS ?= -s -w -X main.version=$(VERSION)
 BIN_DIR := bin
 
@@ -10,8 +10,8 @@ BIN_DIR := bin
 all: lint test build
 
 build-ui:
-	pnpm --dir web install --frozen-lockfile
-	pnpm --dir web build
+	pnpm install --frozen-lockfile
+	pnpm --filter @siembox/web build
 	mkdir -p internal/api/ui/dist
 	rm -rf internal/api/ui/dist/*
 	cp -r web/dist/* internal/api/ui/dist/

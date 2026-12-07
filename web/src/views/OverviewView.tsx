@@ -35,8 +35,8 @@ import {
   IconRefresh,
   IconSiem,
   IconTraces,
-} from '../components/Icons';
-import { SectionSpinner, SkeletonBar, TableSkeleton } from '../components/Skeleton';
+} from '@siembox/ui/react';
+import { SectionSpinner, SkeletonBar, TableSkeleton } from '@siembox/ui/react';
 import {
   DataGrid,
   DataGridBody,
@@ -72,7 +72,7 @@ import {
   useRovingFocus,
   useSelection,
   type DataGridSortDirection,
-} from '../components/ui';
+} from '@siembox/ui/react';
 import '../styles/views-m2b.css';
 
 interface OverviewViewProps {
@@ -1885,7 +1885,7 @@ export function OverviewView({
                       </Meter>
                       <div className="sbx-ui-card-row">
                         <span>L0 backlog</span>
-                        <span className="mono">
+                        <span className="mono" style={{ whiteSpace: 'nowrap' }}>
                           {formatCompactCount(st.l0_rows)} rows · {comp?.ratioText ?? '—'}
                         </span>
                       </div>

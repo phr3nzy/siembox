@@ -150,7 +150,7 @@ export function buildTier2Tests() {
       readOnlySafe: true,
       async run({ cdp, baseUrl }) {
         await cdp.goto(baseUrl, { waitSelector: '.sbx-topbar-user, .sbx-demo-banner' });
-        await cdp.hover('[aria-label="Workspace Settings"]');
+        await cdp.hover('[aria-label="Open Command Palette"]');
         const tooltipSel = '[role="tooltip"][data-open]:not([data-open="false"]), [role="tooltip"]:popover-open';
         await cdp.waitForSelector(tooltipSel, { visible: true, timeoutMs: 3000 });
         await cdp.pressKey('Escape');
@@ -480,7 +480,7 @@ export function buildTier2Tests() {
         for (let i = 0; i < 6; i++) await cdp.click('[data-testid="map-toolbar"] button[aria-label="Zoom out"]');
         const minZ = await cdp.evalJs(() => Number(document.querySelector('[data-testid="tactical-graph-stage"]')?.getAttribute('data-zoom')));
         assert(minZ > 0 && minZ <= 1, `Zoom out clamped cleanly (${minZ})`);
-        await cdp.click('[data-testid="map-toolbar"] button[aria-label="Reset zoom to 100%"]');
+        await cdp.click('[data-testid="map-toolbar"] button[aria-label*="Reset zoom to 100%"]');
         const resetZ = await cdp.evalJs(() => Number(document.querySelector('[data-testid="tactical-graph-stage"]')?.getAttribute('data-zoom')));
         assertEqual(resetZ, 1, 'Reset zoom to 100%');
       },

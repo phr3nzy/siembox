@@ -1,0 +1,10 @@
+{
+  "name": "siembox-workspace",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "pnpm --filter @siembox/web build && pnpm --filter @siembox/site build && pnpm --filter @siembox/docs build",
+    "test": "pnpm --filter @siembox/web test --run && pnpm --filter @siembox/edge-worker test --run",
+    "typecheck": "pnpm --filter @siembox/ui typecheck && pnpm --filter @siembox/web exec tsc --noEmit && pnpm --filter @siembox/site typecheck && pnpm --filter @siembox/docs typecheck && pnpm --filter @siembox/edge-worker typecheck"
+  }
+}
