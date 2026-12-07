@@ -8,6 +8,7 @@ import {
   TacticalGraph,
   ToastHost,
   evalCubicAt,
+  toast,
 } from '@siembox/ui/react';
 import { App } from '../App';
 import { ApiError, SiemboxApiClient } from '../api/client';
@@ -47,6 +48,7 @@ describe('Wave 1 Shared UI Primitives, Formatters, and API Client Hardening', ()
   });
 
   afterEach(() => {
+    toast.dismiss();
     cleanup();
     vi.useRealTimers();
     vi.unstubAllGlobals();
@@ -82,13 +84,16 @@ describe('Wave 1 Shared UI Primitives, Formatters, and API Client Hardening', ()
 
     const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
-    render(
-      <ErrorBoundary fallbackTitle="View crashed">
-        <Bomb />
-      </ErrorBoundary>,
+    const { container } = render(
+      <>
+        <ToastHost />
+        <ErrorBoundary fallbackTitle="View crashed">
+          <Bomb />
+        </ErrorBoundary>
+      </>,
     );
 
-    const alert = screen.getByRole('alert');
+    const alert = within(container).getByRole('alert');
     expect(within(alert).getByText('View crashed')).toBeInTheDocument();
     expect(within(alert).getByText('Synthetic render explosion')).toBeInTheDocument();
 
@@ -265,7 +270,12 @@ describe('Wave 1 Shared UI Primitives, Formatters, and API Client Hardening', ()
       revokeKey: vi.fn().mockResolvedValue({ ok: true }),
     } as unknown as SiemboxApiClient;
 
-    const { unmount } = render(<ApiKeysManager api={api} isDemo={false} />);
+    const { unmount } = render(
+      <>
+        <ToastHost />
+        <ApiKeysManager api={api} isDemo={false} />
+      </>,
+    );
     expect(await screen.findByText('ci-runner')).toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText('Key Name'), { target: { value: 'edge-collector' } });
@@ -287,7 +297,12 @@ describe('Wave 1 Shared UI Primitives, Formatters, and API Client Hardening', ()
     unmount();
 
     // Demo mode disables minting & revoking
-    render(<ApiKeysManager api={api} isDemo={true} />);
+    render(
+      <>
+        <ToastHost />
+        <ApiKeysManager api={api} isDemo={true} />
+      </>,
+    );
     expect(await screen.findByRole('button', { name: /Generate Scoped API Key/i })).toBeDisabled();
     expect(screen.getByLabelText('Key Name')).toBeDisabled();
   });
@@ -572,7 +587,12 @@ describe('Wave 1 Shared UI Primitives, Formatters, and API Client Hardening', ()
       revokeKey: vi.fn(),
     } as unknown as SiemboxApiClient;
 
-    render(<ApiKeysManager api={api} isDemo={true} />);
+    render(
+      <>
+        <ToastHost />
+        <ApiKeysManager api={api} isDemo={true} />
+      </>,
+    );
 
     expect(screen.getByRole('button', { name: /Generate Scoped API Key/i })).toBeDisabled();
     expect(screen.getByText(/No demo API keys listed/i)).toBeInTheDocument();
@@ -671,13 +691,16 @@ describe('Wave 1 Shared UI Primitives, Formatters, and API Client Hardening', ()
 
     const client = new SiemboxApiClient();
     render(
-      <ScansView
-        api={client}
-        isDemo={true}
-        onPivotExplorer={vi.fn()}
-        onJumpToTraces={vi.fn()}
-        onJumpToSiem={vi.fn()}
-      />,
+      <>
+        <ToastHost />
+        <ScansView
+          api={client}
+          isDemo={true}
+          onPivotExplorer={vi.fn()}
+          onJumpToTraces={vi.fn()}
+          onJumpToSiem={vi.fn()}
+        />
+      </>,
     );
 
     expect(await screen.findByText(/Outdated TLS dependency/i)).toBeInTheDocument();

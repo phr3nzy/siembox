@@ -229,6 +229,19 @@ func TestCoordinatorC5L0BackpressureAndCloseRejection(t *testing.T) {
 		Body:      bigBody,
 	}}); !errors.Is(err, engine.ErrBackpressure) {
 		_ = coord.Close()
+		t.Fatalf("expected ErrBackpressure on cumulative IngestLogs, got %v", err)
+	}
+
+	// Tighten the cap below a single bigBody payload so subsequent paths cannot race
+	// with the asynchronous flushLoop woken by the preceding ErrBackpressure.
+	coord.SetMaxPendingL0BytesForTest(512)
+	if err := coord.IngestLogs(ctx, ten.ID, []model.LogRecord{{
+		Timestamp: time.Now().UnixNano(),
+		Severity:  "INFO",
+		Service:   "bp-svc",
+		Body:      bigBody,
+	}}); !errors.Is(err, engine.ErrBackpressure) {
+		_ = coord.Close()
 		t.Fatalf("expected ErrBackpressure on IngestLogs, got %v", err)
 	}
 
@@ -254,7 +267,7 @@ func TestCoordinatorC5L0BackpressureAndCloseRejection(t *testing.T) {
 		t.Fatalf("expected ErrBackpressure on IngestMetrics, got %v", err)
 	}
 
-	// Flushing drains L0 and lifts backpressure.
+	// Flushing drains L0 and lifts backpressure for payloads within the cap.
 	if err := coord.FlushAll(ctx); err != nil {
 		_ = coord.Close()
 		t.Fatalf("FlushAll: %v", err)
