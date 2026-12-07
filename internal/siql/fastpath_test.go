@@ -175,3 +175,32 @@ func TestContainsCaseInsensitive(t *testing.T) {
 		}
 	}
 }
+
+func TestHotRingDetachAndInterfaceSignatures(t *testing.T) {
+	// Compile-time assertions for local optional interface signatures matching *hotring.Ring.Visit*.
+	type checkLog interface {
+		VisitLogs(string, int64, int64, uint64, func(*model.LogRecord) bool)
+	}
+	type checkSpan interface {
+		VisitSpans(string, int64, int64, uint64, func(*model.SpanRecord) bool)
+	}
+	type checkMetric interface {
+		VisitMetrics(string, int64, int64, uint64, func(*model.MetricPoint) bool)
+	}
+	var _ checkLog = (logRingVisitor)(nil)
+	var _ checkSpan = (spanRingVisitor)(nil)
+	var _ checkMetric = (metricRingVisitor)(nil)
+
+	origAttrs := map[string]string{"country": "US"}
+	r := evalRow{
+		kind:  rowKindLog,
+		log:   model.LogRecord{TenantID: "t1", Seq: 1, Attrs: origAttrs},
+		attrs: origAttrs,
+	}
+	kept := r.cloneForKeep()
+	kept.detachHotBorrowed()
+	origAttrs["country"] = "DE"
+	if kept.attrs["country"] != "US" || kept.log.Attrs["country"] != "US" {
+		t.Fatalf("expected detachHotBorrowed to isolate cloned Attrs, got %+v", kept.attrs)
+	}
+}
