@@ -3,6 +3,9 @@
   "version": "2.4.0",
   "private": true,
   "type": "module",
+  "sideEffects": [
+    "./src/styles/*.css"
+  ],
   "exports": {
     "./tokens.css": "./src/styles/tokens.css",
     "./primitives.css": "./src/styles/primitives.css",
