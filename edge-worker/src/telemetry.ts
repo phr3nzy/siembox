@@ -3422,7 +3422,7 @@ async function deliverWebhookRequest(
     const bodyStr = JSON.stringify(outgoing);
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      'User-Agent': 'siembox-edge/3.2.0',
+      'User-Agent': 'siembox-edge/3.2.1',
     };
     if (secret) {
       headers['X-Siembox-Signature'] = await computeWebhookSignature(secret, bodyStr);

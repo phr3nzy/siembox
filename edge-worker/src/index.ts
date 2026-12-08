@@ -150,7 +150,7 @@ export default {
       return applyCors(res, corsOrigin);
     }
 
-    // Full v3.2.0 React Console SPA served via Cloudflare Workers Static Assets
+    // Full v3.2.1 React Console SPA served via Cloudflare Workers Static Assets
     if (env.ASSETS) {
       const res = await env.ASSETS.fetch(request);
       return applySecurityHeaders(res, true);

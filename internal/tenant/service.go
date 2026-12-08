@@ -1059,6 +1059,8 @@ func stripBearer(raw string) string {
 	return s
 }
 
+// sha256Hex is used strictly for O(1) lookup of high-entropy random session/API tokens;
+// user passwords are always hashed with Argon2id via hashPasswordArgon2id.
 func sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
