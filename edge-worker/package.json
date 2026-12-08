@@ -1,6 +1,6 @@
 {
   "name": "@siembox/edge-worker",
-  "version": "3.2.0",
+  "version": "3.2.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -13,8 +13,8 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261127.1",
-    "@types/node": "^22.15.0",
-    "typescript": "^5.8.3",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2",
     "vitest": "^5.1.2",
     "wrangler": "^4.169.1"
   }

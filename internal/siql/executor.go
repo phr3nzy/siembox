@@ -4063,6 +4063,9 @@ type rowTopKHeap struct {
 }
 
 func newRowTopKHeap(limit int, keys []SortKey) *rowTopKHeap {
+	if limit < 0 {
+		limit = 0
+	}
 	capHint := limit
 	if capHint > 64 {
 		capHint = 64

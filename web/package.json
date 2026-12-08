@@ -1,6 +1,6 @@
 {
   "name": "@siembox/web",
-  "version": "3.2.0",
+  "version": "3.2.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,8 +11,8 @@
   },
   "dependencies": {
     "@siembox/ui": "workspace:*",
-    "@ui-sdk/core": "0.1.0-beta.23",
-    "@ui-sdk/react": "0.1.0-beta.23",
+    "@ui-sdk/core": "0.1.0-beta.24",
+    "@ui-sdk/react": "0.1.0-beta.24",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
@@ -22,7 +22,7 @@
     "@testing-library/user-event": "^14.6.14",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^5.2.0",
+    "@vitejs/plugin-react": "^6.3.1",
     "jsdom": "^31.0.1",
     "typescript": "^7.0.2",
     "vite": "^8.4.1",

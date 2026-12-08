@@ -1,7 +1,7 @@
 export CGO_ENABLED := 0
 
 GO ?= go
-VERSION ?= v3.2.0
+VERSION ?= v3.2.1
 LDFLAGS ?= -s -w -X main.version=$(VERSION)
 BIN_DIR := bin
 

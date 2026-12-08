@@ -29,6 +29,7 @@ var (
 )
 
 // ComputeAuditHash deterministically computes the v2 SHA-256 chain hash for an AuditLog record.
+// This is a tamper-evident integrity chain over audit metadata (never password hashing).
 // v2 covers TenantID, ID, ActorName, Role, and IP in addition to all v1 fields.
 func ComputeAuditHash(e model.AuditLog) string {
 	h := sha256.New()
